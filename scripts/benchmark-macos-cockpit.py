@@ -45,6 +45,18 @@ DEFAULT_SEED = 35035
 DEFAULT_OBSERVATIONS = 20_000
 FIXTURE_SESSIONS = 199
 FIXED_PI_TIME = "2026-11-20T12:00:00Z"
+MIN_WARM_LAUNCHES = 12
+MIN_POST_WARMUP_INTERACTIONS = 200
+MIN_IDLE_DURATION_S = 60.0
+MIN_RECOVERY_SAMPLES = 5
+MIN_MAINTENANCE_STALL_SAMPLES = 5
+MILLION_EVENT_SCENARIO = "million-event"
+MILLION_EVENT_OBSERVATIONS = 1_000_000
+MILLION_EVENT_MIN_SESSIONS = 201
+MILLION_EVENT_METRIC = "million_event_roster_refresh_ms"
+SIMULATED_DAYS = (1, 7, 30, 90)
+REQUIRED_COMPONENTS = ("main", "wal", "shm", "sidecars")
+ACCOUNTING_SCHEMA = "agenturm-storage-v2-whole-store-accounting/1"
 ALL_SCENARIOS = (
     "idle",
     "large-history",
@@ -53,6 +65,7 @@ ALL_SCENARIOS = (
     "missing-source",
     "sleep-resume",
     "watch-modes",
+    MILLION_EVENT_SCENARIO,
 )
 
 # Existing repository targets from docs/cockpit-performance-plan.md.
@@ -63,6 +76,7 @@ HARD_BUDGETS_MS = {
     "prompt_reveal_ms": (150.0, "cockpit-performance-plan.md local prompt text target"),
     "prompt_page_ms": (150.0, "cockpit-performance-plan.md local prompt text target"),
     "prompt_back_ms": (16.0, "cockpit-performance-plan.md back target"),
+    MILLION_EVENT_METRIC: (1000.0, "cockpit-performance-plan.md million-event refresh target"),
 }
 
 # Metrics without an existing repository target use an explicit reproducible
@@ -516,21 +530,131 @@ def directory_metrics(*paths):
     return {"files": files, "bytes": total}
 
 
-def create_fixture(args, work):
-    fixture_root = ensure_empty_child(work, "fixture")
-    for name in ("home", "empty-path", "tmp", "runtime", "bin", "state", "bin-empty"):
-        (fixture_root / name).mkdir(parents=True)
-    adapter = fixture_root / "bin" / "benchmark_macos_source.py"
-    shutil.copyfile(ADAPTER_SOURCE, adapter)
+ADAPTER_IO_PROXY_SOURCE = """#!/usr/bin/env python3
+# Deterministic benchmark adapter wrapper; implementation sha256: __IMPL_SHA256__
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from types import SimpleNamespace
+
+
+class CountingReader:
+    def __init__(self, raw):
+        self.raw = raw
+        self.total = 0
+
+    def read(self, size=-1):
+        data = self.raw.read(size)
+        self.total += len(data)
+        return data
+
+
+def persist_counts(root, reader, writer):
+    if not root:
+        return
+    try:
+        path = Path(root) / ".protocol_io.json"
+        temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "logical_read_bytes": writer.total,
+                    "logical_write_bytes": reader.total,
+                },
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+class CountingWriter:
+    def __init__(self, raw, on_flush):
+        self.raw = raw
+        self.total = 0
+        self.on_flush = on_flush
+
+    def write(self, data):
+        self.total += len(data)
+        return self.raw.write(data)
+
+    def flush(self):
+        result = self.raw.flush()
+        self.on_flush()
+        return result
+
+
+def main():
+    impl = Path(__file__).with_name("benchmark_macos_source_impl.py")
+    root = os.environ.get("AGENTURM_PLUGIN_SOURCE_ROOT")
+    reader = CountingReader(sys.stdin.buffer)
+    writer = CountingWriter(
+        sys.stdout.buffer, lambda: persist_counts(root, reader, writer)
+    )
+    sys.stdin = SimpleNamespace(buffer=reader)
+    sys.stdout = SimpleNamespace(buffer=writer)
+    status = 0
+    try:
+        runpy.run_path(str(impl), run_name="__main__")
+    except SystemExit as error:
+        status = error.code if isinstance(error.code, int) else 1
+    finally:
+        persist_counts(root, reader, writer)
+    return status
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+def write_instrumented_adapter(fixture_root, adapter):
+    implementation = fixture_root / "bin" / "benchmark_macos_source_impl.py"
+    shutil.copyfile(ADAPTER_SOURCE, implementation)
+    implementation.chmod(0o700)
+    source = ADAPTER_IO_PROXY_SOURCE.replace("__IMPL_SHA256__", sha256_file(implementation))
+    adapter.write_text(source, encoding="utf-8")
     adapter.chmod(0o700)
+    return implementation
+
+
+def read_protocol_io(source_root):
+    path = Path(source_root) / ".protocol_io.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    result = {}
+    for key in ("logical_read_bytes", "logical_write_bytes"):
+        value = payload.get(key)
+        result[key] = int(value) if isinstance(value, int) and value >= 0 else None
+    return result
+
+
+def create_fixture(args, work, *, name="fixture", observations=None, source_sessions=None):
+    observations = args.observations if observations is None else int(observations)
+    source_sessions = (
+        min(FIXTURE_SESSIONS, max(1, observations))
+        if source_sessions is None
+        else int(source_sessions)
+    )
+    if observations < 1 or source_sessions < 1:
+        raise ValueError("fixture observations and sessions must be positive")
+    fixture_root = ensure_empty_child(work, name)
+    for child in ("home", "empty-path", "tmp", "runtime", "bin", "state", "bin-empty"):
+        (fixture_root / child).mkdir(parents=True)
+    adapter = fixture_root / "bin" / "benchmark_macos_source.py"
+    implementation = write_instrumented_adapter(fixture_root, adapter)
     home = fixture_root / "home"
     pi_path = write_pi_fixture(
         home / ".pi/agent/sessions/benchmark/benchmark-prompt.jsonl", args.seed
     )
     source_root = fixture_root / "collector-source"
-    write_source_state(
-        source_root, args.observations, min(FIXTURE_SESSIONS, max(1, args.observations))
-    )
+    write_source_state(source_root, observations, source_sessions)
     state = fixture_root / "state"
     state.mkdir(parents=True, exist_ok=True)
     db = state / "history.sqlite"
@@ -553,11 +677,13 @@ def create_fixture(args, work):
         "state": state,
         "db": db,
         "config": config,
-        "expected_fixture_observations": args.observations,
-        "expected_sessions": min(FIXTURE_SESSIONS, max(1, args.observations)) + 1,
+        "expected_fixture_observations": observations,
+        "expected_sessions": source_sessions + 1,
     }
     seed_collector = start_collector(args, fixture, fixture, 100)
-    expected_rows = args.observations
+    seed_sampler = ResourceSampler(seed_collector.pid)
+    seed_io_start = seed_sampler.sample()
+    expected_rows = observations
     seed_timeout = max(20.0, (expected_rows / 256.0) * 0.25 + 15.0)
     drain = wait_source_drain(db, FIXTURE_SOURCE_ID, expected_rows, seed_timeout, seed_collector)
     # The Pi source is polled in the same refresh; wait for its first fact.
@@ -567,9 +693,12 @@ def create_fixture(args, work):
         "Pi fixture source commit",
         process=seed_collector,
     )
+    seed_io_end = seed_sampler.sample()
     _, seed_exit = seed_collector.terminate()
     if not drain["passed"]:
         raise RuntimeError(f"synthetic fixture seeding did not drain: {drain}")
+    fixture["seed_io"] = {"start": seed_io_start, "end": seed_io_end}
+    fixture["protocol_io"] = read_protocol_io(source_root)
     checkpoint_db(db)
     counts = history_counts(db)
     state_metrics = directory_metrics(state)
@@ -577,25 +706,25 @@ def create_fixture(args, work):
     digest_source = json.dumps(
         {
             "seed": args.seed,
-            "observations": args.observations,
+            "observations": observations,
             "sessions": fixture["expected_sessions"],
             "pi_sha256": sha256_file(pi_path),
             "adapter_sha256": sha256_file(adapter),
             "pi_bytes": pi_metrics["bytes"],
             "observations_sha": hashlib.sha256(
-                f"seed={args.seed};observations={args.observations};sessions={fixture['expected_sessions']}".encode()
+                f"seed={args.seed};observations={observations};sessions={fixture['expected_sessions']}".encode()
             ).hexdigest(),
         },
         sort_keys=True,
     )
     fixture["manifest"] = {
         "seed": args.seed,
-        "observations_requested": args.observations,
+        "observations_requested": observations,
         "observations_retained": counts["observations"],
         "sessions_retained": counts["sessions"],
         "expected_roster_sessions": fixture["expected_sessions"],
         "pi_source_bytes": pi_metrics["bytes"],
-        "adapter_source_bytes": adapter.stat().st_size,
+        "adapter_source_bytes": adapter.stat().st_size + implementation.stat().st_size,
         "history_db_bytes": db.stat().st_size if db.exists() else 0,
         "state_artifacts_bytes": state_metrics["bytes"],
         "state_artifacts_files": state_metrics["files"],
@@ -648,6 +777,11 @@ class ResourceSampler:
             "cpu_s": None,
             "rss_bytes": None,
             "disk_read_bytes": None,
+            "disk_write_bytes": None,
+            "io_logical_read_bytes": None,
+            "io_logical_write_bytes": None,
+            "io_physical_read_bytes": None,
+            "io_physical_write_bytes": None,
             "wakeups": None,
             "open_fds": None,
             "threads": None,
@@ -659,11 +793,16 @@ class ResourceSampler:
             "cpu_s": None,
             "rss_bytes": None,
             "disk_read_bytes": None,
+            "disk_write_bytes": None,
+            "io_logical_read_bytes": None,
+            "io_logical_write_bytes": None,
+            "io_physical_read_bytes": None,
+            "io_physical_write_bytes": None,
             "wakeups": None,
             "open_fds": None,
             "threads": None,
             "wakeups_source": "proc status context_switches proxy",
-            "disk_source": "proc pid io read_bytes",
+            "disk_source": "proc pid io read_bytes/write_bytes",
             "unavailable": [],
         }
         proc = Path(f"/proc/{self.pid}")
@@ -686,9 +825,18 @@ class ResourceSampler:
             result["unavailable"].append("proc status")
         try:
             io_text = (proc / "io").read_text(encoding="utf-8")
+            io_keys = {
+                "rchar:": "io_logical_read_bytes",
+                "wchar:": "io_logical_write_bytes",
+                "read_bytes:": "io_physical_read_bytes",
+                "write_bytes:": "io_physical_write_bytes",
+            }
             for line in io_text.splitlines():
-                if line.startswith("read_bytes:"):
-                    result["disk_read_bytes"] = int(line.split()[1])
+                for prefix, key in io_keys.items():
+                    if line.startswith(prefix):
+                        result[key] = int(line.split()[1])
+            result["disk_read_bytes"] = result["io_physical_read_bytes"]
+            result["disk_write_bytes"] = result["io_physical_write_bytes"]
         except (OSError, ValueError):
             result["unavailable"].append("proc io")
         try:
@@ -742,11 +890,16 @@ class ResourceSampler:
             "cpu_s": None,
             "rss_bytes": None,
             "disk_read_bytes": None,
+            "disk_write_bytes": None,
+            "io_logical_read_bytes": None,
+            "io_logical_write_bytes": None,
+            "io_physical_read_bytes": None,
+            "io_physical_write_bytes": None,
             "wakeups": None,
             "open_fds": self._macos_open_fds(),
             "threads": None,
             "wakeups_source": "proc_pid_rusage packet+interrupt wakeups",
-            "disk_source": "proc_pid_rusage diskio_bytesread",
+            "disk_source": "proc_pid_rusage diskio_bytesread/written",
             "unavailable": [],
         }
         usage = self._macos_rusage()
@@ -754,6 +907,8 @@ class ResourceSampler:
             result["unavailable"].append("proc_pid_rusage")
         else:
             result.update(usage)
+            result["io_physical_read_bytes"] = usage.get("disk_read_bytes")
+            result["io_physical_write_bytes"] = usage.get("disk_write_bytes")
         try:
             ps = shutil.which("ps") or "/bin/ps"
             threads = subprocess.check_output(
@@ -781,13 +936,14 @@ def parse_macos_rusage_v2(data):
             "<QQQQ", data, 16
         )
         resident, _phys_footprint = struct.unpack_from("<QQ", data, 64)
-        disk_read, _disk_written = struct.unpack_from("<QQ", data, 144)
+        disk_read, disk_written = struct.unpack_from("<QQ", data, 144)
     except struct.error:
         return None
     return {
         "cpu_s": (user_ns + system_ns) / 1_000_000_000,
         "rss_bytes": resident,
         "disk_read_bytes": disk_read,
+        "disk_write_bytes": disk_written,
         "wakeups": pkg_wakeups + interrupt_wakeups,
     }
 
@@ -1073,6 +1229,46 @@ def run_large_history(args, fixture, results):
     )
 
 
+def run_million_event(args, fixture, million_fixture, results):
+    require_pyte()
+
+    def launch_and_refresh():
+        cockpit = open_cockpit(args, million_fixture, million_fixture["db"])
+        try:
+            wait_for_screen(
+                cockpit,
+                lambda: cockpit.selected_roster_row() is not None,
+                cockpit.started,
+                args.timeout,
+                "million-event roster",
+            )
+            cockpit.drain()
+            previous = cockpit.selected_roster_row()
+            elapsed, _ = cockpit.expect(
+                "million-event roster refresh",
+                lambda: (current := cockpit.selected_roster_row()) is not None
+                and current != previous,
+                cockpit.send(b"\x1b[B"),
+            )
+            quit_cockpit(cockpit, args.timeout)
+            return elapsed
+        finally:
+            quit_or_close(cockpit, args.timeout)
+
+    # One unmeasured warm-up launch, then repeated measured refreshes.
+    launch_and_refresh()
+    samples = [launch_and_refresh() for _ in range(args.runs)]
+    add_measurement(
+        results["measurements"],
+        MILLION_EVENT_SCENARIO,
+        "ui",
+        "warm",
+        MILLION_EVENT_METRIC,
+        "ms",
+        samples,
+    )
+
+
 def run_prompt_rename(args, fixture, results):
     require_pyte()
     title, alpha, beta = seed_prompt_tokens(args)
@@ -1087,6 +1283,16 @@ def run_prompt_rename(args, fixture, results):
         "prompt_back_ms": [],
         "rename_refresh_ms": [],
     }
+    iterations = max(
+        1,
+        math.ceil(
+            getattr(
+                args, "post_warmup_interactions", MIN_POST_WARMUP_INTERACTIONS
+            )
+            / max(1, args.runs)
+        ),
+    )
+    selection_roundtrips = max(3, math.ceil(iterations / 2))
     current_title = title
     try:
         for run_index in range(args.runs):
@@ -1101,7 +1307,7 @@ def run_prompt_rename(args, fixture, results):
                     "enriched synthetic title",
                 )
                 cockpit.drain()
-                for _ in range(3):
+                for _ in range(selection_roundtrips):
                     original = cockpit.selected_roster_row()
                     if original is None:
                         raise RuntimeError("no visible roster selection")
@@ -1120,9 +1326,10 @@ def run_prompt_rename(args, fixture, results):
                         cockpit.drain()
                     if cockpit.selected_roster_row() != original:
                         raise RuntimeError("selection did not return to the same row")
-                prompt_samples = measure_prompt(cockpit, args, beta, alpha)
-                for key, values in prompt_samples.items():
-                    samples[key].extend(values)
+                for _ in range(iterations):
+                    prompt_samples = measure_prompt(cockpit, args, beta, alpha)
+                    for key, values in prompt_samples.items():
+                        samples[key].extend(values)
                 renamed = f"Rename {args.seed % 10000}-{run_index}"
                 started = time.monotonic_ns()
                 append_line(
@@ -1543,6 +1750,433 @@ def run_watch_modes(args, fixture, results):
                     collector.terminate()
 
 
+def timing_summary_ms(values):
+    rounded = [round(float(value), 3) for value in values]
+    if not rounded:
+        return {
+            "samples": 0,
+            "values_ms": [],
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "max_ms": None,
+        }
+    summary = summarize(rounded)
+    return {
+        "samples": summary["samples"],
+        "values_ms": rounded,
+        "p50_ms": summary["p50"],
+        "p95_ms": summary["p95"],
+        "p99_ms": summary["p99"],
+        "max_ms": summary["max"],
+    }
+
+
+def allocation_unit_bytes(path):
+    try:
+        unit = int(os.statvfs(str(path)).f_frsize)
+    except (AttributeError, OSError):
+        unit = 4096
+    return unit if unit > 0 else 4096
+
+
+def whole_store_summary(root):
+    root = Path(root)
+    components = {
+        name: {"logical_bytes": 0, "physical_bytes": 0}
+        for name in REQUIRED_COMPONENTS
+    }
+    if root.is_dir():
+        for entry in sorted(root.rglob("*")):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            info = entry.stat()
+            logical = int(info.st_size)
+            physical = int(getattr(info, "st_blocks", 0)) * 512
+            if entry.name == "history.sqlite":
+                component = "main"
+            elif entry.name == "history.sqlite-wal":
+                component = "wal"
+            elif entry.name == "history.sqlite-shm":
+                component = "shm"
+            else:
+                component = "sidecars"
+            components[component]["logical_bytes"] += logical
+            components[component]["physical_bytes"] += physical
+    logical_total = sum(item["logical_bytes"] for item in components.values())
+    physical_total = sum(item["physical_bytes"] for item in components.values())
+    return {
+        "whole_store_bytes": physical_total,
+        "logical_bytes": logical_total,
+        "physical_bytes": physical_total,
+        "components": components,
+    }
+
+
+def journal_summary(db):
+    db = Path(db)
+    try:
+        with closing(sqlite3.connect(str(db), timeout=2.0)) as connection:
+            mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+            mode = str(mode_row[0]).lower() if mode_row else "unknown"
+            checkpoint_row = connection.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+    except sqlite3.Error:
+        return {
+            "mode": "unavailable",
+            "state": "unavailable",
+            "checkpoint": "TRUNCATE",
+            "busy": None,
+            "wal_bytes": None,
+            "uncheckpointed_frames": None,
+        }
+    busy = log_frames = checkpointed = None
+    if checkpoint_row and len(checkpoint_row) >= 3:
+        busy, log_frames, checkpointed = (int(value) for value in checkpoint_row[:3])
+    wal_path = Path(f"{db}-wal")
+    wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+    uncheckpointed = None
+    if log_frames is not None and checkpointed is not None:
+        if log_frames >= 0 and checkpointed >= 0:
+            uncheckpointed = max(0, log_frames - checkpointed)
+    state = (
+        "checkpointed"
+        if busy == 0 and wal_bytes == 0 and uncheckpointed == 0
+        else "active-wal"
+    )
+    return {
+        "mode": mode,
+        "state": state,
+        "checkpoint": "TRUNCATE",
+        "busy": busy,
+        "wal_bytes": wal_bytes,
+        "uncheckpointed_frames": uncheckpointed,
+    }
+
+
+def measure_checkpoint_stalls(db, repeats=MIN_MAINTENANCE_STALL_SAMPLES):
+    values = []
+    repeats = max(int(repeats), MIN_MAINTENANCE_STALL_SAMPLES)
+    try:
+        with closing(sqlite3.connect(str(db), timeout=2.0)) as connection:
+            for _ in range(repeats):
+                started = time.monotonic_ns()
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                values.append((time.monotonic_ns() - started) / 1_000_000)
+    except sqlite3.Error:
+        pass
+    return timing_summary_ms(values)
+
+
+def io_counter_delta(start, end, preferred, fallback):
+    for key in (preferred, fallback):
+        if start.get(key) is None or end.get(key) is None:
+            continue
+        if end[key] >= start[key]:
+            return int(end[key] - start[key])
+    return None
+
+
+def storage_io(fixture):
+    protocol = fixture.get("protocol_io")
+    if protocol is None:
+        protocol = read_protocol_io(fixture["source_root"]) or {}
+    seed_io = fixture.get("seed_io") or {}
+    start = seed_io.get("start") or {}
+    end = seed_io.get("end") or {}
+    return {
+        "logical_read_bytes": protocol.get("logical_read_bytes"),
+        "logical_write_bytes": protocol.get("logical_write_bytes"),
+        "physical_read_bytes": io_counter_delta(
+            start, end, "io_physical_read_bytes", "disk_read_bytes"
+        ),
+        "physical_write_bytes": io_counter_delta(
+            start, end, "io_physical_write_bytes", "disk_write_bytes"
+        ),
+    }
+
+
+def run_simulated_days(args, fixture, work):
+    days = list(getattr(args, "simulated_days", SIMULATED_DAYS))
+    if not days:
+        days = list(SIMULATED_DAYS)
+    per_day = max(1, args.observations // max(days))
+    records = []
+    for day in sorted(days):
+        count = max(1, per_day * day)
+        sessions = max(1, min(MILLION_EVENT_MIN_SESSIONS, count))
+        state = new_collector_fixture(
+            args,
+            work,
+            fixture,
+            f"retention-{day}",
+            initial_count=count,
+            sessions=sessions,
+        )
+        collector = start_collector(args, state, fixture, args.collector_interval_ms)
+        try:
+            drain = wait_source_drain(
+                state["db"],
+                FIXTURE_SOURCE_ID,
+                count,
+                max(20.0, (count / 256.0) * 0.25 + 15.0),
+                collector,
+            )
+            collector.terminate()
+        finally:
+            if collector.alive():
+                collector.terminate()
+        checkpoint_db(state["db"])
+        journal = journal_summary(state["db"])
+        whole = whole_store_summary(state["db"].parent)
+        retained = history_counts(state["db"])["observations"]
+        stalls = measure_checkpoint_stalls(state["db"])
+        records.append(
+            {
+                "days": day,
+                "whole_store_bytes": whole["whole_store_bytes"],
+                "logical_bytes": whole["logical_bytes"],
+                "physical_bytes": whole["physical_bytes"],
+                "wal_bytes": journal["wal_bytes"],
+                "retained_observations": retained,
+                "maintenance_stall_count": stalls["samples"],
+                "journal_state": journal["state"],
+                "checkpoint_ok": journal["state"] == "checkpointed" and drain["passed"],
+            }
+        )
+    return records
+
+
+def build_storage_section(args, fixture, work):
+    checkpoint_db(fixture["db"])
+    journal = journal_summary(fixture["db"])
+    whole = whole_store_summary(fixture["db"].parent)
+    stalls = measure_checkpoint_stalls(fixture["db"])
+    simulated_days = run_simulated_days(args, fixture, work)
+    return {
+        "fixture_digest": fixture["manifest"]["fixture_digest"],
+        "accounting": {
+            "schema": ACCOUNTING_SCHEMA,
+            "method": "recursive-file-inventory",
+            "includes_wal": True,
+            "includes_shm": True,
+            "includes_sidecars": True,
+            "allocation_unit_bytes": allocation_unit_bytes(fixture["db"].parent),
+            "journal_quiescent": journal["state"] == "checkpointed",
+        },
+        "journal": journal,
+        "whole_store": whole,
+        "io": storage_io(fixture),
+        "maintenance_stalls": stalls,
+        "simulated_days": simulated_days,
+    }
+
+
+def snapshot_db(db, destination):
+    checkpoint_db(db)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(db, destination)
+    return destination
+
+
+def snapshot_cursor(path):
+    state = source_state(path, FIXTURE_SOURCE_ID)
+    return state["cursor"], state["rows"], state["distinct"]
+
+
+def restore_and_verify(snapshot, target, expected_events):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic_ns()
+    try:
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{target}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        shutil.copyfile(snapshot, target)
+    except OSError:
+        return {
+            "elapsed_ms": (time.monotonic_ns() - started) / 1_000_000,
+            "recovered": False,
+            "integrity_ok": False,
+            "state_matches": False,
+            "journal_state": "unavailable",
+            "wal_bytes": None,
+        }
+    integrity_ok = False
+    state_matches = False
+    journal = {
+        "state": "unavailable",
+        "wal_bytes": None,
+    }
+    try:
+        with closing(sqlite3.connect(str(target), timeout=2.0)) as connection:
+            row = connection.execute("PRAGMA integrity_check").fetchone()
+            integrity_ok = bool(row and str(row[0]).lower() == "ok")
+        state = source_state(target, FIXTURE_SOURCE_ID)
+        state_matches = (
+            state["rows"] == expected_events
+            and state["distinct"] == expected_events
+            and state["cursor"] == str(expected_events)
+        )
+        journal = journal_summary(target)
+    except sqlite3.Error:
+        pass
+    elapsed = (time.monotonic_ns() - started) / 1_000_000
+    recovered = bool(
+        integrity_ok
+        and state_matches
+        and journal["state"] == "checkpointed"
+        and journal["wal_bytes"] == 0
+    )
+    return {
+        "elapsed_ms": elapsed,
+        "recovered": recovered,
+        "integrity_ok": integrity_ok,
+        "state_matches": state_matches,
+        "journal_state": journal["state"],
+        "wal_bytes": journal["wal_bytes"],
+    }
+
+
+def build_recovery_section(args, fixture, work):
+    initial = 100
+    during_pause = 20
+    expected = initial + during_pause
+    state = new_collector_fixture(
+        args,
+        work,
+        fixture,
+        "recovery",
+        initial_count=initial,
+        sessions=1,
+    )
+    collector = start_collector(args, state, fixture, args.collector_interval_ms)
+    try:
+        wait_source_drain(
+            state["db"],
+            FIXTURE_SOURCE_ID,
+            initial,
+            max(10.0, args.duration),
+            collector,
+        )
+        collector.terminate()
+    finally:
+        if collector.alive():
+            collector.terminate()
+    checkpoints_root = state["root"] / "checkpoints"
+    stale = snapshot_db(state["db"], checkpoints_root / "ckpt-stale.sqlite")
+    write_source_state(state["source_root"], expected, 1)
+    collector = start_collector(args, state, fixture, args.collector_interval_ms)
+    try:
+        wait_source_drain(
+            state["db"],
+            FIXTURE_SOURCE_ID,
+            expected,
+            max(10.0, args.duration),
+            collector,
+        )
+        collector.terminate()
+    finally:
+        if collector.alive():
+            collector.terminate()
+    final = snapshot_db(state["db"], checkpoints_root / "ckpt-final.sqlite")
+    checkpoints = []
+    accepted_ids = []
+    rejected_ids = []
+    applied_ids = []
+    accepted_snapshot = None
+    for checkpoint_id, path in (("ckpt-stale", stale), ("ckpt-final", final)):
+        cursor, rows, distinct = snapshot_cursor(path)
+        accepted = (
+            cursor == str(expected)
+            and rows == expected
+            and distinct == expected
+        )
+        checkpoints.append(
+            {
+                "checkpoint_id": checkpoint_id,
+                "disposition": "accepted" if accepted else "rejected",
+                "applied": bool(accepted),
+            }
+        )
+        if accepted:
+            accepted_ids.append(checkpoint_id)
+            applied_ids.append(checkpoint_id)
+            if accepted_snapshot is None:
+                accepted_snapshot = path
+        else:
+            rejected_ids.append(checkpoint_id)
+    restore_target = state["root"] / "restore" / "history.sqlite"
+    restorations = []
+    if accepted_snapshot is not None:
+        for _ in range(max(MIN_RECOVERY_SAMPLES, 5)):
+            restorations.append(
+                restore_and_verify(accepted_snapshot, restore_target, expected)
+            )
+    timing = timing_summary_ms([item["elapsed_ms"] for item in restorations])
+    final_cursor, final_rows, final_distinct = snapshot_cursor(final)
+    duplicates = max(0, final_rows - final_distinct)
+    missed = max(0, expected - final_distinct)
+    events_passed = final_rows == expected and final_distinct == expected
+    ingest_passed = events_passed and duplicates == 0 and missed == 0
+    accepted_count = len(applied_ids)
+    checkpoint_action_passed = accepted_count == 1 and not rejected_ids_in_applied(
+        rejected_ids, applied_ids
+    )
+    last_restore = restorations[-1] if restorations else None
+    final_journal = journal_summary(final)
+    return {
+        "checkpoint_mode": "wal-truncate",
+        "checkpoints": checkpoints,
+        "accepted_checkpoint_ids": accepted_ids,
+        "rejected_checkpoint_ids": rejected_ids,
+        "applied_checkpoint_ids": applied_ids,
+        "actions": [
+            {
+                "action_id": "ingest-batch",
+                "expected": expected,
+                "applied": final_distinct,
+                "duplicates": duplicates,
+                "missed": missed,
+                "passed": ingest_passed,
+            },
+            {
+                "action_id": "checkpoint",
+                "expected": 1,
+                "applied": accepted_count,
+                "duplicates": max(0, len(applied_ids) - len(set(applied_ids))),
+                "missed": 0 if accepted_count == 1 else 1,
+                "passed": checkpoint_action_passed,
+            },
+        ],
+        "events": {
+            "expected": expected,
+            "observed": final_rows,
+            "distinct": final_distinct,
+            "duplicates": duplicates,
+            "missed": missed,
+            "passed": events_passed,
+        },
+        "recovered": bool(restorations) and all(item["recovered"] for item in restorations),
+        "integrity_ok": bool(restorations) and all(item["integrity_ok"] for item in restorations),
+        "state_matches": bool(restorations) and all(item["state_matches"] for item in restorations),
+        "journal_state_after_recovery": (
+            last_restore["journal_state"] if last_restore else final_journal["state"]
+        ),
+        "wal_after_recovery_bytes": (
+            last_restore["wal_bytes"] if last_restore else final_journal["wal_bytes"]
+        ),
+        "recovery_timing": timing,
+    }
+
+
+def rejected_ids_in_applied(rejected_ids, applied_ids):
+    return bool(set(rejected_ids) & set(applied_ids))
+
+
 def environment_metadata(args, fixture):
     system = platform.system()
     chip = platform.processor() or platform.machine()
@@ -1675,6 +2309,61 @@ def assert_report_stripped(report, work_root):
         leaked.append("work-root-path")
     if leaked:
         raise RuntimeError(f"benchmark report leaked private fixture content: {', '.join(leaked)}")
+
+
+def build_report(
+    args,
+    fixture,
+    results,
+    *,
+    storage,
+    recovery,
+    environment=None,
+    million_event=None,
+    baseline=None,
+    generated_at=None,
+):
+    report = {
+        **results,
+        "storage": storage,
+        "recovery": recovery,
+        "metadata": {
+            "generated_at": generated_at or utc_now(),
+            "environment": environment or environment_metadata(args, fixture),
+            "parameters": {
+                "scenario_list": list(getattr(args, "scenario_list", ALL_SCENARIOS)),
+                "seed": args.seed,
+                "observations": args.observations,
+                "runs": args.runs,
+                "duration_s": args.duration,
+                "post_warmup_interactions": getattr(
+                    args, "post_warmup_interactions", MIN_POST_WARMUP_INTERACTIONS
+                ),
+                "simulated_days": list(
+                    getattr(args, "simulated_days", SIMULATED_DAYS)
+                ),
+                "burst_rate": args.burst_rate,
+                "burst_seconds": args.burst_seconds,
+                "collector_interval_ms": args.collector_interval_ms,
+                "mode_interval_ms": args.mode_interval_ms,
+                "mode_repeats": args.mode_repeats,
+                "sample_interval_s": args.sample_interval,
+                "width": args.width,
+                "height": args.height,
+            },
+            "million_event": million_event,
+            "limitations": [
+                "Cold first roster is the first release launch after fixture seeding; no OS page-cache purge is attempted.",
+                "sleep-resume uses SIGSTOP/SIGCONT process suspension as a proxy; actual macOS sleep/wake requires a dedicated native runner and is not run by this script.",
+                "Linux has no native filesystem event backend; the event arm is recorded as fallback-no-native-backend and is not macOS evidence.",
+                "Energy is represented by CPU time and wakeup/context-switch counters, not a power meter or battery energy measurement.",
+                "PTY timings measure decoded cell changes, not terminal-emulator presentation latency.",
+                "UI runs use an explicit --db cockpit so embedded collection does not mix collector cost into UI cost.",
+                "The fixture adapter is synthetic and deterministic; no operator history or private prompt content is read or reported.",
+            ],
+        },
+    }
+    return evaluate_report(report, baseline)
 
 
 def evaluate_report(report, baseline):
@@ -1914,6 +2603,27 @@ def parse_scenarios(raw):
     return names
 
 
+def parse_simulated_days(raw):
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    days = []
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        try:
+            day = int(text)
+        except ValueError as error:
+            raise ValueError(f"invalid simulated day: {text}") from error
+        if day <= 0:
+            raise ValueError("simulated days must be positive integers")
+        if day in days:
+            raise ValueError(f"duplicate simulated day: {day}")
+        days.append(day)
+    if not days:
+        raise ValueError("at least one simulated day is required")
+    return sorted(days)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary-dir", type=Path, help="directory with release agenturm, agenturm-plugin-host and agenturm-pi-harness")
@@ -1922,8 +2632,14 @@ def build_parser():
     parser.add_argument("--baseline", type=Path, help="previous report JSON for regression comparisons")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--observations", type=int, default=DEFAULT_OBSERVATIONS)
-    parser.add_argument("--runs", type=int, default=12)
-    parser.add_argument("--duration", type=float, default=5.0)
+    parser.add_argument("--runs", type=int, default=MIN_WARM_LAUNCHES)
+    parser.add_argument("--duration", type=float, default=MIN_IDLE_DURATION_S)
+    parser.add_argument("--post-warmup-interactions", type=int, default=MIN_POST_WARMUP_INTERACTIONS)
+    parser.add_argument(
+        "--simulated-days",
+        default=",".join(str(day) for day in SIMULATED_DAYS),
+        help="comma-separated simulated retention horizons in days",
+    )
     parser.add_argument("--burst-rate", type=float, default=200.0)
     parser.add_argument("--burst-seconds", type=float, default=2.0)
     parser.add_argument("--collector-interval-ms", type=int, default=250)
@@ -1960,8 +2676,16 @@ def validate_args(args, parser):
             parser.error("--report must be outside --work-dir")
     if args.observations < 199:
         parser.error("--observations must be at least 199 synthetic records")
-    if args.runs < 1 or args.duration <= 0 or args.burst_rate <= 0 or args.burst_seconds <= 0:
-        parser.error("runs/duration/burst values must be positive")
+    if args.runs < MIN_WARM_LAUNCHES:
+        parser.error(f"--runs must be at least {MIN_WARM_LAUNCHES} warm launches")
+    if args.duration < MIN_IDLE_DURATION_S:
+        parser.error(f"--duration must be at least {MIN_IDLE_DURATION_S:g} seconds for idle CPU sampling")
+    if args.post_warmup_interactions < MIN_POST_WARMUP_INTERACTIONS:
+        parser.error(
+            f"--post-warmup-interactions must be at least {MIN_POST_WARMUP_INTERACTIONS}"
+        )
+    if args.burst_rate <= 0 or args.burst_seconds <= 0:
+        parser.error("burst rate and duration must be positive")
     if args.collector_interval_ms < 100 or args.mode_interval_ms < 100:
         parser.error("collector/mode intervals must be at least 100 ms")
     if args.mode_repeats < 1:
@@ -1972,6 +2696,7 @@ def validate_args(args, parser):
         parser.error("sample interval and timeout must be positive")
     try:
         args.scenario_list = parse_scenarios(args.scenarios)
+        args.simulated_days = parse_simulated_days(args.simulated_days)
     except ValueError as error:
         parser.error(str(error))
     if args.baseline is not None and not args.baseline.is_file():
@@ -2024,39 +2749,28 @@ def main(argv=None):
             run_sleep_resume(args, fixture, results)
         if "watch-modes" in args.scenario_list:
             run_watch_modes(args, fixture, results)
-        report = {
-            **results,
-            "metadata": {
-                "generated_at": utc_now(),
-                "environment": environment_metadata(args, fixture),
-                "parameters": {
-                    "scenario_list": args.scenario_list,
-                    "seed": args.seed,
-                    "observations": args.observations,
-                    "runs": args.runs,
-                    "duration_s": args.duration,
-                    "burst_rate": args.burst_rate,
-                    "burst_seconds": args.burst_seconds,
-                    "collector_interval_ms": args.collector_interval_ms,
-                    "mode_interval_ms": args.mode_interval_ms,
-                    "mode_repeats": args.mode_repeats,
-                    "sample_interval_s": args.sample_interval,
-                    "width": args.width,
-                    "height": args.height,
-                },
-                "limitations": [
-                    "Cold first roster is the first release launch after fixture seeding; no OS page-cache purge is attempted.",
-                    "sleep-resume uses SIGSTOP/SIGCONT process suspension as a proxy; actual macOS sleep/wake requires a dedicated native runner and is not run by this script.",
-                    "Linux has no native filesystem event backend; the event arm is recorded as fallback-no-native-backend and is not macOS evidence.",
-                    "Energy is represented by CPU time and wakeup/context-switch counters, not a power meter or battery energy measurement.",
-                    "PTY timings measure decoded cell changes, not terminal-emulator presentation latency.",
-                    "UI runs use an explicit --db cockpit so embedded collection does not mix collector cost into UI cost.",
-                    "The fixture adapter is synthetic and deterministic; no operator history or private prompt content is read or reported.",
-                ],
-            },
-        }
+        million_fixture = None
+        if MILLION_EVENT_SCENARIO in args.scenario_list:
+            million_fixture = create_fixture(
+                args,
+                work,
+                name="million-event-fixture",
+                observations=MILLION_EVENT_OBSERVATIONS,
+                source_sessions=MILLION_EVENT_MIN_SESSIONS,
+            )
+            run_million_event(args, fixture, million_fixture, results)
+        storage = build_storage_section(args, fixture, work)
+        recovery = build_recovery_section(args, fixture, work)
+        report = build_report(
+            args,
+            fixture,
+            results,
+            storage=storage,
+            recovery=recovery,
+            million_event=million_fixture["manifest"] if million_fixture is not None else None,
+            baseline=baseline,
+        )
         assert_report_stripped(report, work)
-        report = evaluate_report(report, baseline)
         write_report(args.report, report)
         print_summary(report)
         return 1 if report["regressions"] else 0

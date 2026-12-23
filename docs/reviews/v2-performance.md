@@ -27,7 +27,16 @@ The evidence document contains `platforms.linux-x86_64` and
 contains a D-035 benchmark `report` (`agenturm-macos-benchmark/1`), a
 `storage` record, and a `recovery` record. `scripts/benchmark-macos-cockpit.py`
 now emits p50 and p99 alongside median and p95; p95 and p99 remain `null` for
-fewer than five samples. No existing budget or tolerance was changed.
+fewer than five samples. The harness now defaults to at least 12 warm launch
+samples, at least 200 post-warmup interactions per measured interaction type,
+a 60-second idle CPU sampling window, peak RSS and logical/physical I/O, WAL
+state and maintenance stalls, recovery checks, whole-store bytes, 1, 7, 30, and
+90 simulated retention days, and a million-event scenario with 1,000,000
+observations across at least 201 sessions reporting
+`million_event_roster_refresh_ms`. Synthetic unit tests build a generated report
+with synthetic storage and recovery evidence to prove it passes the validator,
+and prove that missing samples, idle evidence, or million-event evidence fails.
+No existing budget or tolerance was changed.
 
 | Named case | Rejection and acceptance rules |
 | --- | --- |
@@ -45,13 +54,14 @@ fewer than five samples. No existing budget or tolerance was changed.
   a release. Existing Linux PTY and four-repeat store measurements in
   `docs/cockpit-performance-results.md` and `docs/reviews/v2-compact.md` are not
   a substitute for the required paired native runners.
-- The default D-035 `prompt-rename` scenario records 72 selection samples over
-  12 launches and a 5-second default duration, and the default harness does not
-  emit the required million-event scenario or 1,000,000-observation manifest,
-  so its current output does not satisfy H02's 200-interaction-per-type,
-  60-second idle, or million-event requirements. The validator intentionally
-  rejects such a report as H02 evidence; no sample count or threshold was lowered
-  to admit it.
+- The prior D-035 harness default recorded 72 selection samples over 12 launches
+  and a 5-second default duration, and did not emit the required million-event
+  scenario or 1,000,000-observation manifest. The validator intentionally
+  rejected such a report as H02 evidence; no sample count or threshold was lowered to admit it. The harness now defaults to 12 warm launches, 200
+  post-warmup interactions per measured interaction type, a 60-second idle
+  window, simulated retention days, whole-store and recovery accounting, and the
+  million-event scenario, but no native paired evidence bundle has yet been
+  generated with those defaults, so H02 qualification is still not claimed.
 - The compact roster-refresh p95 regression against the indexed legacy arm
   recorded in the C10 review remains an open measured blocker, and no native
   Apple Silicon H02 evidence exists for that path.
