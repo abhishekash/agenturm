@@ -305,3 +305,44 @@ fn v2_d14_cost_rejects_unapproved_read_page_shape() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn v2_d14_cost_rejects_missing_or_wrong_fixture_row_expectations() {
+    let evidence = d14_synthetic_evidence(true);
+
+    let mut missing = evidence.clone();
+    missing["workloads"][0]["reads"]["pages"][0]
+        .as_object_mut()
+        .expect("read page")
+        .remove("expected_non_empty");
+    let error = validate_d14_evidence_structure(&missing)
+        .expect_err("missing fixture row expectation must fail");
+    assert!(
+        error.contains("missing fixture row expectation"),
+        "unexpected error: {error}"
+    );
+
+    let mut missing_rows = evidence.clone();
+    missing_rows["workloads"][0]["reads"]["pages"][0]["result_count"] = json!(0);
+    let error = validate_d14_evidence_structure(&missing_rows)
+        .expect_err("populated fixture owner with zero rows must fail");
+    assert!(
+        error.contains("bounded read returned no observations"),
+        "unexpected error: {error}"
+    );
+
+    let mut unexpected_rows = evidence.clone();
+    unexpected_rows["workloads"][5]["reads"]["pages"][0]["expected_non_empty"] = json!(false);
+    let error = validate_d14_evidence_structure(&unexpected_rows)
+        .expect_err("zero-row fixture owner with returned rows must fail");
+    assert!(
+        error.contains("observed rows for a zero-row fixture owner"),
+        "unexpected error: {error}"
+    );
+
+    let mut zero_row_owner = evidence;
+    zero_row_owner["workloads"][5]["reads"]["pages"][0]["expected_non_empty"] = json!(false);
+    zero_row_owner["workloads"][5]["reads"]["pages"][0]["result_count"] = json!(0);
+    validate_d14_evidence_structure(&zero_row_owner)
+        .expect("zero-row fixture owner must have an empty completed read");
+}

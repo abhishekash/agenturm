@@ -3597,6 +3597,7 @@ fn read_candidate_one_page(
     latest_revision_only: bool,
     workload: &str,
     limit: usize,
+    expected_non_empty: bool,
 ) -> Result<Value, String> {
     let snapshot = archive.snapshot().map_err(|e| e.to_string())?;
     let budgets = match workload {
@@ -3644,6 +3645,7 @@ fn read_candidate_one_page(
         "session_id": session_id,
         "limit": limit,
         "latest_revision_only": latest_revision_only,
+        "expected_non_empty": expected_non_empty,
         "result_count": result.page.observations.len(),
         "has_more": result.page.has_more,
         "coverage": coverage,
@@ -3695,6 +3697,7 @@ fn collect_candidate_read_evidence(
                     true,
                     budget,
                     D14_BOUNDED_READ_LIMIT,
+                    true,
                 )?);
             }
         }
@@ -3716,10 +3719,11 @@ fn collect_candidate_read_evidence(
                     true,
                     budget,
                     D14_BOUNDED_READ_LIMIT,
+                    true,
                 )?);
             }
         }
-        WorkloadProfile::Telemetry(_) => {
+        WorkloadProfile::Telemetry(profile) => {
             let metric_owner = candidate_owner_for(
                 archive,
                 grants,
@@ -3751,6 +3755,7 @@ fn collect_candidate_read_evidence(
                     true,
                     budget,
                     D14_BOUNDED_READ_LIMIT,
+                    profile.metrics_per_source > 0,
                 )?);
                 reads.push(read_candidate_one_page(
                     archive,
@@ -3760,6 +3765,7 @@ fn collect_candidate_read_evidence(
                     true,
                     budget,
                     D14_BOUNDED_READ_LIMIT,
+                    profile.spans_per_source > 0,
                 )?);
             }
         }
@@ -4038,12 +4044,18 @@ fn validate_read_pages(value: &Value, context: &str) -> Result<(), String> {
         {
             return Err(format!("{context}: bounded read lacks measured work"));
         }
-        if page
-            .get("result_count")
-            .and_then(Value::as_u64)
-            .is_none_or(|count| count == 0)
-        {
+        let expected_non_empty = page
+            .get("expected_non_empty")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{context}: bounded read missing fixture row expectation"))?;
+        let result_count = require_u64(page, "result_count", context)?;
+        if expected_non_empty && result_count == 0 {
             return Err(format!("{context}: bounded read returned no observations"));
+        }
+        if !expected_non_empty && result_count != 0 {
+            return Err(format!(
+                "{context}: bounded read observed rows for a zero-row fixture owner"
+            ));
         }
     }
     if workloads.len() != 2 {
@@ -4725,6 +4737,7 @@ fn synthetic_read_page(workload: &str, candidate_sha: &str) -> Value {
         },
         "limit": D14_BOUNDED_READ_LIMIT,
         "latest_revision_only": true,
+        "expected_non_empty": true,
         "coverage": "complete",
         "work": {"statement_steps": 12, "block_reads": 1},
         "result_count": 1

@@ -504,6 +504,7 @@ class D14ArchiveGateTests(unittest.TestCase):
                         "session_id": "session-0000",
                         "limit": gate.D14_BOUNDED_READ_LIMIT,
                         "latest_revision_only": True,
+                        "expected_non_empty": True,
                         "result_count": 1,
                         "has_more": False,
                         "coverage": "complete",
@@ -754,6 +755,30 @@ class D14ArchiveGateTests(unittest.TestCase):
         self.assertTrue(
             any("physically reclaimed layout" in item for item in report["failures"])
         )
+
+    def test_d14_gate_validates_fixture_row_expectation(self):
+        evidence = copy.deepcopy(self.evidence)
+        payload_pages = evidence["workloads"][5]["reads"]["pages"]
+        for page in payload_pages:
+            page["expected_non_empty"] = False
+            page["result_count"] = 0
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "PASS", report["failures"])
+
+        evidence = copy.deepcopy(self.evidence)
+        del evidence["workloads"][0]["reads"]["pages"][0]["expected_non_empty"]
+        report = self._evaluate(evidence)
+        self.assertTrue(any("missing fixture row expectation" in item for item in report["failures"]))
+
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["reads"]["pages"][0]["result_count"] = 0
+        report = self._evaluate(evidence)
+        self.assertTrue(any("bounded read returned no observations" in item for item in report["failures"]))
+
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][5]["reads"]["pages"][0]["expected_non_empty"] = False
+        report = self._evaluate(evidence)
+        self.assertTrue(any("observed rows for a zero-row fixture owner" in item for item in report["failures"]))
 
     def test_d14_gate_rejects_tampered_or_missing_artifacts(self):
         self.root.joinpath("work/work-tiny/sealed-archive/history.sqlite").write_bytes(b"tampered")

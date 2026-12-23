@@ -966,9 +966,14 @@ def _d14_read_pages(value, label, failures):
         work = page.get("work")
         if not isinstance(work, dict) or not work:
             _d14_fail(failures, f"{label}: {workload} read lacks measured work")
+        expected_non_empty = page.get("expected_non_empty")
         result_count = page.get("result_count")
-        if not _is_int(result_count) or result_count <= 0:
+        if not isinstance(expected_non_empty, bool):
+            _d14_fail(failures, f"{label}: {workload} bounded read missing fixture row expectation")
+        elif expected_non_empty and (not _is_int(result_count) or result_count <= 0):
             _d14_fail(failures, f"{label}: {workload} bounded read returned no observations")
+        elif expected_non_empty is False and (not _is_int(result_count) or result_count != 0):
+            _d14_fail(failures, f"{label}: {workload} bounded read observed rows for a zero-row fixture owner")
     if seen != {"sparse", "continuous"}:
         _d14_fail(failures, f"{label}: missing sparse or continuous read page")
     if value.get("max_authorized_owners") != 256:
