@@ -160,6 +160,7 @@ pub(crate) enum D10Error {
     Truncated,
     InvalidLimit(&'static str),
     ScanLimitExceeded,
+    DecodeBudgetExceeded,
     Unimplemented(&'static str),
 }
 
@@ -207,6 +208,7 @@ impl Display for D10Error {
             Self::ScanLimitExceeded => {
                 f.write_str("D10 exact lookup exceeded the bounded inline scan limit")
             }
+            Self::DecodeBudgetExceeded => f.write_str("D10 remaining decode budget exceeded"),
             Self::Unimplemented(what) => write!(f, "D10 prototype not implemented: {what}"),
         }
     }
@@ -2017,7 +2019,14 @@ fn decode_compact_frame(
     expected_block_id: i64,
     frame: &[u8],
 ) -> Result<DecodedCompactBlock, D10Error> {
-    let header = parse_fixed_and_variable_header(auth, expected_block_id, frame)?;
+    decode_compact_payload(parse_fixed_and_variable_header(
+        auth,
+        expected_block_id,
+        frame,
+    )?)
+}
+
+fn decode_compact_payload(header: HeaderRead<'_>) -> Result<DecodedCompactBlock, D10Error> {
     let payload = zstd_decompress_bounded(header.compressed, header.uncompressed_len)?;
     if sha256(&payload) != header.payload_sha256 {
         return Err(D10Error::ChecksumMismatch);
@@ -2336,6 +2345,32 @@ fn read_compact_block_by_id_auth(
     auth: &AuthenticatedGrant,
     block_id: i64,
 ) -> Result<DecodedCompactBlock, D10Error> {
+    read_compact_block_with_budget(connection, auth, block_id, None)
+}
+
+#[cfg(test)]
+pub(crate) fn read_compact_block_with_decode_budget(
+    connection: &Connection,
+    grant: &GrantHandle,
+    block_id: i64,
+    remaining_bytes: usize,
+    remaining_records: usize,
+) -> Result<DecodedCompactBlock, D10Error> {
+    let auth = authenticate_grant(connection, grant)?;
+    read_compact_block_with_budget(
+        connection,
+        &auth,
+        block_id,
+        Some((remaining_bytes, remaining_records)),
+    )
+}
+
+fn read_compact_block_with_budget(
+    connection: &Connection,
+    auth: &AuthenticatedGrant,
+    block_id: i64,
+    remaining: Option<(usize, usize)>,
+) -> Result<DecodedCompactBlock, D10Error> {
     if block_id <= 0 {
         return Err(D10Error::BlockNotFound);
     }
@@ -2409,6 +2444,11 @@ fn read_compact_block_by_id_auth(
             "stored frame length does not match header",
         ));
     }
+    if remaining.is_some_and(|(bytes, records)| {
+        header.uncompressed_len as usize > bytes || header.record_count as usize > records
+    }) {
+        return Err(D10Error::DecodeBudgetExceeded);
+    }
     let frame: Vec<u8> = connection.query_row(
         "SELECT frame FROM d10_compact_blocks WHERE block_id = ?1",
         [block_id],
@@ -2417,7 +2457,17 @@ fn read_compact_block_by_id_auth(
     if frame.len() as i64 != header.frame_len {
         return Err(D10Error::Corrupt("frame length changed"));
     }
-    let decoded = decode_compact_frame(auth, block_id, &frame)?;
+    let frame_header = parse_fixed_and_variable_header(auth, block_id, &frame)?;
+    // The SQL header is only a preflight hint. A forged smaller hint cannot
+    // authorize a larger decode: verify the authenticated frame first.
+    if frame_header.uncompressed_len != header.uncompressed_len as usize
+        || frame_header.record_count != header.record_count as usize
+    {
+        return Err(D10Error::Corrupt(
+            "SQLite decode bounds differ from verified frame",
+        ));
+    }
+    let decoded = decode_compact_payload(frame_header)?;
     if decoded.source_key != header.source_key
         || decoded.owner.source_id() != header.source_id
         || decoded.owner.session_id() != header.session_id.as_deref()

@@ -2958,7 +2958,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 26] = [
+const D08R_PROOF_TESTS: [&str; 27] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2985,6 +2985,7 @@ const D08R_PROOF_TESTS: [&str; 26] = [
     "v2_d08r_integrity_rejects_duplicate_exact_key_across_blocks",
     "v2_d08r_external_exact_replay_streams_and_checks_later_blocks",
     "v2_d08r_telemetry_payload_rejects_oversize_stored_frame_before_rust_copy",
+    "v2_d08r_range_decode_preflight_resumes_without_overshoot",
 ];
 
 const D08R_IGNORED_CHILD_PROBES: [&str; 3] = [

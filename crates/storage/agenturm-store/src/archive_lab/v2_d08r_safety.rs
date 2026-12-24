@@ -10,6 +10,7 @@ use super::v2_d14_parity::{
     collect_candidate_filtered, collect_v1,
 };
 use super::*;
+use crate::archive_lab::{self, D10Error};
 use crate::archive_lab_ranges::{D11Error, RangeHistoryResult};
 use crate::evidence_codec::{
     DECOMPRESS_STACK_SCRATCH_BYTES, MAX_BLOCK_COMPRESSED_BYTES, MAX_BLOCK_RECORDS,
@@ -3888,6 +3889,131 @@ fn seed_pager_candidate(path: &Path) -> Result<GrantHandle, String> {
     checkpoint_truncate(archive.diagnostic_connection(), "pager seed")?;
     archive.check_integrity()?;
     Ok(grant.handle)
+}
+
+#[test]
+fn v2_d08r_range_decode_preflight_resumes_without_overshoot() {
+    let scratch = Scratch::new("d08r-range-preflight");
+    let path = scratch.root.join("candidate.sqlite");
+    let mut store = CandidateStore::create_fresh(&path).unwrap();
+    let session = "session-decode-budget";
+    let grant = persist_usage_grant(
+        &mut store,
+        D08R_SOURCE_A,
+        "d08r:decode:preflight",
+        &[session],
+    )
+    .unwrap();
+    for (previous, cursor, event, offset) in [
+        (None, "first", "decode-budget-old", 1),
+        (Some("first"), "second", "decode-budget-new", 2),
+    ] {
+        let batch = make_batch(
+            D08R_SOURCE_A,
+            previous,
+            cursor,
+            vec![usage_row(
+                event,
+                0,
+                session,
+                None,
+                BASE_TIME_NS + offset,
+                Some(1),
+                Some(2),
+            )],
+        );
+        admit_committed(&mut store, &batch).unwrap();
+        store
+            .compact_grant(&grant.handle, &[Some(session.to_owned())])
+            .unwrap();
+    }
+    let auth = store
+        .authenticate_session(&grant.handle, Some(session.to_owned()))
+        .unwrap();
+    let connection = store.diagnostic_connection();
+    let blocks: Vec<(i64, usize, usize)> = connection.prepare(
+        "SELECT block_id, uncompressed_len, record_count FROM d10_compact_blocks ORDER BY last_observed_at_unix_ns DESC",
+    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(blocks.len(), 2);
+    let (newest_id, newest_bytes, newest_records) = blocks[0];
+    let scoped_grant = grant.session_handle(Some(session.to_owned()));
+    assert!(matches!(
+        archive_lab::read_compact_block_with_decode_budget(
+            connection,
+            &scoped_grant,
+            newest_id,
+            newest_bytes - 1,
+            newest_records
+        ),
+        Err(D10Error::DecodeBudgetExceeded)
+    ));
+    assert!(matches!(
+        archive_lab::read_compact_block_with_decode_budget(
+            connection,
+            &scoped_grant,
+            newest_id,
+            newest_bytes,
+            newest_records - 1
+        ),
+        Err(D10Error::DecodeBudgetExceeded)
+    ));
+    let mut budgets = RangeReadBudgets::sparse();
+    budgets.max_decoded_bytes = newest_bytes;
+    let snapshot = store.snapshot().unwrap();
+    let owners = [auth.owner];
+    let query = RangeHistoryQuery {
+        limit: 64,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(D08R_SOURCE_A),
+        session_id: Some(session),
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: &owners,
+        latest_revision_only: false,
+        budgets,
+    };
+    let first = store
+        .query_candidate_in(&query, snapshot.clone(), |_| true)
+        .unwrap();
+    assert_eq!(first.work.decoded_bytes, newest_bytes);
+    assert_eq!(first.work.block_reads, 1);
+    assert_eq!(first.page.observations.len(), 1);
+    assert_eq!(first.page.observations[0].event_id, "decode-budget-new");
+    let RangeCoverage::Incomplete {
+        before: Some(before),
+        ..
+    } = first.coverage
+    else {
+        panic!("expected a resumable partial page")
+    };
+    let mut next = query;
+    next.before = Some(&before);
+    next.budgets.max_decoded_bytes = blocks[1].1;
+    let second = store.query_candidate_in(&next, snapshot, |_| true).unwrap();
+    assert!(matches!(second.coverage, RangeCoverage::Complete));
+    assert_eq!(second.page.observations.len(), 1);
+    assert_eq!(second.page.observations[0].event_id, "decode-budget-old");
+    assert_eq!(second.work.decoded_bytes, blocks[1].1);
+
+    connection
+        .execute(
+            "UPDATE d10_compact_blocks SET uncompressed_len = 1 WHERE block_id = ?1",
+            [newest_id],
+        )
+        .unwrap();
+    assert!(matches!(
+        archive_lab::read_compact_block_with_decode_budget(
+            connection,
+            &scoped_grant,
+            newest_id,
+            1,
+            newest_records
+        ),
+        Err(D10Error::Corrupt(
+            "SQLite decode bounds differ from verified frame"
+        ))
+    ));
 }
 
 #[test]
