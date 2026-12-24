@@ -38,6 +38,42 @@ Agenturm backfills up to the 10 most recently updated native sessions per runtim
 
 Open **2 Work log** for backfill state and the current phase. Press **C** while the Work log table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.
 
+## Storage budget preferences
+
+Use the storage commands to inspect a history, save a budget preference, and
+preview cleanup without changing data:
+
+```sh
+agenturm storage configure --profile balanced --max-size-mib 250 --db ./history.sqlite
+agenturm storage status --db ./history.sqlite
+agenturm storage status --db ./history.sqlite --json
+agenturm storage cleanup --dry-run --db ./history.sqlite
+```
+
+`configure` writes a saved preference. A profile preset resets an earlier size
+override; an override supplied with the preset wins, while an override by itself
+keeps the selected preset. Run `status` again after restarting Agenturm to verify
+the saved preference. To change it, configure another preset or pass a new
+`--max-size-mib` value. The Settings screen also has a deliberate two-step
+profile save; **Esc** cancels a staged choice, and preview/navigation do not
+save it.
+The available presets are `lightweight`, `balanced`, and `observatory`.
+
+The saved byte limit and pressure warning are **advisory only**. They report
+measured physical allocation against the saved budget; warnings include the
+exact overage. They do not activate retention, delete data, schedule cleanup,
+checkpoint SQLite, or throttle collection. The separate active policy shown by
+status continues to control maintenance. `cleanup --dry-run` remains a
+read-only preview and does not apply the saved preference.
+
+If measurement or saved preference state is unavailable, status reports
+`unknown` with a reason rather than treating it as zero or unlimited. Unlimited
+is shown only for an explicitly unlimited saved budget. Configure writes can be
+refused when the database is read-only, busy, unsupported, or the request is
+stale; a refused write leaves the previous saved preference in place. See the
+[offline storage preferences guide](storage-preferences.html) for the complete
+command reference.
+
 ## Developer work log
 
 The session inspector's **Work log** (key **s**, or **2** for all authorized sources) is a chronological account of what one agent did: the user request, file operations and reported edits, commands and checks with their results, MCP calls, worker delegation, permission requests, pull requests and the turn outcome. Start and finish records for one operation appear once; an unfinished operation stays **Started**.

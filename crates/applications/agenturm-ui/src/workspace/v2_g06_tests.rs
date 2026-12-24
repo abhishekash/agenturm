@@ -351,7 +351,15 @@ fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
 #[test]
 fn v2_g06_status() {
     let mut workspace = Workspace::new();
-    storage_workbench(&mut workspace, balanced_view());
+    let view = balanced_view();
+    let mut measured_again = view.saved_preferences.clone();
+    measured_again.pressure.level = StoragePressure::AtLimit;
+    measured_again.pressure.measured_bytes = Some(500 * MIB);
+    assert!(
+        view.saved_preferences.same_selection(&measured_again),
+        "measurement changes must not make an unchanged saved preference stale"
+    );
+    storage_workbench(&mut workspace, view);
     let text = workspace_text(&mut workspace, 420, 70);
 
     assert!(text.contains("Agenturm / Storage settings"), "{text}");
