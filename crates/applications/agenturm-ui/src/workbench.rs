@@ -552,6 +552,7 @@ pub enum WorkCommand {
     ChangeStorageProfile {
         scope: String,
         expected_policy: storage_settings::StoragePolicyStamp,
+        expected_saved_preferences: storage_settings::StorageSavedPreferences,
         profile: storage_settings::StorageProfileKind,
     },
     RetryWorkflow {
@@ -715,6 +716,7 @@ pub enum WorkResult {
     StorageSettings {
         view: Box<storage_settings::StorageSettingsView>,
         expected_policy: Option<storage_settings::StoragePolicyStamp>,
+        expected_saved_preferences: Option<storage_settings::StorageSavedPreferences>,
     },
     StorageCleanupPreview {
         scope: String,
@@ -724,6 +726,7 @@ pub enum WorkResult {
     StorageProfileChanged {
         scope: String,
         expected_policy: storage_settings::StoragePolicyStamp,
+        expected_saved_preferences: storage_settings::StorageSavedPreferences,
         result: Result<Box<storage_settings::StorageSettingsView>, String>,
     },
     RequestActions {
@@ -1062,9 +1065,14 @@ impl Workbench {
             WorkResult::StorageSettings {
                 view,
                 expected_policy,
+                expected_saved_preferences,
             } => {
                 if let Some(settings) = &mut self.storage_settings {
-                    settings.apply_status(*view, expected_policy.as_ref());
+                    settings.apply_status(
+                        *view,
+                        expected_policy.as_ref(),
+                        expected_saved_preferences.as_ref(),
+                    );
                 } else {
                     self.storage_settings = Some(storage_settings::Settings::new(*view, false));
                 }
@@ -1090,12 +1098,14 @@ impl Workbench {
             WorkResult::StorageProfileChanged {
                 scope,
                 expected_policy,
+                expected_saved_preferences,
                 result,
             } => {
                 if let Some(settings) = &mut self.storage_settings {
                     settings.apply_profile_changed(
                         &scope,
                         Some(&expected_policy),
+                        Some(&expected_saved_preferences),
                         result.map(|view| *view),
                     );
                 }

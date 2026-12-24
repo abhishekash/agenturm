@@ -1,5 +1,5 @@
-//! Read-only storage settings adapter. Profile persistence stays with the store owner;
-//! until that write handler exists this adapter reports an explicit refusal without mutating.
+//! Storage settings adapter. Store owns profile-preference validation and persistence;
+//! this layer exposes the same saved budget and advisory pressure as the CLI.
 
 use agenturm_store::Store;
 use agenturm_store::cleanup_preview::{
@@ -7,21 +7,23 @@ use agenturm_store::cleanup_preview::{
     CleanupProtectionStatus, CleanupReplayOverhead, CleanupSnapshotStatus, PolicyCategoryStatus,
     ProtectionDimensionStatus, ProtectionState,
 };
-use agenturm_store::storage_profile::{LimitOrigin, StorageProfileKind};
+use agenturm_store::storage_profile::{LimitOrigin, StorageProfile, StorageProfileKind};
 use agenturm_store::storage_status::{
     self, ActiveLogicalStatus, AgeLimitStatus, ByteLimitStatus, FilesStatus, FootprintStatus,
-    HumanBytes, LimitsStatus, ProfileState, ProfileStatus, ProtectedStatus, StorageStatusKind,
-    StorageStatusReport,
+    HumanBytes, LimitsStatus, ProfileState, ProfileStatus, ProtectedStatus, SavedPreferencesState,
+    StorageStatusKind, StorageStatusReport,
 };
 use agenturm_ui::{
-    StorageAccess, StorageAgeLimit, StorageByteLimit, StorageCleanupCategory,
-    StorageCleanupCoverage, StorageCleanupPolicyCategory, StorageCleanupPreview,
-    StorageCleanupProtection, StorageCleanupQuery, StorageFileView, StorageFiles,
-    StorageHumanBytes, StorageLimitOrigin, StorageLimits, StorageLogicalEstimate,
-    StorageMaintenance, StoragePolicy, StoragePolicyStamp, StorageProfileKind as UiProfile,
-    StorageProfileState, StorageProtected, StorageProtectedComponent, StorageProtectionDimension,
-    StorageProtectionState, StorageReplayOverhead, StorageSettingsQuery, StorageSettingsView,
-    StorageStatusKind as UiStatus, StorageUsage, WorkCommand, WorkResult,
+    StorageAccess, StorageAgeLimit, StorageBudgetPressure, StorageByteLimit,
+    StorageCleanupCategory, StorageCleanupCoverage, StorageCleanupPolicyCategory,
+    StorageCleanupPreview, StorageCleanupProtection, StorageCleanupQuery, StorageFileView,
+    StorageFiles, StorageHumanBytes, StorageLimitOrigin, StorageLimits, StorageLogicalEstimate,
+    StorageMaintenance, StoragePolicy, StoragePolicyStamp, StoragePressure,
+    StorageProfileKind as UiProfile, StorageProfileState, StorageProtected,
+    StorageProtectedComponent, StorageProtectionDimension, StorageProtectionState,
+    StorageReplayOverhead, StorageSavedPreferences, StorageSavedPreferencesState,
+    StorageSettingsQuery, StorageSettingsView, StorageStatusKind as UiStatus, StorageUsage,
+    WorkCommand, WorkResult,
 };
 use std::path::Path;
 
@@ -32,11 +34,20 @@ pub(super) fn execute(db: &Path, command: &WorkCommand) -> Option<WorkResult> {
         WorkCommand::ChangeStorageProfile {
             scope,
             expected_policy,
+            expected_saved_preferences,
             profile,
         } => Some(WorkResult::StorageProfileChanged {
             scope: scope.clone(),
             expected_policy: expected_policy.clone(),
-            result: change_profile(db, scope, expected_policy, *profile).map(Box::new),
+            expected_saved_preferences: expected_saved_preferences.clone(),
+            result: change_profile(
+                db,
+                scope,
+                expected_policy,
+                expected_saved_preferences,
+                *profile,
+            )
+            .map(Box::new),
         }),
         _ => None,
     }
@@ -364,6 +375,87 @@ fn maintenance(db: &Path, status: StorageStatusKind) -> StorageMaintenance {
     }
 }
 
+fn saved_preferences(report: &StorageStatusReport) -> StorageSavedPreferences {
+    let state = match report.saved_preferences_state {
+        SavedPreferencesState::Absent => StorageSavedPreferencesState::Absent,
+        SavedPreferencesState::Valid => StorageSavedPreferencesState::Valid,
+        SavedPreferencesState::Invalid => StorageSavedPreferencesState::Invalid,
+        SavedPreferencesState::Unavailable => StorageSavedPreferencesState::Unavailable,
+    };
+    let Some(saved) = report.saved_preferences.as_ref() else {
+        return StorageSavedPreferences {
+            state,
+            profile: None,
+            max_bytes: StorageByteLimit {
+                bytes: None,
+                mib: None,
+                unlimited: None,
+                origin: None,
+                reason: Some(match state {
+                    StorageSavedPreferencesState::Absent => "no saved budget preference".into(),
+                    StorageSavedPreferencesState::Invalid => "saved preference is invalid".into(),
+                    StorageSavedPreferencesState::Unavailable => {
+                        "saved preference is unavailable".into()
+                    }
+                    StorageSavedPreferencesState::Valid => {
+                        "saved preference was not returned".into()
+                    }
+                }),
+            },
+            pressure: StorageBudgetPressure {
+                level: StoragePressure::Unknown,
+                measured_bytes: report.footprint.raw_allocation_bytes,
+                budget_bytes: None,
+                overage_bytes: None,
+                reason: Some(
+                    match state {
+                        StorageSavedPreferencesState::Absent => "saved_budget_absent",
+                        StorageSavedPreferencesState::Invalid => "saved_budget_invalid",
+                        StorageSavedPreferencesState::Unavailable => "saved_budget_unavailable",
+                        StorageSavedPreferencesState::Valid => "saved_budget_unavailable",
+                    }
+                    .into(),
+                ),
+            },
+        };
+    };
+    let effective = saved.effective();
+    let max_bytes = effective.max_bytes.value;
+    let pressure =
+        agenturm_store::storage_pressure_status(report.footprint.raw_allocation_bytes, max_bytes);
+    let level = match pressure.level {
+        agenturm_store::StoragePressureLevel::Unknown => StoragePressure::Unknown,
+        agenturm_store::StoragePressureLevel::Unlimited => StoragePressure::Unlimited,
+        agenturm_store::StoragePressureLevel::Normal => StoragePressure::Normal,
+        agenturm_store::StoragePressureLevel::Warning => StoragePressure::Warning,
+        agenturm_store::StoragePressureLevel::High => StoragePressure::High,
+        agenturm_store::StoragePressureLevel::AtLimit => StoragePressure::AtLimit,
+        agenturm_store::StoragePressureLevel::OverBudget => StoragePressure::OverBudget,
+    };
+    StorageSavedPreferences {
+        state,
+        profile: Some(match saved.profile() {
+            StorageProfileKind::Lightweight => UiProfile::Lightweight,
+            StorageProfileKind::Balanced => UiProfile::Balanced,
+            StorageProfileKind::Observatory => UiProfile::Observatory,
+        }),
+        max_bytes: StorageByteLimit {
+            bytes: max_bytes,
+            mib: max_bytes.map(|bytes| format!("{:.2}", bytes as f64 / 1_048_576.0)),
+            unlimited: Some(max_bytes.is_none()),
+            origin: Some(origin(effective.max_bytes.origin)),
+            reason: pressure.reason.clone(),
+        },
+        pressure: StorageBudgetPressure {
+            level,
+            measured_bytes: pressure.measured_bytes,
+            budget_bytes: pressure.budget_bytes,
+            overage_bytes: pressure.overage_bytes,
+            reason: pressure.reason,
+        },
+    }
+}
+
 pub(super) fn view_from_report(db: &Path, report: &StorageStatusReport) -> StorageSettingsView {
     let maintenance = maintenance(db, report.status);
     let (access, access_reason) = access(db, report, &maintenance);
@@ -385,6 +477,7 @@ pub(super) fn view_from_report(db: &Path, report: &StorageStatusReport) -> Stora
         access_reason,
         maintenance,
         policy: policy(&report.profile),
+        saved_preferences: saved_preferences(report),
         files: files(&report.files),
         usage: usage(&report.footprint, &report.active_logical, &report.human),
         protected: protected(&report.protected, &report.coverage),
@@ -398,6 +491,7 @@ pub(super) fn storage_status(db: &Path, query: StorageSettingsQuery) -> WorkResu
     WorkResult::StorageSettings {
         view: Box::new(view),
         expected_policy: query.expected_policy,
+        expected_saved_preferences: query.expected_saved_preferences,
     }
 }
 
@@ -582,7 +676,8 @@ fn change_profile(
     db: &Path,
     requested_scope: &str,
     expected_policy: &StoragePolicyStamp,
-    _profile: UiProfile,
+    expected_saved_preferences: &StorageSavedPreferences,
+    profile: UiProfile,
 ) -> Result<StorageSettingsView, String> {
     if requested_scope != scope(db) {
         return Err("Storage scope changed before profile application".into());
@@ -592,13 +687,33 @@ fn change_profile(
     if view.policy.stamp() != *expected_policy {
         return Err("Storage policy changed before profile application".into());
     }
+    if !view
+        .saved_preferences
+        .same_selection(expected_saved_preferences)
+    {
+        return Err("Saved storage preference changed before profile application".into());
+    }
     if let Some(reason) = view.profile_change_refusal() {
         return Err(reason.into());
     }
-    Err(
-        "storage profile write persistence is not enabled until the store owner handler is qualified; no changes applied"
-            .into(),
-    )
+    let profile = match profile {
+        UiProfile::Lightweight => StorageProfileKind::Lightweight,
+        UiProfile::Balanced => StorageProfileKind::Balanced,
+        UiProfile::Observatory => StorageProfileKind::Observatory,
+    };
+    let mut store = Store::open(db).map_err(|error| error.to_string())?;
+    store
+        .save_storage_preferences(&StorageProfile::preset(profile))
+        .map_err(|error| error.to_string())?;
+    let report = storage_status::inspect_storage_status(db);
+    let updated = view_from_report(db, &report);
+    if updated.policy.stamp() != *expected_policy {
+        return Err(
+            "Active storage policy changed while saving preferences; saved preference remains separate from active policy"
+                .into(),
+        );
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -630,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_workflows_map_read_only_status_preview_and_refuse_profile_mutation() {
+    fn storage_workflows_save_preference_without_changing_active_policy() {
         let root = TempRoot::new();
         let db = root.0.join("history.sqlite");
         drop(Store::open(&db).expect("synthetic store"));
@@ -640,6 +755,7 @@ mod tests {
             StorageSettingsQuery {
                 scope: None,
                 expected_policy: None,
+                expected_saved_preferences: None,
             },
         ) else {
             panic!("status handler returned another result");
@@ -663,26 +779,35 @@ mod tests {
         assert_eq!(preview.scope, before.scope);
         assert_eq!(preview.physical_savings_bytes, None);
 
-        let database_bytes = fs::read(&db).expect("synthetic database bytes");
         let WorkResult::StorageProfileChanged { result, .. } = execute(
             &db,
             &WorkCommand::ChangeStorageProfile {
                 scope: before.scope.clone(),
                 expected_policy: before.policy.stamp(),
+                expected_saved_preferences: before.saved_preferences.clone(),
                 profile: UiProfile::Observatory,
             },
         )
         .expect("profile handler") else {
             panic!("profile handler returned another result");
         };
-        let refusal = result.expect_err("profile persistence is not enabled");
-        assert!(refusal.contains("not enabled"), "{refusal}");
+        let updated = result.expect("saved user preference");
+        assert_eq!(
+            updated.saved_preferences.profile,
+            Some(UiProfile::Observatory)
+        );
+        assert_eq!(
+            updated.saved_preferences.pressure.level,
+            StoragePressure::Unlimited
+        );
+        assert_eq!(updated.policy.stamp(), before.policy.stamp());
 
         let WorkResult::StorageSettings { view: after, .. } = storage_status(
             &db,
             StorageSettingsQuery {
                 scope: Some(before.scope.clone()),
                 expected_policy: Some(before.policy.stamp()),
+                expected_saved_preferences: Some(before.saved_preferences.clone()),
             },
         ) else {
             panic!("status handler returned another result");
@@ -690,13 +815,18 @@ mod tests {
         assert_eq!(
             after.policy.stamp(),
             before.policy.stamp(),
-            "refused profile change must not alter the effective policy"
+            "saving a preference must not alter the effective policy"
+        );
+        assert_eq!(
+            after.saved_preferences.profile,
+            Some(UiProfile::Observatory),
+            "saved preference must survive a fresh status read"
         );
         assert_eq!(after.status, before.status);
+        let store = Store::open_read_only(&db).expect("reopen synthetic store");
         assert_eq!(
-            fs::read(&db).expect("database bytes after refusal"),
-            database_bytes,
-            "refused profile change must not mutate the database file"
+            store.storage_preferences().unwrap().unwrap().profile(),
+            StorageProfileKind::Observatory
         );
     }
 }

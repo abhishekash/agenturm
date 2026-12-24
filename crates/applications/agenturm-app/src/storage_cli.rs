@@ -233,6 +233,46 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
             "effective_limits": saved.effective(),
         })
     });
+    let saved_budget_status = report
+        .saved_preferences
+        .as_ref()
+        .map(|saved| {
+            let effective = saved.effective();
+            let pressure = agenturm_store::storage_pressure_status(
+                report.footprint.raw_allocation_bytes,
+                effective.max_bytes.value,
+            );
+            serde_json::json!({
+                "advisory": true,
+                "state": "valid",
+                "profile": saved.profile(),
+                "max_bytes": effective.max_bytes.value,
+                "origin": effective.max_bytes.origin,
+                "pressure": pressure,
+            })
+        })
+        .unwrap_or_else(|| {
+            let state = match report.saved_preferences_state {
+                agenturm_store::storage_status::SavedPreferencesState::Absent => "absent",
+                agenturm_store::storage_status::SavedPreferencesState::Valid => "valid",
+                agenturm_store::storage_status::SavedPreferencesState::Invalid => "invalid",
+                agenturm_store::storage_status::SavedPreferencesState::Unavailable => "unavailable",
+            };
+            serde_json::json!({
+                "advisory": true,
+                "state": state,
+                "profile": null,
+                "max_bytes": null,
+                "origin": null,
+                "pressure": {
+                    "level": "unknown",
+                    "measured_bytes": report.footprint.raw_allocation_bytes,
+                    "budget_bytes": null,
+                    "overage_bytes": null,
+                    "reason": format!("saved_budget_{state}"),
+                }
+            })
+        });
     let output = if options.json {
         let mut status_json =
             serde_json::to_value(&report).map_err(|_| "cannot encode storage status".to_owned())?;
@@ -246,6 +286,7 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 serde_json::to_value(report.saved_preferences_state)
                     .unwrap_or(serde_json::Value::Null),
             );
+            fields.insert("saved_budget".into(), saved_budget_status.clone());
             fields.insert(
                 "active_policy".into(),
                 serde_json::to_value(&report.profile).unwrap_or(serde_json::Value::Null),
@@ -261,6 +302,10 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         let mut text = render_human(&report);
         if let Some(saved) = report.saved_preferences.as_ref() {
             let effective = saved.effective();
+            let pressure = agenturm_store::storage_pressure_status(
+                report.footprint.raw_allocation_bytes,
+                effective.max_bytes.value,
+            );
             let _ = writeln!(
                 text,
                 "Saved preferences: {} · max bytes: {} · origin: {}",
@@ -272,6 +317,17 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                         .map(|value| format!("{value} bytes"))
                 ),
                 origin_label(effective.max_bytes.origin),
+            );
+            let _ = writeln!(
+                text,
+                "Saved budget (advisory): pressure {} · measured {} bytes · budget {} bytes · overage {} bytes",
+                serde_json::to_value(pressure.level)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".into()),
+                option_value(pressure.measured_bytes),
+                option_value(pressure.budget_bytes),
+                option_value(pressure.overage_bytes),
             );
             let _ = writeln!(
                 text,
