@@ -1,10 +1,34 @@
 # D14 archive layout decision: D10/D11 research candidate
 
-**Current disposition (2026-12-24):** corrected gate candidate `3990e434a685fae1273cf110250cc782811fe7a6` completed all seven unpruned D14 workloads in `/tmp/opencode/d08r-size-3990e434/`. The ignored harness exited 0 after 2,248.98 s, but D14 is **OVERALL FAIL**: payload-heavy remains 83.971184% (22,917,120 / 27,291,648 B) against the unchanged 30% allocated-byte ceiling. Attestation is **FAIL** and promotion is **DO_NOT_PROMOTE**. Candidate-bound D08R proof suite is 23/0/3 ignored with all expected tests present; production strict pager/decode remain **BLOCKED**, `production_safety=false`. All 87 checksum entries independently matched path, raw size, allocated size and SHA-256, with no missing, mismatched or unlisted files. The gate-completeness fix requires final payload row equality with independent admission and treats raw UTF-8 admission bytes as a lower bound for serialized JSON. No production schema, migration, API, permission, default path, retention policy or threshold changed. All runs use isolated synthetic homes.
+**Current disposition (2026-12-24):** exact code candidate `1d06d794cf290b2f0d3e84e14553c6f1dedad72f` was fully measured in `/tmp/opencode/d08r-integrity-1d06d794/`; it is tree-equivalent to PR #695’s squash merge/current `origin/main=3bcfa01dcbe8aa0f0b0988e5c38a50e2dfaa4d7c`. The seven-profile runner completed in 2,301.77 s with harness exit 0, but D14 is **OVERALL FAIL**: payload-heavy is 83.971184% (22,917,120 / 27,291,648 B) against the unchanged 30% allocated-byte ceiling. Attestation is **FAIL** and promotion is **DO_NOT_PROMOTE**. Candidate-bound D08R proof suite is 24/0/3 ignored with all expected tests present; A03/A04/D07 and isolated pager/decode markers pass, but production strict pager/decode remain **BLOCKED**, `production_safety=false`. All 87 checksum entries independently matched path, raw size, allocated size and SHA-256, with no missing, mismatched, unlisted or stale files. PR #695 was admin-squash-merged at the exact candidate head; all substantive CI passed and release attachment/publication jobs were skipped. No production schema, migration, API, permission, default path, retention policy or threshold changed. All runs use isolated synthetic homes.
 
-Historical sections below are tied to their named candidate SHA and snapshot. Earlier `35fbbf2`, `ece9b528`, and `b794780a` results are not the current run.
+**Current integrity follow-up (2026-12-24):** PR #695 merged test-only commit `1d06d794cf290b2f0d3e84e14553c6f1dedad72f`, adding explicit cross-map duplicate exact-key rejection to `check_integrity_inner`; D08R proof inventory is 24 tests. Validation passed D08R 24/0/3 ignored, D14-cost 10/0, Python D08 gate 23/23, full store 562/0/13 ignored plus integration binaries, and strict workspace Clippy/fmt/diff. The full D14 run’s payload-heavy FAIL and exact evidence are detailed below. This guard changes no size, production safety, or promotion policy.
 
-## Latest corrected-candidate D14 run (`3990e434`, measurement FAIL; 2026-12-24)
+Historical sections below are tied to their named candidate SHA and snapshot. Earlier `35fbbf2`, `ece9b528`, `b794780a`, and completed `3990e434` results are not the current run.
+
+## Latest exact-tree D14 run (`1d06d794`, measurement FAIL; 2026-12-24)
+
+The full ignored runner used candidate `1d06d794cf290b2f0d3e84e14553c6f1dedad72f` and attempted all seven unpruned workloads. Command:
+`AGENTURM_D14_OUTPUT_DIR=/tmp/opencode/d08r-integrity-1d06d794 cargo test --locked -p agenturm-store --lib v2_d14_full_qualification_runner -- --ignored --nocapture --test-threads=1`.
+It completed in 2,301.77 s with harness exit 0. `d14-evidence.json` reports `overall_size_gate_status=FAIL`; `d14-attestation.json` reports `status=FAIL` and `decision=DO_NOT_PROMOTE`. The tested code tree matches PR #695’s squash merge/current main `3bcfa01dcbe8aa0f0b0988e5c38a50e2dfaa4d7c`.
+
+| Profile | Allocated archive / baseline | Remaining | Size gate |
+|---|---:|---:|---|
+| tool-heavy | 3,641,344 / 12,857,344 B | 28.321121% | PASS |
+| tiny | 294,912 / 983,040 B | 30.000000% | PASS (inclusive boundary) |
+| standard | 3,420,160 / 15,273,984 B | 22.392062% | PASS |
+| large | 150,593,536 / 765,059,072 B | 19.683910% | PASS |
+| telemetry-heavy | 23,367,680 / 189,624,320 B | 12.323145% | PASS |
+| payload-heavy | 22,917,120 / 27,291,648 B | 83.971184% | FAIL |
+| long-id | 4,153,344 / 82,382,848 B | 5.041515% | PASS |
+
+Payload-heavy exceeds the fixed 8,187,494 B budget by 14,729,626 B. Post-compaction payload accounting is complete: 4,000 rows, 4,000 history-sequence bindings and 4,000 archive locators; `admission.payload_rows=4000`. `admission.payload_bytes=16,384,000` is raw UTF-8 input text, while `payload_table.raw_bytes=16,480,000` is canonical uncompressed JSON (96,000 B serialization overhead). JSON bytes are required to be at least the text-byte lower bound, not equal. Compressed frames total 8,809,262 B; table/index allocation is 18,726,912 + 626,688 = 19,353,600 B; full gate allocation is 22,917,120 B. There are 401 locator maps (617,808 compressed map bytes; 1,871,872 allocated map bytes), zero unbound payload rows and zero unsupported hot payload rows. The new map record-count/header integrity proof is in the candidate suite.
+
+The D08R proof suite is PASS (24 passed / 0 failed / 3 intentionally ignored, all expected tests present), including `v2_d08r_integrity_rejects_duplicate_exact_key_across_blocks`. A03/A04/D07, candidate decode-memory probe and isolated exact-pager-cap marker pass. They do not prove production enforcement: outer `strict_pager_runtime_bound=BLOCKED`, `decode_memory_bound=BLOCKED`, `production_safety=false`; sampled pager negative control is `unsafe_resume`, overshoot=1. The exact size gate remains FAIL and no promotion is allowed.
+
+Independent checksum audit of `/tmp/opencode/d08r-integrity-1d06d794/checksums.json` recomputed all 87 unique entries: 0 missing, 0 size/allocation/SHA mismatches, 0 unlisted or stale paths. Manifest self-hash is intentionally omitted to avoid recursive hashing.
+
+## Previous corrected-candidate D14 run (`3990e434`, measurement FAIL; 2026-12-24)
 
 The full ignored runner was run on exact clean candidate
 `3990e434a685fae1273cf110250cc782811fe7a6`:
