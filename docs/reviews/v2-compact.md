@@ -463,6 +463,25 @@ With 12 samples per arm, hybrid refresh p95 is `6.495x` indexed legacy and `1.05
 
 The release-run trace still measured 805 queries for 200 compact/hybrid roster rows: `current_rows=1`, `gap_floor=4`, and `max_sequence=200`, `candidates=200`, `worker=200`, `relationship=200`. Compact query time was 24.608705 ms; hybrid was 23.581620 ms. Indexed legacy used the catalog; its list trace had 200 fullscans / 3,654 VM steps and its fact trace had no fullscan/sort / 8,500 VM steps. The run is supplementary current-main performance evidence only; it does not supply candidate-bound A03/A04, H02, distinct release baselines, or production integration and does not qualify C10. No source or production code changed.
 
+### Test-only bounded max-sequence batching diagnostic (2026-12-24)
+
+A parent-owned release-mode diagnostic compared the existing compact roster path with a `#[cfg(test)]` batched max-sequence path on the same deterministic one-million-observation compact fixture. The test-only source is `74f4c5a65f4bb80965c8b326cbf0aeac713822cc`, based on `418d25cbcac3580f743109cb0228d96587e9ab90`. The diagnostic leaves the production query path, C10 gate, schema and default dispatch unchanged.
+
+Command:
+
+```sh
+AGENTURM_ROSTER_BATCH_REPEATS=12 cargo test --release --locked -p agenturm-store --lib benchmark_batched_max_sequence_roster -- --ignored --nocapture --test-threads=1
+```
+
+The test passed 1/1 in 218.50 s. Report `/tmp/opencode/c10-roster-batched-maxseq-74f4c5a6-20261224/report.json` (SHA-256 `774eed7b0f72840e687865b227a43bfcd548ac39ed926bd823d87e8056960a27`); run log `/tmp/opencode/c10-roster-batched-maxseq-74f4c5a6-12repeat-20261224/run.log` (SHA-256 `f30905cdb449f9a313e2e9ef83c75726f3a2192f200060c6e7519cfbc36fa07f`); test-binary SHA-256 `5e4ad84caf862b9b86c065791e79bc8cd624c8b64441811f921924ba0e38bb68`.
+
+| Diagnostic arm | Commit p50 / p95 ms | Roster refresh p50 / p95 ms |
+| --- | --- | --- |
+| compact | 10.2059 / 28.4340 | 30.5673 / 42.7071 |
+| compact + batched max-sequence (test-only) | 10.6456 / 17.5078 | 21.9273 / 25.6567 |
+
+Across the two arms, roster-refresh p50 fell 8.64 ms (28.2655%) and p95 fell 17.050449 ms (39.9241%). With nearest-rank p95 and 12 samples, p95 is the maximum sample. The traced 200-row roster used 805 total SQL calls and 200 max-sequence calls on compact versus 606 total and one max-sequence call on the batched path; traced total query time fell from 27.300519 ms to 20.434385 ms (25.1502%). This is a bounded diagnostic result only: the run had no indexed arm, no distinct release baseline/candidate, no candidate-bound A03/A04 and no H02 evidence. It does not establish C10's no-p95-regression gate, authorize production dispatch, or change `qualified=false`; all C10 promotion blockers remain.
+
 ### Promotion recommendation and unmet gates
 
 Measured recommendation before any durable production switch:
@@ -573,7 +592,12 @@ reduced query time versus default compact but its earlier debug diagnostic
 p95 (45.82 ms) still exceeded indexed legacy (11.94 ms). The newer 12-repeat
 release-mode benchmark on exact main `b7c04c96` likewise measured hybrid p95
 45.1224 ms versus indexed 6.9476 ms and default compact 42.6826 ms (hybrid
-6.495x indexed); the no-p95-regression gate remains unmet. This one-binary
+6.495x indexed); the no-p95-regression gate remains unmet. The
+parent-owned 12-repeat test-only batched max-sequence diagnostic lowered
+compact-arm roster-refresh p95 from 42.7071 ms to 25.6567 ms and total traced
+queries from 805 to 606, but it contains no indexed arm, distinct release
+builds, A03/A04 or H02 evidence. It does not satisfy the gate or change
+`qualified=false`. This one-binary
 measurement is not H02 or qualification evidence. No native Apple Silicon H02 evidence exists, and fresh
 four-engine pre/post-migration parity, rollback, and injected-fault evidence
 are recorded above. The candidate-bound A03/A04 run and four-repeat million-row
@@ -594,6 +618,7 @@ and synthetic digest-bound CI artifacts only:
 cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
 cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
 AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked -p agenturm-store --lib benchmark_million_observation_roster -- --ignored --nocapture
+AGENTURM_ROSTER_BATCH_REPEATS=12 cargo test --release --locked -p agenturm-store --lib benchmark_batched_max_sequence_roster -- --ignored --nocapture --test-threads=1
 cargo test --locked -p agenturm-store --lib c10_hybrid_admission_failure_rolls_back_and_replay_survives_raw_reopen -- --nocapture
 AGENTURM_C10_OUTPUT_DIR=/tmp/c10-hybrid-eval-2026-12-23-v2 AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 cargo test --locked -p agenturm-store --lib c10_hybrid_evaluation_runner -- --ignored --nocapture
 cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
