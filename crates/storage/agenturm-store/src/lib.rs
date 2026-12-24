@@ -592,6 +592,7 @@ pub enum CommitOutcome {
 #[derive(Debug)]
 pub enum StoreError {
     Invalid(&'static str),
+    InvalidProfile(String),
     RequestConflict,
     StaleCursor,
     StaleContentGrant,
@@ -624,6 +625,7 @@ impl Display for StoreError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => write!(f, "invalid observation batch: {message}"),
+            Self::InvalidProfile(message) => write!(f, "invalid storage preference: {message}"),
             Self::RequestConflict => write!(f, "request ID was reused with different content"),
             Self::StaleCursor => write!(f, "source cursor changed since batch preparation"),
             Self::StaleContentGrant => write!(f, "content grant is stale or denied"),
@@ -1175,6 +1177,51 @@ pub struct Store {
 }
 
 impl Store {
+    /// Reads the separately saved storage preference without changing the
+    /// active `storage_profile` policy used by retention maintenance.
+    pub fn storage_preferences(&self) -> Result<Option<storage_profile::StorageProfile>> {
+        let encoded = self
+            .connection
+            .query_row(
+                "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+                [storage_profile::STORAGE_PREFERENCES_METADATA_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        encoded
+            .map(|value| {
+                storage_profile::StorageProfile::from_json(&value)
+                    .map_err(|error| StoreError::InvalidProfile(error.to_string()))
+            })
+            .transpose()
+    }
+
+    /// Atomically saves a validated user preference. This does not activate a
+    /// profile or run any retention, cleanup, checkpoint, or preview work.
+    pub fn save_storage_preferences(
+        &mut self,
+        profile: &storage_profile::StorageProfile,
+    ) -> Result<()> {
+        self.require_legacy_write_format()?;
+        profile
+            .validate()
+            .map_err(|error| StoreError::InvalidProfile(error.to_string()))?;
+        self.verify_write_admission()?;
+        let encoded = profile
+            .to_json()
+            .map_err(|error| StoreError::InvalidProfile(error.to_string()))?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO agenturm_store_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![storage_profile::STORAGE_PREFERENCES_METADATA_KEY, encoded],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Connection-local SQLite change counter, comparable only on this reader.
     pub fn data_version(&self) -> Result<i64> {
         Ok(self
