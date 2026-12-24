@@ -8,6 +8,7 @@
 //! identifiers or row content. Unknown measurements remain null with a fixed
 //! reason.
 
+use crate::storage_pressure::{StoragePressureStatus, storage_pressure_status};
 use crate::storage_profile::{
     EffectiveLimit, EffectiveStorageProfile, LimitOrigin, STORAGE_PROFILE_METADATA_KEY,
     StorageProfile, StorageProfileKind, StoreLifecycle,
@@ -101,6 +102,7 @@ pub struct StorageStatusReport {
     pub footprint: FootprintStatus,
     pub active_logical: ActiveLogicalStatus,
     pub profile: ProfileStatus,
+    pub pressure: StoragePressureStatus,
     pub protected: ProtectedStatus,
     pub coverage: CoverageStatus,
     pub human: HumanBytes,
@@ -870,6 +872,10 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         note: ACTIVE_LOGICAL_NOTE,
     };
     let profile = profile_status(opened.profile_metadata.as_deref());
+    let pressure = storage_pressure_status(
+        footprint.raw_allocation_bytes,
+        profile.limits.max_bytes.bytes,
+    );
     let protected = ok_protected(&files);
     let coverage = CoverageStatus {
         physical: physical_coverage(&files, &footprint),
@@ -902,6 +908,7 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         footprint,
         active_logical,
         profile,
+        pressure,
         protected,
         coverage,
         human,
@@ -1411,6 +1418,7 @@ fn unavailable_report(
         note: ACTIVE_LOGICAL_NOTE,
     };
     let profile = unavailable_profile(reason);
+    let pressure = storage_pressure_status(None, None);
     let protected = unavailable_protected(reason);
     let coverage = CoverageStatus {
         physical: PhysicalCoverageStatus {
@@ -1450,6 +1458,7 @@ fn unavailable_report(
         footprint,
         active_logical,
         profile,
+        pressure,
         protected,
         coverage,
         human,
