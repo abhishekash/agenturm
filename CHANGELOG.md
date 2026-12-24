@@ -1,5 +1,14 @@
 # Changelog
 
+## Rust 0.3.31 — saved storage budget preferences
+
+- Save lightweight, balanced, or observatory storage preferences from the CLI or Settings and verify them after restart. A preset resets an old size override; a same-command override wins, while an override-only update keeps the selected preset.
+- Storage status now compares measured physical allocation with the saved byte budget and reports advisory pressure, exact overage, and unavailable or unlimited states in text, JSON, and Settings.
+- Saved preferences remain separate from the active maintenance policy. They do not activate retention, delete or compact data, schedule cleanup, checkpoint SQLite, or throttle collection. Cleanup preview remains read-only.
+- Document the commands, safeguards, and Settings flow in the [storage preferences guide](docs/storage-preferences.html).
+
+[Rust 0.3.31 release notes](docs/releases/rust-0.3.31.html)
+
 ## Rust 0.3.30 — native macOS qualification, release automation and cockpit latency
 
 - Native Apple Silicon macOS qualification now covers collection, cockpit prompt navigation and private-content grants, investigations and saved tasks, Git context, MCP/extension inventory, launchd collection, process and host metrics, clipboard, attention notifications, terminal workflows and signal recovery, trace review, peer-verified broker and remote history, backup/recovery, and curl/Homebrew distribution.
