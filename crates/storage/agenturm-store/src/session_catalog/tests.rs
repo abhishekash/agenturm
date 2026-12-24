@@ -1167,6 +1167,237 @@ fn benchmark_million_observation_roster() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "test-only diagnostic benchmark for batched roster lifecycle lookup"]
+fn benchmark_batched_max_sequence_roster() {
+    let fixture = Fixture::new();
+    let compact_base = fixture.0.join("compact-base.sqlite");
+    let compact_trial = fixture.0.join("compact-trial.sqlite");
+    let batched_trial = fixture.0.join("batched-trial.sqlite");
+    let seed_start = Instant::now();
+    let compact_cursor = seed_compact(&compact_base, 1_000_000);
+    eprintln!("compact_seed_ms={:.3}", ms(seed_start.elapsed()));
+
+    let repeats = std::env::var("AGENTURM_ROSTER_BATCH_REPEATS")
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(4);
+    assert!((2..=12).contains(&repeats));
+    let query = SessionQuery::latest(200);
+    let event = compact_append(&compact_cursor);
+    let mut result = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+    let mut diagnostics = serde_json::Map::new();
+
+    for round in 0..repeats {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for arm in order {
+            let trial = if arm == 0 {
+                &compact_trial
+            } else {
+                &batched_trial
+            };
+            let arm_name = if arm == 0 {
+                "compact"
+            } else {
+                "compact_batched_max_sequence"
+            };
+            remove_sqlite_trial(trial);
+            std::fs::copy(&compact_base, trial).unwrap();
+            let mut writer = CompactStore::open_existing(trial).unwrap();
+            let warm = if arm == 0 {
+                writer.query_sessions(&query).unwrap()
+            } else {
+                crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+                    writer.diagnostic_connection(),
+                    &query,
+                )
+                .unwrap()
+            };
+            assert_eq!(warm.sessions.len(), 200);
+
+            let start = Instant::now();
+            let outcome = writer.admit_batch(&event).unwrap();
+            let commit = start.elapsed();
+            let start = Instant::now();
+            let page = if arm == 0 {
+                writer.query_sessions(&query).unwrap()
+            } else {
+                crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+                    writer.diagnostic_connection(),
+                    &query,
+                )
+                .unwrap()
+            };
+            let refresh = start.elapsed();
+            assert_eq!(outcome.inserted(), 1);
+            assert_eq!(page.sessions[0].observed_at_unix_ns, 100_000);
+            if arm == 1 {
+                assert_eq!(page, writer.query_sessions(&query).unwrap());
+            }
+            result[arm].0.push(ms(commit));
+            result[arm].1.push(ms(refresh));
+
+            if round == 0 {
+                let guard = crate::v2_roster::roster_work::trace_guard();
+                let trace_start = Instant::now();
+                let traced = if arm == 0 {
+                    writer.query_sessions(&query).unwrap()
+                } else {
+                    crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+                        writer.diagnostic_connection(),
+                        &query,
+                    )
+                    .unwrap()
+                };
+                let trace_elapsed = trace_start.elapsed();
+                let work = crate::v2_roster::roster_work::snapshot().to_json();
+                drop(guard);
+                assert_eq!(traced.sessions.len(), 200);
+                let max_sequence_calls = work["points"]["max_sequence"]["calls"].as_u64().unwrap();
+                assert_eq!(max_sequence_calls, if arm == 0 { 200 } else { 1 });
+                assert_eq!(
+                    work["total_queries"].as_u64(),
+                    Some(if arm == 0 { 805 } else { 606 }),
+                    "only max-sequence round trips are batched"
+                );
+                diagnostics.insert(
+                    arm_name.to_owned(),
+                    serde_json::json!({
+                        "elapsed_ms": ms(trace_elapsed),
+                        "roster_rows": traced.sessions.len(),
+                        "work": work,
+                    }),
+                );
+            }
+            drop(writer);
+            remove_sqlite_trial(trial);
+        }
+    }
+
+    for (arm, (commits, refreshes)) in result.iter_mut().enumerate() {
+        commits.sort_by(f64::total_cmp);
+        refreshes.sort_by(f64::total_cmp);
+        let p95 = (repeats * 95).div_ceil(100) - 1;
+        eprintln!(
+            "arm={} repeats={repeats} commit_p50_ms={:.4} commit_p95_ms={:.4} refresh_p50_ms={:.4} refresh_p95_ms={:.4}",
+            ["compact", "compact_batched_max_sequence"][arm],
+            median(commits),
+            commits[p95],
+            median(refreshes),
+            refreshes[p95]
+        );
+    }
+    let compact_p95 = result[0].1[(repeats * 95).div_ceil(100) - 1];
+    let batched_p95 = result[1].1[(repeats * 95).div_ceil(100) - 1];
+    eprintln!(
+        "C10_ROSTER_BATCHED_MAX_SEQUENCE_DIAGNOSTIC {}",
+        serde_json::json!({
+            "repeats": repeats,
+            "arms": {
+                "compact": {"commit_ms": result[0].0, "roster_refresh_ms": result[0].1},
+                "compact_batched_max_sequence": {"commit_ms": result[1].0, "roster_refresh_ms": result[1].1},
+            },
+            "diagnostics": diagnostics,
+            "refresh_p95_delta_ms": batched_p95 - compact_p95,
+            "qualified": false,
+            "diagnostic_only": true,
+        })
+    );
+}
+
+#[test]
+fn roster_batched_max_sequence_matches_default_across_sources_and_corrections() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("compact.sqlite");
+    let mut store = CompactStore::create_fresh(&path).unwrap();
+    for source in 0..4 {
+        let source_id = format!("harness.fixture{source}");
+        let mut initial = Vec::new();
+        for session in 0..12 {
+            let session_id = format!("session-{session:02}");
+            let mut lifecycle = event(
+                &format!("lifecycle-{session:02}"),
+                &session_id,
+                100 + session as u64,
+            );
+            lifecycle.identity.turn_id = Some("main".into());
+            lifecycle.kind = ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            };
+            initial.push(lifecycle);
+            initial.push(event(
+                &format!("activity-{session:02}"),
+                &session_id,
+                150 + session as u64,
+            ));
+        }
+        let mut gap = event("source-gap", "unused", 1);
+        gap.identity.scope = StoredScope::Source;
+        gap.identity.session_id = None;
+        gap.kind = ObservationKind::Diagnostic {
+            code: "possible_source_gap".into(),
+            severity: "warning".into(),
+        };
+        initial.push(gap);
+        store
+            .admit_batch(&batch(&source_id, None, "seed", initial))
+            .unwrap();
+
+        let mut correction = event("lifecycle-05", "session-05", 205);
+        correction.revision = 1;
+        correction.identity.turn_id = Some("main".into());
+        correction.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("corrected".into()),
+        };
+        store
+            .admit_batch(&batch(
+                &source_id,
+                Some("seed"),
+                "corrected",
+                vec![correction],
+            ))
+            .unwrap();
+    }
+
+    let query = SessionQuery::latest(40);
+    let expected = store.query_sessions(&query).unwrap();
+    let guard = crate::v2_roster::roster_work::trace_guard();
+    let actual = crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+        store.diagnostic_connection(),
+        &query,
+    )
+    .unwrap();
+    let work = crate::v2_roster::roster_work::snapshot().to_json();
+    drop(guard);
+
+    assert_eq!(actual, expected);
+    assert_eq!(
+        work["points"]["max_sequence"]["calls"].as_u64(),
+        Some(1),
+        "the bounded page uses one grouped maximum-sequence query"
+    );
+    assert!(actual.sessions.iter().any(|session| {
+        session
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.state == "failed")
+    }));
+
+    let mut pinned = query;
+    pinned.snapshot_id = Some(expected.snapshot_id);
+    assert!(matches!(
+        crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+            store.diagnostic_connection(),
+            &pinned,
+        ),
+        Err(StoreError::Invalid(
+            "batched max-sequence test query requires an unpinned current page"
+        ))
+    ));
+}
+
 #[test]
 fn catalog_first_page_load_stays_bounded_on_telemetry_heavy_history() {
     // Regression guard for the 0.3.26/0.3.27 roster stall: per-session

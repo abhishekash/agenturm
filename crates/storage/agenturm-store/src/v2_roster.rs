@@ -46,7 +46,11 @@ use super::{
 };
 use agenturm_kernel::{ExtensionId, ObservationKind as KernelObservationKind, RelationshipKind};
 use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(test)]
+use rusqlite::{params_from_iter, types::Value};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::fmt::Write as _;
 
 #[cfg(test)]
 pub(crate) mod roster_work {
@@ -127,6 +131,7 @@ pub(crate) mod roster_work {
 
     thread_local! {
         static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static BATCH_MAX_SEQUENCE: Cell<bool> = const { Cell::new(false) };
         static TRACE: RefCell<RosterWorkTrace> = RefCell::new(RosterWorkTrace::default());
     }
 
@@ -142,6 +147,22 @@ pub(crate) mod roster_work {
         TRACE.with(|trace| *trace.borrow_mut() = RosterWorkTrace::default());
         ENABLED.set(true);
         TraceGuard
+    }
+
+    pub(crate) struct BatchMaxSequenceGuard(bool);
+
+    impl Drop for BatchMaxSequenceGuard {
+        fn drop(&mut self) {
+            BATCH_MAX_SEQUENCE.set(self.0);
+        }
+    }
+
+    pub(crate) fn batch_max_sequence_guard() -> BatchMaxSequenceGuard {
+        BatchMaxSequenceGuard(BATCH_MAX_SEQUENCE.replace(true))
+    }
+
+    pub(crate) fn batch_max_sequence_enabled() -> bool {
+        BATCH_MAX_SEQUENCE.get()
     }
 
     pub(crate) fn snapshot() -> RosterWorkTrace {
@@ -489,6 +510,20 @@ pub(crate) fn query_sessions(connection: &Connection, query: &SessionQuery) -> R
     query_sessions_impl(connection, query, None, RosterRead::Exact)
 }
 
+#[cfg(test)]
+pub(crate) fn query_sessions_batched_max_sequence_for_test(
+    connection: &Connection,
+    query: &SessionQuery,
+) -> Result<SessionPage> {
+    if query.snapshot_id.is_some() || query.before.is_some() || query.session_keys.is_some() {
+        return Err(StoreError::Invalid(
+            "batched max-sequence test query requires an unpinned current page",
+        ));
+    }
+    let _guard = roster_work::batch_max_sequence_guard();
+    query_sessions_impl(connection, query, None, RosterRead::Exact)
+}
+
 pub(crate) fn query_sessions_from_sources(
     connection: &Connection,
     query: &SessionQuery,
@@ -598,6 +633,15 @@ fn query_sessions_impl(
             let rows = query_current_rows(connection, query, allowed_sources, read_limit)?;
             #[cfg(test)]
             roster_work::finish_query(roster_work::QueryPoint::CurrentRows, trace_current);
+            #[cfg(test)]
+            let batch_max_sequences = if roster_work::batch_max_sequence_enabled() && !preview {
+                let fact_rows = rows.iter().take(query.limit).collect::<Vec<_>>();
+                Some(batch_main_lifecycle_max_sequences(
+                    connection, &fact_rows, watermark, &mut gaps,
+                )?)
+            } else {
+                None
+            };
             let has_more = !preview && rows.len() > query.limit;
             for row in rows.into_iter().take(query.limit) {
                 let source_id = parse_harness_id(&row.source_id)?;
@@ -618,6 +662,19 @@ fn query_sessions_impl(
                     let session_key = row
                         .session_key
                         .ok_or(StoreError::Invalid("stored session identity is invalid"))?;
+                    #[cfg(test)]
+                    let facts = load_facts(
+                        connection,
+                        FactKeys {
+                            source_key,
+                            session_key,
+                            source_id: row.source_id.as_str(),
+                        },
+                        watermark,
+                        &mut gaps,
+                        batch_max_sequences.as_ref(),
+                    )?;
+                    #[cfg(not(test))]
                     let facts = load_facts(
                         connection,
                         FactKeys {
@@ -670,6 +727,19 @@ fn query_sessions_impl(
                         snapshot_id,
                     )?
                 } else {
+                    #[cfg(test)]
+                    let facts = load_facts(
+                        connection,
+                        FactKeys {
+                            source_key: row.source_key,
+                            session_key: row.session_key,
+                            source_id: row.source_id.as_str(),
+                        },
+                        watermark,
+                        &mut gaps,
+                        None,
+                    )?;
+                    #[cfg(not(test))]
                     let facts = load_facts(
                         connection,
                         FactKeys {
@@ -1144,15 +1214,148 @@ fn gap_floor(
     Ok(gap)
 }
 
+// Test-only diagnostic: one bounded current roster page is at most 200 keys,
+// so its four bind values per key plus the shared watermark fit SQLite's
+// portable 999-variable floor. No production query path calls this helper.
+#[cfg(test)]
+fn batch_main_lifecycle_max_sequences(
+    connection: &Connection,
+    rows: &[&CurrentSummaryRow],
+    watermark: i64,
+    gaps: &mut GapCache,
+) -> Result<BTreeMap<(i64, i64), Option<i64>>> {
+    if rows.len() > MAX_SESSION_PAGE_SIZE {
+        return Err(StoreError::Invalid(
+            "batched max-sequence page exceeds the session page limit",
+        ));
+    }
+    if rows.len().saturating_mul(4).saturating_add(1) > 999 {
+        return Err(StoreError::Invalid(
+            "batched max-sequence page exceeds the SQL bind limit",
+        ));
+    }
+    let mut values = Vec::with_capacity(rows.len().saturating_mul(4).saturating_add(1));
+    let mut keys = BTreeSet::new();
+    let mut sql = String::from("WITH page(session_key, source_key, source_id, gap) AS (VALUES ");
+    for (index, row) in rows.iter().enumerate() {
+        let source_key = row
+            .source_key
+            .ok_or(StoreError::Invalid("stored session identity is invalid"))?;
+        let session_key = row
+            .session_key
+            .ok_or(StoreError::Invalid("stored session identity is invalid"))?;
+        let _source_id = parse_harness_id(&row.source_id)?;
+        validate_identifier(&row.session_id, MAX_SESSION_KEY_BYTES, "session ID")?;
+        if !keys.insert((source_key, session_key)) {
+            return Err(StoreError::Invalid("duplicate roster fact key"));
+        }
+        let gap = gap_floor(connection, gaps, source_key, watermark)?;
+        let first = index * 4 + 1;
+        if index != 0 {
+            sql.push(',');
+        }
+        write!(
+            sql,
+            "(?{first}, ?{}, ?{}, ?{})",
+            first + 1,
+            first + 2,
+            first + 3,
+        )
+        .expect("writing SQL placeholders to a string cannot fail");
+        values.extend([
+            Value::Integer(session_key),
+            Value::Integer(source_key),
+            Value::Text(row.source_id.clone()),
+            Value::Integer(gap),
+        ]);
+    }
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let watermark_param = rows.len() * 4 + 1;
+    write!(
+        sql,
+        ") SELECT page.source_key, page.session_key, MAX(lifecycle.history_sequence) \
+         FROM page \
+         LEFT JOIN agenturm_observations AS lifecycle \
+           INDEXED BY agenturm_session_facts_by_kind \
+           ON lifecycle.session_key = page.session_key \
+          AND lifecycle.source_key = page.source_key \
+          AND lifecycle.kind_code IN (9, 19) AND lifecycle.kind_code = 9 \
+          AND lifecycle.worker_id IS NULL \
+          AND lifecycle.history_sequence <= ?{watermark_param} \
+          AND lifecycle.history_sequence >= page.gap \
+          AND lifecycle.turn_id IS NOT NULL \
+          AND NOT EXISTS ( \
+              SELECT 1 FROM agenturm_observations AS correction \
+              WHERE correction.source_key = lifecycle.source_key \
+                AND correction.event_id = lifecycle.event_id \
+                AND correction.revision > lifecycle.revision \
+                AND correction.history_sequence <= ?{watermark_param}) \
+          AND NOT EXISTS ( \
+              SELECT 1 FROM agenturm_retired_observations AS retired \
+              WHERE retired.source_id = page.source_id \
+                AND retired.event_id = lifecycle.event_id \
+                AND retired.revision > lifecycle.revision) \
+         GROUP BY page.source_key, page.session_key, page.source_id, page.gap"
+    )
+    .expect("writing the bounded batch query to a string cannot fail");
+    values.push(Value::Integer(watermark));
+
+    let trace = roster_work::begin_query();
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(params_from_iter(values), |row| {
+            Ok((
+                (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    roster_work::finish_query(roster_work::QueryPoint::MaxSequence, trace);
+
+    let mut result = BTreeMap::new();
+    for (key, sequence) in rows {
+        if result.insert(key, sequence).is_some() {
+            return Err(StoreError::Invalid("duplicate batched lifecycle fact row"));
+        }
+    }
+    if result.len() != keys.len() {
+        return Err(StoreError::Invalid("batched lifecycle fact row is missing"));
+    }
+    Ok(result)
+}
+
 fn load_facts(
     connection: &Connection,
     keys: FactKeys<'_>,
     watermark: i64,
     gaps: &mut GapCache,
+    #[cfg(test)] batched_max_sequences: Option<&BTreeMap<(i64, i64), Option<i64>>>,
 ) -> Result<SessionFacts> {
     let gap = gap_floor(connection, gaps, keys.source_key, watermark)?;
     #[cfg(test)]
-    let trace_max_sequence = roster_work::begin_query();
+    let max_sequence: Option<i64> = if let Some(batched) = batched_max_sequences {
+        *batched
+            .get(&(keys.source_key, keys.session_key))
+            .ok_or(StoreError::Invalid("batched max-sequence entry is missing"))?
+    } else {
+        let trace_max_sequence = roster_work::begin_query();
+        let value = connection.query_row(
+            MAIN_LIFECYCLE_MAX_SEQUENCE_SQL,
+            params![
+                keys.session_key,
+                keys.source_key,
+                watermark,
+                gap,
+                keys.source_id
+            ],
+            |row| row.get(0),
+        )?;
+        roster_work::finish_query(roster_work::QueryPoint::MaxSequence, trace_max_sequence);
+        value
+    };
+    #[cfg(not(test))]
     let max_sequence: Option<i64> = connection.query_row(
         MAIN_LIFECYCLE_MAX_SEQUENCE_SQL,
         params![
@@ -1164,8 +1367,6 @@ fn load_facts(
         ],
         |row| row.get(0),
     )?;
-    #[cfg(test)]
-    roster_work::finish_query(roster_work::QueryPoint::MaxSequence, trace_max_sequence);
     let (top_turn, top_sequence, runner_sequence) = if let Some(top_sequence) = max_sequence {
         let mut top_statement = connection.prepare_cached(MAIN_LIFECYCLE_TOP_ROWS_SQL)?;
         #[cfg(test)]
