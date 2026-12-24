@@ -7,8 +7,9 @@ allocated-size ceiling, while payload-heavy fails at 83.95%. The D14 evidence
 correctly records **OVERALL FAIL**, but its compaction/replay API label still
 says `InlineReplay` although the tested arm is `ExternalInlineReplay`; its
 payload-table attribution was sampled before compaction (`archive_locator_rows=0`
-while the final database has 4,000/4,000 bindings). These evidence-reporting
-issues are being corrected before a fresh exact-candidate run. The test-only
+while the final database has 4,000/4,000 bindings). Report corrections are
+committed at `323a50866255506fb902d59d257f3c5853f26f2f`; a fresh exact-candidate
+run is pending. The test-only
 D08R proof suite passes (22 passed, 0 failed, 3 intentionally ignored, all
 expected tests present), but production strict pager/decode bounds remain
 **BLOCKED**, `production_safety=false`, attestation **FAIL**, and promotion is
@@ -46,8 +47,9 @@ map bytes; 1,847,296 allocated map-table bytes), with 0 hot rows. Full allocatio
 22,913,024 B exceeds the fixed 8,187,494 B budget by 14,725,530 B. The total
 allocation and FAIL gate are correct; however, the report’s payload table/index
 breakdown was captured before compaction and is not final-state attribution.
-The API-label and post-compaction payload accounting corrections are in the
-working tree; a new clean-candidate full run is still required.
+API-label and post-compaction accounting corrections were committed in
+`323a50866255506fb902d59d257f3c5853f26f2f`; a fresh full run on a clean exact
+candidate is still required.
 
 D08R proof inventory is complete and PASS (22/0/3 ignored); A03/A04/D07 pass.
 The isolated decode probe passes its approved test-only bounds, but production
@@ -133,16 +135,17 @@ correct, but this run is diagnostic only because its API label still says
 `InlineReplay` and its payload table/index attribution is captured before
 compaction (the final database has 4,000/4,000 block/ordinal bindings).
 
-The current uncommitted correction updates compaction/replay labels to
-`ExternalInlineReplay`, measures payload table/index allocation after
-compaction, includes post-compaction locator-map and payload-binding counts, and
-makes the evidence validator require complete history-sequence and archive
-locator bindings for every retained payload row. The first run's final DB had
-401 maps, 617,808 compressed map bytes, 1,847,296 allocated map-table bytes,
-4,000 bound payload rows and zero hot rows. Its admission-time payload table
-snapshot incorrectly showed zero archive locators; the corrected run will
-measure the final table/index layout. These corrections do not change the 30%
-size gate or payload retention policy.
+The reporting correction is committed locally as
+`323a50866255506fb902d59d257f3c5853f26f2f` (not pushed). It updates
+compaction/replay labels to `ExternalInlineReplay`, measures payload table/index
+allocation after compaction, includes post-compaction locator-map and
+payload-binding counts, and makes the evidence validator require complete
+history-sequence and archive-locator bindings for every retained payload row.
+The first run's final DB had 401 maps, 617,808 compressed map bytes, 1,847,296
+allocated map-table bytes, 4,000 bound payload rows and zero hot rows. Its
+admission-time payload-table snapshot incorrectly showed zero archive locators;
+the corrected report measures the final table/index layout. These changes do
+not alter the 30% size gate or payload retention policy.
 
 After the correction, D08R safety is 22 passed/0 failed/3 intentionally
 ignored; D14-focused tests 26/0/2; full `agenturm-store` 559/0/13 ignored with
@@ -150,10 +153,10 @@ all integration binaries passed; strict workspace Clippy, fmt, diff and Python
 D08 gate tests 22/22 pass. The max-size test-only decode probe includes exact
 replay and external-map decoding (peak 843,898 B, retained 143,962 B,
 locator-map frame 9,097 B) but is not production safety. Next: commit the
-report correction, bind a new evidence directory to that clean exact commit,
-run all seven unpruned workloads, verify every checksum and review the final
-payload-heavy result. Preserve the fixed 30% gate and DO_NOT_PROMOTE until all
-size, pager, decode and safety gates are honestly satisfied.
+current documentation status, bind a new evidence directory to that clean exact
+commit, run all seven unpruned workloads, verify every checksum and review the
+final payload-heavy result. Preserve the fixed 30% gate and DO_NOT_PROMOTE until
+all size, pager, decode and safety gates are honestly satisfied.
 
 ## Historical candidate and scope (eb92b056)
 
