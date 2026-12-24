@@ -104,10 +104,20 @@ pub struct StorageStatusReport {
     pub profile: ProfileStatus,
     /// Saved user preference; distinct from the active profile above.
     pub saved_preferences: Option<StorageProfile>,
+    pub saved_preferences_state: SavedPreferencesState,
     pub pressure: StoragePressureStatus,
     pub protected: ProtectedStatus,
     pub coverage: CoverageStatus,
     pub human: HumanBytes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedPreferencesState {
+    Absent,
+    Valid,
+    Invalid,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -884,10 +894,14 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         note: ACTIVE_LOGICAL_NOTE,
     };
     let profile = profile_status(opened.profile_metadata.as_deref());
-    let saved_preferences = opened
-        .preferences_metadata
-        .as_deref()
-        .and_then(|encoded| StorageProfile::from_json(encoded).ok());
+    let (saved_preferences, saved_preferences_state) = match opened.preferences_metadata.as_deref()
+    {
+        None => (None, SavedPreferencesState::Absent),
+        Some(encoded) => match StorageProfile::from_json(encoded) {
+            Ok(profile) => (Some(profile), SavedPreferencesState::Valid),
+            Err(_) => (None, SavedPreferencesState::Invalid),
+        },
+    };
     let pressure = pressure_for_profile(footprint.raw_allocation_bytes, &profile.limits.max_bytes);
     let protected = ok_protected(&files);
     let coverage = CoverageStatus {
@@ -922,6 +936,7 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         active_logical,
         profile,
         saved_preferences,
+        saved_preferences_state,
         pressure,
         protected,
         coverage,
@@ -1497,6 +1512,7 @@ fn unavailable_report(
         active_logical,
         profile,
         saved_preferences: None,
+        saved_preferences_state: SavedPreferencesState::Unavailable,
         pressure,
         protected,
         coverage,
