@@ -177,6 +177,31 @@ diagnostic, complete, but the default reader is unchanged). The hybrid
 session-index path is a test-only diagnostic; it is not live Store dispatch
 and the candidate is not qualified.
 
+### 2026-12-24 bounded Standard C09 report-limit diagnostic (not qualification)
+
+On exact main `b5e0d5afbc4d86d65da772ca3e563bd0022594e6`, the existing opt-in `AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1` arm was rerun without source changes:
+
+```sh
+AGENTURM_C10_OUTPUT_DIR=/tmp/opencode/c10-c09-diagnostic-b5-rerun \
+AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 \
+cargo test --locked -p agenturm-store --lib c10_hybrid_evaluation_runner -- --ignored --nocapture --test-threads=1
+```
+
+The first invocation exited 101 before measurement because an empty output directory had been pre-created (`refusing existing qualification destination /tmp/opencode/c10-c09-diagnostic-b5`). The successful retry used a fresh output directory and completed in 226.57 s (`1 passed; 0 failed; 0 ignored; 573 filtered out`). Report: `/tmp/opencode/c10-c09-diagnostic-b5-rerun/report.json`, SHA-256 `a9a7e6e3e2f27bc1d2110a7c718b5489c79c55b0b301e6646a32acbf96ae026b`.
+
+This test-only `measure_standard_usage` diagnostic uses report limit 65,536, candidate-scan budget 65,536, and page size 64. It does **not** raise the existing candidate-scan budget or modify production query limits. The default C09 owner-gate query still uses the 16,384 report ceiling and returns 16,384 native reports with `scan_limited=true` on both V1 and compact (`matched=true`, `complete=false`).
+
+| Test-only compact arm | V1 reports | Compact reports | Matched / complete | Compact candidates / pages / VM steps |
+| --- | ---: | ---: | --- | --- |
+| default compact | 19,924 | 19,924 | true / true | 20,000 / 316 / 1,085,169 |
+| fresh hybrid | 19,924 | 19,924 | true / true | 20,000 / 316 / 1,085,169 |
+| converted hybrid, uncheckpointed | 19,924 | 19,924 | true / true | 20,000 / 316 / 1,085,169 |
+| converted hybrid, checked checkpoint | 19,924 | 19,924 | true / true | 20,000 / 316 / 1,085,169 |
+
+V1 exhausted its cursor after 19,924 rows (312 page queries, 19,531,563 VM steps). The 64-budget boundary control returned 64 reports on both V1 and compact and marked both `scan_limited`, confirming the truncation signal. The diagnostic demonstrates that 65,536 candidate-scan budget is sufficient for the Standard fixture when the test-only report ceiling is raised; it does not make the production 16,384-report query complete and is explicitly not part of the C10 owner gate.
+
+The report remains `hybrid_evaluation_measurement_only`, `qualified=false`; baseline and candidate are the same debug binary SHA `c0ea491417c04882684f6b5949c8405da1e3a3666871e9d7f47c024859c4ea02`, `distinct_baseline_and_candidate_binaries=false`, and `source_sha=null`. Distinct release binaries, source SHA, candidate-bound A03/A04 and four-repeat H02 evidence remain absent. A production continuation/cursor contract or other explicitly approved C09 API resolution would be needed to make the default bounded query complete; it is outside this test-only diagnostic and C10 remains unqualified.
+
 ### Four-repeat million-row benchmark
 
 `benchmark_million_observation_roster` now seeds a schema-36 `CompactStore`
