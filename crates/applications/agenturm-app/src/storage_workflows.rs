@@ -444,7 +444,7 @@ fn saved_preferences(report: &StorageStatusReport) -> StorageSavedPreferences {
             mib: max_bytes.map(|bytes| format!("{:.2}", bytes as f64 / 1_048_576.0)),
             unlimited: Some(max_bytes.is_none()),
             origin: Some(origin(effective.max_bytes.origin)),
-            reason: pressure.reason.clone(),
+            reason: None,
         },
         pressure: StorageBudgetPressure {
             level,
