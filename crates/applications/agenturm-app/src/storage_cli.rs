@@ -242,6 +242,11 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 saved_preferences_status.unwrap_or(serde_json::Value::Null),
             );
             fields.insert(
+                "saved_preferences_state".into(),
+                serde_json::to_value(report.saved_preferences_state)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            fields.insert(
                 "active_policy".into(),
                 serde_json::to_value(&report.profile).unwrap_or(serde_json::Value::Null),
             );
@@ -273,7 +278,20 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 "Active policy above is independent of saved preferences."
             );
         } else {
-            let _ = writeln!(text, "Saved preferences: none or unavailable.");
+            let _ = writeln!(
+                text,
+                "Saved preferences: {}.",
+                match report.saved_preferences_state {
+                    agenturm_store::storage_status::SavedPreferencesState::Absent => "none",
+                    agenturm_store::storage_status::SavedPreferencesState::Invalid => {
+                        "invalid (stored preference could not be validated)"
+                    }
+                    agenturm_store::storage_status::SavedPreferencesState::Unavailable => {
+                        "unavailable"
+                    }
+                    agenturm_store::storage_status::SavedPreferencesState::Valid => "available",
+                }
+            );
         }
         text
     };
@@ -1048,5 +1066,50 @@ mod v2_f03_tests {
     fn v2_f03_zero_and_overflow_budgets_are_rejected_before_write() {
         assert!(agenturm_store::storage_profile::checked_bytes_from_mib(0).is_err());
         assert!(agenturm_store::storage_profile::checked_bytes_from_mib(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn v2_f03_status_marks_corrupt_preferences_without_disclosing_them() {
+        let db = std::env::temp_dir().join(format!(
+            "agenturm-v2-f03-invalid-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        drop(agenturm_store::Store::open(&db).unwrap());
+        let malformed = r#"{"secret":"never-disclose-me"}"#;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO agenturm_store_meta (key, value) VALUES ('storage_preferences', ?1)",
+                [malformed],
+            )
+            .unwrap();
+        let output = execute_storage(&StorageOptions {
+            db: Some(db.clone()),
+            json: true,
+            cleanup: false,
+            compact: false,
+            dry_run: false,
+            configure: false,
+            profile: None,
+            max_size_mib: None,
+        })
+        .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&output.output).unwrap();
+        assert_eq!(status["saved_preferences"], serde_json::Value::Null);
+        assert_eq!(status["saved_preferences_state"], "invalid");
+        assert_eq!(status["active_policy"]["state"], "legacy_unmanaged");
+        assert!(!output.output.contains("never-disclose-me"));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(db.with_extension("sqlite-shm"));
+        let lock = db.with_file_name(format!(
+            ".{}.agenturm-writer.lock",
+            db.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(lock);
     }
 }
