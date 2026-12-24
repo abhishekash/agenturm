@@ -3343,9 +3343,6 @@ fn load_directory_block(
     if work.block_reads >= budgets.max_block_reads {
         return Err(CandidateError::BudgetIncomplete);
     }
-    if work.decoded_records + row.record_count as usize > budgets.max_decoded_records {
-        return Err(CandidateError::BudgetIncomplete);
-    }
     if !charge(work, max_locator) {
         return Err(CandidateError::BudgetIncomplete);
     }
@@ -3353,29 +3350,25 @@ fn load_directory_block(
     if stream.blocks.len() >= budgets.max_overlap_blocks {
         return Err(CandidateError::BudgetIncomplete);
     }
-    let after = if row.block_id > 1 {
-        Some(row.block_id - 1)
-    } else {
-        None
-    };
-    let page = archive_lab::bounded_block_iterator(connection, &stream.grant_handle, after, 1)
-        .map_err(map_d10)?;
-    let block = page
-        .blocks
-        .into_iter()
-        .find(|block| block.block_id == row.block_id)
-        .ok_or_else(|| {
-            CandidateError::Corrupt(format!(
-                "directory block {} missing from D10 iterator",
-                row.block_id
-            ))
-        })?;
+    let block = archive_lab::read_compact_block_with_decode_budget(
+        connection,
+        &stream.grant_handle,
+        row.block_id,
+        budgets.max_decoded_bytes.saturating_sub(work.decoded_bytes),
+        budgets
+            .max_decoded_records
+            .saturating_sub(work.decoded_records),
+    )
+    .map_err(|error| match error {
+        D10Error::DecodeBudgetExceeded => CandidateError::BudgetIncomplete,
+        D10Error::BlockNotFound => {
+            CandidateError::Corrupt(format!("directory block {} missing", row.block_id))
+        }
+        other => map_d10(other),
+    })?;
     work.block_reads += 1;
     work.decoded_records += block.record_count;
     work.decoded_bytes += block.uncompressed_len;
-    if work.decoded_bytes > budgets.max_decoded_bytes {
-        return Err(CandidateError::BudgetIncomplete);
-    }
     let expected_row = directory_row_from_decoded(&block)?;
     if expected_row != row {
         return Err(CandidateError::Corrupt(format!(
