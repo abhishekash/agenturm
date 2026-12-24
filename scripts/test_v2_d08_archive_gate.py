@@ -574,9 +574,12 @@ class D14ArchiveGateTests(unittest.TestCase):
                     },
                     "payload_blocker": blocker,
                     "payload_table": {
+                        "measurement_stage": "post_compaction" if name == "payload-heavy" else None,
                         "rows": 4000 if name == "payload-heavy" else 0,
                         "raw_bytes": 16_384 if name == "payload-heavy" else 0,
                         "archived_rows": 4000 if name == "payload-heavy" else 0,
+                        "history_sequence_rows": 4000 if name == "payload-heavy" else 0,
+                        "archive_locator_rows": 4000 if name == "payload-heavy" else 0,
                         "unsupported_hot_rows": 0,
                         "unsupported_hot_raw_bytes": 0,
                         "compressed_frame_bytes": 8_300 if name == "payload-heavy" else 0,
@@ -805,6 +808,21 @@ class D14ArchiveGateTests(unittest.TestCase):
         self.assertTrue(
             any("physically reclaimed layout" in item for item in report["failures"])
         )
+
+    def test_d14_gate_requires_post_compaction_payload_bindings(self):
+        for field, value, expected_failure in (
+            ("measurement_stage", "pre_compaction", "not post-compaction"),
+            ("history_sequence_rows", 3999, "complete history-sequence/archive-locator bindings"),
+            ("archive_locator_rows", 3999, "complete history-sequence/archive-locator bindings"),
+        ):
+            evidence = copy.deepcopy(self.evidence)
+            evidence["workloads"][5]["payload_table"][field] = value
+            report = self._evaluate(evidence)
+            self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+            self.assertTrue(
+                any(expected_failure in item for item in report["failures"]),
+                report["failures"],
+            )
 
     def test_d14_gate_validates_fixture_row_expectation(self):
         evidence = copy.deepcopy(self.evidence)
