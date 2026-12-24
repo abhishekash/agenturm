@@ -190,7 +190,7 @@ fn v2_d14_cost_rejects_dropped_payload_storage_and_skipped_reclamation_fields() 
     let error = validate_d14_evidence_structure(&missing_payload_rows)
         .expect_err("payload-heavy without retained rows must fail");
     assert!(
-        error.contains("payload-heavy omits retained attached payload rows/bytes"),
+        error.contains("post-compaction payload rows differ from independent admission oracle"),
         "unexpected error: {error}"
     );
 
@@ -222,6 +222,35 @@ fn v2_d14_cost_rejects_dropped_payload_storage_and_skipped_reclamation_fields() 
         validate_d14_evidence_structure(&wrong_ratio).expect_err("ratio policy change must fail");
     assert!(
         error.contains("D14 ratio policy changed or misreported"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn v2_d14_cost_rejects_payload_rows_or_bytes_missing_vs_admission_oracle() {
+    let evidence = d14_synthetic_evidence(true);
+
+    let mut missing_rows = evidence.clone();
+    let table = &mut missing_rows["workloads"][5]["payload_table"];
+    table["rows"] = json!(3999);
+    table["archived_rows"] = json!(3999);
+    table["history_sequence_rows"] = json!(3999);
+    table["archive_locator_rows"] = json!(3999);
+    let error = validate_d14_evidence_structure(&missing_rows)
+        .expect_err("self-consistent dropped payload rows must fail against admission oracle");
+    assert!(
+        error.contains("payload rows differ from independent admission oracle"),
+        "unexpected error: {error}"
+    );
+
+    let mut missing_bytes = evidence;
+    let table = &mut missing_bytes["workloads"][5]["payload_table"];
+    table["raw_bytes"] = json!(16_383_999);
+    table["uncompressed_json_bytes"] = json!(16_383_999);
+    let error = validate_d14_evidence_structure(&missing_bytes)
+        .expect_err("self-consistent dropped payload bytes must fail against admission oracle");
+    assert!(
+        error.contains("uncompressed payload JSON bytes fall below admitted raw-text lower bound"),
         "unexpected error: {error}"
     );
 }

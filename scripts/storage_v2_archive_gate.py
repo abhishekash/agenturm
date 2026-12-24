@@ -783,9 +783,9 @@ D14_APPROVED_READ_LIMITS = {
 }
 D14_CANDIDATE_READ_API = "v2_d14_candidate::CandidateStore::query_candidate_in"
 D14_CANDIDATE_COMPACTION_API = (
-    "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay"
+    "archive_lab::encode_or_keep_hot_external+write_compact_blocks::ExternalInlineReplay"
 )
-D14_CANDIDATE_REPLAY_API = "archive_lab::exact_lookup::InlineReplay"
+D14_CANDIDATE_REPLAY_API = "archive_lab::exact_lookup::ExternalInlineReplay"
 D14_CANDIDATE_FORMAT_UNDER_TEST = (
     "D10/D11-composed block-index research candidate (archive arm); "
     "frozen V5 comparison arm preserved"
@@ -1225,7 +1225,8 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
         if workload.get("seed") != D14_SEED or workload.get("candidate_sha") != candidate_sha:
             _d14_fail(failures, f"{label}: mixed candidate_sha or seed binding")
         _d14_sha(workload, "fixture_digest", label, failures)
-        if not isinstance(workload.get("admission"), dict):
+        admission = workload.get("admission")
+        if not isinstance(admission, dict):
             _d14_fail(failures, f"{label}: admission evidence missing")
         compaction = workload.get("compaction")
         if (
@@ -1351,9 +1352,43 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
             if not isinstance(table, dict):
                 _d14_fail(failures, f"{label}: payload table accounting missing")
             else:
+                if table.get("measurement_stage") != "post_compaction":
+                    _d14_fail(failures, f"{label}: payload table accounting is not post-compaction")
                 payload_rows = _d14_int(table, "rows", label, failures, positive=True)
                 payload_raw_bytes = _d14_int(table, "raw_bytes", label, failures, positive=True)
+                admission_payload_rows = (
+                    _d14_int(admission, "payload_rows", f"{label} admission", failures, positive=True)
+                    if isinstance(admission, dict)
+                    else None
+                )
+                admission_payload_bytes = (
+                    _d14_int(admission, "payload_bytes", f"{label} admission", failures, positive=True)
+                    if isinstance(admission, dict)
+                    else None
+                )
+                if (
+                    payload_rows is not None
+                    and admission_payload_rows is not None
+                    and payload_rows != admission_payload_rows
+                ):
+                    _d14_fail(
+                        failures,
+                        f"{label}: post-compaction payload row count differs from independent admission oracle",
+                    )
+                # Admission payload_bytes counts raw UTF-8 text. The archived table's
+                # uncompressed_json_bytes also includes canonical JSON serialization overhead.
+                if (
+                    payload_raw_bytes is not None
+                    and admission_payload_bytes is not None
+                    and payload_raw_bytes < admission_payload_bytes
+                ):
+                    _d14_fail(
+                        failures,
+                        f"{label}: uncompressed JSON bytes are below admitted raw-text payload bytes",
+                    )
                 archived_rows = _d14_int(table, "archived_rows", label, failures, positive=True)
+                history_sequence_rows = _d14_int(table, "history_sequence_rows", label, failures, positive=True)
+                archive_locator_rows = _d14_int(table, "archive_locator_rows", label, failures, positive=True)
                 hot_rows = _d14_int(table, "unsupported_hot_rows", label, failures)
                 hot_raw_bytes = _d14_int(table, "unsupported_hot_raw_bytes", label, failures)
                 frame_bytes = _d14_int(table, "compressed_frame_bytes", label, failures, positive=True)
@@ -1363,6 +1398,10 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
                 table_and_index_bytes = _d14_int(table, "table_and_index_allocated_bytes", label, failures, positive=True)
                 if payload_rows is not None and archived_rows is not None and archived_rows != payload_rows:
                     _d14_fail(failures, f"{label}: attached payload rows were dropped before archival")
+                if payload_rows is not None and (
+                    history_sequence_rows != payload_rows or archive_locator_rows != payload_rows
+                ):
+                    _d14_fail(failures, f"{label}: payload rows lack complete history-sequence/archive-locator bindings")
                 if payload_raw_bytes is not None and uncompressed_bytes is not None and payload_raw_bytes != uncompressed_bytes:
                     _d14_fail(failures, f"{label}: uncompressed payload byte accounting disagrees")
                 if frame_bytes is not None and table_bytes is not None and frame_bytes > table_bytes:

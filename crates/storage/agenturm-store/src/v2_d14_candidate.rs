@@ -1,4 +1,4 @@
-//! Test-only D14 research archive candidate: D10 inline-replay compact blocks
+//! Test-only D14 research archive candidate: D10 external-locator compact blocks
 //! composed with a sparse owner/time block directory and supported lifecycle.
 //!
 //! This module intentionally is not production-wired. It does not alter V4/V5
@@ -46,7 +46,7 @@ use crate::telemetry_payload::{
 use crate::v2_receipts::{AdmissionOutcome, HistorySequence};
 use crate::{ObservationBatch, ObservationKind, StoredObservation, StoredScope};
 
-const CANDIDATE_SCHEMA_VERSION: i64 = 1402;
+const CANDIDATE_SCHEMA_VERSION: i64 = 1403;
 const COMPACT_ARCHIVED_AT_UNIX_NS: u64 = 1_700_000_001_000_000_000;
 const DIR_CURSOR_PAGE: i64 = 1;
 const HOT_QUERY_PAGE: i64 = 8;
@@ -132,7 +132,7 @@ CREATE TABLE d10_compact_blocks (
     metadata_version INTEGER NOT NULL CHECK(metadata_version = 1),
     frame_version INTEGER NOT NULL CHECK(frame_version = 1),
     codec_id INTEGER NOT NULL CHECK(codec_id = 1),
-    flags INTEGER NOT NULL CHECK(flags IN (0, 1)),
+    flags INTEGER NOT NULL CHECK(flags IN (0, 1, 2)),
     record_count INTEGER NOT NULL CHECK(record_count BETWEEN 1 AND 128),
     uncompressed_len INTEGER NOT NULL CHECK(uncompressed_len BETWEEN 1 AND 262144),
     compressed_len INTEGER NOT NULL CHECK(compressed_len BETWEEN 1 AND 524288),
@@ -238,26 +238,20 @@ CREATE INDEX d14_directory_by_owner_high ON d14_directory(
     high_revision DESC, block_id DESC
 );
 
-CREATE TABLE d14_inline_keys (
+CREATE TABLE d14_locator_maps (
+    block_id INTEGER NOT NULL PRIMARY KEY
+        REFERENCES d10_compact_blocks(block_id) CHECK(block_id > 0),
     source_key INTEGER NOT NULL CHECK(typeof(source_key) = 'integer' AND source_key > 0)
         REFERENCES d10_sources(source_key),
-    event_id TEXT NOT NULL COLLATE BINARY
-        CHECK(length(CAST(event_id AS BLOB)) BETWEEN 1 AND 256),
-    revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4294967295),
-    event_digest BLOB NOT NULL
-        CHECK(typeof(event_digest) = 'blob' AND length(event_digest) = 32),
-    record_digest BLOB NOT NULL
-        CHECK(typeof(record_digest) = 'blob' AND length(record_digest) = 32),
-    block_id INTEGER NOT NULL REFERENCES d10_compact_blocks(block_id)
-        CHECK(block_id > 0),
-    record_ordinal INTEGER NOT NULL CHECK(record_ordinal BETWEEN 0 AND 127),
-    observed_at_unix_ns INTEGER NOT NULL CHECK(observed_at_unix_ns >= 0),
-    history_sequence INTEGER NOT NULL CHECK(history_sequence > 0),
-    PRIMARY KEY(source_key, event_id, revision)
+    record_count INTEGER NOT NULL CHECK(record_count BETWEEN 1 AND 128),
+    map_version INTEGER NOT NULL CHECK(map_version = 1),
+    map_uncompressed_len INTEGER NOT NULL
+        CHECK(map_uncompressed_len BETWEEN 1 AND 49152),
+    map_digest BLOB NOT NULL
+        CHECK(typeof(map_digest) = 'blob' AND length(map_digest) = 32),
+    locator_frame BLOB NOT NULL
+        CHECK(typeof(locator_frame) = 'blob' AND length(locator_frame) BETWEEN 1 AND 49152)
 ) WITHOUT ROWID;
-
-CREATE UNIQUE INDEX d14_inline_keys_by_block
-    ON d14_inline_keys(block_id, record_ordinal);
 
 CREATE TABLE d14_compaction_journal (
     journal_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -274,13 +268,18 @@ CREATE TABLE d14_payloads (
     event_id TEXT NOT NULL COLLATE BINARY,
     revision INTEGER NOT NULL CHECK(revision = 0),
     request_id TEXT NOT NULL REFERENCES d14_admitted_batches(request_id),
+    history_sequence INTEGER NOT NULL CHECK(history_sequence > 0),
+    archive_block_id INTEGER REFERENCES d10_compact_blocks(block_id),
+    archive_record_ordinal INTEGER
+        CHECK(archive_record_ordinal IS NULL OR archive_record_ordinal BETWEEN 0 AND 127),
     grant_access_domain TEXT NOT NULL COLLATE BINARY REFERENCES d10_grants(access_domain),
     grant_binding BLOB NOT NULL CHECK(typeof(grant_binding) = 'blob' AND length(grant_binding) = 32),
     payload_digest BLOB NOT NULL CHECK(typeof(payload_digest) = 'blob' AND length(payload_digest) = 32),
     frame_digest BLOB NOT NULL CHECK(typeof(frame_digest) = 'blob' AND length(frame_digest) = 32),
     uncompressed_len INTEGER NOT NULL CHECK(typeof(uncompressed_len) = 'integer' AND uncompressed_len BETWEEN 1 AND 24576),
     payload_frame BLOB NOT NULL CHECK(typeof(payload_frame) = 'blob' AND length(payload_frame) BETWEEN 1 AND 32768),
-    PRIMARY KEY(source_key, event_id, revision)
+    PRIMARY KEY(source_key, event_id, revision),
+    CHECK((archive_block_id IS NULL) = (archive_record_ordinal IS NULL))
 ) WITHOUT ROWID;
 CREATE INDEX d14_payloads_by_request ON d14_payloads(request_id, source_key, event_id);
 "#;
@@ -906,6 +905,14 @@ impl CandidateStore {
                 |row| row.get(0),
             )
             .map_err(|error| format!("resolve telemetry payload source key: {error}"))?;
+        let batch_sequence: i64 = transaction
+            .query_row(
+                "SELECT sequence FROM d14_admitted_batches
+                 WHERE request_id = ?1 AND source_key = ?2",
+                params![batch.request_id, source_key],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("resolve telemetry payload batch sequence: {error}"))?;
         if authenticated_grant
             .as_ref()
             .is_some_and(|auth| auth.source_key != source_key)
@@ -927,13 +934,15 @@ impl CandidateStore {
                 transaction
                     .execute(
                         "INSERT INTO d14_payloads
-                         (source_key, event_id, revision, request_id, grant_access_domain,
+                         (source_key, event_id, revision, request_id, history_sequence,
+                          archive_block_id, archive_record_ordinal, grant_access_domain,
                           grant_binding, payload_digest, frame_digest, uncompressed_len, payload_frame)
-                         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                         VALUES (?1, ?2, 0, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             source_key,
                             payload.event_id,
                             batch.request_id,
+                            batch_sequence,
                             auth.owner.access_domain(),
                             auth.grant_binding.as_slice(),
                             payload.payload_digest.as_slice(),
@@ -965,7 +974,8 @@ impl CandidateStore {
             .connection
             .query_row(
                 "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
-                        uncompressed_len, payload_frame, request_id
+                        uncompressed_len, payload_frame, request_id, history_sequence,
+                        archive_block_id, archive_record_ordinal
                  FROM d14_payloads
                  WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
                 params![auth.source_key, event_id],
@@ -978,6 +988,9 @@ impl CandidateStore {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
                     ))
                 },
             )
@@ -991,16 +1004,23 @@ impl CandidateStore {
             uncompressed_len,
             frame,
             request_id,
+            history_sequence,
+            archive_block_id,
+            archive_record_ordinal,
         )) = stored
         else {
             return Ok(None);
         };
         if !telemetry_payload_matches_admitted_observation(
             &self.connection,
+            None,
             auth.source_key,
             event_id,
             0,
             &request_id,
+            history_sequence,
+            archive_block_id,
+            archive_record_ordinal,
         )
         .map_err(|error| error.to_string())?
         {
@@ -1187,7 +1207,7 @@ impl CandidateStore {
                         envelope_bytes: envelope,
                     });
                 }
-                match archive_lab::encode_or_keep_hot(&auth, next_block_id, &entries, true)
+                match archive_lab::encode_or_keep_hot_external(&auth, next_block_id, &entries)
                     .map_err(|e| format!("encode candidate compact block: {e}"))?
                 {
                     BoundedEncodeOutcome::Encoded(encoded) => {
@@ -1251,7 +1271,7 @@ impl CandidateStore {
         d08r_fault_point("compact-after-journal");
         let write_result = archive_lab::write_compact_blocks(
             &mut self.connection,
-            Arm::InlineReplay,
+            Arm::ExternalInlineReplay,
             grant,
             &encoded_blocks,
         );
@@ -1387,10 +1407,10 @@ impl CandidateStore {
                         "journal block {block_id} grant binding length"
                     ))
                 })?;
-                // Directory recovery uses persisted metadata and the persisted
-                // inline key index; it never decodes block content and does
+                // Directory recovery uses persisted block metadata and the
+                // external locator map; it never decodes block content and does
                 // not require the block grant to still be active.
-                let keys = load_block_inline_keys(
+                let keys = load_block_locator_keys(
                     &transaction,
                     block_id,
                     block_source_key,
@@ -1432,6 +1452,7 @@ impl CandidateStore {
                     ],
                 )?;
                 for key in &keys {
+                    bind_telemetry_payload_locator(&transaction, key)?;
                     let changed = transaction.execute(
                         "DELETE FROM d14_hot_rows
                          WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
@@ -1504,7 +1525,7 @@ impl CandidateStore {
         }
         let locator = match archive_lab::exact_lookup(
             &self.connection,
-            Arm::InlineReplay,
+            Arm::ExternalInlineReplay,
             handle,
             source_key,
             event_id,
@@ -1521,7 +1542,7 @@ impl CandidateStore {
         } = locator.state
         else {
             return Err(CandidateError::Corrupt(
-                "inline replay lookup returned non-archive locator".into(),
+                "external replay lookup returned non-archive locator".into(),
             ));
         };
         let after = if block_id > 1 {
@@ -1608,6 +1629,7 @@ impl CandidateStore {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         let mut expected_revisions = BTreeSet::new();
+        let mut archived_observations: ArchivedObservationIndex = BTreeMap::new();
         for (block_id, access_domain, session_id) in block_rows {
             let block = archive_lab::verify_compact_block_persisted(&self.connection, block_id)?;
             if block.owner.access_domain() != access_domain
@@ -1630,7 +1652,7 @@ impl CandidateStore {
                 .map_err(|_| CandidateError::Corrupt("block observed bounds overflow".into()))?;
             let block_last = i64::try_from(block.last_observed_at_unix_ns)
                 .map_err(|_| CandidateError::Corrupt("block observed bounds overflow".into()))?;
-            let actual_keys = load_block_inline_keys(
+            let actual_keys = load_block_locator_keys(
                 &self.connection,
                 block_id,
                 block.source_key,
@@ -1648,16 +1670,17 @@ impl CandidateStore {
                 } = locator.state
                 else {
                     return Err(CandidateError::Corrupt(format!(
-                        "block {block_id} inline entry is not archive"
+                        "block {block_id} locator entry is not archive"
                     )));
                 };
                 if usize::from(record_ordinal) != index {
                     return Err(CandidateError::Corrupt(format!(
-                        "block {block_id} inline ordinal order mismatch"
+                        "block {block_id} locator ordinal order mismatch"
                     )));
                 }
-                expected_keys.push(CandidateInlineKeyRow {
+                expected_keys.push(CandidateLocatorMapKeyRow {
                     source_key: locator.source_key,
+                    block_id,
                     event_id: locator.event_id.clone(),
                     revision: i64::from(locator.revision),
                     event_digest: locator.event_digest,
@@ -1671,8 +1694,19 @@ impl CandidateStore {
             }
             if actual_keys != expected_keys {
                 return Err(CandidateError::Corrupt(format!(
-                    "block {block_id} inline key index mismatch"
+                    "block {block_id} locator map differs from decoded entries"
                 )));
+            }
+            for key in &actual_keys {
+                archived_observations.insert(
+                    (
+                        key.source_key,
+                        key.event_id.clone(),
+                        key.revision,
+                        key.history_sequence,
+                    ),
+                    (key.block_id, key.record_ordinal),
+                );
             }
             for entry in &block.entries {
                 if entry.locator.revision > 0 {
@@ -1699,16 +1733,16 @@ impl CandidateStore {
                 "directory has orphan block rows".into(),
             ));
         }
-        let inline_key_orphans: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM d14_inline_keys AS k
-             LEFT JOIN d10_compact_blocks AS b ON b.block_id = k.block_id
+        let locator_map_orphans: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM d14_locator_maps AS m
+             LEFT JOIN d10_compact_blocks AS b ON b.block_id = m.block_id
              WHERE b.block_id IS NULL",
             [],
             |row| row.get(0),
         )?;
-        if inline_key_orphans != 0 {
+        if locator_map_orphans != 0 {
             return Err(CandidateError::Corrupt(
-                "inline key index has orphan block rows".into(),
+                "locator map index has orphan block rows".into(),
             ));
         }
         let missing_directory: i64 = self.connection.query_row(
@@ -1797,7 +1831,7 @@ impl CandidateStore {
                 "unrecovered candidate compaction journal".into(),
             ));
         }
-        verify_telemetry_payload_storage(&self.connection)?;
+        verify_telemetry_payload_storage(&self.connection, &archived_observations)?;
         Ok(())
     }
 
@@ -1835,13 +1869,27 @@ impl CandidateStore {
     }
 }
 
-type StoredTelemetryPayloadRead = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String);
-type StoredTelemetryPayloadReplay = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String);
+type StoredTelemetryPayloadRead = (
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
+type StoredTelemetryPayloadReplay = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String, i64);
 type TelemetryPayloadIntegrityRow = (
     i64,
     String,
     i64,
     String,
+    i64,
+    Option<i64>,
+    Option<i64>,
     String,
     Vec<u8>,
     Vec<u8>,
@@ -1898,6 +1946,11 @@ fn verify_telemetry_payload_replay(
     grant: Option<&AuthenticatedGrant>,
     expected: &[PreparedTelemetryPayload],
 ) -> Result<(), CandidateError> {
+    let batch_sequence: i64 = connection.query_row(
+        "SELECT sequence FROM d14_admitted_batches WHERE request_id = ?1 AND source_key = ?2",
+        params![batch.request_id, source_key],
+        |row| row.get(0),
+    )?;
     let existing_count: i64 = connection.query_row(
         "SELECT COUNT(*) FROM d14_payloads WHERE request_id = ?1",
         [&batch.request_id],
@@ -1925,7 +1978,7 @@ fn verify_telemetry_payload_replay(
         let stored: Option<StoredTelemetryPayloadReplay> = connection
             .query_row(
                 "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
-                        uncompressed_len, payload_frame, request_id
+                        uncompressed_len, payload_frame, request_id, history_sequence
                  FROM d14_payloads
                  WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
                 params![source_key, payload.event_id],
@@ -1938,18 +1991,28 @@ fn verify_telemetry_payload_replay(
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((access_domain, binding, digest, frame_digest, declared_len, frame, request_id)) =
-            stored
+        let Some((
+            access_domain,
+            binding,
+            digest,
+            frame_digest,
+            declared_len,
+            frame,
+            request_id,
+            stored_sequence,
+        )) = stored
         else {
             return Err(CandidateError::Invalid(
                 "replayed telemetry payload row is missing".into(),
             ));
         };
         if request_id != batch.request_id
+            || stored_sequence != batch_sequence
             || access_domain != grant.access_domain
             || binding.as_slice() != grant.grant_binding.as_slice()
             || digest.as_slice() != payload.payload_digest.as_slice()
@@ -1966,10 +2029,14 @@ fn verify_telemetry_payload_replay(
     Ok(())
 }
 
-fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), CandidateError> {
+fn verify_telemetry_payload_storage(
+    connection: &Connection,
+    archived_observations: &ArchivedObservationIndex,
+) -> Result<(), CandidateError> {
     let rows: Vec<TelemetryPayloadIntegrityRow> = {
         let mut statement = connection.prepare(
             "SELECT p.source_key, p.event_id, p.revision, p.request_id,
+                    p.history_sequence, p.archive_block_id, p.archive_record_ordinal,
                     p.grant_access_domain, p.grant_binding, p.payload_digest, p.frame_digest,
                     p.uncompressed_len, p.payload_frame,
                     (SELECT g.source_key FROM d10_grants g WHERE g.access_domain = p.grant_access_domain),
@@ -1992,6 +2059,9 @@ fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), Candi
                 row.get(10)?,
                 row.get(11)?,
                 row.get(12)?,
+                row.get(13)?,
+                row.get(14)?,
+                row.get(15)?,
             ))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -2001,6 +2071,9 @@ fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), Candi
         event_id,
         revision,
         request_id,
+        history_sequence,
+        archive_block_id,
+        archive_record_ordinal,
         _access_domain,
         binding,
         digest,
@@ -2017,10 +2090,14 @@ fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), Candi
             || stored_grant_binding.as_deref() != Some(binding.as_slice())
             || !telemetry_payload_matches_admitted_observation(
                 connection,
+                Some(archived_observations),
                 source_key,
                 &event_id,
                 revision,
                 &request_id,
+                history_sequence,
+                archive_block_id,
+                archive_record_ordinal,
             )?
         {
             return Err(CandidateError::Corrupt(
@@ -2045,34 +2122,97 @@ fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), Candi
 
 fn telemetry_payload_matches_admitted_observation(
     connection: &Connection,
+    archived_observations: Option<&ArchivedObservationIndex>,
     source_key: i64,
     event_id: &str,
     revision: i64,
     request_id: &str,
+    expected_history_sequence: i64,
+    archive_block_id: Option<i64>,
+    archive_record_ordinal: Option<i64>,
 ) -> Result<bool, CandidateError> {
-    connection
+    let sequence: Option<i64> = connection
         .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM d14_admitted_batches AS batch
-                 WHERE batch.request_id = ?1 AND batch.source_key = ?2
-                   AND (
-                       EXISTS(
-                           SELECT 1 FROM d14_hot_rows AS hot
-                           WHERE hot.source_key = ?2 AND hot.event_id = ?3
-                             AND hot.revision = ?4 AND hot.history_sequence = batch.sequence
-                       )
-                       OR EXISTS(
-                           SELECT 1 FROM d14_inline_keys AS archived
-                           WHERE archived.source_key = ?2 AND archived.event_id = ?3
-                             AND archived.revision = ?4
-                             AND archived.history_sequence = batch.sequence
-                       )
-                   )
-             )",
-            params![request_id, source_key, event_id, revision],
+            "SELECT sequence FROM d14_admitted_batches
+             WHERE request_id = ?1 AND source_key = ?2",
+            params![request_id, source_key],
             |row| row.get(0),
         )
-        .map_err(Into::into)
+        .optional()?;
+    let Some(sequence) = sequence else {
+        return Ok(false);
+    };
+    if sequence != expected_history_sequence {
+        return Ok(false);
+    }
+    match (archive_block_id, archive_record_ordinal) {
+        (None, None) => connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM d14_hot_rows
+                     WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
+                       AND history_sequence = ?4
+                 )",
+                params![source_key, event_id, revision, sequence],
+                |row| row.get(0),
+            )
+            .map_err(Into::into),
+        (Some(block_id), Some(ordinal)) => {
+            let Ok(ordinal) = u8::try_from(ordinal) else {
+                return Ok(false);
+            };
+            let key = (source_key, event_id.to_owned(), revision, sequence);
+            if let Some(archived) = archived_observations {
+                return Ok(archived.get(&key) == Some(&(block_id, ordinal)));
+            }
+            candidate_locator_map_contains(
+                connection, source_key, block_id, event_id, revision, sequence, ordinal,
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+fn candidate_locator_map_contains(
+    connection: &Connection,
+    source_key: i64,
+    block_id: i64,
+    event_id: &str,
+    revision: i64,
+    history_sequence: i64,
+    record_ordinal: u8,
+) -> Result<bool, CandidateError> {
+    type Header = (i64, i64, i64, i64);
+    let header: Option<Header> = connection
+        .query_row(
+            "SELECT source_key, record_count, first_observed_at_unix_ns,
+                    last_observed_at_unix_ns
+             FROM d10_compact_blocks WHERE block_id = ?1",
+            [block_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((stored_source_key, record_count, first_observed, last_observed)) = header else {
+        return Ok(false);
+    };
+    if stored_source_key != source_key {
+        return Ok(false);
+    }
+    let entries = archive_lab::load_candidate_locator_map(
+        connection,
+        block_id,
+        source_key,
+        record_count,
+        first_observed,
+        last_observed,
+    )
+    .map_err(map_d10)?;
+    Ok(entries.iter().any(|entry| {
+        entry.event_id == event_id
+            && i64::from(entry.revision) == revision
+            && entry.history_sequence == history_sequence
+            && entry.record_ordinal == record_ordinal
+    }))
 }
 
 fn verify_stored_telemetry_payload(
@@ -2357,9 +2497,12 @@ fn key_cmp(left: &(i64, &str, i64), right: &(i64, &str, i64)) -> Ordering {
         .then_with(|| left.2.cmp(&right.2))
 }
 
+type ArchivedObservationIndex = BTreeMap<(i64, String, i64, i64), (i64, u8)>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct CandidateInlineKeyRow {
+struct CandidateLocatorMapKeyRow {
     source_key: i64,
+    block_id: i64,
     event_id: String,
     revision: i64,
     event_digest: [u8; 32],
@@ -2369,92 +2512,94 @@ struct CandidateInlineKeyRow {
     history_sequence: i64,
 }
 
-fn load_block_inline_keys(
+fn load_block_locator_keys(
     connection: &rusqlite::Connection,
     block_id: i64,
     source_key: i64,
     record_count: i64,
     first_observed_at_unix_ns: i64,
     last_observed_at_unix_ns: i64,
-) -> Result<Vec<CandidateInlineKeyRow>, CandidateError> {
-    if !(1..=128).contains(&record_count) || last_observed_at_unix_ns < first_observed_at_unix_ns {
-        return Err(CandidateError::Corrupt(format!(
-            "block {block_id} has invalid inline key bounds"
-        )));
-    }
-    let mut statement = connection.prepare(
-        "SELECT source_key, event_id, revision, event_digest, record_digest,
-                record_ordinal, observed_at_unix_ns, history_sequence
-         FROM d14_inline_keys WHERE block_id = ?1 ORDER BY record_ordinal",
-    )?;
-    let rows = statement.query_map([block_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Vec<u8>>(3)?,
-            row.get::<_, Vec<u8>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, i64>(7)?,
-        ))
-    })?;
-    let mut keys = Vec::new();
-    for row in rows {
-        let (
-            key_source_key,
-            event_id,
-            revision,
-            event_digest,
-            record_digest,
-            record_ordinal,
-            observed_at_unix_ns,
-            history_sequence,
-        ) = row?;
-        let record_ordinal: u8 = record_ordinal.try_into().map_err(|_| {
-            CandidateError::Corrupt(format!("block {block_id} inline key ordinal overflow"))
-        })?;
-        let expected_ordinal: u8 = keys.len().try_into().map_err(|_| {
-            CandidateError::Corrupt(format!("block {block_id} inline key count overflow"))
-        })?;
-        if key_source_key != source_key
-            || event_id.is_empty()
-            || u32::try_from(revision).is_err()
-            || record_ordinal != expected_ordinal
-            || observed_at_unix_ns < first_observed_at_unix_ns
-            || observed_at_unix_ns > last_observed_at_unix_ns
-            || history_sequence <= 0
-        {
-            return Err(CandidateError::Corrupt(format!(
-                "block {block_id} inline key index row mismatch"
-            )));
-        }
-        let event_digest: [u8; 32] = event_digest.try_into().map_err(|_| {
-            CandidateError::Corrupt(format!("block {block_id} inline event digest length"))
-        })?;
-        let record_digest: [u8; 32] = record_digest.try_into().map_err(|_| {
-            CandidateError::Corrupt(format!("block {block_id} inline record digest length"))
-        })?;
-        keys.push(CandidateInlineKeyRow {
-            source_key: key_source_key,
-            event_id,
-            revision,
-            event_digest,
-            record_digest,
-            record_ordinal,
-            observed_at_unix_ns,
-            history_sequence,
-        });
-    }
-    if keys.len() as i64 != record_count {
-        return Err(CandidateError::Corrupt(format!(
-            "block {block_id} inline key index is incomplete"
-        )));
-    }
-    Ok(keys)
+) -> Result<Vec<CandidateLocatorMapKeyRow>, CandidateError> {
+    let entries = archive_lab::load_candidate_locator_map(
+        connection,
+        block_id,
+        source_key,
+        record_count,
+        first_observed_at_unix_ns,
+        last_observed_at_unix_ns,
+    )
+    .map_err(map_d10)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| CandidateLocatorMapKeyRow {
+            source_key: entry.source_key,
+            block_id: entry.block_id,
+            event_id: entry.event_id,
+            revision: i64::from(entry.revision),
+            event_digest: entry.event_digest,
+            record_digest: entry.record_digest,
+            record_ordinal: entry.record_ordinal,
+            observed_at_unix_ns: entry.observed_at_unix_ns,
+            history_sequence: entry.history_sequence,
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
+fn bind_telemetry_payload_locator(
+    connection: &Connection,
+    key: &CandidateLocatorMapKeyRow,
+) -> Result<(), CandidateError> {
+    let existing: Option<(Option<i64>, Option<i64>)> = connection
+        .query_row(
+            "SELECT archive_block_id, archive_record_ordinal FROM d14_payloads
+             WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
+               AND history_sequence = ?4",
+            params![
+                key.source_key,
+                key.event_id,
+                key.revision,
+                key.history_sequence
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        None => Ok(()),
+        Some((Some(block_id), Some(ordinal)))
+            if block_id == key.block_id && ordinal == i64::from(key.record_ordinal) =>
+        {
+            Ok(())
+        }
+        Some((None, None)) => {
+            let changed = connection.execute(
+                "UPDATE d14_payloads SET archive_block_id = ?1, archive_record_ordinal = ?2
+                 WHERE source_key = ?3 AND event_id = ?4 AND revision = ?5
+                   AND history_sequence = ?6 AND archive_block_id IS NULL
+                   AND archive_record_ordinal IS NULL",
+                params![
+                    key.block_id,
+                    i64::from(key.record_ordinal),
+                    key.source_key,
+                    key.event_id,
+                    key.revision,
+                    key.history_sequence,
+                ],
+            )?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(CandidateError::Corrupt(
+                    "telemetry payload locator update was not atomic".into(),
+                ))
+            }
+        }
+        Some(_) => Err(CandidateError::Corrupt(
+            "telemetry payload locator conflicts with compact block".into(),
+        )),
+    }
+}
+
 fn directory_row_from_keys(
     block_id: i64,
     source_key: i64,
@@ -2462,11 +2607,11 @@ fn directory_row_from_keys(
     access_domain: &str,
     grant_binding: [u8; 32],
     record_count: i64,
-    keys: &[CandidateInlineKeyRow],
+    keys: &[CandidateLocatorMapKeyRow],
 ) -> Result<DirectoryRow, CandidateError> {
     if !(1..=128).contains(&record_count) || keys.len() as i64 != record_count {
         return Err(CandidateError::Corrupt(
-            "inline key directory row is incomplete".into(),
+            "external locator directory row is incomplete".into(),
         ));
     }
     let mut low: Option<(i64, String, i64)> = None;

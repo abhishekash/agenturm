@@ -54,10 +54,10 @@ pub(crate) const D14_EVIDENCE_SCHEMA: &str = "agenturm-storage-v2-d14-evidence/1
 pub(crate) const D14_ATTESTATION_SCHEMA: &str = "agenturm-storage-v2-d14-attestation/1";
 const D08R_EVIDENCE_SCHEMA: &str = "agenturm-storage-v2-d08r-evidence/1";
 pub(crate) const D14_CANDIDATE_COMPACTION_API: &str =
-    "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay";
+    "archive_lab::encode_or_keep_hot_external+write_compact_blocks::ExternalInlineReplay";
 pub(crate) const D14_CANDIDATE_READ_API: &str =
     "v2_d14_candidate::CandidateStore::query_candidate_in";
-pub(crate) const D14_CANDIDATE_REPLAY_API: &str = "archive_lab::exact_lookup::InlineReplay";
+pub(crate) const D14_CANDIDATE_REPLAY_API: &str = "archive_lab::exact_lookup::ExternalInlineReplay";
 pub(crate) const D14_CANDIDATE_MAX_RECORDS_PER_BLOCK: usize = 128;
 pub(crate) const D14_SEED: u64 = 35_035;
 pub(crate) const D14_WORKLOAD_ORDER: [&str; 7] = [
@@ -2672,6 +2672,13 @@ fn qualify_candidate_workload(
         collect_candidate_read_evidence(&profile, name, &archive, &grants, candidate_sha)?;
     let counts = collect_candidate_counts(&archive)?;
     let replay_counts = candidate_replay_inventory(&archive);
+    let payload_table = if name == "payload-heavy" {
+        let mut payload_table = candidate_payload_table(archive.diagnostic_connection())?;
+        payload_table["measurement_stage"] = json!("post_compaction");
+        payload_table
+    } else {
+        admitted.payload_table.clone()
+    };
 
     checkpoint_truncate(&baseline.connection, "baseline final")?;
     d08::checkpoint_and_close(archive.diagnostic_connection());
@@ -2762,6 +2769,11 @@ fn qualify_candidate_workload(
             "hot_locators_remaining": counts["hot_locators"],
             "archived_blocks": counts["archived_blocks"],
             "directory_rows": counts["directory_rows"],
+            "locator_map_rows": counts["locator_map_rows"],
+            "locator_map_bytes": counts["locator_map_bytes"],
+            "locator_map_allocated_bytes": counts["locator_map_allocated_bytes"],
+            "payload_archive_locator_rows": counts["payload_archive_locator_rows"],
+            "payload_unbound_rows": counts["payload_unbound_rows"],
             "archived_block_bytes": counts["archived_block_bytes"],
             "records_stayed_hot": stayed_hot,
             "replayed_blocks": replayed_blocks,
@@ -2820,11 +2832,11 @@ fn qualify_candidate_workload(
             )
         },
         "payload_blocker": payload_blocker,
-        "payload_table": admitted.payload_table,
+        "payload_table": payload_table,
         "payload_storage": {
             "metadata_only_allocated_bytes": metadata_only_allocated,
             "full_archive_allocated_bytes": archive_allocated,
-            "payload_table_and_index_allocated_bytes": admitted.payload_table["table_and_index_allocated_bytes"],
+            "payload_table_and_index_allocated_bytes": payload_table["table_and_index_allocated_bytes"],
             "permitted_lossless_high_entropy_overhead": {
                 "classification": "independently compressed attached telemetry may be high entropy",
                 "cross_source_or_cross_grant_sharing": false,
@@ -2838,7 +2850,7 @@ fn qualify_candidate_workload(
             "strict runtime pager hard bound remains BLOCKED; measured ceilings are not hard bounds",
             "decode-memory bounded runtime proof remains BLOCKED",
             "free pages are not treated as disk savings; allocated bytes include database and sidecars",
-            "D10 inline replay exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production rollout"
+            "D10 external-locator exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production rollout"
         ]
     }))
 }
@@ -2946,7 +2958,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 21] = [
+const D08R_PROOF_TESTS: [&str; 23] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2955,7 +2967,9 @@ const D08R_PROOF_TESTS: [&str; 21] = [
     "v2_d08r_d07_concurrent_revocation_before_write_transaction",
     "v2_d08r_d07_concurrent_revocation_compaction_recovery",
     "v2_d08r_d07_corrupt_candidate_rejects_backup_reads_and_restore",
-    "v2_d08r_d07_inline_key_index_corruption_fails_closed",
+    "v2_d08r_d07_locator_map_corruption_fails_closed",
+    "v2_d08r_d07_locator_map_frame_tamper_fails_closed",
+    "v2_d08r_d07_locator_map_record_count_tamper_fails_closed",
     "v2_d08r_d07_mixed_candidate_backup_restore_table_parity",
     "v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation",
     "v2_d08r_decode_memory_approval_controls",
@@ -3142,7 +3156,7 @@ fn candidate_bound_d08r_evidence(candidate_sha: &str, d14_evidence: &Value) -> V
         "candidate_bound_proofs": {
             "a03_parity": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[0..2]),
             "a04_fault_recovery": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[2..4]),
-            "d07_access_revocation_backup_restore": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[4..11]),
+            "d07_access_revocation_backup_restore": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[4..13]),
             "strict_pager_runtime_accounting_and_exact_cap": if pager_passes { "PASS" } else { "BLOCKED" },
             "strict_pager_marker": pager_raw,
             "decode_memory_probe_qualification": if decode_passes { "PASS" } else { "BLOCKED" },
@@ -3177,7 +3191,7 @@ fn d08r_candidate_bound_evidence_reports_complete_suite_without_promoting() {
     let evidence = candidate_bound_d08r_evidence(&candidate_sha, &json!({"workloads": []}));
     let proof_suite = &evidence["proof_suite"];
     assert_eq!(proof_suite["status"], "PASS");
-    assert_eq!(proof_suite["passed"], 21);
+    assert_eq!(proof_suite["passed"], 23);
     assert_eq!(proof_suite["failed"], 0);
     assert_eq!(proof_suite["ignored_child_probes"], 3);
     assert_eq!(proof_suite["all_expected_tests_present"], true);
@@ -3641,6 +3655,21 @@ fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
             },
         )
         .map_err(|error| format!("measure candidate telemetry payload components: {error}"))?;
+    let history_sequence_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d14_payloads WHERE history_sequence > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count telemetry payload history sequences: {error}"))?;
+    let archive_locator_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d14_payloads
+             WHERE archive_block_id IS NOT NULL AND archive_record_ordinal IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count telemetry payload archive locators: {error}"))?;
     let payload_grant_rows: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM d10_grants WHERE kind = 'telemetry.span_payload'",
@@ -3669,6 +3698,8 @@ fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
         "grant_access_domain_bytes": grant_access_domain_bytes,
         "event_mapping_bytes": event_mapping_bytes,
         "request_mapping_bytes": request_mapping_bytes,
+        "history_sequence_rows": history_sequence_rows,
+        "archive_locator_rows": archive_locator_rows,
         "payload_grant_rows": payload_grant_rows,
         "table_allocated_bytes": table_allocated_bytes,
         "supporting_index_allocated_bytes": index_allocated_bytes,
@@ -4196,9 +4227,22 @@ fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
     let block_bytes =
         scalar("SELECT COALESCE(SUM(length(CAST(frame AS BLOB))),0) FROM d10_compact_blocks")?;
     let directory_rows = scalar("SELECT COUNT(*) FROM d14_directory")?;
+    let locator_maps = scalar("SELECT COUNT(*) FROM d14_locator_maps")?;
+    let locator_map_bytes =
+        scalar("SELECT COALESCE(SUM(length(locator_frame)),0) FROM d14_locator_maps")?;
+    let locator_map_allocated_bytes =
+        scalar("SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name = 'd14_locator_maps'")?;
     let hot_rows = scalar("SELECT COUNT(*) FROM d14_hot_rows")?;
     let payload_rows = scalar("SELECT COUNT(*) FROM d14_payloads")?;
     let payload_bytes = scalar("SELECT COALESCE(SUM(uncompressed_len),0) FROM d14_payloads")?;
+    let payload_archive_locator_rows = scalar(
+        "SELECT COUNT(*) FROM d14_payloads
+         WHERE archive_block_id IS NOT NULL AND archive_record_ordinal IS NOT NULL",
+    )?;
+    let payload_unbound_rows = scalar(
+        "SELECT COUNT(*) FROM d14_payloads
+         WHERE archive_block_id IS NULL OR archive_record_ordinal IS NULL",
+    )?;
     let grants = scalar("SELECT COUNT(*) FROM d10_grants WHERE enabled = 1")?;
     let journal = scalar("SELECT COUNT(*) FROM d14_compaction_journal")?;
     Ok(json!({
@@ -4206,9 +4250,14 @@ fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
         "hot_locators": hot_rows,
         "archived_blocks": blocks,
         "directory_rows": directory_rows,
+        "locator_map_rows": locator_maps,
+        "locator_map_bytes": locator_map_bytes,
+        "locator_map_allocated_bytes": locator_map_allocated_bytes,
         "archived_block_bytes": block_bytes,
         "payload_rows": payload_rows,
         "payload_raw_bytes": payload_bytes,
+        "payload_archive_locator_rows": payload_archive_locator_rows,
+        "payload_unbound_rows": payload_unbound_rows,
         "enabled_grants": grants,
         "pending_journals": journal
     }))
@@ -4224,6 +4273,21 @@ fn candidate_replay_inventory(archive: &CandidateStore) -> Value {
     json!({
         "d10_compact_blocks": scalar("SELECT COUNT(*) FROM d10_compact_blocks"),
         "d14_directory": scalar("SELECT COUNT(*) FROM d14_directory"),
+        "d14_locator_maps": scalar("SELECT COUNT(*) FROM d14_locator_maps"),
+        "d14_locator_map_frame_bytes": scalar(
+            "SELECT COALESCE(SUM(length(locator_frame)),0) FROM d14_locator_maps",
+        ),
+        "d14_locator_map_allocated_bytes": scalar(
+            "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name = 'd14_locator_maps'",
+        ),
+        "d14_payload_archive_locator_rows": scalar(
+            "SELECT COUNT(*) FROM d14_payloads
+             WHERE archive_block_id IS NOT NULL AND archive_record_ordinal IS NOT NULL",
+        ),
+        "d14_payload_unbound_rows": scalar(
+            "SELECT COUNT(*) FROM d14_payloads
+             WHERE archive_block_id IS NULL OR archive_record_ordinal IS NULL",
+        ),
         "d14_hot_rows": scalar("SELECT COUNT(*) FROM d14_hot_rows"),
         "d14_admitted_batches": scalar("SELECT COUNT(*) FROM d14_admitted_batches"),
         "d10_batches": scalar("SELECT COUNT(*) FROM d10_batches"),
@@ -4741,7 +4805,7 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         {
             return Err(format!("{context}: invalid fixture digest"));
         }
-        require_object(workload, "admission", &context)?;
+        let admission = require_object(workload, "admission", &context)?;
         let compaction = require_object(workload, "compaction", &context)?;
         if compaction.get("api").and_then(Value::as_str) != Some(D14_CANDIDATE_COMPACTION_API)
             || require_u64(compaction, "archived_records", &context)? == 0
@@ -4928,8 +4992,31 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         if name == "payload-heavy" {
             payload_heavy_status = Some(status.to_owned());
             let payload_table = require_object(workload, "payload_table", &context)?;
+            if payload_table
+                .get("measurement_stage")
+                .and_then(Value::as_str)
+                != Some("post_compaction")
+            {
+                return Err(format!(
+                    "{context}: payload table accounting is not post-compaction"
+                ));
+            }
             let payload_rows = require_u64(payload_table, "rows", &context)?;
             let payload_raw_bytes = require_u64(payload_table, "raw_bytes", &context)?;
+            let admission_payload_rows = require_u64(admission, "payload_rows", &context)?;
+            let admission_payload_bytes = require_u64(admission, "payload_bytes", &context)?;
+            if payload_rows != admission_payload_rows {
+                return Err(format!(
+                    "{context}: post-compaction payload rows differ from independent admission oracle"
+                ));
+            }
+            // admission.payload_bytes is raw UTF-8 text, while payload_table.raw_bytes
+            // is canonical uncompressed JSON with serialization overhead.
+            if payload_raw_bytes < admission_payload_bytes {
+                return Err(format!(
+                    "{context}: uncompressed payload JSON bytes fall below admitted raw-text lower bound"
+                ));
+            }
             if payload_rows == 0 || payload_raw_bytes == 0 {
                 return Err(format!(
                     "{context}: payload-heavy omits retained attached payload rows/bytes"
@@ -4944,6 +5031,15 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
             if archived_rows != payload_rows || hot_rows != 0 {
                 return Err(format!(
                     "{context}: attached payload rows were dropped or remain unsupported hot"
+                ));
+            }
+            let history_sequence_rows =
+                require_u64(payload_table, "history_sequence_rows", &context)?;
+            let archive_locator_rows =
+                require_u64(payload_table, "archive_locator_rows", &context)?;
+            if history_sequence_rows != payload_rows || archive_locator_rows != payload_rows {
+                return Err(format!(
+                    "{context}: payload rows lack complete history-sequence/archive-locator bindings"
                 ));
             }
             if frame_bytes == 0 || table_bytes == 0 || index_bytes == 0 {
@@ -5255,9 +5351,13 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
                 10_000_000u64
             };
             let payload_table = json!({
+                "measurement_stage": "post_compaction",
                 "rows": 4000,
-                "raw_bytes": 16_384_000,
+                "raw_bytes": 16_480_000,
+                "uncompressed_json_bytes": 16_480_000,
                 "archived_rows": 4000,
+                "history_sequence_rows": 4000,
+                "archive_locator_rows": 4000,
                 "unsupported_hot_rows": 0,
                 "compressed_frame_bytes": 8_300_000,
                 "table_allocated_bytes": 8_900_000,
@@ -5283,7 +5383,12 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             "candidate_sha": candidate_sha,
             "status": status,
             "fixture_digest": fixture_digest,
-            "admission": {"baseline": "V1", "candidate": "D10/D11 research candidate"},
+            "admission": {
+                "baseline": "V1",
+                "candidate": "D10/D11 research candidate",
+                "payload_rows": if name == "payload-heavy" { 4000 } else { 0 },
+                "payload_bytes": if name == "payload-heavy" { 16_384_000 } else { 0 }
+            },
             "compaction": {
                 "api": D14_CANDIDATE_COMPACTION_API,
                 "archived_records": 1,
