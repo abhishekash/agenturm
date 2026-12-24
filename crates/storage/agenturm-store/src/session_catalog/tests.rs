@@ -9,6 +9,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+#[path = "matched_roster_tests.rs"]
+mod matched_roster_tests;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Work {
     fullscan: i32,
@@ -896,8 +900,11 @@ fn compact_append(cursor: &str) -> ObservationBatch {
 // scale as the legacy fixture, using deterministic batches of at most
 // MAX_BATCH_EVENTS observations. Returns the last cursor for the source used
 // by the timed append.
-fn seed_compact(path: &Path, count: usize) -> String {
-    let mut store = CompactStore::create_fresh(path).unwrap();
+fn for_each_roster_seed_batch(
+    count: usize,
+    mut admit: impl FnMut(&ObservationBatch, usize),
+) -> String {
+    assert!(count >= 4 && count.is_multiple_of(4));
     let per_source = count / 4;
     let mut last_cursor = String::new();
     for source in 0..4 {
@@ -923,8 +930,7 @@ fn seed_compact(path: &Path, count: usize) -> String {
                 observations,
             )
             .unwrap();
-            let outcome = store.admit_batch(&batch).unwrap();
-            assert_eq!(outcome.inserted(), end - offset);
+            admit(&batch, end - offset);
             previous = Some(next.clone());
             if source == 3 {
                 last_cursor = next;
@@ -932,6 +938,14 @@ fn seed_compact(path: &Path, count: usize) -> String {
             offset = end;
         }
     }
+    last_cursor
+}
+
+fn seed_compact(path: &Path, count: usize) -> String {
+    let mut store = CompactStore::create_fresh(path).unwrap();
+    let last_cursor = for_each_roster_seed_batch(count, |batch, inserted| {
+        assert_eq!(store.admit_batch(batch).unwrap().inserted(), inserted);
+    });
     store
         .diagnostic_connection()
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
