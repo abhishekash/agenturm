@@ -6,6 +6,8 @@
 
 Historical sections below are tied to their named candidate SHA and snapshot. Earlier `35fbbf2`, `ece9b528`, `b794780a`, and completed `3990e434` results are not the current run.
 
+**Candidate read-safety follow-up:** [route reconciliation and bounded-read regressions](v2-d08r-read-safety.md) (also [offline HTML](v2-d08r-read-safety.html)). The candidate proof inventory is now 26; the 24-test inventory below belongs to the last full D14 run, not to this follow-up. The full footprint and production-safety gates remain unchanged.
+
 ## Latest exact-tree D14 run (`1d06d794`, measurement FAIL; 2026-12-24)
 
 The full ignored runner used candidate `1d06d794cf290b2f0d3e84e14553c6f1dedad72f` and attempted all seven unpruned workloads. Command:

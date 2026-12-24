@@ -3254,13 +3254,16 @@ pub(crate) fn load_candidate_locator_map(
     {
         return Err(D10Error::Corrupt("locator map block header bounds"));
     }
-    type Row = (i64, i64, i64, Vec<u8>, i64, Vec<u8>);
+    type Row = (i64, i64, i64, Vec<u8>, i64, Option<Vec<u8>>);
     let row: Option<Row> = connection
         .query_row(
-            "SELECT source_key, record_count, map_version, map_digest,
-                    map_uncompressed_len, locator_frame
+            "SELECT source_key, record_count, map_version, map_digest, map_uncompressed_len,
+                    CASE WHEN typeof(locator_frame) = 'blob'
+                              AND length(locator_frame) BETWEEN 1 AND ?2
+                              AND map_uncompressed_len BETWEEN 1 AND ?2
+                         THEN locator_frame END
              FROM d14_locator_maps WHERE block_id = ?1",
-            [block_id],
+            params![block_id, LOCATOR_MAP_MAX_FRAME_BYTES as i64],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -3283,6 +3286,7 @@ pub(crate) fn load_candidate_locator_map(
             "locator map row count differs from compact block header",
         ));
     }
+    let frame = frame.ok_or(D10Error::Corrupt("locator map frame bounds"))?;
     let declared_len = usize::try_from(declared_len)
         .map_err(|_| D10Error::Corrupt("locator map length is invalid"))?;
     if stored_source_key != source_key
@@ -4687,10 +4691,10 @@ pub(crate) fn bounded_block_iterator(
     })
 }
 
-fn scan_blocks_for_auth(
+fn exact_lookup_block_ids(
     connection: &Connection,
     auth: &AuthenticatedGrant,
-) -> Result<Vec<DecodedCompactBlock>, D10Error> {
+) -> Result<Vec<i64>, D10Error> {
     let mut statement = connection.prepare(
         "SELECT block_id FROM d10_compact_blocks
          WHERE source_key = ?1 AND source_id = ?2 AND session_id IS ?3
@@ -4713,11 +4717,17 @@ fn scan_blocks_for_auth(
     if ids.len() > MAX_EXACT_LOOKUP_SCAN_BLOCKS {
         return Err(D10Error::ScanLimitExceeded);
     }
-    let mut blocks = Vec::with_capacity(ids.len());
-    for block_id in ids {
-        blocks.push(read_compact_block_by_id_auth(connection, auth, block_id)?);
-    }
-    Ok(blocks)
+    Ok(ids)
+}
+
+fn scan_blocks_for_auth(
+    connection: &Connection,
+    auth: &AuthenticatedGrant,
+) -> Result<Vec<DecodedCompactBlock>, D10Error> {
+    exact_lookup_block_ids(connection, auth)?
+        .into_iter()
+        .map(|block_id| read_compact_block_by_id_auth(connection, auth, block_id))
+        .collect()
 }
 
 fn verify_exact_entry(
@@ -4942,49 +4952,53 @@ pub(crate) fn exact_lookup(
             if !locator_map_index_present(connection)? {
                 return Err(D10Error::Corrupt("external locator map table is missing"));
             }
-            let blocks = scan_blocks_for_auth(connection, &auth)?;
-            let mut found: Option<(&DecodedCompactBlock, usize)> = None;
-            for decoded in &blocks {
+            let mut found = None;
+            // Decode at most one block at a time. A hit does not terminate the
+            // scan: later authorized blocks can contain duplicates or corruption.
+            for block_id in exact_lookup_block_ids(connection, &auth)? {
+                let decoded = read_compact_block_by_id_auth(connection, &auth, block_id)?;
                 for (ordinal, entry) in decoded.entries.iter().enumerate() {
-                    if entry.locator.event_id == event_id && entry.locator.revision == revision {
-                        if found.is_some() {
-                            return Err(D10Error::Corrupt("duplicate external exact key"));
-                        }
-                        found = Some((decoded, ordinal));
+                    if entry.locator.event_id != event_id || entry.locator.revision != revision {
+                        continue;
                     }
+                    if found.is_some() {
+                        return Err(D10Error::Corrupt("duplicate external exact key"));
+                    }
+                    let locator =
+                        verify_exact_entry(&decoded, ordinal, event_id, revision, None, None)?;
+                    let locator_keys = load_candidate_locator_map(
+                        connection,
+                        decoded.block_id,
+                        decoded.source_key,
+                        decoded.record_count as i64,
+                        i64::try_from(decoded.first_observed_at_unix_ns).map_err(|_| {
+                            D10Error::Corrupt("external locator first time overflow")
+                        })?,
+                        i64::try_from(decoded.last_observed_at_unix_ns).map_err(|_| {
+                            D10Error::Corrupt("external locator last time overflow")
+                        })?,
+                    )?;
+                    let map_entry = locator_keys
+                        .iter()
+                        .find(|entry| usize::from(entry.record_ordinal) == ordinal)
+                        .ok_or(D10Error::Corrupt("external locator map slot missing"))?;
+                    let LocatorState::Archive { record_digest, .. } = locator.state else {
+                        return Err(D10Error::Corrupt("external exact lookup is not archived"));
+                    };
+                    if map_entry.source_key != locator.source_key
+                        || map_entry.event_id != locator.event_id
+                        || map_entry.revision != locator.revision
+                        || map_entry.event_digest != locator.event_digest
+                        || map_entry.record_digest != record_digest
+                    {
+                        return Err(D10Error::Corrupt(
+                            "external locator map entry differs from block",
+                        ));
+                    }
+                    found = Some(locator);
                 }
             }
-            let Some((decoded, ordinal)) = found else {
-                return Err(D10Error::KeyNotFound);
-            };
-            let locator = verify_exact_entry(decoded, ordinal, event_id, revision, None, None)?;
-            let locator_keys = load_candidate_locator_map(
-                connection,
-                decoded.block_id,
-                decoded.source_key,
-                decoded.record_count as i64,
-                i64::try_from(decoded.first_observed_at_unix_ns)
-                    .map_err(|_| D10Error::Corrupt("external locator first time overflow"))?,
-                i64::try_from(decoded.last_observed_at_unix_ns)
-                    .map_err(|_| D10Error::Corrupt("external locator last time overflow"))?,
-            )?;
-            let map_entry = locator_keys
-                .iter()
-                .find(|entry| usize::from(entry.record_ordinal) == ordinal)
-                .ok_or(D10Error::Corrupt("external locator map slot missing"))?;
-            let LocatorState::Archive { record_digest, .. } = locator.state else {
-                return Err(D10Error::Corrupt("external exact lookup is not archived"));
-            };
-            if map_entry.source_key != locator.source_key
-                || map_entry.event_id != locator.event_id
-                || map_entry.revision != locator.revision
-                || map_entry.event_digest != locator.event_digest
-                || map_entry.record_digest != record_digest
-            {
-                return Err(D10Error::Corrupt(
-                    "external locator map entry differs from block",
-                ));
-            }
+            let locator = found.ok_or(D10Error::KeyNotFound)?;
             ensure_batch_exists(connection, locator.source_key, locator.history_sequence)?;
             Ok(locator)
         }

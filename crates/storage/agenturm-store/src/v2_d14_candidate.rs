@@ -974,11 +974,20 @@ impl CandidateStore {
             .connection
             .query_row(
                 "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
-                        uncompressed_len, payload_frame, request_id, history_sequence,
-                        archive_block_id, archive_record_ordinal
+                        uncompressed_len,
+                        CASE WHEN typeof(payload_frame) = 'blob'
+                                  AND length(payload_frame) BETWEEN 1 AND ?3
+                                  AND uncompressed_len BETWEEN 1 AND ?4
+                             THEN payload_frame END,
+                        request_id, history_sequence, archive_block_id, archive_record_ordinal
                  FROM d14_payloads
                  WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
-                params![auth.source_key, event_id],
+                params![
+                    auth.source_key,
+                    event_id,
+                    MAX_TELEMETRY_PAYLOAD_FRAME_BYTES as i64,
+                    MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES as i64
+                ],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -1011,6 +1020,13 @@ impl CandidateStore {
         else {
             return Ok(None);
         };
+        if access_domain != auth.owner.access_domain()
+            || binding_bytes.as_slice() != auth.grant_binding.as_slice()
+        {
+            return Err("telemetry payload grant does not own the archived row".into());
+        }
+        // SQL checks the frame length before returning a BLOB to materialize.
+        let frame = frame.ok_or("telemetry payload stored frame bounds")?;
         if !telemetry_payload_matches_admitted_observation(
             &self.connection,
             None,
@@ -1025,11 +1041,6 @@ impl CandidateStore {
         .map_err(|error| error.to_string())?
         {
             return Err("telemetry payload request/event mapping is inconsistent".into());
-        }
-        if access_domain != auth.owner.access_domain()
-            || binding_bytes.as_slice() != auth.grant_binding.as_slice()
-        {
-            return Err("telemetry payload grant does not own the archived row".into());
         }
         let payload_digest: [u8; 32] = payload_digest
             .try_into()
@@ -1872,13 +1883,22 @@ type StoredTelemetryPayloadRead = (
     Vec<u8>,
     Vec<u8>,
     i64,
-    Vec<u8>,
+    Option<Vec<u8>>,
     String,
     i64,
     Option<i64>,
     Option<i64>,
 );
-type StoredTelemetryPayloadReplay = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String, i64);
+type StoredTelemetryPayloadReplay = (
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    Option<Vec<u8>>,
+    String,
+    i64,
+);
 type TelemetryPayloadIntegrityRow = (
     i64,
     String,
@@ -1892,7 +1912,7 @@ type TelemetryPayloadIntegrityRow = (
     Vec<u8>,
     Vec<u8>,
     i64,
-    Vec<u8>,
+    Option<Vec<u8>>,
     Option<i64>,
     Option<String>,
     Option<Vec<u8>>,
@@ -1975,10 +1995,20 @@ fn verify_telemetry_payload_replay(
         let stored: Option<StoredTelemetryPayloadReplay> = connection
             .query_row(
                 "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
-                        uncompressed_len, payload_frame, request_id, history_sequence
+                        uncompressed_len,
+                        CASE WHEN typeof(payload_frame) = 'blob'
+                                  AND length(payload_frame) BETWEEN 1 AND ?3
+                                  AND uncompressed_len BETWEEN 1 AND ?4
+                             THEN payload_frame END,
+                        request_id, history_sequence
                  FROM d14_payloads
                  WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
-                params![source_key, payload.event_id],
+                params![
+                    source_key,
+                    payload.event_id,
+                    MAX_TELEMETRY_PAYLOAD_FRAME_BYTES as i64,
+                    MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES as i64
+                ],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -2008,6 +2038,9 @@ fn verify_telemetry_payload_replay(
                 "replayed telemetry payload row is missing".into(),
             ));
         };
+        let frame = frame.ok_or_else(|| {
+            CandidateError::Corrupt("telemetry payload stored frame bounds".into())
+        })?;
         if request_id != batch.request_id
             || stored_sequence != batch_sequence
             || access_domain != grant.access_domain
@@ -2030,18 +2063,28 @@ fn verify_telemetry_payload_storage(
     connection: &Connection,
     archived_observations: &ArchivedObservationIndex,
 ) -> Result<(), CandidateError> {
-    let rows: Vec<TelemetryPayloadIntegrityRow> = {
-        let mut statement = connection.prepare(
-            "SELECT p.source_key, p.event_id, p.revision, p.request_id,
+    // Keep only the current frame while validating the whole table; do not
+    // collect one BLOB per stored payload before validating any of them.
+    let mut statement = connection.prepare(
+        "SELECT p.source_key, p.event_id, p.revision, p.request_id,
                     p.history_sequence, p.archive_block_id, p.archive_record_ordinal,
                     p.grant_access_domain, p.grant_binding, p.payload_digest, p.frame_digest,
-                    p.uncompressed_len, p.payload_frame,
+                    p.uncompressed_len,
+                    CASE WHEN typeof(p.payload_frame) = 'blob'
+                              AND length(p.payload_frame) BETWEEN 1 AND ?1
+                              AND p.uncompressed_len BETWEEN 1 AND ?2
+                         THEN p.payload_frame END,
                     (SELECT g.source_key FROM d10_grants g WHERE g.access_domain = p.grant_access_domain),
                     (SELECT g.kind FROM d10_grants g WHERE g.access_domain = p.grant_access_domain),
                     (SELECT g.grant_binding FROM d10_grants g WHERE g.access_domain = p.grant_access_domain)
              FROM d14_payloads p ORDER BY p.source_key, p.event_id, p.revision",
-        )?;
-        let rows = statement.query_map([], |row| {
+    )?;
+    let rows = statement.query_map(
+        params![
+            MAX_TELEMETRY_PAYLOAD_FRAME_BYTES as i64,
+            MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES as i64
+        ],
+        |row| -> rusqlite::Result<TelemetryPayloadIntegrityRow> {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -2060,28 +2103,30 @@ fn verify_telemetry_payload_storage(
                 row.get(14)?,
                 row.get(15)?,
             ))
+        },
+    )?;
+    for row in rows {
+        let (
+            source_key,
+            event_id,
+            revision,
+            request_id,
+            history_sequence,
+            archive_block_id,
+            archive_record_ordinal,
+            _access_domain,
+            binding,
+            digest,
+            frame_digest,
+            declared_len,
+            frame,
+            grant_source_key,
+            grant_kind,
+            stored_grant_binding,
+        ) = row?;
+        let frame = frame.ok_or_else(|| {
+            CandidateError::Corrupt("telemetry payload stored frame bounds".into())
         })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    for (
-        source_key,
-        event_id,
-        revision,
-        request_id,
-        history_sequence,
-        archive_block_id,
-        archive_record_ordinal,
-        _access_domain,
-        binding,
-        digest,
-        frame_digest,
-        declared_len,
-        frame,
-        grant_source_key,
-        grant_kind,
-        stored_grant_binding,
-    ) in rows
-    {
         if grant_source_key != Some(source_key)
             || grant_kind.as_deref() != Some("telemetry.span_payload")
             || stored_grant_binding.as_deref() != Some(binding.as_slice())
