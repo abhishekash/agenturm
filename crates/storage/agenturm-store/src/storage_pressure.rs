@@ -42,7 +42,7 @@ pub fn storage_pressure_status(
             None,
             Some("budget_unlimited".to_owned()),
         ),
-        (Some(measured), Some(budget)) if budget == 0 => {
+        (Some(measured), Some(0)) => {
             let level = if measured == 0 {
                 StoragePressureLevel::AtLimit
             } else {
