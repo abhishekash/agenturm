@@ -132,6 +132,7 @@ pub(crate) mod roster_work {
     thread_local! {
         static ENABLED: Cell<bool> = const { Cell::new(false) };
         static BATCH_MAX_SEQUENCE: Cell<bool> = const { Cell::new(false) };
+        static CACHE_RELATIONSHIP: Cell<bool> = const { Cell::new(false) };
         static TRACE: RefCell<RosterWorkTrace> = RefCell::new(RosterWorkTrace::default());
     }
 
@@ -163,6 +164,22 @@ pub(crate) mod roster_work {
 
     pub(crate) fn batch_max_sequence_enabled() -> bool {
         BATCH_MAX_SEQUENCE.get()
+    }
+
+    pub(super) struct CacheRelationshipGuard(bool);
+
+    impl Drop for CacheRelationshipGuard {
+        fn drop(&mut self) {
+            CACHE_RELATIONSHIP.set(self.0);
+        }
+    }
+
+    pub(super) fn cache_relationship_guard() -> CacheRelationshipGuard {
+        CacheRelationshipGuard(CACHE_RELATIONSHIP.replace(true))
+    }
+
+    pub(super) fn cache_relationship_enabled() -> bool {
+        CACHE_RELATIONSHIP.get()
     }
 
     pub(crate) fn snapshot() -> RosterWorkTrace {
@@ -522,6 +539,17 @@ pub(crate) fn query_sessions_batched_max_sequence_for_test(
     }
     let _guard = roster_work::batch_max_sequence_guard();
     query_sessions_impl(connection, query, None, RosterRead::Exact)
+}
+
+/// C10 diagnostic only: leave the relationship query unchanged, but isolate
+/// the cost of preparing it per row by reusing the connection's statement.
+#[cfg(test)]
+pub(crate) fn query_sessions_batched_with_cached_relationship_for_test(
+    connection: &Connection,
+    query: &SessionQuery,
+) -> Result<SessionPage> {
+    let _guard = roster_work::cache_relationship_guard();
+    query_sessions_batched_max_sequence_for_test(connection, query)
 }
 
 pub(crate) fn query_sessions_from_sources(
@@ -1532,21 +1560,31 @@ fn load_facts(
 
     #[cfg(test)]
     let trace_relationship = roster_work::begin_query();
-    let relationship: Option<(String, i64, Option<i64>)> = connection
-        .query_row(
-            RELATIONSHIP_SQL,
-            params![
-                keys.session_key,
-                keys.source_key,
-                watermark,
-                keys.source_id,
-                top_turn.as_deref(),
-                runner_sequence,
-                top_sequence
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let relationship_turn = top_turn.as_deref();
+    let relationship_params = params![
+        keys.session_key,
+        keys.source_key,
+        watermark,
+        keys.source_id,
+        relationship_turn,
+        runner_sequence,
+        top_sequence
+    ];
+    let read_relationship = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+    let uncached =
+        || connection.query_row(RELATIONSHIP_SQL, relationship_params, read_relationship);
+    #[cfg(test)]
+    let relationship: Option<(String, i64, Option<i64>)> =
+        if roster_work::cache_relationship_enabled() {
+            connection
+                .prepare_cached(RELATIONSHIP_SQL)?
+                .query_row(relationship_params, read_relationship)
+        } else {
+            uncached()
+        }
         .optional()?;
+    #[cfg(not(test))]
+    let relationship: Option<(String, i64, Option<i64>)> = uncached().optional()?;
     #[cfg(test)]
     roster_work::finish_query(roster_work::QueryPoint::Relationship, trace_relationship);
     let (parent_session_id, relationship_kind) = match relationship {

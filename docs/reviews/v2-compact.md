@@ -496,6 +496,21 @@ Batching cuts hybrid p95 by 9.96%, but batched hybrid is still **16.06×** index
 
 Source `30e1f49908fa3d136d2636b0167fd645be25ba0c` (base `25917a1c625fc43b9cfb4218919ee9ecd52338aa`); 1 test passed in 465.98 s. Evidence: `/tmp/opencode/c10-matched-roster-30e1f499/report.json`, SHA-256 `c8c22b45048afb2422a83b8ee52dd4c69aeed9ba1ae351042aa013f4d9499eab`; run log SHA-256 `40d5aefa095738fc73e9226b531e7bace7a467b0c1cadfa29ad1b6087e3ec234`; test binary SHA-256 `eb035565bbeb4181bd1798d64ad398b32c8ad2f1f7b4333bfe1d2c76b825501d`. `qualified=false`.
 
+### Relationship statement reuse diagnostic (2026-12-24)
+
+Reused the matched million-observation fixture and three arms from PR #699; added a fourth arm for hybrid + max-sequence batching + connection-local relationship statement reuse. Eight release-mode rounds balance arm position and predecessor. The cache arm warms one page, as do the other arms. SQL text, index, bindings, ordering and per-session work are unchanged; the cache flag is test-only. All hybrid pages matched exactly, including tokens. Indexed pages matched visible fields and continuation sort keys, excluding format-specific tokens. A separate smoke test also covered nonempty relationships, correction after warming, no-parent rows, and same-named sessions in different sources.
+
+| Diagnostic arm | Refresh p50 / nearest-rank p95 (ms) |
+| --- | ---: |
+| Indexed legacy | 2.0790 / 2.7153 |
+| Hybrid | 41.7898 / 47.3359 |
+| Hybrid + max-sequence batching | 29.5654 / 37.5253 |
+| Hybrid + batching + relationship statement reuse | 8.7685 / 12.4289 |
+
+Within this run, reusing the statement reduced batched-hybrid p95 by **66.88%**, but cached hybrid was still **4.58×** indexed. At eight samples p95 is the maximum. The traced batched arms both executed 606 SQL calls, including 200 relationship calls; aggregate traced relationship time fell from 18.8111 to 1.0456 ms in one separately traced refresh. This is evidence that statement preparation dominated that lookup on this fixture, not evidence that relationship rows are universally cheap or that the remaining gap has been closed. No production query, schema, gate or dispatch changed. C10 remains `qualified=false`; this is not H02 or a distinct release comparison.
+
+Source `f94eaf5bb903a9260bf4c62b888b7c85c945514f` (base `d867bd4028d9769ccb2368206cc632b09813903f`), release run 1 passed in 808.05 s. Evidence: `/tmp/opencode/c10-relationship-f94eaf5b/report.json`, SHA-256 `f09f99a9089307e95b5b8142d0a54a000bcf27756b4de1feae13052ef431966e`; run log SHA-256 `617e1cb978f7e7d115eff311697af8b72223acd38974e70092bd85ad2ddf8797`; binary SHA-256 `90977abae01b0c5e6de9d10e03e8a88aac98b6dfcccbe3b4b71bd92a5aa9ab0b`.
+
 ### Promotion recommendation and unmet gates
 
 Measured recommendation before any durable production switch:
