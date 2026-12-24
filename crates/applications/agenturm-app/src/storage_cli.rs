@@ -11,7 +11,7 @@ use agenturm_store::storage_status::{
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]\n       agenturm storage compact [--dry-run] [--db <path>] [--json]";
+const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage configure [--profile lightweight|balanced|observatory] [--max-size-mib N] [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]\n       agenturm storage compact [--dry-run] [--db <path>] [--json]";
 
 /// Options for `agenturm storage`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,6 +21,9 @@ pub struct StorageOptions {
     pub cleanup: bool,
     pub compact: bool,
     pub dry_run: bool,
+    pub configure: bool,
+    pub profile: Option<agenturm_store::storage_profile::StorageProfileKind>,
+    pub max_size_mib: Option<u64>,
 }
 
 /// Rendered output plus the process exit code for a storage command.
@@ -34,15 +37,18 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
     let [verb, flags @ ..] = args else {
         return Err(USAGE.into());
     };
-    let (cleanup, compact) = match verb.as_str() {
-        "status" => (false, false),
-        "cleanup" => (true, false),
-        "compact" => (false, true),
+    let (cleanup, compact, configure) = match verb.as_str() {
+        "status" => (false, false, false),
+        "cleanup" => (true, false, false),
+        "compact" => (false, true, false),
+        "configure" => (false, false, true),
         _ => return Err(USAGE.into()),
     };
     let mut db = None;
     let mut json = false;
     let mut dry_run = false;
+    let mut profile = None;
+    let mut max_size_mib = None;
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
@@ -62,7 +68,30 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
                 dry_run = true;
                 index += 1;
             }
-            "--db" | "--json" | "--dry-run" => {
+            "--profile" if configure && profile.is_none() => {
+                let value = flags.get(index + 1).ok_or(USAGE)?;
+                profile = Some(match value.as_str() {
+                    "lightweight" => {
+                        agenturm_store::storage_profile::StorageProfileKind::Lightweight
+                    }
+                    "balanced" => agenturm_store::storage_profile::StorageProfileKind::Balanced,
+                    "observatory" => {
+                        agenturm_store::storage_profile::StorageProfileKind::Observatory
+                    }
+                    _ => return Err(format!("invalid storage profile: {value}\n{USAGE}")),
+                });
+                index += 2;
+            }
+            "--max-size-mib" if configure && max_size_mib.is_none() => {
+                let value = flags.get(index + 1).ok_or(USAGE)?;
+                max_size_mib = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --max-size-mib value: {value}"))?,
+                );
+                index += 2;
+            }
+            "--db" | "--json" | "--dry-run" | "--profile" | "--max-size-mib" => {
                 return Err(format!(
                     "duplicate or misplaced option {}\n{USAGE}",
                     flags[index]
@@ -80,6 +109,9 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
         cleanup,
         compact,
         dry_run,
+        configure,
+        profile,
+        max_size_mib,
     })
 }
 
@@ -100,6 +132,61 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         Some(db) => db.clone(),
         None => default_db_path()?,
     };
+    if options.configure {
+        use agenturm_store::storage_profile::{
+            LimitOverride, ProfileSetting, StorageProfile, checked_bytes_from_mib,
+        };
+        let requested_bytes = options
+            .max_size_mib
+            .map(checked_bytes_from_mib)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let mut store = agenturm_store::Store::open(&db).map_err(|error| error.to_string())?;
+        let mut saved = match options.profile {
+            Some(profile) => StorageProfile::preset(profile),
+            None => store
+                .storage_preferences()
+                .map_err(|error| error.to_string())?
+                .unwrap_or_else(StorageProfile::balanced),
+        };
+        if let Some(bytes) = requested_bytes {
+            saved = saved
+                .with_override(ProfileSetting::MaxBytes, LimitOverride::Limited(bytes))
+                .map_err(|error| error.to_string())?;
+        }
+        store
+            .save_storage_preferences(&saved)
+            .map_err(|error| error.to_string())?;
+        let effective = saved.effective();
+        let output = if options.json {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "saved_preferences": saved,
+                "effective_saved_limits": effective,
+                "active_policy": "unchanged",
+            }))
+            .map(|mut text| {
+                text.push('\n');
+                text
+            })
+            .map_err(|_| "cannot encode storage preferences".to_owned())?
+        } else {
+            format!(
+                "Saved storage preferences: {} · max bytes: {} · origin: {}\nActive policy: unchanged\n",
+                profile_label_value(saved.profile()),
+                option_value(
+                    effective
+                        .max_bytes
+                        .value
+                        .map(|value| format!("{value} bytes"))
+                ),
+                origin_label(effective.max_bytes.origin),
+            )
+        };
+        return Ok(StorageCommandOutput {
+            output,
+            exit_code: 0,
+        });
+    }
     if options.compact {
         let report = compact_database(&db, options.dry_run);
         let output = if options.json {
@@ -140,15 +227,73 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         return Ok(StorageCommandOutput { output, exit_code });
     }
     let report = inspect_storage_status(&db);
+    let saved_preferences_status = report.saved_preferences.as_ref().map(|saved| {
+        serde_json::json!({
+            "profile": saved.profile(),
+            "effective_limits": saved.effective(),
+        })
+    });
     let output = if options.json {
-        serde_json::to_string_pretty(&report)
+        let mut status_json =
+            serde_json::to_value(&report).map_err(|_| "cannot encode storage status".to_owned())?;
+        if let Some(fields) = status_json.as_object_mut() {
+            fields.insert(
+                "saved_preferences".into(),
+                saved_preferences_status.unwrap_or(serde_json::Value::Null),
+            );
+            fields.insert(
+                "saved_preferences_state".into(),
+                serde_json::to_value(report.saved_preferences_state)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            fields.insert(
+                "active_policy".into(),
+                serde_json::to_value(&report.profile).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        serde_json::to_string_pretty(&status_json)
             .map(|mut text| {
                 text.push('\n');
                 text
             })
             .map_err(|_| "cannot encode storage status".to_owned())?
     } else {
-        render_human(&report)
+        let mut text = render_human(&report);
+        if let Some(saved) = report.saved_preferences.as_ref() {
+            let effective = saved.effective();
+            let _ = writeln!(
+                text,
+                "Saved preferences: {} · max bytes: {} · origin: {}",
+                profile_label_value(saved.profile()),
+                option_value(
+                    effective
+                        .max_bytes
+                        .value
+                        .map(|value| format!("{value} bytes"))
+                ),
+                origin_label(effective.max_bytes.origin),
+            );
+            let _ = writeln!(
+                text,
+                "Active policy above is independent of saved preferences."
+            );
+        } else {
+            let _ = writeln!(
+                text,
+                "Saved preferences: {}.",
+                match report.saved_preferences_state {
+                    agenturm_store::storage_status::SavedPreferencesState::Absent => "none",
+                    agenturm_store::storage_status::SavedPreferencesState::Invalid => {
+                        "invalid (stored preference could not be validated)"
+                    }
+                    agenturm_store::storage_status::SavedPreferencesState::Unavailable => {
+                        "unavailable"
+                    }
+                    agenturm_store::storage_status::SavedPreferencesState::Valid => "available",
+                }
+            );
+        }
+        text
     };
     let exit_code = match report.status {
         StorageStatusKind::Ok => 0,
@@ -803,5 +948,168 @@ fn origin_label(origin: agenturm_store::storage_profile::LimitOrigin) -> &'stati
         agenturm_store::storage_profile::LimitOrigin::Legacy => "legacy",
         agenturm_store::storage_profile::LimitOrigin::Default => "default",
         agenturm_store::storage_profile::LimitOrigin::Protected => "protected",
+    }
+}
+
+#[cfg(test)]
+mod v2_f03_tests {
+    use super::*;
+    use agenturm_store::storage_profile::{LimitOrigin, ProfileSetting, StorageProfileKind};
+    use rusqlite::OptionalExtension;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn v2_f03_configure_parser_accepts_profile_override_and_rejects_bad_values() {
+        let parsed = parse(&args(&[
+            "configure",
+            "--profile",
+            "lightweight",
+            "--max-size-mib",
+            "42",
+            "--db",
+            "/tmp/preferences.sqlite",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.profile, Some(StorageProfileKind::Lightweight));
+        assert_eq!(parsed.max_size_mib, Some(42));
+        assert!(parse(&args(&["configure", "--profile", "unknown"])).is_err());
+        assert!(parse(&args(&["configure", "--max-size-mib", "zero"])).is_err());
+    }
+
+    #[test]
+    fn v2_f03_saved_preferences_are_separate_and_override_preset_rules_hold() {
+        let db = std::env::temp_dir().join(format!(
+            "agenturm-v2-f03-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let configure = |profile, mib| StorageOptions {
+            db: Some(db.clone()),
+            json: true,
+            cleanup: false,
+            compact: false,
+            dry_run: false,
+            configure: true,
+            profile,
+            max_size_mib: mib,
+        };
+        execute_storage(&configure(Some(StorageProfileKind::Lightweight), Some(42))).unwrap();
+        let store = agenturm_store::Store::open(&db).unwrap();
+        let first = store.storage_preferences().unwrap().unwrap();
+        assert_eq!(first.profile(), StorageProfileKind::Lightweight);
+        assert_eq!(
+            first.effective().max_bytes,
+            agenturm_store::storage_profile::EffectiveLimit {
+                value: Some(42 * 1024 * 1024),
+                origin: LimitOrigin::Override,
+            }
+        );
+        drop(store);
+        execute_storage(&configure(Some(StorageProfileKind::Observatory), None)).unwrap();
+        let store = agenturm_store::Store::open(&db).unwrap();
+        let reset = store.storage_preferences().unwrap().unwrap();
+        assert_eq!(reset.profile(), StorageProfileKind::Observatory);
+        assert_eq!(reset.effective().max_bytes.origin, LimitOrigin::Profile);
+        drop(store);
+        execute_storage(&configure(None, Some(77))).unwrap();
+        let store = agenturm_store::Store::open(&db).unwrap();
+        let override_only = store.storage_preferences().unwrap().unwrap();
+        assert_eq!(override_only.profile(), StorageProfileKind::Observatory);
+        assert_eq!(
+            override_only
+                .effective()
+                .limit(ProfileSetting::MaxBytes)
+                .value,
+            Some(77 * 1024 * 1024)
+        );
+        let status = execute_storage(&StorageOptions {
+            db: Some(db.clone()),
+            json: true,
+            cleanup: false,
+            compact: false,
+            dry_run: false,
+            configure: false,
+            profile: None,
+            max_size_mib: None,
+        })
+        .unwrap();
+        let status_json: serde_json::Value = serde_json::from_str(&status.output).unwrap();
+        assert_eq!(
+            status_json["saved_preferences"]["effective_limits"]["max_bytes"]["origin"],
+            "override"
+        );
+        assert_eq!(status_json["active_policy"]["state"], "legacy_unmanaged");
+        let active: Option<String> = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM agenturm_store_meta WHERE key = 'storage_profile'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(active, None);
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(db.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn v2_f03_zero_and_overflow_budgets_are_rejected_before_write() {
+        assert!(agenturm_store::storage_profile::checked_bytes_from_mib(0).is_err());
+        assert!(agenturm_store::storage_profile::checked_bytes_from_mib(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn v2_f03_status_marks_corrupt_preferences_without_disclosing_them() {
+        let db = std::env::temp_dir().join(format!(
+            "agenturm-v2-f03-invalid-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        drop(agenturm_store::Store::open(&db).unwrap());
+        let malformed = r#"{"secret":"never-disclose-me"}"#;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO agenturm_store_meta (key, value) VALUES ('storage_preferences', ?1)",
+                [malformed],
+            )
+            .unwrap();
+        let output = execute_storage(&StorageOptions {
+            db: Some(db.clone()),
+            json: true,
+            cleanup: false,
+            compact: false,
+            dry_run: false,
+            configure: false,
+            profile: None,
+            max_size_mib: None,
+        })
+        .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&output.output).unwrap();
+        assert_eq!(status["saved_preferences"], serde_json::Value::Null);
+        assert_eq!(status["saved_preferences_state"], "invalid");
+        assert_eq!(status["active_policy"]["state"], "legacy_unmanaged");
+        assert!(!output.output.contains("never-disclose-me"));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(db.with_extension("sqlite-shm"));
+        let lock = db.with_file_name(format!(
+            ".{}.agenturm-writer.lock",
+            db.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(lock);
     }
 }

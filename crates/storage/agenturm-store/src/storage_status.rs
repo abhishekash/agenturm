@@ -10,8 +10,8 @@
 
 use crate::storage_pressure::{StoragePressureStatus, storage_pressure_status};
 use crate::storage_profile::{
-    EffectiveLimit, EffectiveStorageProfile, LimitOrigin, STORAGE_PROFILE_METADATA_KEY,
-    StorageProfile, StorageProfileKind, StoreLifecycle,
+    EffectiveLimit, EffectiveStorageProfile, LimitOrigin, STORAGE_PREFERENCES_METADATA_KEY,
+    STORAGE_PROFILE_METADATA_KEY, StorageProfile, StorageProfileKind, StoreLifecycle,
 };
 use crate::{Store, StoreError};
 use rusqlite::OptionalExtension;
@@ -102,10 +102,22 @@ pub struct StorageStatusReport {
     pub footprint: FootprintStatus,
     pub active_logical: ActiveLogicalStatus,
     pub profile: ProfileStatus,
+    /// Saved user preference; distinct from the active profile above.
+    pub saved_preferences: Option<StorageProfile>,
+    pub saved_preferences_state: SavedPreferencesState,
     pub pressure: StoragePressureStatus,
     pub protected: ProtectedStatus,
     pub coverage: CoverageStatus,
     pub human: HumanBytes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedPreferencesState {
+    Absent,
+    Valid,
+    Invalid,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -327,6 +339,7 @@ struct OpenedMeasurements {
     page_count: u64,
     free_pages: u64,
     profile_metadata: Option<String>,
+    preferences_metadata: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -808,6 +821,14 @@ fn read_measurements(path: &Path) -> Result<OpenedMeasurements, &'static str> {
         )
         .optional()
         .map_err(|_| "database could not be read in read-only mode")?;
+    let preferences_metadata = transaction
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [STORAGE_PREFERENCES_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "database could not be read in read-only mode")?;
     drop(transaction);
     Ok(OpenedMeasurements {
         user_version,
@@ -816,6 +837,7 @@ fn read_measurements(path: &Path) -> Result<OpenedMeasurements, &'static str> {
         page_count,
         free_pages,
         profile_metadata,
+        preferences_metadata,
     })
 }
 
@@ -872,6 +894,14 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         note: ACTIVE_LOGICAL_NOTE,
     };
     let profile = profile_status(opened.profile_metadata.as_deref());
+    let (saved_preferences, saved_preferences_state) = match opened.preferences_metadata.as_deref()
+    {
+        None => (None, SavedPreferencesState::Absent),
+        Some(encoded) => match StorageProfile::from_json(encoded) {
+            Ok(profile) => (Some(profile), SavedPreferencesState::Valid),
+            Err(_) => (None, SavedPreferencesState::Invalid),
+        },
+    };
     let pressure = pressure_for_profile(footprint.raw_allocation_bytes, &profile.limits.max_bytes);
     let protected = ok_protected(&files);
     let coverage = CoverageStatus {
@@ -905,6 +935,8 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         footprint,
         active_logical,
         profile,
+        saved_preferences,
+        saved_preferences_state,
         pressure,
         protected,
         coverage,
@@ -1479,6 +1511,8 @@ fn unavailable_report(
         footprint,
         active_logical,
         profile,
+        saved_preferences: None,
+        saved_preferences_state: SavedPreferencesState::Unavailable,
         pressure,
         protected,
         coverage,
