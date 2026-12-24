@@ -919,6 +919,77 @@ fn v2_f03_preferences_survive_process_restarts_and_preset_resets_override() {
     );
 }
 
+#[test]
+fn v2_g07_saved_budget_cli_restart_rejection_and_preview_are_safe() {
+    const MIB: u64 = 1024 * 1024;
+    let scratch = Scratch::new("g07-saved-budget");
+    let db = scratch.root.join("history.sqlite");
+    drop(Store::open(&db).expect("synthetic legacy history"));
+
+    run_storage_ok(
+        &scratch,
+        &[
+            "configure",
+            "--profile",
+            "balanced",
+            "--max-size-mib",
+            "250",
+            "--db",
+            path(&db),
+        ],
+    );
+    let status = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(status["saved_budget"]["state"], "valid");
+    assert_eq!(status["saved_budget"]["profile"], "balanced");
+    assert_eq!(status["saved_budget"]["max_bytes"], 250 * MIB);
+    assert_eq!(
+        status["saved_budget"]["pressure"]["measured_bytes"],
+        status["footprint"]["raw_allocation_bytes"]
+    );
+    assert_eq!(
+        status["saved_budget"]["pressure"]["budget_bytes"],
+        250 * MIB
+    );
+    assert_eq!(status["active_policy"]["managed"], false);
+    assert_eq!(
+        status["active_policy"]["limits"]["max_bytes"]["unlimited"],
+        true
+    );
+
+    // A rejected value does not replace the previously saved preference.
+    let rejected = run_storage(
+        &scratch,
+        &["configure", "--max-size-mib", "0", "--db", path(&db)],
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    let after_rejection = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(after_rejection["saved_budget"]["max_bytes"], 250 * MIB);
+    assert_eq!(after_rejection["saved_budget"]["profile"], "balanced");
+
+    // Preview is read-only and does not change the stored preference or files.
+    let before_preview = directory_snapshot(&scratch.root);
+    let preview = run_storage_ok(
+        &scratch,
+        &["cleanup", "--dry-run", "--db", path(&db), "--json"],
+    );
+    let preview = json(&preview);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(directory_snapshot(&scratch.root), before_preview);
+    let final_status = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(final_status["saved_budget"]["max_bytes"], 250 * MIB);
+    assert_eq!(final_status["active_policy"]["managed"], false);
+    assert_temp_clean(&scratch);
+}
+
 struct Scratch {
     root: PathBuf,
     home: PathBuf,

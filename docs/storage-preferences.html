@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agenturm storage budget preferences</title>
+  <style>
+    :root { color-scheme: light dark; --bg:#f6f7fb; --panel:#fff; --ink:#172033; --muted:#526078; --line:#d8deea; --accent:#3157c8; --code:#edf1fa; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#101522; --panel:#171f30; --ink:#e8edf8; --muted:#aab6cb; --line:#303b50; --accent:#9bb2ff; --code:#222d42; } }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    main { width:min(52rem,calc(100% - 2rem)); margin:3rem auto; padding:clamp(1.25rem,4vw,3rem); background:var(--panel); border:1px solid var(--line); border-radius:1rem; }
+    h1,h2 { line-height:1.2; } h1 { font-size:clamp(1.8rem,5vw,2.7rem); margin-top:0; } h2 { margin-top:2.2rem; }
+    p,li { max-width:76ch; } a { color:var(--accent); } code,pre { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+    code { background:var(--code); padding:.12rem .32rem; border-radius:.25rem; overflow-wrap:anywhere; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:1rem; background:var(--code); border-radius:.6rem; }
+    .note { border-left:.25rem solid var(--accent); padding:.7rem 1rem; background:var(--code); }
+    footer { color:var(--muted); border-top:1px solid var(--line); margin-top:2.5rem; padding-top:1rem; font-size:.9rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Storage budget preferences</h1>
+  <p>Agenturm's storage budget is a saved preference for visibility, not an activation of retention. It compares measured physical database allocation with a budget and reports an advisory warning.</p>
+
+  <h2>Inspect and configure</h2>
+  <pre><code># Save the balanced preset with a 250 MiB advisory size budget.
+agenturm storage configure --profile balanced --max-size-mib 250 --db ./history.sqlite
+
+# Read the preference, current measurement, pressure and active policy.
+agenturm storage status --db ./history.sqlite
+agenturm storage status --db ./history.sqlite --json
+
+# Preview cleanup. This does not apply a policy or delete anything.
+agenturm storage cleanup --dry-run --db ./history.sqlite</code></pre>
+  <p>Use an existing disposable <code>history.sqlite</code> when testing. <code>--db</code> selects the history explicitly; omit it only when the default history is intended. <code>--json</code> emits machine-readable status with the same human-readable fields. The available presets are <code>lightweight</code>, <code>balanced</code>, and <code>observatory</code>.</p>
+
+  <h2>Change a saved preference</h2>
+  <p>Choosing another preset replaces the saved preset and resets an earlier size override:</p>
+  <pre><code>agenturm storage configure --profile lightweight --db ./history.sqlite</code></pre>
+  <p>An override supplied with a preset wins. An override by itself keeps the currently selected preset:</p>
+  <pre><code>agenturm storage configure --profile balanced --max-size-mib 250 --db ./history.sqlite
+agenturm storage configure --max-size-mib 300 --db ./history.sqlite</code></pre>
+  <p>Restart Agenturm and run <code>storage status</code> again to verify persistence. Settings shows the saved preference separately from active policy. Select a preset and press <strong>Enter</strong> to stage it, then press <strong>Enter</strong> again or <strong>Ctrl+S</strong> to save. <strong>Esc</strong> cancels. Refresh, navigation, and cleanup preview do not save.</p>
+
+  <h2>What status means</h2>
+  <p>The saved byte budget is compared with measured physical allocation, including the database and owned SQLite sidecars as reported by status. Pressure is classified as normal, warning, high, at-limit, or over-budget; over-budget includes the exact byte overage.</p>
+  <p class="note"><strong>Advisory only:</strong> saving a preference does not activate retention, change the active maintenance policy, delete or compact data, schedule a cleanup job, checkpoint SQLite, or throttle collection. The active policy is shown separately and remains the policy used by maintenance. <code>storage cleanup --dry-run</code> only previews eligible data and never applies a preference.</p>
+  <p>When storage measurement or the preference is unavailable, status reports unknown with a reason. Unknown is not zero or unlimited. Unlimited is reported only when the saved budget is explicitly unlimited.</p>
+  <p>Writes may be refused if the request is stale, the history is read-only or busy, or the database format is unsupported. A refused write does not replace the prior preference. Resolve the reported condition, retry, and verify with <code>storage status</code>.</p>
+
+  <footer>Self-contained offline guide. No external assets or scripts are required.</footer>
+</main>
+</body>
+</html>
