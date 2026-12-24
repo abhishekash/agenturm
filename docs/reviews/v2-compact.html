@@ -150,6 +150,23 @@ cargo test --release --locked -p agenturm-store --lib \
 <tr><td><code>tool-heavy</code></td><td>61,130,432 -&gt; 26,679,472</td><td>5,635 bp (56.35%), pass</td><td>9,998,787</td><td>61,136,896 -&gt; 26,685,440</td><td>5,635 bp (56.35%), pass</td><td>9,996,697</td><td><code>hybrid_session_index_diagnostic_only</code></td></tr>
 </tbody></table>
 <p>Remaining blockers on the hybrid diagnostic: pending repeated default-profile performance runs on both profiles, and <code>standard</code> C09 usage scan-limited on both V1 and compact (<code>19,924</code> native reports matched by the opt-in usage diagnostic, complete, but the default reader is unchanged). The hybrid session-index path is a test-only diagnostic; it is not live Store dispatch and the candidate is not qualified.</p>
+<h3>2026-12-24 bounded Standard C09 report-limit diagnostic (not qualification)</h3>
+<p>On exact main <code>b5e0d5afbc4d86d65da772ca3e563bd0022594e6</code>, the existing opt-in <code>AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1</code> arm was rerun without source changes:</p>
+<pre>AGENTURM_C10_OUTPUT_DIR=/tmp/opencode/c10-c09-diagnostic-b5-rerun \
+AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 \
+cargo test --locked -p agenturm-store --lib c10_hybrid_evaluation_runner -- --ignored --nocapture --test-threads=1</pre>
+<p>The first invocation exited 101 before measurement because an empty output directory had been pre-created (<code>refusing existing qualification destination /tmp/opencode/c10-c09-diagnostic-b5</code>). The successful retry used a fresh output directory and completed in 226.57 s (<code>1 passed; 0 failed; 0 ignored; 573 filtered out</code>). Report: <code>/tmp/opencode/c10-c09-diagnostic-b5-rerun/report.json</code>, SHA-256 <code>a9a7e6e3e2f27bc1d2110a7c718b5489c79c55b0b301e6646a32acbf96ae026b</code>.</p>
+<p>This test-only diagnostic uses report limit 65,536, candidate-scan budget 65,536 and page size 64. It does <strong>not</strong> raise the existing candidate-scan budget or modify production query limits. The default C09 owner-gate query still uses the 16,384 report ceiling and returns 16,384 native reports with <code>scan_limited=true</code> on both V1 and compact (<code>matched=true</code>, <code>complete=false</code>).</p>
+<table>
+<thead><tr><th>Test-only compact arm</th><th>V1 reports</th><th>Compact reports</th><th>Matched / complete</th><th>Compact candidates / pages / VM steps</th></tr></thead>
+<tbody>
+<tr><td>default compact</td><td>19,924</td><td>19,924</td><td>true / true</td><td>20,000 / 316 / 1,085,169</td></tr>
+<tr><td>fresh hybrid</td><td>19,924</td><td>19,924</td><td>true / true</td><td>20,000 / 316 / 1,085,169</td></tr>
+<tr><td>converted hybrid, uncheckpointed</td><td>19,924</td><td>19,924</td><td>true / true</td><td>20,000 / 316 / 1,085,169</td></tr>
+<tr><td>converted hybrid, checked checkpoint</td><td>19,924</td><td>19,924</td><td>true / true</td><td>20,000 / 316 / 1,085,169</td></tr>
+</tbody></table>
+<p>V1 exhausted its cursor after 19,924 rows (312 page queries, 19,531,563 VM steps). The 64-budget boundary control returned 64 reports on both V1 and compact and marked both <code>scan_limited</code>. The diagnostic demonstrates that the 65,536 candidate-scan budget is sufficient for the Standard fixture when the test-only report ceiling is raised; it does not make the production 16,384-report query complete and is not part of the C10 owner gate.</p>
+<p>The report remains <code>hybrid_evaluation_measurement_only</code>, <code>qualified=false</code>; baseline and candidate are the same debug binary SHA <code>c0ea491417c04882684f6b5949c8405da1e3a3666871e9d7f47c024859c4ea02</code>, <code>distinct_baseline_and_candidate_binaries=false</code>, and <code>source_sha=null</code>. Distinct release binaries, source SHA, candidate-bound A03/A04 and four-repeat H02 evidence remain absent. A production continuation/cursor contract or other explicitly approved C09 API resolution would be needed to make the default bounded query complete; it is outside this test-only diagnostic and C10 remains unqualified.</p>
 <h3>Four-repeat million-row benchmark</h3>
 <p><code>benchmark_million_observation_roster</code> now seeds a schema-36 <code>CompactStore</code> with 1,000,000 observations through bounded <code>admit_batch</code> calls, checkpoints it, and exercises three alternating arms (legacy aggregate, legacy indexed, and compact) for four repeats with matched workload state. Command:</p>
 <pre>AGENTURM_CATALOG_BENCH_REPEATS=4 \
