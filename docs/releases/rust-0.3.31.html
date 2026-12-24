@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agenturm Rust 0.3.31 — saved storage budget preferences</title>
+  <style>
+    :root { color-scheme: light dark; --bg:#f6f7fb; --panel:#fff; --ink:#172033; --muted:#526078; --line:#d8deea; --accent:#3157c8; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#101522; --panel:#171f30; --ink:#e8edf8; --muted:#aab6cb; --line:#303b50; --accent:#9bb2ff; } }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    main { width:min(52rem,calc(100% - 2rem)); margin:3rem auto; padding:clamp(1.25rem,4vw,3rem); background:var(--panel); border:1px solid var(--line); border-radius:1rem; }
+    h1,h2 { line-height:1.2; } h1 { font-size:clamp(1.8rem,5vw,2.7rem); margin-top:0; } h2 { margin-top:2.2rem; }
+    p { max-width:76ch; } a { color:var(--accent); } footer { color:var(--muted); border-top:1px solid var(--line); margin-top:2.5rem; padding-top:1rem; font-size:.9rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Agenturm Rust 0.3.31</h1>
+  <h2>Saved storage budget preferences</h2>
+  <p>Save a lightweight, balanced, or observatory storage preference from the CLI or the Storage settings screen. Profile changes use an explicit two-step save; canceling, navigating, refreshing, and cleanup preview do not persist a staged selection. Preferences survive restart. A preset resets a prior size override, an override supplied with the preset wins, and an override-only command keeps the selected preset.</p>
+  <p>Storage status compares measured physical allocation with the saved byte budget. Text, JSON, and Settings show the measured bytes, configured limit, advisory pressure, and exact overage where applicable. Unknown measurements and unavailable preferences remain explicit rather than appearing as zero or unlimited. Explicitly unlimited budgets are shown as unlimited.</p>
+  <h2>Maintenance safety</h2>
+  <p>Saved preferences are separate from the active maintenance policy. Saving one does not activate retention, change maintenance cutoffs, delete or compact data, schedule cleanup, checkpoint SQLite, or throttle collection. The active policy remains unchanged and is displayed separately. Cleanup preview remains read-only, and rejected writes preserve the previous saved preference.</p>
+  <h2>Upgrade</h2>
+  <p>See the <a href="../storage-preferences.html">storage preferences guide</a> for commands and Settings usage. This release does not change the history schema; existing histories do not require migration. Saved budgets are advisory and do not automatically enforce storage limits.</p>
+  <footer>Self-contained release notes. No external assets or scripts are required.</footer>
+</main>
+</body>
+</html>
