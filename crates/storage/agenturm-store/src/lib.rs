@@ -88,6 +88,7 @@ pub mod retention_plan;
 mod review_ledger;
 mod rollup_bucket;
 mod session_catalog;
+pub mod storage_pressure;
 pub mod storage_profile;
 pub mod storage_status;
 mod telemetry_log_text;
@@ -176,6 +177,7 @@ pub use session_catalog::{
     MAX_PINNED_SESSION_KEYS, MAX_SESSION_PAGE_SIZE, SessionCatalogBackfill, SessionKey,
     SessionLifecycle, SessionPage, SessionPosition, SessionQuery, SessionSummary,
 };
+pub use storage_pressure::{StoragePressureLevel, StoragePressureStatus, storage_pressure_status};
 pub use telemetry_log_text::{
     TelemetryLogText, TelemetryLogTextBinding, TelemetryLogTextSelection,
     deserialize_telemetry_log_records,
