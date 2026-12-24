@@ -1,25 +1,56 @@
 # D14 archive layout decision: D10/D11 research candidate
 
-**Current disposition (2026-12-24):** the report-corrected external-locator
-candidate `b794780a410b6256d867c87ade2e5f6c9179eae5` completed all seven
-unpruned D14 workloads. The harness exited 0 after 2,253.91 s, but the size gate
-is **OVERALL FAIL**: six profiles pass the unchanged 30% allocated-byte ceiling
-and payload-heavy is 83.971184% (22,917,120 / 27,291,648 B). Attestation is
-**FAIL**, production strict pager/decode bounds remain **BLOCKED**,
-`production_safety=false`, and promotion remains **DO_NOT_PROMOTE**. A separate
-uncommitted gate-completeness patch now requires final payload row count to equal
-the independent admission row count; its byte check correctly treats raw UTF-8
-admission bytes as a lower bound for serialized JSON bytes. The patch has passed
-focused and full store tests, Python gate tests, workspace Clippy, fmt and diff
-checks; a full D14 run on its exact new candidate has not started. No production
-schema, migration, API, permission, default path, retention policy or threshold
-changed. All runs use isolated synthetic homes.
+**Current disposition (2026-12-24):** corrected gate candidate `3990e434a685fae1273cf110250cc782811fe7a6` completed all seven unpruned D14 workloads in `/tmp/opencode/d08r-size-3990e434/`. The ignored harness exited 0 after 2,248.98 s, but D14 is **OVERALL FAIL**: payload-heavy remains 83.971184% (22,917,120 / 27,291,648 B) against the unchanged 30% allocated-byte ceiling. Attestation is **FAIL** and promotion is **DO_NOT_PROMOTE**. Candidate-bound D08R proof suite is 23/0/3 ignored with all expected tests present; production strict pager/decode remain **BLOCKED**, `production_safety=false`. All 87 checksum entries independently matched path, raw size, allocated size and SHA-256, with no missing, mismatched or unlisted files. The gate-completeness fix requires final payload row equality with independent admission and treats raw UTF-8 admission bytes as a lower bound for serialized JSON. No production schema, migration, API, permission, default path, retention policy or threshold changed. All runs use isolated synthetic homes.
 
-Historical evidence sections below remain tied to each named candidate SHA and
-snapshot. Earlier `35fbbf2`, `ece9b528`, and pre-owner-decision results are
-historical, not current evidence.
+Historical sections below are tied to their named candidate SHA and snapshot. Earlier `35fbbf2`, `ece9b528`, and `b794780a` results are not the current run.
 
-## Latest report-corrected D14 run (`b794780a`, measurement FAIL; 2026-12-24)
+## Latest corrected-candidate D14 run (`3990e434`, measurement FAIL; 2026-12-24)
+
+The full ignored runner was run on exact clean candidate
+`3990e434a685fae1273cf110250cc782811fe7a6`:
+`AGENTURM_D14_OUTPUT_DIR=/tmp/opencode/d08r-size-3990e434 cargo test --locked
+-p agenturm-store --lib v2_d14_full_qualification_runner -- --ignored
+--nocapture --test-threads=1`. It attempted all seven unpruned workloads and
+completed in 2,248.98 s (harness exit 0); this is not qualification.
+`d14-evidence.json` reports `overall_size_gate_status=FAIL` and
+`d14-attestation.json` reports `status=FAIL`, `decision=DO_NOT_PROMOTE`.
+
+| Profile | Allocated archive / baseline | Remaining | Size gate |
+|---|---:|---:|---|
+| tool-heavy | 3,641,344 / 12,857,344 B | 28.321121% | PASS |
+| tiny | 294,912 / 983,040 B | 30.000000% | PASS (inclusive boundary) |
+| standard | 3,420,160 / 15,273,984 B | 22.392062% | PASS |
+| large | 150,593,536 / 765,054,976 B | 19.684015% | PASS |
+| telemetry-heavy | 23,367,680 / 189,624,320 B | 12.323145% | PASS |
+| payload-heavy | 22,917,120 / 27,291,648 B | 83.971184% | FAIL |
+| long-id | 4,153,344 / 82,382,848 B | 5.041515% | PASS |
+
+Payload-heavy exceeds the fixed 8,187,494 B budget by 14,729,626 B. The
+post-compaction table reports 4,000 rows, exactly matching
+`admission.payload_rows=4000`; it has 4,000 history-sequence bindings and 4,000
+archive locators. `admission.payload_bytes=16,384,000` is raw UTF-8 text, while
+`payload_table.raw_bytes=16,480,000` is canonical uncompressed JSON with
+serialization overhead (a 96,000 B difference). Serialized JSON is required to
+be at least the raw-text lower bound, not equal. Compressed frames total
+8,809,262 B; table/index allocation is 18,726,912 + 626,688 = 19,353,600 B;
+full archive allocation is 22,917,120 B. The run reports 401 locator maps,
+617,808 compressed map bytes, 1,871,872 allocated map bytes, zero unsupported
+hot payload rows/bytes, and `measurement_stage=post_compaction`.
+
+The corrected Rust/Python validators enforce row equality, the raw-text byte
+lower bound, and locator-map `record_count` equality with the D10 header. The
+candidate-bound D08R proof suite is 23 passed / 0 failed / 3 intentionally
+ignored; all expected tests are present, including map-count tamper coverage.
+A03/A04/D07 pass and the isolated decode marker passes. However,
+`strict_pager_runtime_bound=BLOCKED` (sampled `unsafe_resume`, overshoot=1),
+`decode_memory_bound=BLOCKED`, and `production_safety=false`; the passing
+candidate-bound test marker does not establish production safety.
+
+Independent checksum audit of `/tmp/opencode/d08r-size-3990e434/checksums.json`
+recomputed all 87 unique entries: 0 missing, 0 size/allocation/SHA mismatches,
+0 unlisted or stale paths. Manifest self-hash is intentionally omitted.
+
+## Prior report-corrected D14 run (`b794780a`, measurement FAIL; gate gap fixed in 3990e434)
 
 The full ignored runner attempted all seven unpruned workloads against exact
 candidate `b794780a410b6256d867c87ade2e5f6c9179eae5` in
@@ -45,17 +76,15 @@ text; `payload_table.raw_bytes=16,480,000` counts canonical uncompressed JSON
 including serialization overhead. These are different metrics, not a byte-count
 mismatch. Compressed frames total 8,809,262 B. Table/index allocation is
 18,726,912 + 626,688 = 19,353,600 B; full archive allocation is 22,917,120 B
-against the fixed 8,187,494 B budget, over by 14,729,626 B. The observed data
-retention is complete, but the b794 validator did not require final rows to equal
-independent `admission.payload_rows`, leaving a gate-completeness hole. The
-separate pending patch adds that exact row equality and requires JSON bytes to
-be at least the admitted raw-text lower bound; it also validates stored locator
-map `record_count` against the D10 header. Rust/Python regressions cover row
-deletion, byte lower-bound and map-count tampering. Validation passed D14-cost
-10/10, D08R 23/0/3 ignored, Python gate 23/23, full store 561/0/13 ignored with
-all integration binaries passing, strict workspace Clippy, fmt and diff. This
-patch is uncommitted in `/tmp/opencode/wt-v2-d08r-admission-count-35fbbf2`; no
-full D14 run has yet been performed on its exact candidate.
+against the fixed 8,187,494 B budget, over by 14,729,626 B. The observed b794 data retention is complete, but its validator did not require
+final rows to equal independent `admission.payload_rows`, leaving a
+gate-completeness hole. The correction is committed as
+`3990e434a685fae1273cf110250cc782811fe7a6` and the corrected exact-candidate
+run above confirms 4,000/4,000 rows plus the JSON-byte lower-bound invariant.
+Rust/Python regressions cover self-consistent row deletion, byte lower-bound and
+map-count tampering. Validation passed D14-cost 10/10, D08R 23/0/3 ignored,
+Python gate 23/23, full store 561/0/13 ignored with all integration binaries,
+strict workspace Clippy, fmt and diff.
 
 D08R evidence on b794: proof suite 22/0/3 ignored with expected inventory
 complete; A03/A04/D07 pass and isolated decode probe passes. Production strict
@@ -165,37 +194,26 @@ savings can be credited. Payload-heavy `d14_payloads` has 8,398,910 B of
 `dbstat` unused-page space and a 524,288 B `d14_payloads_by_request` index;
 these values alone do not prove a safe repacking strategy.
 
-### Current prototype revision and report-correction status
+### Current prototype revision and report status
 
 Canonical P0 redesign issue: `agenturm-acy.4.9.3`. Prototype code commit
 `bba7b97b` adds D14 test schema `1403`, compressed digest-bound
 `d14_locator_maps`, and D10 external-locator frame flag `2`. Report correction
-`323a50866255506fb902d59d257f3c5853f26f2f` fixes the
-`ExternalInlineReplay` label and captures payload table/index allocation after
-compaction. Documentation for that run was committed locally as
-`b794780a410b6256d867c87ade2e5f6c9179eae5`; the branch is not pushed. The
-complete b794 result is above and remains D14 FAIL/DO_NOT_PROMOTE.
+`323a50866255506fb902d59d257f3c5853f26f2f` fixes the `ExternalInlineReplay`
+label and captures payload table/index allocation after compaction. The
+admission-gate correction is committed as
+`3990e434a685fae1273cf110250cc782811fe7a6`; exact full-run results are above.
+Worktree `/tmp/opencode/wt-v2-d08r-admission-count-35fbbf2` is clean at that
+candidate SHA; no PR has been opened yet.
 
-The b794 result exposed a gate-completeness hole: final payload rows were
-validated against table-derived counts but not against the independent
-`admission.payload_rows`. A separate worktree
-`/tmp/opencode/wt-v2-d08r-admission-count-35fbbf2`, branch
-`task/d08r-admission-payload-count-35fbbf2`, contains an uncommitted patch that
-requires exact final row-count equality, treats raw UTF-8 admission bytes as a
-lower bound for canonical uncompressed JSON bytes, validates persisted locator
-map `record_count` against the D10 header, and adds row-drop, byte-lower-bound,
-and map-count-tamper tests. The 16,384,000 B admission value is raw text; the
-16,480,000 B table value is serialized JSON with overhead, so equality is not a
-valid invariant. No retention, threshold, payload-sharing or production change
-was made.
-
-Patch validation passed D14-cost 10/10, D08R 23/0/3 ignored, Python D08 gate
-23/23, full `agenturm-store` 561/0/13 ignored with all integration binaries,
-strict workspace Clippy, fmt and diff checks. No full D14 run exists yet for the
-corrected code; no PR is open. The next step is to commit the reviewed test-only
-correction and refreshed report, then run all seven unpruned workloads against
-that exact clean SHA. Keep the 30% gate and DO_NOT_PROMOTE until size, strict
-pager, decode and safety gates all pass honestly.
+Validation on the corrected candidate: D14-cost 10/10, D08R 23/0/3 ignored,
+Python D08 gate 23/23, full `agenturm-store` 561/0/13 ignored with all
+integration binaries, strict workspace Clippy, fmt and diff. All seven D14
+profiles ran; payload-heavy remains FAIL at 83.971184%, and production pager,
+decode and safety remain BLOCKED. The exact candidate is **DO_NOT_PROMOTE**.
+The next size-design step must reduce the retained per-source payload footprint
+without dropping rows, changing the 30% gate, sharing across sources or altering
+production paths.
 
 ## Historical candidate and scope (eb92b056)
 
