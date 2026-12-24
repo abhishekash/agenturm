@@ -83,10 +83,42 @@
 <body>
 <main>
   <h1>D14 archive layout decision: D10/D11 research candidate</h1>
-  <p class="status"><strong>Status: seven unpruned workloads attempted; six pass the 30% physical reclamation size gate, payload-heavy fails honestly with an owner/architecture decision blocker for attached telemetry payload ownership, and format promotion is DO_NOT_PROMOTE.</strong> The D14 evidence gate records strict pager runtime bounds, decode-memory proof, and the separately blocked D08 safety proof suite as <strong>BLOCKED</strong>. D08R follow-ups close test-only candidate-bound pager runtime accounting and record an isolated candidate-bound decoder-memory qualification <strong>PASS</strong> against owner-approved initial test-probe ceilings; this neither approves production decode-memory bounds nor changes D14 gate fields or implies production safety. The frozen V5 <code>CompactStore</code> comparison arm is preserved, but V5 is not the archive candidate. This work is test-only/prototype; it adds no production schema, migration, format allocation, public API, or permission change and does not promote V5. All runs used isolated synthetic homes only.</p>
-  <p class="status"><strong>D08R candidate-bound safety follow-ups:</strong> on composed D14 candidate base <code>cba82457b1782ebf7124de620917e136e08c332b</code>, test-only candidate-bound A03 parity, A04 kill/disk-full/interruption/recovery, D07 access/mixed/corruption, grant-revocation, and backup/restore proofs pass; <code>agenturm-acy.4.9.2.1</code> closes candidate-bound strict pager runtime accounting and the exact hard-cap proof. <code>agenturm-acy.4.9.2</code> (branch <code>v2/d08r-decode</code>, base <code>f55d7f03f31f839311129a05fca40001daaa7a2b</code>) records an isolated candidate-bound decoder-memory qualification <strong>PASS</strong> under owner-approved initial test-probe ceilings. <code>agenturm-acy.4.9.2.2</code> implements the 2026-12-23 owner decision on <code>InlineReplay</code> revocation semantics as test-only candidate schema <code>1402</code>. Production enforcement, D08 safety, and promotion remain blocked; no threshold, production schema/wiring/migration, public API, or gate field changed.</p>
+  <p class="status"><strong>Current disposition (2026-12-23):</strong> exact-main D14 candidate <code>35fbbf2fc5e4dd3dc3bc147ca717182279c4fb05</code> is <strong>OVERALL FAIL</strong>. Six of seven unpruned profiles fail the unchanged 30% allocated-size ceiling; only long-id passes. The test-only D08R candidate proof suite passes (21 passed, 0 failed, 3 intentionally ignored, all expected tests present), but strict production pager/decode bounds remain <strong>BLOCKED</strong>, <code>production_safety=false</code>, attestation <strong>FAIL</strong>, and promotion is <code>DO_NOT_PROMOTE</code>. No production schema, migration, format allocation, API, permission, default path, or threshold changed. All runs used isolated synthetic homes.</p>
+  <p class="status"><strong>Current test-only safety state:</strong> A03/A04/D07, grant-revocation and backup/restore markers pass on the exact candidate. The isolated decode probe and pager accounting/cap pass only in test qualification scope. Production strict pager/decode bounds remain blocked; the sampled pager result was <code>unsafe_resume</code>, overshoot=1. The D14 gate remains FAIL and no production safety inference is made.</p>
 
-  <h2>Candidate and scope</h2>
+  <h2>Current exact-main requalification (post-PR #692, 2026-12-23)</h2>
+  <ul>
+    <li>Evidence directory: <code>/tmp/opencode/d08r-post-gate-35fbbf2/</code>; files <code>d14-evidence.json</code>, <code>d08r-evidence.json</code>, <code>d14-attestation.json</code>, <code>checksums.json</code>. Harness exit was 0; independent read-only audit (workflow <code>01eb9798-09e7-40d9-998f-c0fdb11a6e65</code>, child <code>15e27be2-ab97-4768-a400-2b3787c5854c</code>) verified 87/87 listed checksums. The audit briefly created seven unlisted zero-byte <code>history.sqlite-wal</code> files after manifest generation; after verifying they were task-generated, unlisted, empty and unused, they were removed. The final evidence tree again contains 87 files and the manifest is exhaustive; no listed artifact changed. Harness success is not qualification success.</li>
+    <li>Gate formula remains <code>archive_allocated_bytes * 100 &lt;= baseline_allocated_bytes * 30</code>, independently for each profile. No averages, pruning, free-page discounts or threshold changes.</li>
+  </ul>
+  <div class="table-wrap"><table><thead><tr><th>Profile</th><th class="num">Raw remaining</th><th class="num">Allocated remaining</th><th class="num">Allocated archive / baseline</th><th>Size gate</th></tr></thead><tbody>
+  <tr><td>tool-heavy</td><td class="num">44.409047%</td><td class="num">44.409047%</td><td class="num">5,709,824 / 12,857,344 B</td><td>FAIL</td></tr>
+  <tr><td>tiny</td><td class="num">42.083333%</td><td class="num">42.083333%</td><td class="num">413,696 / 983,040 B</td><td>FAIL</td></tr>
+  <tr><td>standard</td><td class="num">37.168142%</td><td class="num">37.168142%</td><td class="num">5,677,056 / 15,273,984 B</td><td>FAIL</td></tr>
+  <tr><td>large</td><td class="num">35.524146%</td><td class="num">35.524301%</td><td class="num">271,781,888 / 765,059,072 B</td><td>FAIL</td></tr>
+  <tr><td>telemetry-heavy</td><td class="num">30.160925%</td><td class="num">30.163085%</td><td class="num">57,196,544 / 189,624,320 B</td><td>FAIL</td></tr>
+  <tr><td>payload-heavy</td><td class="num">83.791085%</td><td class="num">83.806093%</td><td class="num">22,872,064 / 27,291,648 B</td><td>FAIL</td></tr>
+  <tr><td>long-id</td><td class="num">19.827972%</td><td class="num">19.827972%</td><td class="num">16,334,848 / 82,382,848 B</td><td>PASS</td></tr>
+  </tbody></table></div>
+  <p>Payload-heavy retains all 4,000 rows: 16,480,000 uncompressed B / 8,809,262 compressed-frame B; payload table+index 19,353,600 B; metadata-only 3,870,720 B. Full allocation 22,872,064 B exceeds the fixed 8,187,494 B budget by 14,684,570 B; unsupported-hot rows/bytes are zero. The owner decision rejects cross-source sharing and permits only per-source explicitly granted test-candidate compression. Payload-heavy remains a documented <strong>non-PASS</strong> exception; overall D14 remains FAIL.</p>
+  <h3>Read-only SQLite dbstat attribution</h3>
+  <p>The main DB has zero freelist pages; unoccupied bytes inside B-tree pages are not free-page savings. Physical totals include the 32,768-byte SHM sidecar.</p>
+  <div class="table-wrap"><table><thead><tr><th>Profile</th><th class="num">d10_compact_blocks</th><th class="num">d14_inline_keys</th><th class="num">d14_inline_keys_by_block</th><th class="num">d14_payloads</th><th class="num">Main DB pages</th></tr></thead><tbody>
+  <tr><td>tool-heavy</td><td class="num">2,465,792</td><td class="num">2,285,568</td><td class="num">708,608</td><td>—</td><td class="num">5,677,056</td></tr>
+  <tr><td>tiny</td><td class="num">126,976</td><td class="num">114,688</td><td class="num">40,960</td><td>—</td><td class="num">380,928</td></tr>
+  <tr><td>standard</td><td class="num">2,461,696</td><td class="num">2,281,472</td><td class="num">708,608</td><td>—</td><td class="num">5,644,288</td></tr>
+  <tr><td>large</td><td class="num">116,310,016</td><td class="num">115,494,912</td><td class="num">35,799,040</td><td>—</td><td class="num">271,745,024</td></tr>
+  <tr><td>telemetry-heavy</td><td class="num">18,481,152</td><td class="num">24,944,640</td><td class="num">12,845,056</td><td>—</td><td class="num">57,159,680</td></tr>
+  <tr><td>payload-heavy</td><td class="num">1,642,496</td><td class="num">1,220,608</td><td class="num">581,632</td><td class="num">18,440,192</td><td class="num">22,835,200</td></tr>
+  <tr><td>long-id</td><td class="num">2,641,920</td><td class="num">7,450,624</td><td class="num">5,484,544</td><td>—</td><td class="num">16,302,080</td></tr>
+  </tbody></table></div>
+  <p>This is a size-research lead, not permission to delete an index. <code>d14_inline_keys</code> carries both event and record digests for exact replay, conflict checks and revoked-grant isolation. Any compact replacement must preserve these semantics, recovery and all candidate read limits. Payload-heavy <code>d14_payloads</code> has 8,398,910 B dbstat unused-page space and a 524,288 B request index; neither number alone proves safe repacking.</p>
+  <h3>Current next step: test-only locator-map prototype</h3>
+  <p>Canonical P0 redesign issue: <code>agenturm-acy.4.9.3</code>. The test-only prototype code is committed locally as <code>bba7b97b</code> on branch <code>task/d08r-size-redesign-35fbbf2</code> in <code>/tmp/opencode/wt-v2-d08r-size-redesign-35fbbf2</code>; it is not pushed and has no full D14 evidence yet. Documentation-only updates remain in the worktree and must be committed before the exact-candidate run. Test schema <code>1403</code> adds compressed, digest-bound <code>d14_locator_maps</code> rows per block and D10 external-locator frame flag <code>2</code>. Maps retain event id, revision, both digests, ordinal, observed time and history sequence; external frames remove duplicate digest/replay copies. Exact replay keeps the capped 256-owner-block scan and validates its map. Telemetry payload rows bind request/batch sequence to block/ordinal on journal recovery, so mapping validation loads at most one bounded 128-record map. No production schema, migration, grant, default, permission or API changed.</p>
+  <p>Focused validation: D08R safety 22 passed/0 failed/3 intentionally ignored; D14-focused 26/0/2; full <code>agenturm-store</code> 559 passed/0 failed/13 ignored (all integration binaries passed); strict workspace Clippy, fmt and Python D08 gate tests 21/21 passed. The max-size D08R decode probe includes exact replay and external-map decoding: peak requested 843,898 B, retained 143,962 B, locator-map frame 9,097 B, under approved isolated ceilings. This is not a production safety claim.</p>
+  <p>No full seven-profile D14 run has been executed on the prototype. Commit the pending documentation-only updates, bind fresh evidence to that clean commit (which contains code <code>bba7b97b</code>), and run every unpruned profile. Preserve the 30% allocated gate, all fixtures, exact replay/grant/revocation/recovery/read bounds and payload-heavy non-PASS. If required profiles cannot pass without weakening contracts, record no-go and obtain an owner decision. No promotion.</p>
+
+  <h2>Historical candidate and scope (eb92b056)</h2>
   <ul>
     <li>Ticket: <code>agenturm-acy.4.18</code> (D14).</li>
     <li>Base SHA: <code>3210add0cfbd7c5c70f8c3f2bc166c2998177eda</code>.</li>
@@ -99,7 +131,7 @@
     <li>Evidence artifacts: <code>/tmp/opencode/d14-out-eb92b056/d14-evidence.json</code>, <code>d14-attestation.json</code>, <code>checksums.json</code>, and the sealed/reclaimed <code>work/</code> layouts. The evidence binds seed <code>35035</code>, candidate SHA <code>eb92b056...</code>, and every workload to one SHA.</li>
   </ul>
 
-  <h2>Transactional lifecycle exercised</h2>
+  <h2>Historical transactional lifecycle exercised (eb92b056)</h2>
   <p>Every workload uses real admission and reader APIs, not fixture tables assembled offline:</p>
   <ol>
     <li>A fresh V1 baseline store and a fresh D14 candidate store admit every A01 fixture batch through real <code>commit_batch</code>/<code>admit_batch</code> transactions.</li>
@@ -112,7 +144,7 @@
   </ol>
   <p>The 30% gate is evaluated only on the physically reclaimed after layout: <code>archive_allocated_bytes * 100 &lt;= baseline_allocated_bytes * 30</code>. No averages, no workload pruning, no threshold changes, and free SQLite pages are never counted as savings. The sealed-before layout is recorded diagnostically; its allocated bytes are deliberately larger than the reclaimed layout.</p>
 
-  <h2>Gate measurements</h2>
+  <h2>Historical gate measurements (eb92b056)</h2>
   <p>All byte counts are filesystem allocated bytes unless marked raw. Baseline raw and allocated differ only where filesystem block allocation rounds the file. Final reclaimed layouts contain exactly three counted entries: the main <code>history.sqlite</code>, its <code>032768</code>-byte <code>-shm</code> sidecar, and a zero-byte owner lock file. WAL and journal are zero in final layouts; the candidate uses WAL during the lifecycle. The allocation attribution reports main/locator/replay/blob components within the sealed/reclaimed main database.</p>
   <div class="table-wrap">
     <table>
@@ -162,7 +194,8 @@
   </div>
   <p>The extra archived record per workload is the replay probe. All seven workloads passed integrity, corrupt-block rejection, exact archived replay, fixture last-batch replay, grant revocation, owner-only database files, and final WAL truncation. <code>payload-heavy</code> fails <strong>only</strong> the size gate and reports an honest unsupported attached-payload blocker: 4,000 rows / 16,480,000 stored raw bytes remain in the candidate <code>d14_payloads</code> table because D04/D10 metadata archiving does not archive attached telemetry payload text. Its 30% budget is 8,187,494 bytes; remaining unsupported payload bytes alone exceed that budget. This failed evidence is preserved, not pruned or hidden.</p>
 
-  <h2>Attached telemetry payload ownership blocker (agenturm-acy.4.9.1)</h2>
+  <h2>Historical payload ownership analysis before the 2026-12-23 decision (agenturm-acy.4.9.1)</h2>
+  <p class="status"><strong>Superseding owner decision:</strong> cross-source payload sharing/dedup is rejected. Per-source, explicitly granted test-candidate compression is allowed with bounded decoding, integrity, replay, revocation and restore proofs. PR #689 implemented that test-only path; current evidence remains FAIL at 83.806093% allocated.</p>
   <p>Ticket <code>agenturm-acy.4.9.1</code> ([D08R-blocker], branch <code>v2/d08r-payload</code>, base <code>cba82457b1782ebf7124de620917e136e08c332b</code>) investigated whether a test-only research candidate can archive the attached telemetry payload rows under the A06 compact SQLite + bounded in-store Zstd block model while preserving source/event/revision/digest/grant/slot/correction semantics, exact replay, bounded reads, backup/restore, and supported reclamation. The result is a blocked owner/architecture decision, not an implementation: no candidate format, compaction behavior, threshold, fixture, schema, or evidence was changed in this ticket.</p>
   <p>Measured facts from the preserved payload-heavy evidence and baseline database (<code>/tmp/opencode/d14-out-eb92b056/</code>):</p>
   <ul>
@@ -171,21 +204,21 @@
     <li>The baseline allocated size is 27,291,648 bytes, so the fixed 30% budget is <code>floor(27,291,648 * 30 / 100) = 8,187,494</code> bytes. The per-source payload entropy floor alone exceeds the budget by 4,506 bytes. In addition, the existing mandatory metadata observations and candidate tables occupy about 2,068,480 raw bytes in the reclaimed payload-heavy database (excluding <code>d14_payloads</code>): <code>d10_compact_blocks</code> is 1,642,496 bytes and directory/admission/schema pages account for 425,984 bytes. With that metadata representation, retaining payload content per source needs at least <strong>10,260,480 raw bytes</strong> (~37.6% of baseline) before any payload-block headers or mapping indexes, making the 30% gate unattainable for the current ownership model.</li>
     <li>The 4,000 rows contain only 2,000 distinct <code>(input, output)</code> pairs because both OTLP sources carry identical payload text for the same fixture index. Cross-source content sharing would collapse unique payload entropy to 4,096,000 bytes (2,000 x 2,048), giving a provisional shared lower bound near 6,164,480 raw bytes plus payload mapping/index and frame overhead, which could plausibly fit under 8,187,494. However, the current D10/D11 grant model binds each compact block to one <code>source_id</code>, <code>access_domain</code>, <code>grant_binding</code>, and owner. Sharing payload content across source grants changes block ownership, grant isolation and revocation, exact-replay lookup, reclamation reference accounting, and backup/restore integrity semantics. The candidate also has no payload archival read path or payload content-observation kind mapping; a test-only payload format would have to define these contracts explicitly.</li>
   </ul>
-  <p>Decision requested from the format/security owner:</p>
+  <p class="muted">Historical decision request (superseded by the 2026-12-23 owner decision above):</p>
   <ol>
     <li>Approve (or reject) cross-source shared payload content storage for a test-only research candidate, specifying the grant-isolation rule for a shared content block and the ownership/reference-counting rules for revocation, reclamation, exact replay, and backup/restore; or</li>
     <li>Confirm that per-source lossless payload retention is mandatory and that the 30% gate must therefore remain honestly FAIL/blocked for payload-heavy, reporting overage/backpressure without dropping records or advancing rejected checkpoints.</li>
   </ol>
   <p>Changing the threshold, pruning payload rows, changing the fixture's shared payload values, or treating unarchived payload bytes as reclaimed would be invalid evidence and was not done. This ticket intentionally leaves the candidate code and the preserved payload-heavy failure unchanged pending that decision.</p>
 
-  <h2>Supported reclamation accounting</h2>
+  <h2>Historical supported reclamation accounting (eb92b056)</h2>
   <p>Reclamation is the test-only <code>archive_lab_composition::d14_supported_reclamation</code> lifecycle on a copied sealed archive. It reported <code>supported_lifecycle=true</code>, <code>offline_vacuum_into_substitute=false</code>, <code>sidecars_once=true</code>, <code>all_files_in_final_layout_counted=3</code>, <code>reader_interference_accounted=true</code>, owner-only permissions, verified logical equivalence and integrity, and active-reader rejection with bytes unchanged. Every final file (main, SHM, lock sidecar) is counted once; WAL/journal are included when present and are zero at rest after truncation. Peak disk and write cost are conservative sums including the sealed before layout, candidate projection copy, WAL/sidecar traffic, and cutover; they are lifecycle cost, not just the final file size. Large's peak is 1,551,713,520 bytes and conservative writes are 1,197,757,680 bytes — roughly 2.03× and 1.57× its baseline allocated size — because the supported path holds the baseline plus candidate projection concurrently. That cost is a material limitation for rollout, even where final reclamation fits.</p>
 
-  <h2>Bounded reads and limits</h2>
+  <h2>Historical bounded reads and limits (eb92b056)</h2>
   <p>Pinned D13 limits were not relaxed: sparse locator work 536, SQLite VM steps 65,536, measured pager ceiling 4,096, max decoded records 512, max decoded bytes 4,194,304, max block reads 32, max candidate keys 4,096, directory page 8, directory entries 1,024, overlap blocks 16, latest-revision rows 16, authorized owners 256; continuous locator 136, pager 2,048, block reads 16 (other limits shared). The approved page shape is <code>limit=16</code>, <code>latest_revision_only=true</code>; no variant may silently replace it.</p>
   <p>Every candidate read page completed (<code>coverage=complete</code>) and stayed within the pinned limits. The worst observed page by block reads and decoded records was telemetry-heavy <code>session-0000</code>: 2 block reads, 244 decoded records, 194,518 decoded bytes, 65 pager acquisitions, 47 locator work units (including 17 latest-revision probes with 0 extra index rows), and 685 VM steps. The long-id session page had the largest decoded bytes, 210,636 across 1 block (100 records, 50 pager acquisitions, 39 locator work units, 427 VM steps). The highest VM steps observed was telemetry-heavy's metric-owner page: 1,423 VM steps, 1 block read, 40 decoded records, 45,740 decoded bytes, 45 pager acquisitions, and 40 locator work units. Large was 1 block read, 116 decoded records, 77,841 decoded bytes, 59 pager acquisitions, 40 locator work units, and 463 VM steps. Payload-heavy's metric owner has zero fixture rows and returned zero observations with zero block reads while the span owner returned the approved 16-row page (2 block reads, 40 decoded records, 32,576 decoded bytes). All sparse/continuous pages passed.</p>
 
-  <h2>Named test evidence and failing controls</h2>
+  <h2>Historical named test evidence and failing controls (eb92b056)</h2>
   <p>Commands ran in <code>/tmp/opencode/wt-v2-d14</code> with <code>CARGO_TARGET_DIR=/tmp/opencode/target-d14</code> unless noted. Exact captured counts from the final code head:</p>
   <div class="table-wrap">
     <table>
@@ -214,7 +247,7 @@
   </ul>
   <p>Earlier failed V5-candidate and pre-fix execution evidence under <code>/tmp/opencode/d14-out-*</code> and qualification logs was preserved locally during iteration; none of it was substituted for the current SHA-bound evidence.</p>
 
-  <h2>D08R candidate-bound safety evidence (<code>agenturm-acy.4.9.2</code>)</h2>
+  <h2>Historical candidate-bound safety evidence (<code>agenturm-acy.4.9.2</code>, prior candidate)</h2>
   <p><strong>Status: candidate-bound A03/A04/D07/grant-revocation/backup-restore proofs pass; the candidate-bound strict pager runtime accounting proof closes in the 4.9.2.1 follow-up; the isolated candidate-bound decoder memory qualification records PASS under owner decision 2026-12-23 for test-only probe scope, while the D14 gate's decode-memory bound field, production decode-memory approval, and D08 safety proof remain BLOCKED.</strong> This is test-only evidence on the composed D14 candidate; it does not promote V5 or any candidate format and does not infer production safety from the small probe sample.</p>
 
   <h3>Candidate and scope</h3>
@@ -315,15 +348,15 @@
     </table>
   </div>
 
-  <h3>Handoff</h3>
-  <p>Accept the D08R test-only candidate-bound safety evidence, the 4.9.2.1 pager runtime accounting closure, the 4.9.2 owner-approved isolated decode-memory qualification PASS, and the 4.9.2.2 InlineReplay revocation rework without promotion or production-safety inference. Keep D14 promotion, production pager/decode enforcement, and D08 safety evidence BLOCKED; the payload-heavy size gate and independent hard-bound review remain unresolved.</p>
+  <h3>Historical handoff (prior candidate)</h3>
+  <p>This handoff applied to the earlier candidate and is superseded by the current exact-main requalification above. Preserve the test-only scope, production hard-bound blocks, and no-promotion rule.</p>
 
-  <h2>Decision and handoff</h2>
+  <h2>Historical decision and handoff (eb92b056)</h2>
   <p><code>format_decision.decision = DO_NOT_PROMOTE</code>: <code>size_gate_status = FAIL</code>, <code>safety_proof_status = BLOCKED</code>, <code>strict_pager_runtime_bound = BLOCKED</code>, <code>decode_memory_bound = BLOCKED</code>. The overall D14 gate is <strong>FAIL</strong> because the payload-heavy workload fails and because measured pager/decode ceilings are not hard runtime proofs. No format promotion, production wiring, migration, public API, or permission change is proposed.</p>
 
   <h3>Limitations and unresolved risks</h3>
   <ul>
-    <li>Payload-heavy remains blocked by unsupported hot attached telemetry payload bytes. As quantified in the ownership blocker section, per-source lossless retention has an 8,192,000-byte payload entropy floor, already above the 8,187,494-byte budget; only cross-source sharing or an explicit acceptance of the overage can satisfy the 30% gate, and that decision is not approved here.</li>
+    <li>In this historical snapshot, payload-heavy remained blocked because attached telemetry payload bytes were unsupported/hot. The owner decision and per-source archival support were added later; current exact-main evidence and the unchanged non-PASS rule appear above.</li>
     <li>Supported reclamation temporarily needs roughly the baseline + candidate projection on disk (large peak 1.55 GB, writes 1.20 GB); free-space preflight rejects unsafe runs but this is a real rollout cost.</li>
     <li>D10 <code>InlineReplay</code> exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production format guarantee. Large currently has 8,001 owner blocks across sessions, and the exact replay probe only targets its owner's block.</li>
     <li>Candidate 1402 inline key discovery fails closed when <code>d14_inline_keys</code> is absent or incomplete: absence falls back to legacy full-block decoding, which rejects any archive containing a revoked grant. Conflict detection and unrelated-owner compaction therefore require an intact candidate key index.</li>
@@ -331,7 +364,7 @@
     <li>Candidate work-summary tables are omitted from the research schema; the V5 comparison arm retains its historical work-summary separation behavior.</li>
     <li>Reclamation helper is in the test-only <code>archive_lab</code> composition; the existing production <code>physical_compaction</code> path intentionally rejects candidate schema version <code>36</code> (not supported by production <code>SCHEMA_VERSION=35</code>) and was not changed.</li>
   </ul>
-  <p><strong>Next step:</strong> accept this honest D14 evidence decision (no format promotion), then obtain the format/security owner decision on cross-source attached payload storage versus mandatory per-source overage (agenturm-acy.4.9.1), and address hard runtime-bound proof gaps in follow-up tickets before any candidate can be promoted.</p>
+  <p><strong>Historical next step:</strong> obtain the format/security owner decision and address hard runtime-bound gaps. The owner decision and later candidate-bound proofs are recorded above; the current size redesign is tracked in <code>agenturm-acy.4.9.3</code>. No candidate may be promoted while current size gates fail or production hard bounds remain blocked.</p>
 </main>
 </body>
 </html>
