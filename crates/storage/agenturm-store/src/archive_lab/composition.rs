@@ -2838,7 +2838,7 @@ fn qualify_candidate_workload(
             "strict runtime pager hard bound remains BLOCKED; measured ceilings are not hard bounds",
             "decode-memory bounded runtime proof remains BLOCKED",
             "free pages are not treated as disk savings; allocated bytes include database and sidecars",
-            "D10 inline replay exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production rollout"
+            "D10 external-locator exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production rollout"
         ]
     }))
 }
@@ -2946,7 +2946,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 21] = [
+const D08R_PROOF_TESTS: [&str; 22] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2955,7 +2955,8 @@ const D08R_PROOF_TESTS: [&str; 21] = [
     "v2_d08r_d07_concurrent_revocation_before_write_transaction",
     "v2_d08r_d07_concurrent_revocation_compaction_recovery",
     "v2_d08r_d07_corrupt_candidate_rejects_backup_reads_and_restore",
-    "v2_d08r_d07_inline_key_index_corruption_fails_closed",
+    "v2_d08r_d07_locator_map_corruption_fails_closed",
+    "v2_d08r_d07_locator_map_frame_tamper_fails_closed",
     "v2_d08r_d07_mixed_candidate_backup_restore_table_parity",
     "v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation",
     "v2_d08r_decode_memory_approval_controls",
@@ -3177,7 +3178,7 @@ fn d08r_candidate_bound_evidence_reports_complete_suite_without_promoting() {
     let evidence = candidate_bound_d08r_evidence(&candidate_sha, &json!({"workloads": []}));
     let proof_suite = &evidence["proof_suite"];
     assert_eq!(proof_suite["status"], "PASS");
-    assert_eq!(proof_suite["passed"], 21);
+    assert_eq!(proof_suite["passed"], 22);
     assert_eq!(proof_suite["failed"], 0);
     assert_eq!(proof_suite["ignored_child_probes"], 3);
     assert_eq!(proof_suite["all_expected_tests_present"], true);
@@ -3641,6 +3642,21 @@ fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
             },
         )
         .map_err(|error| format!("measure candidate telemetry payload components: {error}"))?;
+    let history_sequence_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d14_payloads WHERE history_sequence > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count telemetry payload history sequences: {error}"))?;
+    let archive_locator_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d14_payloads
+             WHERE archive_block_id IS NOT NULL AND archive_record_ordinal IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count telemetry payload archive locators: {error}"))?;
     let payload_grant_rows: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM d10_grants WHERE kind = 'telemetry.span_payload'",
@@ -3669,6 +3685,8 @@ fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
         "grant_access_domain_bytes": grant_access_domain_bytes,
         "event_mapping_bytes": event_mapping_bytes,
         "request_mapping_bytes": request_mapping_bytes,
+        "history_sequence_rows": history_sequence_rows,
+        "archive_locator_rows": archive_locator_rows,
         "payload_grant_rows": payload_grant_rows,
         "table_allocated_bytes": table_allocated_bytes,
         "supporting_index_allocated_bytes": index_allocated_bytes,
@@ -4196,6 +4214,11 @@ fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
     let block_bytes =
         scalar("SELECT COALESCE(SUM(length(CAST(frame AS BLOB))),0) FROM d10_compact_blocks")?;
     let directory_rows = scalar("SELECT COUNT(*) FROM d14_directory")?;
+    let locator_maps = scalar("SELECT COUNT(*) FROM d14_locator_maps")?;
+    let locator_map_bytes =
+        scalar("SELECT COALESCE(SUM(length(locator_frame)),0) FROM d14_locator_maps")?;
+    let locator_map_allocated_bytes =
+        scalar("SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name = 'd14_locator_maps'")?;
     let hot_rows = scalar("SELECT COUNT(*) FROM d14_hot_rows")?;
     let payload_rows = scalar("SELECT COUNT(*) FROM d14_payloads")?;
     let payload_bytes = scalar("SELECT COALESCE(SUM(uncompressed_len),0) FROM d14_payloads")?;
@@ -4206,6 +4229,9 @@ fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
         "hot_locators": hot_rows,
         "archived_blocks": blocks,
         "directory_rows": directory_rows,
+        "locator_map_rows": locator_maps,
+        "locator_map_bytes": locator_map_bytes,
+        "locator_map_allocated_bytes": locator_map_allocated_bytes,
         "archived_block_bytes": block_bytes,
         "payload_rows": payload_rows,
         "payload_raw_bytes": payload_bytes,
@@ -4224,6 +4250,7 @@ fn candidate_replay_inventory(archive: &CandidateStore) -> Value {
     json!({
         "d10_compact_blocks": scalar("SELECT COUNT(*) FROM d10_compact_blocks"),
         "d14_directory": scalar("SELECT COUNT(*) FROM d14_directory"),
+        "d14_locator_maps": scalar("SELECT COUNT(*) FROM d14_locator_maps"),
         "d14_hot_rows": scalar("SELECT COUNT(*) FROM d14_hot_rows"),
         "d14_admitted_batches": scalar("SELECT COUNT(*) FROM d14_admitted_batches"),
         "d10_batches": scalar("SELECT COUNT(*) FROM d10_batches"),

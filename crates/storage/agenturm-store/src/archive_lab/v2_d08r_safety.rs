@@ -1,4 +1,4 @@
-//! D08R safety proofs bound to the D14 candidate schema (1402).
+//! D08R safety proofs bound to the D14 candidate schema (1403).
 //!
 //! Test-only code: candidate-bound A03 parity, A04 fault/recovery races,
 //! D07 access/mixed/corruption, grant revocation, backup/restore, strict
@@ -2062,9 +2062,9 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
 
     // Two independent owners: setup archived grant A's block. Persist a fresh
     // distinct grant B and capture its owner/session handles, then revoke A
-    // before B admits or compacts anything. Candidate InlineReplay keeps its
-    // key index without decoding revoked blocks, so B can still archive, read,
-    // and replay its own evidence after A is revoked.
+    // before B admits or compacts anything. The external locator map keeps
+    // replay/conflict metadata without decoding revoked blocks, so B can still
+    // archive, read, and replay its own evidence after A is revoked.
     let grant_b = persist_usage_grant(
         &mut archive,
         D08R_SOURCE_A,
@@ -2402,7 +2402,7 @@ fn v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation() {
     let mut archive = CandidateStore::create_fresh(&db).expect("create isolation candidate");
 
     // Owner A archives on source A, then is revoked. Its event key and digests
-    // stay in the candidate inline key index so conflict detection remains
+    // stay in the candidate external locator map so conflict detection remains
     // mandatory without decoding revoked content.
     let grant_a = persist_usage_grant(
         &mut archive,
@@ -2527,7 +2527,7 @@ fn v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation() {
 
     // Owner C on revoked A's source attempts to archive a conflicting record
     // with the same event key but different content. Conflict detection must
-    // consult the inline key index, fail closed, and not reveal A's content.
+    // consult the external locator map, fail closed, and not reveal A's content.
     let grant_c = persist_usage_grant(
         &mut archive,
         D08R_SOURCE_A,
@@ -2849,7 +2849,7 @@ fn v2_d08r_d07_concurrent_revocation_before_write_transaction() {
 }
 
 #[test]
-fn v2_d08r_d07_inline_key_index_corruption_fails_closed() {
+fn v2_d08r_d07_locator_map_corruption_fails_closed() {
     let scratch = Scratch::new("d08r-d07-index-corrupt");
     let db = scratch.root.join("index-corrupt.sqlite");
     let mut archive = CandidateStore::create_fresh(&db).expect("create index-corrupt candidate");
@@ -2896,21 +2896,21 @@ fn v2_d08r_d07_inline_key_index_corruption_fails_closed() {
 
     let deleted = archive
         .diagnostic_connection()
-        .execute("DELETE FROM d14_inline_keys", [])
-        .expect("delete inline key index rows");
+        .execute("DELETE FROM d14_locator_maps", [])
+        .expect("delete locator map rows");
     assert_eq!(deleted, 1);
     let integrity_error = archive
         .check_integrity()
-        .expect_err("missing inline key index must fail integrity");
+        .expect_err("missing locator map must fail integrity");
     assert!(
-        integrity_error.to_string().contains("inline key index"),
+        integrity_error.to_string().contains("locator map"),
         "unexpected integrity error: {integrity_error}"
     );
     let compact_error = archive
         .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
-        .expect_err("incomplete inline key index must fail closed");
+        .expect_err("incomplete locator map must fail closed");
     assert!(
-        compact_error.contains("inline key index"),
+        compact_error.contains("locator map"),
         "unexpected incomplete index error: {compact_error}"
     );
     assert!(!compact_error.contains("61") && !compact_error.contains("index-a-1"));
@@ -2922,19 +2922,18 @@ fn v2_d08r_d07_inline_key_index_corruption_fails_closed() {
         .expect("journal count");
     assert_eq!(journal_count, 0);
 
-    // If the key index table is missing entirely, candidate compaction falls
-    // back to the legacy persisted-block authentication path and still fails
-    // closed on revoked grant A rather than silently skipping it.
+    // If the map table is missing entirely, the external-locator arm must fail
+    // closed without falling back to decoding revoked block A content.
     archive
         .diagnostic_connection()
-        .execute("DROP TABLE d14_inline_keys", [])
-        .expect("drop inline key table");
+        .execute("DROP TABLE d14_locator_maps", [])
+        .expect("drop locator map table");
     let fallback_error = archive
         .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
-        .expect_err("missing key index table must not bypass revocation");
+        .expect_err("missing locator map must not bypass revocation");
     assert!(
-        fallback_error.contains("grant changed") || fallback_error.contains("revoked"),
-        "unexpected missing-index fallback error: {fallback_error}"
+        fallback_error.contains("locator map table is missing"),
+        "unexpected missing-map fallback error: {fallback_error}"
     );
     assert_eq!(
         candidate_counts(&archive).expect("counts after corruption"),
@@ -2946,6 +2945,33 @@ fn v2_d08r_d07_inline_key_index_corruption_fails_closed() {
             .exact_replay(&handle_b, source_key, "index-b-1", 0)
             .expect("hot B replay still authorized")
             .is_some()
+    );
+}
+
+#[test]
+fn v2_d08r_d07_locator_map_frame_tamper_fails_closed() {
+    let scratch = Scratch::new("d08r-d07-map-tamper");
+    let (db, _grant, _domain, _source_key) =
+        setup_d07_archive(&scratch.root, "map-tamper").expect("setup locator map candidate");
+    let connection = Connection::open(&db).expect("open locator map tamper case");
+    let changed = connection
+        .execute(
+            "UPDATE d14_locator_maps SET map_digest = zeroblob(32)
+             WHERE block_id = (SELECT MIN(block_id) FROM d14_locator_maps)",
+            [],
+        )
+        .expect("tamper locator map digest");
+    assert_eq!(changed, 1);
+    drop(connection);
+    let archive = CandidateStore::open_existing(&db).expect("reopen tampered locator map");
+    let error = archive
+        .check_integrity()
+        .expect_err("tampered locator map must fail candidate integrity");
+    assert!(
+        error
+            .to_string()
+            .contains("locator map binding or digest mismatch"),
+        "unexpected locator map tamper error: {error}"
     );
 }
 
@@ -4305,17 +4331,30 @@ fn decode_max_read_measurement(
         .authenticate_session(grant, Some(session.to_owned()))
         .expect("decode owner")
         .owner;
+    let source_key = candidate_source_key(archive, D08R_SOURCE_A).expect("decode source key");
+    let mut session_handle = grant.clone();
+    session_handle.session_id = Some(session.to_owned());
     let (result, measurement) = alloc::measure(|| {
-        query_candidate_rows(
+        let (rows, work) = query_candidate_rows(
             archive,
             D08R_SOURCE_A,
             Some(session),
             &[owner],
             false,
             MAX_BLOCK_RECORDS,
-        )
+        )?;
+        let first = rows
+            .first()
+            .ok_or_else(|| "decode query returned no rows".to_owned())?;
+        let replay = archive
+            .exact_replay(&session_handle, source_key, &first.event_id, first.revision)
+            .map_err(|error| error.to_string())?;
+        if replay.is_none() {
+            return Err("bounded exact replay did not find the decoded candidate".to_owned());
+        }
+        Ok((rows, work))
     });
-    let (rows, work) = result.expect("decode candidate query");
+    let (rows, work) = result.expect("decode candidate query and external locator replay");
     assert_eq!(
         rows.len(),
         MAX_BLOCK_RECORDS,
@@ -4618,16 +4657,26 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
     );
     assert!(measurement.retained_delta_bytes > 0);
     assert!(measurement.alloc_calls > 0);
-    assert!(seed.stats.compressed_bytes > 16_000);
-    // D10 repeats identity fields across envelope, metadata, and replay. Even
-    // pseudorandom valid identifiers therefore compress strongly; this is a
-    // maximum decoded-size block, not a claim of a near-incompressible frame.
+    assert!(seed.stats.compressed_bytes > 0);
+    // External locator mode moves per-record digests/replay keys out of the
+    // compact block into a separately bounded locator map. This remains a
+    // maximum decoded-size block; its compressed size is not a near-incompressible
+    // frame claim. The allocation measurement also exercises exact replay so
+    // the external map and authorized block data are both included.
     assert!(
         seed.stats.frame_bytes >= seed.stats.compressed_bytes
             && seed.stats.frame_bytes <= D10_MAX_FRAME_BYTES as u64
     );
+    let locator_map_bytes: i64 = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT COALESCE(SUM(length(locator_frame)), 0) FROM d14_locator_maps",
+            [],
+            |row| row.get(0),
+        )
+        .expect("locator map size");
     println!(
-        "D08R_DECODE_MEMORY case=max_candidate_block frame_limit_bytes={D10_MAX_FRAME_BYTES} max_header_bytes={D10_MAX_HEADER_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} max_compressed_bytes={MAX_BLOCK_COMPRESSED_BYTES} block_header_bytes={} compressed_bytes={} frame_bytes={} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch} input=distinct_pseudorandom_valid_identifiers_repeated_by_d10",
+        "D08R_DECODE_MEMORY case=max_candidate_block frame_limit_bytes={D10_MAX_FRAME_BYTES} max_header_bytes={D10_MAX_HEADER_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} max_compressed_bytes={MAX_BLOCK_COMPRESSED_BYTES} block_header_bytes={} compressed_bytes={} frame_bytes={} locator_map_bytes={locator_map_bytes} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch} input=distinct_pseudorandom_valid_identifiers_repeated_by_d10",
         seed.stats.header_len,
         seed.stats.compressed_bytes,
         seed.stats.frame_bytes,

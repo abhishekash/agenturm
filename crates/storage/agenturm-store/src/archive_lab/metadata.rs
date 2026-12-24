@@ -63,6 +63,11 @@ const MAX_IDENTITY_BYTES: usize = 512;
 const MAX_BLOCK_ITERATOR_LIMIT: usize = 8;
 const MAX_EXACT_LOOKUP_SCAN_BLOCKS: usize = 256;
 const FLAG_INLINE_REPLAY: u8 = 1;
+const FLAG_EXTERNAL_INLINE_REPLAY: u8 = 2;
+const LOCATOR_MAP_MAGIC: [u8; 8] = *b"AGURMIDX";
+const LOCATOR_MAP_VERSION: u8 = 1;
+const LOCATOR_MAP_MAX_FRAME_BYTES: usize = 48 * 1024;
+const LOCATOR_MAP_DIGEST_DOMAIN: &[u8] = b"agenturm-d14-locator-map/1\0";
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const LEGACY_ZSTD_MAGICS: [[u8; 4]; 8] = [
@@ -82,6 +87,7 @@ pub(crate) enum Arm {
     LookupOnly,
     InlineReplay,
     InlineReplayTimeIndex,
+    ExternalInlineReplay,
 }
 
 impl Arm {
@@ -91,6 +97,7 @@ impl Arm {
             Self::LookupOnly => "lookup-only",
             Self::InlineReplay => "inline-replay",
             Self::InlineReplayTimeIndex => "inline-replay-time-index",
+            Self::ExternalInlineReplay => "external-inline-replay",
         }
     }
 
@@ -100,6 +107,20 @@ impl Arm {
 
     fn has_inline_replay(self) -> bool {
         matches!(self, Self::InlineReplay | Self::InlineReplayTimeIndex)
+    }
+
+    fn has_external_locator_map(self) -> bool {
+        matches!(self, Self::ExternalInlineReplay)
+    }
+
+    fn compact_flag(self) -> u8 {
+        if self.has_inline_replay() {
+            FLAG_INLINE_REPLAY
+        } else if self.has_external_locator_map() {
+            FLAG_EXTERNAL_INLINE_REPLAY
+        } else {
+            0
+        }
     }
 
     fn has_time_index(self) -> bool {
@@ -1559,7 +1580,7 @@ fn build_metadata_and_records(
     auth: &AuthenticatedGrant,
     block_id: i64,
     entries: &[CompactEntry],
-    inline_replay: bool,
+    frame_flag: u8,
 ) -> Result<BuiltMetadataAndRecords, D10Error> {
     if entries.is_empty() {
         return Err(D10Error::TooManyRecords {
@@ -1626,7 +1647,15 @@ fn build_metadata_and_records(
     )?;
     let (times, time_dictionary) = build_time_dictionary(entries)?;
 
-    let flags = if inline_replay { FLAG_INLINE_REPLAY } else { 0 };
+    let inline_replay = frame_flag == FLAG_INLINE_REPLAY;
+    let external_locator_map = frame_flag == FLAG_EXTERNAL_INLINE_REPLAY;
+    if !matches!(
+        frame_flag,
+        0 | FLAG_INLINE_REPLAY | FLAG_EXTERNAL_INLINE_REPLAY
+    ) {
+        return Err(D10Error::InvalidInput("compact frame flag is unsupported"));
+    }
+    let flags = frame_flag;
     let mut metadata = Vec::new();
     metadata.extend_from_slice(&COMPACT_META_MAGIC);
     metadata.extend_from_slice(&COMPACT_META_VERSION.to_le_bytes());
@@ -1680,16 +1709,18 @@ fn build_metadata_and_records(
             .ok_or(D10Error::Corrupt("time reference"))?;
         metadata.push((time_ref + 1) as u8);
         metadata.push(state_code(&locator.state));
-        metadata.extend_from_slice(&locator.event_digest);
-        match locator.state {
-            LocatorState::Archive { record_digest, .. } => {
-                metadata.push(1);
-                metadata.extend_from_slice(&record_digest);
-            }
-            _ => {
-                return Err(D10Error::InvalidInput(
-                    "block metadata state is not archived",
-                ));
+        if !external_locator_map {
+            metadata.extend_from_slice(&locator.event_digest);
+            match locator.state {
+                LocatorState::Archive { record_digest, .. } => {
+                    metadata.push(1);
+                    metadata.extend_from_slice(&record_digest);
+                }
+                _ => {
+                    return Err(D10Error::InvalidInput(
+                        "block metadata state is not archived",
+                    ));
+                }
             }
         }
     }
@@ -1769,18 +1800,46 @@ fn encode_compact_block(
     entries: &[CompactEntry],
     inline_replay: bool,
 ) -> Result<EncodedCompactBlock, D10Error> {
+    encode_compact_block_with_flag(
+        auth,
+        block_id,
+        entries,
+        if inline_replay { FLAG_INLINE_REPLAY } else { 0 },
+    )
+}
+
+fn encode_compact_block_for_arm(
+    auth: &AuthenticatedGrant,
+    block_id: i64,
+    entries: &[CompactEntry],
+    arm: Arm,
+) -> Result<EncodedCompactBlock, D10Error> {
+    if !arm.is_compact() {
+        return Err(D10Error::InvalidInput(
+            "compact encoder requires a compact arm",
+        ));
+    }
+    encode_compact_block_with_flag(auth, block_id, entries, arm.compact_flag())
+}
+
+fn encode_compact_block_with_flag(
+    auth: &AuthenticatedGrant,
+    block_id: i64,
+    entries: &[CompactEntry],
+    frame_flag: u8,
+) -> Result<EncodedCompactBlock, D10Error> {
     if block_id <= 0 {
         return Err(D10Error::InvalidInput("block_id is not positive"));
     }
     let (uncompressed, records, first, last, layout) =
-        build_metadata_and_records(auth, block_id, entries, inline_replay)?;
+        build_metadata_and_records(auth, block_id, entries, frame_flag)?;
     let records_len = records.len();
     let metadata_len = uncompressed.len() - records_len;
     let payload_sha256 = sha256(&uncompressed);
     let compressed = zstd_compress_bounded(&uncompressed)?;
     let uncompressed_len = uncompressed.len();
     let compressed_len = compressed.len();
-    let flags = if inline_replay { FLAG_INLINE_REPLAY } else { 0 };
+    let flags = frame_flag;
     let mut variable = Vec::new();
     variable.extend_from_slice(&auth.source_key.to_le_bytes());
     variable.extend_from_slice(&block_id.to_le_bytes());
@@ -1865,7 +1924,7 @@ fn parse_fixed_and_variable_header<'a>(
         return Err(D10Error::Corrupt("unsupported compact codec"));
     }
     let flags = frame[10];
-    if flags & !FLAG_INLINE_REPLAY != 0 {
+    if !matches!(flags, 0 | FLAG_INLINE_REPLAY | FLAG_EXTERNAL_INLINE_REPLAY) {
         return Err(D10Error::Corrupt("unsupported compact flags"));
     }
     if frame[11] != 0 {
@@ -2025,20 +2084,25 @@ fn decode_compact_frame(
         let turn_ref = reader.read_u8()?;
         let time_ref = reader.read_u8()?;
         let state = reader.read_u8()?;
-        let event_digest: [u8; 32] = reader
-            .read_exact(32)?
-            .try_into()
-            .map_err(|_| D10Error::Truncated)?;
-        let digest_present = reader.read_u8()?;
-        if digest_present != 1 {
-            return Err(D10Error::Corrupt(
-                "archive record is missing its record digest",
-            ));
-        }
-        let record_digest: [u8; 32] = reader
-            .read_exact(32)?
-            .try_into()
-            .map_err(|_| D10Error::Truncated)?;
+        let (event_digest, record_digest) = if header.flags == FLAG_EXTERNAL_INLINE_REPLAY {
+            ([0; 32], [0; 32])
+        } else {
+            let event_digest: [u8; 32] = reader
+                .read_exact(32)?
+                .try_into()
+                .map_err(|_| D10Error::Truncated)?;
+            let digest_present = reader.read_u8()?;
+            if digest_present != 1 {
+                return Err(D10Error::Corrupt(
+                    "archive record is missing its record digest",
+                ));
+            }
+            let record_digest: [u8; 32] = reader
+                .read_exact(32)?
+                .try_into()
+                .map_err(|_| D10Error::Truncated)?;
+            (event_digest, record_digest)
+        };
         if state != 1 {
             return Err(D10Error::Corrupt("block record state is not archive"));
         }
@@ -2058,7 +2122,9 @@ fn decode_compact_frame(
         if !key_set.insert((event_id.as_bytes().to_vec(), revision)) {
             return Err(D10Error::Corrupt("duplicate exact key within block"));
         }
-        if !digest_set.insert((event_digest, revision)) {
+        if header.flags != FLAG_EXTERNAL_INLINE_REPLAY
+            && !digest_set.insert((event_digest, revision))
+        {
             return Err(D10Error::ExternalBytesConflict);
         }
         locators.push(ObservationLocator {
@@ -2144,11 +2210,30 @@ fn decode_compact_frame(
     let replay_len = reader.offset - replay_start;
     let metadata_len = reader.offset;
     let mut entries = Vec::with_capacity(header.record_count);
-    for (ordinal, locator) in locators.into_iter().enumerate() {
+    for (ordinal, mut locator) in locators.into_iter().enumerate() {
         let len = reader.read_u32()? as usize;
         let envelope_bytes = reader.read_exact(len)?.to_vec();
-        let LocatorState::Archive { record_digest, .. } = locator.state else {
-            return Err(D10Error::Corrupt("decoded locator state"));
+        let record_digest = if header.flags == FLAG_EXTERNAL_INLINE_REPLAY {
+            let envelope = EvidenceEnvelopeV4::decode(&envelope_bytes)
+                .map_err(|_| D10Error::Envelope("archived envelope does not decode"))?;
+            let event_digest = sha256(&envelope.payload);
+            let record_digest = sha256(&envelope_bytes);
+            locator.event_digest = event_digest;
+            locator.state = LocatorState::Archive {
+                block_id: header.block_id,
+                record_ordinal: u8::try_from(ordinal)
+                    .map_err(|_| D10Error::Corrupt("external locator ordinal range"))?,
+                record_digest,
+            };
+            if !digest_set.insert((event_digest, locator.revision)) {
+                return Err(D10Error::ExternalBytesConflict);
+            }
+            record_digest
+        } else {
+            let LocatorState::Archive { record_digest, .. } = locator.state else {
+                return Err(D10Error::Corrupt("decoded locator state"));
+            };
+            record_digest
         };
         if sha256(&envelope_bytes) != record_digest {
             return Err(D10Error::Corrupt(
@@ -2304,7 +2389,7 @@ fn read_compact_block_by_id_auth(
         || header.metadata_version != i64::from(COMPACT_META_VERSION)
         || header.frame_version != i64::from(COMPACT_VERSION)
         || header.codec_id != i64::from(COMPACT_CODEC)
-        || !(0..=i64::from(FLAG_INLINE_REPLAY)).contains(&header.flags)
+        || !(0..=i64::from(FLAG_EXTERNAL_INLINE_REPLAY)).contains(&header.flags)
         || !(1..=COMPACT_MAX_RECORDS as i64).contains(&header.record_count)
         || !(1..=COMPACT_MAX_UNCOMPRESSED_BYTES as i64).contains(&header.uncompressed_len)
         || !(1..=COMPACT_MAX_COMPRESSED_BYTES as i64).contains(&header.compressed_len)
@@ -2679,7 +2764,7 @@ CREATE TABLE d10_compact_blocks (
     metadata_version INTEGER NOT NULL CHECK(metadata_version = 1),
     frame_version INTEGER NOT NULL CHECK(frame_version = 1),
     codec_id INTEGER NOT NULL CHECK(codec_id = 1),
-    flags INTEGER NOT NULL CHECK(flags IN (0, 1)),
+    flags INTEGER NOT NULL CHECK(flags IN (0, 1, 2)),
     record_count INTEGER NOT NULL CHECK(record_count BETWEEN 1 AND 128),
     uncompressed_len INTEGER NOT NULL CHECK(uncompressed_len BETWEEN 1 AND 262144),
     compressed_len INTEGER NOT NULL CHECK(compressed_len BETWEEN 1 AND 524288),
@@ -2700,6 +2785,22 @@ CREATE TABLE d10_compact_blocks (
 CREATE INDEX d10_compact_blocks_by_owner_time
     ON d10_compact_blocks
        (source_key, session_id, access_domain, first_observed_at_unix_ns, block_id);
+"#;
+
+const EXTERNAL_LOCATOR_SCHEMA: &str = r#"
+CREATE TABLE d14_locator_maps (
+    block_id INTEGER NOT NULL PRIMARY KEY
+        REFERENCES d10_compact_blocks(block_id) CHECK(block_id > 0),
+    source_key INTEGER NOT NULL REFERENCES d10_sources(source_key),
+    record_count INTEGER NOT NULL CHECK(record_count BETWEEN 1 AND 128),
+    map_version INTEGER NOT NULL CHECK(map_version = 1),
+    map_uncompressed_len INTEGER NOT NULL
+        CHECK(map_uncompressed_len BETWEEN 1 AND 49152),
+    map_digest BLOB NOT NULL
+        CHECK(typeof(map_digest) = 'blob' AND length(map_digest) = 32),
+    locator_frame BLOB NOT NULL
+        CHECK(typeof(locator_frame) = 'blob' AND length(locator_frame) BETWEEN 1 AND 49152)
+) WITHOUT ROWID;
 "#;
 
 const LOOKUP_SCHEMA: &str = r#"
@@ -2796,6 +2897,10 @@ fn create_prototype_schema(connection: &Connection, arm: Arm) -> Result<(), D10E
             if arm.has_time_index() {
                 connection.execute_batch(TIME_INDEX_SCHEMA)?;
             }
+        }
+        Arm::ExternalInlineReplay => {
+            connection.execute_batch(COMPACT_SCHEMA)?;
+            connection.execute_batch(EXTERNAL_LOCATOR_SCHEMA)?;
         }
     }
     replay_index::validate_schema(connection)?;
@@ -2968,11 +3073,11 @@ fn build_full_store(
                     .get(source_id)
                     .ok_or(D10Error::InvalidInput("missing source grant"))?;
                 let auth = base_auth.with_session(block.owner.session_id().map(str::to_owned))?;
-                source_blocks.push(encode_compact_block(
+                source_blocks.push(encode_compact_block_for_arm(
                     &auth,
                     block.block_id,
                     &block.entries,
-                    arm.has_inline_replay(),
+                    arm,
                 )?);
             }
             if !source_blocks.is_empty() {
@@ -3002,6 +3107,9 @@ struct ExistingKey {
     event_digest: [u8; 32],
     record_digest: Option<[u8; 32]>,
     state: ExistingLookupState,
+    block_id: Option<i64>,
+    record_ordinal: Option<u8>,
+    history_sequence: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3019,22 +3127,249 @@ type ExistingKeyIndex = (
     BTreeMap<(i64, [u8; 32], u32), Vec<u8>>,
 );
 
-fn inline_key_index_present(connection: &Connection) -> Result<bool, D10Error> {
+fn locator_map_index_present(connection: &Connection) -> Result<bool, D10Error> {
     let present: i64 = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                       WHERE type = 'table' AND name = 'd14_inline_keys')",
+                       WHERE type = 'table' AND name = 'd14_locator_maps')",
         [],
         |row| row.get(0),
     )?;
     Ok(present != 0)
 }
 
-/// Load candidate inline replay conflict keys from the persisted candidate key
-/// index without decoding existing blocks. The index is metadata only: it
-/// allows unrelated authorized owners to compact, conflict-check, and replay
-/// without touching revoked block content. Structural completeness is checked
-/// fail-closed against the persisted block headers.
-fn load_inline_key_index(connection: &Connection) -> Result<ExistingKeyIndex, D10Error> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CandidateLocatorMapEntry {
+    pub(crate) source_key: i64,
+    pub(crate) event_id: String,
+    pub(crate) revision: u32,
+    pub(crate) event_digest: [u8; 32],
+    pub(crate) record_digest: [u8; 32],
+    pub(crate) block_id: i64,
+    pub(crate) record_ordinal: u8,
+    pub(crate) observed_at_unix_ns: i64,
+    pub(crate) history_sequence: i64,
+}
+
+fn locator_map_digest(
+    source_key: i64,
+    block_id: i64,
+    record_count: usize,
+    uncompressed_len: usize,
+    frame: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(LOCATOR_MAP_DIGEST_DOMAIN);
+    hasher.update(source_key.to_le_bytes());
+    hasher.update(block_id.to_le_bytes());
+    hasher.update((record_count as u16).to_le_bytes());
+    hasher.update((uncompressed_len as u32).to_le_bytes());
+    hasher.update(frame);
+    hasher.finalize().into()
+}
+
+fn encode_candidate_locator_map(
+    block: &EncodedCompactBlock,
+) -> Result<(Vec<u8>, usize, [u8; 32]), D10Error> {
+    if !(1..=COMPACT_MAX_RECORDS).contains(&block.entries.len()) {
+        return Err(D10Error::InvalidInput(
+            "locator map record count is outside bounds",
+        ));
+    }
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&LOCATOR_MAP_MAGIC);
+    raw.push(LOCATOR_MAP_VERSION);
+    raw.extend_from_slice(&(block.entries.len() as u16).to_le_bytes());
+    let mut previous_event_id = Vec::new();
+    for (ordinal, entry) in block.entries.iter().enumerate() {
+        let locator = &entry.locator;
+        let LocatorState::Archive {
+            record_ordinal,
+            record_digest,
+            ..
+        } = locator.state
+        else {
+            return Err(D10Error::InvalidInput("locator map entry is not archived"));
+        };
+        if usize::from(record_ordinal) != ordinal
+            || locator.source_key != block.source_key
+            || locator.event_id.is_empty()
+            || locator.event_id.len() > MAX_EVENT_ID_BYTES
+            || locator.history_sequence == 0
+        {
+            return Err(D10Error::Corrupt("locator map source/order bounds"));
+        }
+        let event_id = locator.event_id.as_bytes();
+        let prefix_len = previous_event_id
+            .iter()
+            .zip(event_id)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let suffix = &event_id[prefix_len..];
+        raw.push(record_ordinal);
+        raw.extend_from_slice(&(prefix_len as u16).to_le_bytes());
+        raw.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+        raw.extend_from_slice(suffix);
+        raw.extend_from_slice(&locator.revision.to_le_bytes());
+        raw.extend_from_slice(&locator.event_digest);
+        raw.extend_from_slice(&record_digest);
+        raw.extend_from_slice(&locator.observed_at_unix_ns.to_le_bytes());
+        raw.extend_from_slice(&locator.history_sequence.to_le_bytes());
+        previous_event_id.clear();
+        previous_event_id.extend_from_slice(event_id);
+    }
+    if raw.len() > LOCATOR_MAP_MAX_FRAME_BYTES {
+        return Err(D10Error::BlockTooLarge {
+            bytes: raw.len(),
+            limit: LOCATOR_MAP_MAX_FRAME_BYTES,
+        });
+    }
+    let uncompressed_len = raw.len();
+    let frame = zstd_compress_bounded(&raw)?;
+    if frame.len() > LOCATOR_MAP_MAX_FRAME_BYTES {
+        return Err(D10Error::BlockTooLarge {
+            bytes: frame.len(),
+            limit: LOCATOR_MAP_MAX_FRAME_BYTES,
+        });
+    }
+    let digest = locator_map_digest(
+        block.source_key,
+        block.block_id,
+        block.entries.len(),
+        uncompressed_len,
+        &frame,
+    );
+    Ok((frame, uncompressed_len, digest))
+}
+
+pub(crate) fn load_candidate_locator_map(
+    connection: &Connection,
+    block_id: i64,
+    source_key: i64,
+    record_count: i64,
+    first_observed_at_unix_ns: i64,
+    last_observed_at_unix_ns: i64,
+) -> Result<Vec<CandidateLocatorMapEntry>, D10Error> {
+    if !(1..=COMPACT_MAX_RECORDS as i64).contains(&record_count)
+        || last_observed_at_unix_ns < first_observed_at_unix_ns
+    {
+        return Err(D10Error::Corrupt("locator map block header bounds"));
+    }
+    type Row = (i64, i64, Vec<u8>, i64, Vec<u8>);
+    let row: Option<Row> = connection
+        .query_row(
+            "SELECT source_key, map_version, map_digest, map_uncompressed_len, locator_frame
+             FROM d14_locator_maps WHERE block_id = ?1",
+            [block_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((stored_source_key, map_version, digest, declared_len, frame)) = row else {
+        return Err(D10Error::Corrupt("compact block locator map is missing"));
+    };
+    let declared_len = usize::try_from(declared_len)
+        .map_err(|_| D10Error::Corrupt("locator map length is invalid"))?;
+    if stored_source_key != source_key
+        || map_version != i64::from(LOCATOR_MAP_VERSION)
+        || declared_len == 0
+        || declared_len > LOCATOR_MAP_MAX_FRAME_BYTES
+        || frame.is_empty()
+        || frame.len() > LOCATOR_MAP_MAX_FRAME_BYTES
+        || digest.as_slice()
+            != locator_map_digest(
+                source_key,
+                block_id,
+                record_count as usize,
+                declared_len,
+                &frame,
+            )
+            .as_slice()
+    {
+        return Err(D10Error::Corrupt("locator map binding or digest mismatch"));
+    }
+    let raw = zstd_decompress_bounded(&frame, declared_len)?;
+    let mut reader = Reader::new(&raw);
+    if reader.read_exact(8)? != LOCATOR_MAP_MAGIC {
+        return Err(D10Error::Corrupt("locator map magic"));
+    }
+    if reader.read_u8()? != LOCATOR_MAP_VERSION {
+        return Err(D10Error::Corrupt("locator map version"));
+    }
+    let map_count = usize::from(reader.read_u16()?);
+    if map_count != record_count as usize {
+        return Err(D10Error::Corrupt("locator map entry count"));
+    }
+    let mut previous_event_id = Vec::new();
+    let mut entries = Vec::with_capacity(map_count);
+    for expected_ordinal in 0..map_count {
+        let record_ordinal = reader.read_u8()?;
+        let prefix_len = usize::from(reader.read_u16()?);
+        let suffix_len = usize::from(reader.read_u16()?);
+        if usize::from(record_ordinal) != expected_ordinal
+            || prefix_len > previous_event_id.len()
+            || prefix_len.saturating_add(suffix_len) > MAX_EVENT_ID_BYTES
+        {
+            return Err(D10Error::Corrupt("locator map ordinal or event prefix"));
+        }
+        let suffix = reader.read_exact(suffix_len)?;
+        let mut event_bytes = previous_event_id[..prefix_len].to_vec();
+        event_bytes.extend_from_slice(suffix);
+        if event_bytes.is_empty() || event_bytes.len() > MAX_EVENT_ID_BYTES {
+            return Err(D10Error::Corrupt("locator map event id bounds"));
+        }
+        let event_id = String::from_utf8(event_bytes.clone())
+            .map_err(|_| D10Error::Corrupt("locator map event id utf8"))?;
+        let revision = reader.read_u32()?;
+        let event_digest: [u8; 32] = reader
+            .read_exact(32)?
+            .try_into()
+            .map_err(|_| D10Error::Truncated)?;
+        let record_digest: [u8; 32] = reader
+            .read_exact(32)?
+            .try_into()
+            .map_err(|_| D10Error::Truncated)?;
+        let observed_at_unix_ns = i64::try_from(reader.read_u64()?)
+            .map_err(|_| D10Error::Corrupt("locator map observed time overflow"))?;
+        let history_sequence = i64::try_from(reader.read_u64()?)
+            .map_err(|_| D10Error::Corrupt("locator map history sequence overflow"))?;
+        if observed_at_unix_ns < first_observed_at_unix_ns
+            || observed_at_unix_ns > last_observed_at_unix_ns
+            || history_sequence <= 0
+        {
+            return Err(D10Error::Corrupt("locator map entry bounds"));
+        }
+        entries.push(CandidateLocatorMapEntry {
+            source_key,
+            event_id,
+            revision,
+            event_digest,
+            record_digest,
+            block_id,
+            record_ordinal,
+            observed_at_unix_ns,
+            history_sequence,
+        });
+        previous_event_id = event_bytes;
+    }
+    if reader.remaining() != 0 {
+        return Err(D10Error::TrailingData);
+    }
+    Ok(entries)
+}
+
+/// Load candidate exact keys from the persisted external locator maps without
+/// decoding existing blocks. The maps are metadata only: they allow unrelated
+/// authorized owners to compact and conflict-check without touching revoked
+/// block content. Structural completeness is checked fail-closed against the
+/// persisted block headers.
+fn load_candidate_locator_index(connection: &Connection) -> Result<ExistingKeyIndex, D10Error> {
     let mut block_info: BTreeMap<i64, (i64, i64, i64, i64)> = BTreeMap::new();
     {
         let mut statement = connection.prepare(
@@ -3062,96 +3397,61 @@ fn load_inline_key_index(connection: &Connection) -> Result<ExistingKeyIndex, D1
                     )
                     .is_some()
             {
-                return Err(D10Error::Corrupt("inline key index block header"));
+                return Err(D10Error::Corrupt("locator map block header"));
             }
         }
     }
+    let map_count: i64 =
+        connection.query_row("SELECT COUNT(*) FROM d14_locator_maps", [], |row| {
+            row.get(0)
+        })?;
+    if usize::try_from(map_count).ok() != Some(block_info.len()) {
+        return Err(D10Error::Corrupt(
+            "locator map count differs from block count",
+        ));
+    }
     let mut keys = BTreeMap::new();
     let mut digests = BTreeMap::new();
-    let mut block_counts: BTreeMap<i64, i64> = BTreeMap::new();
-    {
-        let mut statement = connection.prepare(
-            "SELECT source_key, event_id, revision, event_digest, record_digest, block_id,
-                    record_ordinal, observed_at_unix_ns, history_sequence
-             FROM d14_inline_keys
-             ORDER BY block_id, record_ordinal",
+    for (block_id, (source_key, record_count, first_observed, last_observed)) in &block_info {
+        let entries = load_candidate_locator_map(
+            connection,
+            *block_id,
+            *source_key,
+            *record_count,
+            *first_observed,
+            *last_observed,
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-            ))
-        })?;
-        for row in rows {
-            let (
-                source_key,
-                event_id,
-                revision,
-                event_digest,
-                record_digest,
-                block_id,
-                record_ordinal,
-                observed_at_unix_ns,
-                history_sequence,
-            ) = row?;
-            let (block_source_key, record_count, first_observed, last_observed) = block_info
-                .get(&block_id)
-                .copied()
-                .ok_or(D10Error::Corrupt("inline key index orphan block"))?;
-            let prior = block_counts.get(&block_id).copied().unwrap_or(0);
-            if source_key != block_source_key
-                || event_id.is_empty()
-                || !(0..=127).contains(&record_ordinal)
-                || record_ordinal != prior
-                || record_ordinal >= record_count
-                || observed_at_unix_ns < first_observed
-                || observed_at_unix_ns > last_observed
-                || history_sequence <= 0
-            {
-                return Err(D10Error::Corrupt("inline key index row bounds"));
+        if entries.len() as i64 != *record_count {
+            return Err(D10Error::Corrupt("locator map incomplete block"));
+        }
+        for entry in entries {
+            if entry.source_key != *source_key || entry.block_id != *block_id {
+                return Err(D10Error::Corrupt("locator map owner binding mismatch"));
             }
-            let revision =
-                u32::try_from(revision).map_err(|_| D10Error::Corrupt("inline key revision"))?;
-            let event_digest: [u8; 32] = event_digest
-                .try_into()
-                .map_err(|_| D10Error::Corrupt("inline key event digest length"))?;
-            let record_digest: [u8; 32] = record_digest
-                .try_into()
-                .map_err(|_| D10Error::Corrupt("inline key record digest length"))?;
-            let event_bytes = event_id.as_bytes().to_vec();
-            let key = (source_key, event_bytes.clone(), revision);
+            let event_bytes = entry.event_id.as_bytes().to_vec();
+            let key = (*source_key, event_bytes.clone(), entry.revision);
             if keys
                 .insert(
                     key,
                     ExistingKey {
-                        event_digest,
-                        record_digest: Some(record_digest),
+                        event_digest: entry.event_digest,
+                        record_digest: Some(entry.record_digest),
                         state: ExistingLookupState::Archive,
+                        block_id: Some(*block_id),
+                        record_ordinal: Some(entry.record_ordinal),
+                        history_sequence: Some(entry.history_sequence),
                     },
                 )
                 .is_some()
             {
-                return Err(D10Error::Corrupt("inline key index duplicate key"));
+                return Err(D10Error::Corrupt("locator map duplicate key"));
             }
-            let digest_key = (source_key, event_digest, revision);
+            let digest_key = (*source_key, entry.event_digest, entry.revision);
             if let Some(existing_event) = digests.insert(digest_key, event_bytes.clone())
                 && existing_event != event_bytes
             {
-                return Err(D10Error::Corrupt("inline key index digest conflict"));
+                return Err(D10Error::Corrupt("locator map digest conflict"));
             }
-            block_counts.insert(block_id, prior + 1);
-        }
-    }
-    for (block_id, (_, record_count, _, _)) in &block_info {
-        if block_counts.get(block_id).copied().unwrap_or(0) != *record_count {
-            return Err(D10Error::Corrupt("inline key index incomplete block"));
         }
     }
     Ok((keys, digests))
@@ -3160,7 +3460,7 @@ fn load_inline_key_index(connection: &Connection) -> Result<ExistingKeyIndex, D1
 fn load_existing_key_index(
     connection: &Connection,
     arm: Arm,
-    inline_key_index: bool,
+    candidate_locator_map: bool,
 ) -> Result<ExistingKeyIndex, D10Error> {
     let mut keys = BTreeMap::new();
     let mut digests = BTreeMap::new();
@@ -3218,6 +3518,9 @@ fn load_existing_key_index(
                     event_digest,
                     record_digest,
                     state,
+                    block_id: None,
+                    record_ordinal: None,
+                    history_sequence: None,
                 },
             );
             digests.insert(
@@ -3225,8 +3528,8 @@ fn load_existing_key_index(
                 event_id.as_bytes().to_vec(),
             );
         }
-    } else if inline_key_index {
-        return load_inline_key_index(connection);
+    } else if candidate_locator_map {
+        return load_candidate_locator_index(connection);
     } else {
         let mut statement =
             connection.prepare("SELECT block_id FROM d10_compact_blocks ORDER BY block_id")?;
@@ -3236,7 +3539,12 @@ fn load_existing_key_index(
         for block_id in block_ids {
             let decoded = read_compact_block_persisted(connection, block_id)?;
             for entry in decoded.entries {
-                let LocatorState::Archive { record_digest, .. } = entry.locator.state else {
+                let LocatorState::Archive {
+                    block_id,
+                    record_ordinal,
+                    record_digest,
+                } = entry.locator.state
+                else {
                     return Err(D10Error::Corrupt("decoded entry is not archive"));
                 };
                 let key = (
@@ -3250,6 +3558,13 @@ fn load_existing_key_index(
                         event_digest: entry.locator.event_digest,
                         record_digest: Some(record_digest),
                         state: ExistingLookupState::Archive,
+                        block_id: Some(block_id),
+                        record_ordinal: Some(record_ordinal),
+                        history_sequence: Some(
+                            i64::try_from(entry.locator.history_sequence).map_err(|_| {
+                                D10Error::Corrupt("decoded locator history sequence")
+                            })?,
+                        ),
                     },
                 );
                 digests.insert(
@@ -3266,42 +3581,29 @@ fn load_existing_key_index(
     Ok((keys, digests))
 }
 
-fn insert_inline_key_rows(
+fn insert_candidate_locator_map(
     connection: &Connection,
     block: &EncodedCompactBlock,
 ) -> Result<(), D10Error> {
-    for entry in &block.entries {
-        let locator = &entry.locator;
-        let LocatorState::Archive {
-            record_ordinal,
-            record_digest,
-            ..
-        } = locator.state
-        else {
-            return Err(D10Error::InvalidInput("inline key entry is not archive"));
-        };
-        let observed_at_unix_ns = i64::try_from(locator.observed_at_unix_ns)
-            .map_err(|_| D10Error::InvalidInput("inline key observation timestamp overflow"))?;
-        let history_sequence = i64::try_from(locator.history_sequence)
-            .map_err(|_| D10Error::InvalidInput("inline key history sequence overflow"))?;
-        connection.execute(
-            "INSERT INTO d14_inline_keys
-             (source_key, event_id, revision, event_digest, record_digest, block_id,
-              record_ordinal, observed_at_unix_ns, history_sequence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                locator.source_key,
-                locator.event_id,
-                i64::from(locator.revision),
-                locator.event_digest.as_slice(),
-                record_digest.as_slice(),
-                block.block_id,
-                i64::from(record_ordinal),
-                observed_at_unix_ns,
-                history_sequence,
-            ],
-        )?;
+    if block.flags != FLAG_EXTERNAL_INLINE_REPLAY || block.record_count != block.entries.len() {
+        return Err(D10Error::InvalidInput("candidate locator map block shape"));
     }
+    let (locator_frame, map_uncompressed_len, map_digest) = encode_candidate_locator_map(block)?;
+    connection.execute(
+        "INSERT INTO d14_locator_maps
+         (block_id, source_key, record_count, map_version, map_uncompressed_len,
+          map_digest, locator_frame)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            block.block_id,
+            block.source_key,
+            block.record_count as i64,
+            i64::from(LOCATOR_MAP_VERSION),
+            map_uncompressed_len as i64,
+            map_digest.as_slice(),
+            locator_frame,
+        ],
+    )?;
     Ok(())
 }
 
@@ -3322,12 +3624,7 @@ pub(crate) fn write_compact_blocks(
             || block.owner.source_id() != base_auth.source_id
             || block.owner.access_domain() != base_auth.access_domain
             || block.grant_binding != base_auth.grant_binding
-            || block.flags
-                != if arm.has_inline_replay() {
-                    FLAG_INLINE_REPLAY
-                } else {
-                    0
-                }
+            || block.flags != arm.compact_flag()
         {
             return Err(D10Error::ScopeDenied);
         }
@@ -3373,9 +3670,16 @@ pub(crate) fn write_compact_blocks(
     {
         return Err(D10Error::GrantChanged);
     }
-    let inline_key_index = arm.has_inline_replay() && inline_key_index_present(&transaction)?;
+    let locator_map_index = if arm.has_external_locator_map() {
+        if !locator_map_index_present(&transaction)? {
+            return Err(D10Error::Corrupt("external locator map table is missing"));
+        }
+        true
+    } else {
+        false
+    };
     let (existing_keys, existing_digests) =
-        load_existing_key_index(&transaction, arm, inline_key_index)?;
+        load_existing_key_index(&transaction, arm, locator_map_index)?;
     let mut incoming_keys: BTreeMap<(i64, Vec<u8>, u32), KeyDigests> = BTreeMap::new();
     let mut incoming_digests: BTreeMap<(i64, [u8; 32], u32), Vec<u8>> = BTreeMap::new();
     let mut hot_transitions: BTreeSet<(i64, Vec<u8>, u32)> = BTreeSet::new();
@@ -3482,8 +3786,8 @@ pub(crate) fn write_compact_blocks(
                 block.frame,
             ],
         )?;
-        if inline_key_index {
-            insert_inline_key_rows(&transaction, block)?;
+        if locator_map_index {
+            insert_candidate_locator_map(&transaction, block)?;
         }
         for entry in &block.entries {
             let locator = &entry.locator;
@@ -3713,6 +4017,13 @@ fn ensure_expected_schema(connection: &Connection, arm: Arm) -> Result<(), D10Er
             if arm.has_time_index() {
                 expected.push("d10_time_index");
             }
+        }
+        Arm::ExternalInlineReplay => {
+            expected.extend([
+                "d10_compact_blocks",
+                "d10_compact_blocks_by_owner_time",
+                "d14_locator_maps",
+            ]);
         }
     }
     for name in expected {
@@ -4049,11 +4360,7 @@ fn validate_compact(connection: &Connection, arm: Arm) -> Result<ValidationSumma
     let mut total_records = 0usize;
     for block_id in &block_ids {
         let decoded = read_compact_block_persisted(connection, *block_id)?;
-        let expected_flags = if arm.has_inline_replay() {
-            FLAG_INLINE_REPLAY
-        } else {
-            0
-        };
+        let expected_flags = arm.compact_flag();
         if decoded.flags != expected_flags {
             return Err(D10Error::Corrupt(
                 "compact block replay flag differs from arm",
@@ -4622,6 +4929,56 @@ pub(crate) fn exact_lookup(
             }
             Err(D10Error::KeyNotFound)
         }
+        Arm::ExternalInlineReplay => {
+            if !locator_map_index_present(connection)? {
+                return Err(D10Error::Corrupt("external locator map table is missing"));
+            }
+            let blocks = scan_blocks_for_auth(connection, &auth)?;
+            let mut found: Option<(&DecodedCompactBlock, usize)> = None;
+            for decoded in &blocks {
+                for (ordinal, entry) in decoded.entries.iter().enumerate() {
+                    if entry.locator.event_id == event_id && entry.locator.revision == revision {
+                        if found.is_some() {
+                            return Err(D10Error::Corrupt("duplicate external exact key"));
+                        }
+                        found = Some((decoded, ordinal));
+                    }
+                }
+            }
+            let Some((decoded, ordinal)) = found else {
+                return Err(D10Error::KeyNotFound);
+            };
+            let locator = verify_exact_entry(decoded, ordinal, event_id, revision, None, None)?;
+            let locator_keys = load_candidate_locator_map(
+                connection,
+                decoded.block_id,
+                decoded.source_key,
+                decoded.record_count as i64,
+                i64::try_from(decoded.first_observed_at_unix_ns)
+                    .map_err(|_| D10Error::Corrupt("external locator first time overflow"))?,
+                i64::try_from(decoded.last_observed_at_unix_ns)
+                    .map_err(|_| D10Error::Corrupt("external locator last time overflow"))?,
+            )?;
+            let map_entry = locator_keys
+                .iter()
+                .find(|entry| usize::from(entry.record_ordinal) == ordinal)
+                .ok_or(D10Error::Corrupt("external locator map slot missing"))?;
+            let LocatorState::Archive { record_digest, .. } = locator.state else {
+                return Err(D10Error::Corrupt("external exact lookup is not archived"));
+            };
+            if map_entry.source_key != locator.source_key
+                || map_entry.event_id != locator.event_id
+                || map_entry.revision != locator.revision
+                || map_entry.event_digest != locator.event_digest
+                || map_entry.record_digest != record_digest
+            {
+                return Err(D10Error::Corrupt(
+                    "external locator map entry differs from block",
+                ));
+            }
+            ensure_batch_exists(connection, locator.source_key, locator.history_sequence)?;
+            Ok(locator)
+        }
         Arm::InlineReplayTimeIndex => {
             let mut statement = connection.prepare(
                 "SELECT observed_at_unix_ns, block_id, record_ordinal
@@ -4711,7 +5068,7 @@ fn classify_object_name(name: &str) -> &'static str {
         "replay"
     } else if name.starts_with("d10_orig_blocks") || name.starts_with("d10_compact_blocks") {
         "blocks"
-    } else if name.starts_with("d10_orig_locators") {
+    } else if name.starts_with("d10_orig_locators") || name.starts_with("d14_locator_maps") {
         "locators"
     } else if name.starts_with("d10_lookup_replay") {
         "lookup_replay"
@@ -5058,6 +5415,28 @@ pub(crate) fn encode_or_keep_hot(
     entries: &[CompactEntry],
     inline_replay: bool,
 ) -> Result<BoundedEncodeOutcome, D10Error> {
+    encode_or_keep_hot_with_flag(
+        auth,
+        block_id,
+        entries,
+        if inline_replay { FLAG_INLINE_REPLAY } else { 0 },
+    )
+}
+
+pub(crate) fn encode_or_keep_hot_external(
+    auth: &AuthenticatedGrant,
+    block_id: i64,
+    entries: &[CompactEntry],
+) -> Result<BoundedEncodeOutcome, D10Error> {
+    encode_or_keep_hot_with_flag(auth, block_id, entries, FLAG_EXTERNAL_INLINE_REPLAY)
+}
+
+fn encode_or_keep_hot_with_flag(
+    auth: &AuthenticatedGrant,
+    block_id: i64,
+    entries: &[CompactEntry],
+    frame_flag: u8,
+) -> Result<BoundedEncodeOutcome, D10Error> {
     if entries.is_empty() {
         return Err(D10Error::InvalidInput("block candidate is empty"));
     }
@@ -5067,7 +5446,7 @@ pub(crate) fn encode_or_keep_hot(
             limit: COMPACT_MAX_RECORDS,
         });
     }
-    match encode_compact_block(auth, block_id, entries, inline_replay) {
+    match encode_compact_block_with_flag(auth, block_id, entries, frame_flag) {
         Ok(encoded) => Ok(BoundedEncodeOutcome::Encoded(Box::new(encoded))),
         Err(D10Error::BlockTooLarge { bytes, limit }) => {
             let records = entries
@@ -6917,7 +7296,7 @@ mod tests {
         cases.push(("codec", f, D10Error::Corrupt("unsupported compact codec")));
 
         let mut f = base_frame.clone();
-        f[10] = 2;
+        f[10] = 3;
         cases.push(("flags", f, D10Error::Corrupt("unsupported compact flags")));
 
         let mut f = base_frame.clone();
