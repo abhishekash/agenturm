@@ -511,6 +511,22 @@ Within this run, reusing the statement reduced batched-hybrid p95 by **66.88%**,
 
 Source `f94eaf5bb903a9260bf4c62b888b7c85c945514f` (base `d867bd4028d9769ccb2368206cc632b09813903f`), release run 1 passed in 808.05 s. Evidence: `/tmp/opencode/c10-relationship-f94eaf5b/report.json`, SHA-256 `f09f99a9089307e95b5b8142d0a54a000bcf27756b4de1feae13052ef431966e`; run log SHA-256 `617e1cb978f7e7d115eff311697af8b72223acd38974e70092bd85ad2ddf8797`; binary SHA-256 `90977abae01b0c5e6de9d10e03e8a88aac98b6dfcccbe3b4b71bd92a5aa9ab0b`.
 
+### Bounded worker-presence diagnostic (2026-12-24)
+
+After max-sequence batching and relationship statement reuse, the next test-only arm adds a single presence probe over at most 200 roster keys under the existing SQLite read fence. An absent key has no raw worker lifecycle candidate and skips the ranking query; every possible hit uses the original query and filters. A separate positive control verifies exact corrected worker state, 64-result truncation, and no leakage into a same-named session from another source. No shipping SQL, schema or behavior changes.
+
+Six order-balanced release-mode repetitions replayed the same million observations and append. This timing fixture has **no worker lifecycle rows**; it measures the sparse case, not performance on worker-rich pages. Exact hybrid page/token and indexed visible page/continuation parity passed.
+
+| Test-only arm | Refresh p50 / nearest-rank p95 (ms) |
+| --- | ---: |
+| Indexed legacy | 1.9197 / 2.4808 |
+| Hybrid + max-sequence batching + relationship statement reuse | 6.6272 / 7.0023 |
+| Same + worker-presence probe | 5.1217 / 5.3330 |
+
+The additional arm improves sparse p95 by 23.84% yet remains **2.15× indexed**. At six samples p95 is the maximum. One traced refresh replaces 200 empty worker queries with one presence query and reduces total SQL calls 606 → 407; worker query time 1.7540 ms versus 0.7815 ms for the probe. Do not compare absolute timings across separate runs. Missing worker-rich performance, full C09/migration/fault evidence, distinct release baselines, and H02 still prevent qualification; `qualified=false`.
+
+Source `1f27dee4f7db4041de158058f3aca823020b5e38` (base `ebcae4334d92709aeea1ebb9a6e8bd243a240e71`); 1 test passed in 446.17 s. Report `/tmp/opencode/c10-worker-presence-1f27dee4/report.json`, SHA-256 `3457bfcf29935e436b793ada7f58b1ee012aefa4c488a85ce4d8e6eecc52f2bd`; release test-binary SHA-256 `87e7d3d98e8b4fa6f2616dbc341a2259599954e05a4218ee6e81856c80ccda1b`; log SHA-256 `a91ef58221ad52f817d8deeea48e522a977f9aceb270bd412508d220c5c147ba`.
+
 ### Promotion recommendation and unmet gates
 
 Measured recommendation before any durable production switch:

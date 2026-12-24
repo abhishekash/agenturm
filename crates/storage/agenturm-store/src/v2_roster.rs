@@ -67,11 +67,12 @@ pub(crate) mod roster_work {
         Runner,
         Candidates,
         Worker,
+        WorkerPresence,
         Relationship,
     }
 
     impl QueryPoint {
-        const ALL: [Self; 9] = [
+        const ALL: [Self; 10] = [
             Self::CurrentRows,
             Self::HistoricalRows,
             Self::GapFloor,
@@ -80,6 +81,7 @@ pub(crate) mod roster_work {
             Self::Runner,
             Self::Candidates,
             Self::Worker,
+            Self::WorkerPresence,
             Self::Relationship,
         ];
 
@@ -100,6 +102,7 @@ pub(crate) mod roster_work {
                 Self::Runner => "runner",
                 Self::Candidates => "candidates",
                 Self::Worker => "worker",
+                Self::WorkerPresence => "worker_presence",
                 Self::Relationship => "relationship",
             }
         }
@@ -107,8 +110,8 @@ pub(crate) mod roster_work {
 
     #[derive(Clone, Debug, Default)]
     pub(crate) struct RosterWorkTrace {
-        calls: [u64; 9],
-        nanos: [u64; 9],
+        calls: [u64; QueryPoint::ALL.len()],
+        nanos: [u64; QueryPoint::ALL.len()],
     }
 
     impl RosterWorkTrace {
@@ -133,6 +136,7 @@ pub(crate) mod roster_work {
         static ENABLED: Cell<bool> = const { Cell::new(false) };
         static BATCH_MAX_SEQUENCE: Cell<bool> = const { Cell::new(false) };
         static CACHE_RELATIONSHIP: Cell<bool> = const { Cell::new(false) };
+        static PROBE_WORKER_PRESENCE: Cell<bool> = const { Cell::new(false) };
         static TRACE: RefCell<RosterWorkTrace> = RefCell::new(RosterWorkTrace::default());
     }
 
@@ -180,6 +184,22 @@ pub(crate) mod roster_work {
 
     pub(super) fn cache_relationship_enabled() -> bool {
         CACHE_RELATIONSHIP.get()
+    }
+
+    pub(super) struct ProbeWorkerPresenceGuard(bool);
+
+    impl Drop for ProbeWorkerPresenceGuard {
+        fn drop(&mut self) {
+            PROBE_WORKER_PRESENCE.set(self.0);
+        }
+    }
+
+    pub(super) fn probe_worker_presence_guard() -> ProbeWorkerPresenceGuard {
+        ProbeWorkerPresenceGuard(PROBE_WORKER_PRESENCE.replace(true))
+    }
+
+    pub(super) fn probe_worker_presence_enabled() -> bool {
+        PROBE_WORKER_PRESENCE.get()
     }
 
     pub(crate) fn snapshot() -> RosterWorkTrace {
@@ -552,6 +572,17 @@ pub(crate) fn query_sessions_batched_with_cached_relationship_for_test(
     query_sessions_batched_max_sequence_for_test(connection, query)
 }
 
+/// Current-page C10 diagnostic only. Probe raw worker presence inside the
+/// same read fence; run the unchanged worker query for every possible hit.
+#[cfg(test)]
+pub(crate) fn query_sessions_with_worker_presence_for_test(
+    connection: &Connection,
+    query: &SessionQuery,
+) -> Result<SessionPage> {
+    let _guard = roster_work::probe_worker_presence_guard();
+    query_sessions_batched_with_cached_relationship_for_test(connection, query)
+}
+
 pub(crate) fn query_sessions_from_sources(
     connection: &Connection,
     query: &SessionQuery,
@@ -670,6 +701,15 @@ fn query_sessions_impl(
             } else {
                 None
             };
+            #[cfg(test)]
+            let worker_presence = if roster_work::probe_worker_presence_enabled() && !preview {
+                Some(probe_worker_presence(
+                    connection,
+                    &rows[..rows.len().min(query.limit)],
+                )?)
+            } else {
+                None
+            };
             let has_more = !preview && rows.len() > query.limit;
             for row in rows.into_iter().take(query.limit) {
                 let source_id = parse_harness_id(&row.source_id)?;
@@ -701,6 +741,9 @@ fn query_sessions_impl(
                         watermark,
                         &mut gaps,
                         batch_max_sequences.as_ref(),
+                        worker_presence
+                            .as_ref()
+                            .is_none_or(|present| present.contains(&(source_key, session_key))),
                     )?;
                     #[cfg(not(test))]
                     let facts = load_facts(
@@ -766,6 +809,7 @@ fn query_sessions_impl(
                         watermark,
                         &mut gaps,
                         None,
+                        true,
                     )?;
                     #[cfg(not(test))]
                     let facts = load_facts(
@@ -1354,12 +1398,63 @@ fn batch_main_lifecycle_max_sequences(
     Ok(result)
 }
 
+// Presence intentionally ignores watermark, correction and retention filters.
+// A false positive only repeats the ordinary query; a miss proves that no
+// row can satisfy it within this fenced SQLite read.
+#[cfg(test)]
+fn probe_worker_presence(
+    connection: &Connection,
+    rows: &[CurrentSummaryRow],
+) -> Result<BTreeSet<(i64, i64)>> {
+    if rows.len() > MAX_SESSION_PAGE_SIZE || rows.len().saturating_mul(2) > 999 {
+        return Err(StoreError::Invalid(
+            "worker-presence probe exceeds page/bind cap",
+        ));
+    }
+    if rows.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut values = Vec::with_capacity(rows.len() * 2);
+    let mut sql = String::from("WITH page(source_key, session_key) AS (VALUES ");
+    for (index, row) in rows.iter().enumerate() {
+        let source_key = row
+            .source_key
+            .ok_or(StoreError::Invalid("stored session identity is invalid"))?;
+        let session_key = row
+            .session_key
+            .ok_or(StoreError::Invalid("stored session identity is invalid"))?;
+        if index != 0 {
+            sql.push(',');
+        }
+        sql.push_str("(?, ?)");
+        values.extend([source_key, session_key]);
+    }
+    sql.push_str(
+        ") SELECT page.source_key, page.session_key FROM page WHERE EXISTS (
+        SELECT 1 FROM agenturm_observations AS lifecycle
+        INDEXED BY agenturm_worker_lifecycles_by_session
+        WHERE lifecycle.session_key = page.session_key AND lifecycle.source_key = page.source_key
+          AND lifecycle.worker_id IS NOT NULL AND lifecycle.turn_id IS NOT NULL
+          AND lifecycle.kind_code = 9)",
+    );
+    let trace = roster_work::begin_query();
+    let mut statement = connection.prepare(&sql)?;
+    let present = statement
+        .query_map(params_from_iter(values), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    roster_work::finish_query(roster_work::QueryPoint::WorkerPresence, trace);
+    Ok(present)
+}
+
 fn load_facts(
     connection: &Connection,
     keys: FactKeys<'_>,
     watermark: i64,
     gaps: &mut GapCache,
     #[cfg(test)] batched_max_sequences: Option<&BTreeMap<(i64, i64), Option<i64>>>,
+    #[cfg(test)] read_worker: bool,
 ) -> Result<SessionFacts> {
     let gap = gap_floor(connection, gaps, keys.source_key, watermark)?;
     #[cfg(test)]
@@ -1506,32 +1601,39 @@ fn load_facts(
         }
     };
 
-    let mut worker_statement = connection.prepare_cached(WORKER_LIFECYCLE_SQL)?;
-    #[cfg(test)]
-    let trace_worker = roster_work::begin_query();
-    let worker_rows = worker_statement
-        .query_map(
-            params![
-                keys.session_key,
-                keys.source_key,
-                watermark,
-                gap,
-                keys.source_id
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    #[cfg(test)]
-    roster_work::finish_query(roster_work::QueryPoint::Worker, trace_worker);
+    #[cfg(not(test))]
+    let read_worker = true;
+    let worker_rows = if read_worker {
+        let mut worker_statement = connection.prepare_cached(WORKER_LIFECYCLE_SQL)?;
+        #[cfg(test)]
+        let trace_worker = roster_work::begin_query();
+        let rows = worker_statement
+            .query_map(
+                params![
+                    keys.session_key,
+                    keys.source_key,
+                    watermark,
+                    gap,
+                    keys.source_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        #[cfg(test)]
+        roster_work::finish_query(roster_work::QueryPoint::Worker, trace_worker);
+        rows
+    } else {
+        Vec::new()
+    };
     let mut worker_lifecycles = Vec::new();
     let mut worker_lifecycles_truncated = false;
     let mut seen_workers = BTreeSet::new();
