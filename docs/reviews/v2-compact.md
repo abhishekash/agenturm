@@ -441,6 +441,28 @@ met and no threshold or budget was lowered. The direct attribution belongs to
 the compact roster's per-session fact-loading query pattern, not to the hybrid
 index itself.
 
+### Current-main 12-repeat release-mode roster benchmark (2026-12-24)
+
+A separate matched benchmark ran on exact source `b7c04c966c9160825808bf82233c1c741127906d` from clean worktree `/tmp/opencode/wt-v2-c10-roster-b7`. Command:
+
+```sh
+AGENTURM_CATALOG_BENCH_REPEATS=12 cargo test --release --locked -p agenturm-store \\
+  benchmark_million_observation_roster -- --ignored --nocapture --test-threads=1
+```
+
+Result: `1 passed; 0 failed` in 587.59 s. Report: `/tmp/opencode/c10-roster-main-b7-20261224/report.json` (SHA-256 `a3407979b812546723ed1984c6077507d6d326bde078f30ad132c389990d068b`); full log: `/tmp/opencode/c10-roster-main-b7-20261224/run.log` (SHA-256 `6614cede1d368c6bd6d90d23cff1447b24b44a1133a8212852e2dc4521a7c26e`). The single release test binary SHA-256 is `807a838abc0363d12fc5b4ef62bbb81c527afff0d0be298c795ecf42e41237ea`; this is one source/binary across four in-process arms, not a distinct-release baseline/candidate bundle.
+
+| Arm | Commit p50 / p95 ms | Roster refresh p50 / p95 ms |
+| --- | --- | --- |
+| aggregate (legacy) | 182.1143 / 188.7792 | 6293.6869 / 6448.0417 |
+| indexed (legacy) | 176.2647 / 190.5503 | 3.9466 / 6.9476 |
+| compact (schema 36) | 10.2269 / 15.6283 | 28.0091 / 42.6826 |
+| hybrid (test-only) | 9.5142 / 14.8804 | 29.1105 / 45.1224 |
+
+With 12 samples per arm, hybrid refresh p95 is `6.495x` indexed legacy and `1.057x` compact; the no-p95-regression comparison fails. Hybrid commit p50 is modestly lower than compact, but that does not offset the roster-refresh regression. Setup was `schema_ms=2030.098`, `backfill_ms=4063.221`, `compact_seed_ms=177750.124`, `longest_writer_step_ms=29.908`, and `checkpointed_growth_bytes=53248`.
+
+The release-run trace still measured 805 queries for 200 compact/hybrid roster rows: `current_rows=1`, `gap_floor=4`, and `max_sequence=200`, `candidates=200`, `worker=200`, `relationship=200`. Compact query time was 24.608705 ms; hybrid was 23.581620 ms. Indexed legacy used the catalog; its list trace had 200 fullscans / 3,654 VM steps and its fact trace had no fullscan/sort / 8,500 VM steps. The run is supplementary current-main performance evidence only; it does not supply candidate-bound A03/A04, H02, distinct release baselines, or production integration and does not qualify C10. No source or production code changed.
+
 ### Promotion recommendation and unmet gates
 
 Measured recommendation before any durable production switch:
@@ -504,9 +526,11 @@ C10 blocked and not technically qualified:
   type, recording p50/p95/p99, sample counts, peak RSS, logical/physical I/O,
   idle CPU over 60 s, WAL, maintenance stalls, recovery, and whole-store bytes.
   Require the documented warm p95 budgets, selection/reveal/idle limits, and
-  C10/D08 savings, attach evidence or open blockers. The current evidence is
-  one Linux four-repeat run; no native arm64 Mac run exists and the compact
-  roster-refresh p95 regression against indexed remains unresolved.
+  C10/D08 savings, attach evidence or open blockers. Evidence now includes a
+  Linux four-repeat diagnostic and a current-main 12-repeat release-mode
+  test-only benchmark from one source/binary; neither is distinct baseline /
+  candidate release qualification. No native arm64 Mac H02 run exists and the
+  compact roster-refresh p95 regression against indexed remains unresolved.
 - **Opt-in collector switch.** Production collectors and startup must continue
   on legacy storage until an explicit opt-in switch (configuration/CLI
   selection, default off, with user consent, preflight, crash-safe migration,
@@ -545,9 +569,12 @@ diagnostic matches); the bounded unscoped query remains scan-limited. Direct
 tracing attributes the compact roster p95 regression to `v2_roster::load_facts`
 issuing 805 queries for a 200-row roster (four lookups per session plus the
 roster and gap-floor queries) for both default compact and hybrid; hybrid
-reduced query time versus default compact but its p95 (45.82 ms) still exceeds
-the indexed legacy p95 (11.94 ms) in the final run, so the no-p95-regression
-gate is unmet. No native Apple Silicon H02 evidence exists, and fresh
+reduced query time versus default compact but its earlier debug diagnostic
+p95 (45.82 ms) still exceeded indexed legacy (11.94 ms). The newer 12-repeat
+release-mode benchmark on exact main `b7c04c96` likewise measured hybrid p95
+45.1224 ms versus indexed 6.9476 ms and default compact 42.6826 ms (hybrid
+6.495x indexed); the no-p95-regression gate remains unmet. This one-binary
+measurement is not H02 or qualification evidence. No native Apple Silicon H02 evidence exists, and fresh
 four-engine pre/post-migration parity, rollback, and injected-fault evidence
 are recorded above. The candidate-bound A03/A04 run and four-repeat million-row
 samples remain recorded, but a complete evidence bundle with all seven full
