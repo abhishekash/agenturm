@@ -2,7 +2,12 @@
 
 use super::*;
 
-const ARMS: [&str; 3] = ["indexed", "hybrid", "hybrid_batched_max_sequence"];
+const ARMS: [&str; 4] = [
+    "indexed",
+    "hybrid",
+    "hybrid_batched_max_sequence",
+    "hybrid_batched_max_sequence_cached_relationship",
+];
 const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [1, 2, 0],
@@ -11,6 +16,9 @@ const ORDERS: [[usize; 3]; 6] = [
     [1, 0, 2],
     [0, 2, 1],
 ];
+// Balanced positions and predecessor pairs for the four-arm experiment.
+const RELATIONSHIP_ORDERS: [[usize; 4]; 4] =
+    [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
 
 fn assert_visible_page_parity(left: &SessionPage, right: &SessionPage) {
     // Snapshot IDs/incarnations and receipt sequences are store-specific.
@@ -31,7 +39,7 @@ fn assert_visible_page_parity(left: &SessionPage, right: &SessionPage) {
     assert_eq!(without_store_tokens(left), without_store_tokens(right));
 }
 
-fn matched_roster(observations: usize, repeats: usize) {
+fn matched_roster<const N: usize>(observations: usize, repeats: usize, orders: &[[usize; N]]) {
     let fixture = Fixture::new();
     let indexed = fixture.0.join("indexed.sqlite");
     let compact = fixture.0.join("compact.sqlite");
@@ -63,11 +71,11 @@ fn matched_roster(observations: usize, repeats: usize) {
 
     let query = SessionQuery::latest(200);
     let event = compact_append(&cursor);
-    let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(repeats));
+    let mut samples: [Vec<f64>; N] = std::array::from_fn(|_| Vec::with_capacity(repeats));
     let mut work = serde_json::Map::new();
     for round in 0..repeats {
-        let mut pages: [Option<SessionPage>; 3] = [None, None, None];
-        for arm in ORDERS[round % ORDERS.len()] {
+        let mut pages: [Option<SessionPage>; N] = std::array::from_fn(|_| None);
+        for arm in orders[round % orders.len()] {
             remove_sqlite_trial(&trial);
             std::fs::copy(if arm == 0 { &indexed } else { &compact }, &trial).unwrap();
             let page = if arm == 0 {
@@ -85,16 +93,21 @@ fn matched_roster(observations: usize, repeats: usize) {
                 let mut writer = CompactStore::open_existing(&trial).unwrap();
                 writer.configure_hybrid_session_index_for_test().unwrap();
                 let _hybrid_guard = crate::v2_history::use_hybrid_session_index_for_test();
-                let read = |writer: &CompactStore| {
-                    if arm == 1 {
-                        writer.query_sessions(&query).unwrap()
-                    } else {
-                        crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+                let read = |writer: &CompactStore| match arm {
+                    1 => writer.query_sessions(&query).unwrap(),
+                    2 => crate::v2_roster::query_sessions_batched_max_sequence_for_test(
+                        writer.diagnostic_connection(),
+                        &query,
+                    )
+                    .unwrap(),
+                    3 => {
+                        crate::v2_roster::query_sessions_batched_with_cached_relationship_for_test(
                             writer.diagnostic_connection(),
                             &query,
                         )
                         .unwrap()
                     }
+                    _ => unreachable!("indexed arm is handled separately"),
                 };
                 assert_eq!(read(&writer).sessions.len(), 200);
                 assert_eq!(writer.admit_batch(&event).unwrap().inserted(), 1);
@@ -114,6 +127,7 @@ fn matched_roster(observations: usize, repeats: usize) {
                         stats["total_queries"].as_u64(),
                         Some(if arm == 1 { 805 } else { 606 })
                     );
+                    assert_eq!(stats["points"]["relationship"]["calls"].as_u64(), Some(200));
                     work.insert(ARMS[arm].into(), stats);
                 }
                 page
@@ -123,7 +137,9 @@ fn matched_roster(observations: usize, repeats: usize) {
             pages[arm] = Some(page);
             remove_sqlite_trial(&trial);
         }
-        assert_eq!(pages[1], pages[2], "full hybrid page and tokens must match");
+        for page in &pages[2..] {
+            assert_eq!(&pages[1], page, "full hybrid page and tokens must match");
+        }
         assert_visible_page_parity(pages[0].as_ref().unwrap(), pages[1].as_ref().unwrap());
     }
     let results: serde_json::Map<_, _> = ARMS.into_iter().zip(samples).map(|(name, raw)| {
@@ -148,11 +164,95 @@ fn matched_roster(observations: usize, repeats: usize) {
 
 #[test]
 fn roster_matched_indexed_and_hybrid_fixture_has_parity() {
-    matched_roster(4096, 1);
+    matched_roster(4096, 1, &ORDERS);
 }
 
 #[test]
 #[ignore = "test-only release diagnostic with a matched million-observation fixture"]
 fn benchmark_matched_indexed_hybrid_and_batched_roster() {
-    matched_roster(1_000_000, 6);
+    matched_roster(1_000_000, 6, &ORDERS);
+}
+
+#[test]
+fn roster_cached_relationship_preserves_results_after_correction() {
+    let fixture = Fixture::new();
+    let mut writer = CompactStore::create_fresh(fixture.db()).unwrap();
+    let mut relation = event("rel", "shared", 10);
+    relation.kind = ObservationKind::Relationship {
+        relationship_kind: RelationshipKind::Delegated,
+        parent_session_id: "old-parent".into(),
+    };
+    writer
+        .admit_batch(&batch(
+            "harness.fixture0",
+            None,
+            "seed",
+            vec![relation.clone()],
+        ))
+        .unwrap();
+    let mut other_relation = relation.clone();
+    other_relation.kind = ObservationKind::Relationship {
+        relationship_kind: RelationshipKind::Forked,
+        parent_session_id: "other-parent".into(),
+    };
+    writer
+        .admit_batch(&batch(
+            "harness.fixture1",
+            None,
+            "seed",
+            vec![other_relation, event("activity", "no-parent", 11)],
+        ))
+        .unwrap();
+    writer.configure_hybrid_session_index_for_test().unwrap();
+    let _hybrid_guard = crate::v2_history::use_hybrid_session_index_for_test();
+    let query = SessionQuery::latest(10);
+    let compare = |writer: &CompactStore, parent: &str| {
+        let ordinary = writer.query_sessions(&query).unwrap();
+        let cached = crate::v2_roster::query_sessions_batched_with_cached_relationship_for_test(
+            writer.diagnostic_connection(),
+            &query,
+        )
+        .unwrap();
+        assert_eq!(ordinary, cached);
+        assert_eq!(cached.sessions.len(), 3);
+        for (source, session, expected) in [
+            ("harness.fixture0", "shared", Some(parent)),
+            ("harness.fixture1", "shared", Some("other-parent")),
+            ("harness.fixture1", "no-parent", None),
+        ] {
+            let row = cached
+                .sessions
+                .iter()
+                .find(|row| row.harness_id.as_str() == source && row.session_id == session)
+                .unwrap();
+            assert_eq!(row.parent_session_id.as_deref(), expected);
+        }
+    };
+    compare(&writer, "old-parent");
+    relation.revision = 1;
+    relation.observed_at_unix_ns = 12;
+    relation.kind = ObservationKind::Relationship {
+        relationship_kind: RelationshipKind::Forked,
+        parent_session_id: "new-parent".into(),
+    };
+    writer
+        .admit_batch(&batch(
+            "harness.fixture0",
+            Some("seed"),
+            "corrected",
+            vec![relation],
+        ))
+        .unwrap();
+    compare(&writer, "new-parent");
+}
+
+#[test]
+fn roster_cached_relationship_matched_page_parity() {
+    matched_roster(4096, 1, &RELATIONSHIP_ORDERS);
+}
+
+#[test]
+#[ignore = "test-only release diagnostic isolating relationship statement preparation"]
+fn benchmark_matched_roster_cached_relationship() {
+    matched_roster(1_000_000, 8, &RELATIONSHIP_ORDERS);
 }
