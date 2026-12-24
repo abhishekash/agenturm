@@ -3254,10 +3254,11 @@ pub(crate) fn load_candidate_locator_map(
     {
         return Err(D10Error::Corrupt("locator map block header bounds"));
     }
-    type Row = (i64, i64, Vec<u8>, i64, Vec<u8>);
+    type Row = (i64, i64, i64, Vec<u8>, i64, Vec<u8>);
     let row: Option<Row> = connection
         .query_row(
-            "SELECT source_key, map_version, map_digest, map_uncompressed_len, locator_frame
+            "SELECT source_key, record_count, map_version, map_digest,
+                    map_uncompressed_len, locator_frame
              FROM d14_locator_maps WHERE block_id = ?1",
             [block_id],
             |row| {
@@ -3267,13 +3268,21 @@ pub(crate) fn load_candidate_locator_map(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((stored_source_key, map_version, digest, declared_len, frame)) = row else {
+    let Some((stored_source_key, stored_record_count, map_version, digest, declared_len, frame)) =
+        row
+    else {
         return Err(D10Error::Corrupt("compact block locator map is missing"));
     };
+    if stored_record_count != record_count {
+        return Err(D10Error::Corrupt(
+            "locator map row count differs from compact block header",
+        ));
+    }
     let declared_len = usize::try_from(declared_len)
         .map_err(|_| D10Error::Corrupt("locator map length is invalid"))?;
     if stored_source_key != source_key

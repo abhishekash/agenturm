@@ -2976,6 +2976,34 @@ fn v2_d08r_d07_locator_map_frame_tamper_fails_closed() {
 }
 
 #[test]
+fn v2_d08r_d07_locator_map_record_count_tamper_fails_closed() {
+    let scratch = Scratch::new("d08r-d07-map-record-count-tamper");
+    let (db, _grant, _domain, _source_key) =
+        setup_d07_archive(&scratch.root, "map-record-count-tamper")
+            .expect("setup locator map candidate");
+    let connection = Connection::open(&db).expect("open locator map record-count tamper case");
+    let changed = connection
+        .execute(
+            "UPDATE d14_locator_maps SET record_count = record_count + 1
+             WHERE block_id = (SELECT MIN(block_id) FROM d14_locator_maps)",
+            [],
+        )
+        .expect("tamper locator map record count");
+    assert_eq!(changed, 1);
+    drop(connection);
+    let archive = CandidateStore::open_existing(&db).expect("reopen tampered locator map");
+    let error = archive
+        .check_integrity()
+        .expect_err("locator map record count mismatch must fail candidate integrity");
+    assert!(
+        error
+            .to_string()
+            .contains("locator map row count differs from compact block header"),
+        "unexpected locator map record-count tamper error: {error}"
+    );
+}
+
+#[test]
 fn v2_d08r_d07_mixed_candidate_backup_restore_table_parity() {
     let scratch = Scratch::new("d08r-d07-mixed");
     let (db, grant, _domain, _source_key) =

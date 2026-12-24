@@ -517,7 +517,11 @@ class D14ArchiveGateTests(unittest.TestCase):
                     "candidate_sha": candidate_sha,
                     "status": status,
                     "fixture_digest": self._sha(name.encode("utf-8")),
-                    "admission": {"admitted": True},
+                    "admission": {
+                        "admitted": True,
+                        "payload_rows": 4000 if name == "payload-heavy" else 0,
+                        "payload_bytes": 16_384 if name == "payload-heavy" else 0,
+                    },
                     "compaction": {
                         "api": gate.D14_CANDIDATE_COMPACTION_API,
                         "archived_records": 100,
@@ -576,14 +580,14 @@ class D14ArchiveGateTests(unittest.TestCase):
                     "payload_table": {
                         "measurement_stage": "post_compaction" if name == "payload-heavy" else None,
                         "rows": 4000 if name == "payload-heavy" else 0,
-                        "raw_bytes": 16_384 if name == "payload-heavy" else 0,
+                        "raw_bytes": 16_480 if name == "payload-heavy" else 0,
                         "archived_rows": 4000 if name == "payload-heavy" else 0,
                         "history_sequence_rows": 4000 if name == "payload-heavy" else 0,
                         "archive_locator_rows": 4000 if name == "payload-heavy" else 0,
                         "unsupported_hot_rows": 0,
                         "unsupported_hot_raw_bytes": 0,
                         "compressed_frame_bytes": 8_300 if name == "payload-heavy" else 0,
-                        "uncompressed_json_bytes": 16_384 if name == "payload-heavy" else 0,
+                        "uncompressed_json_bytes": 16_480 if name == "payload-heavy" else 0,
                         "table_allocated_bytes": 8_900 if name == "payload-heavy" else 0,
                         "supporting_index_allocated_bytes": 128 if name == "payload-heavy" else 0,
                         "table_and_index_allocated_bytes": 9_028 if name == "payload-heavy" else 0,
@@ -823,6 +827,31 @@ class D14ArchiveGateTests(unittest.TestCase):
                 any(expected_failure in item for item in report["failures"]),
                 report["failures"],
             )
+
+    def test_d14_gate_requires_post_compaction_payloads_to_match_admission_oracle(self):
+        evidence = copy.deepcopy(self.evidence)
+        table = evidence["workloads"][5]["payload_table"]
+        table["rows"] = 3999
+        table["archived_rows"] = 3999
+        table["history_sequence_rows"] = 3999
+        table["archive_locator_rows"] = 3999
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+        self.assertTrue(
+            any("payload row count differs from independent admission oracle" in item for item in report["failures"]),
+            report["failures"],
+        )
+
+        evidence = copy.deepcopy(self.evidence)
+        table = evidence["workloads"][5]["payload_table"]
+        table["raw_bytes"] = 16_383
+        table["uncompressed_json_bytes"] = 16_383
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+        self.assertTrue(
+            any("uncompressed JSON bytes are below admitted raw-text payload bytes" in item for item in report["failures"]),
+            report["failures"],
+        )
 
     def test_d14_gate_validates_fixture_row_expectation(self):
         evidence = copy.deepcopy(self.evidence)

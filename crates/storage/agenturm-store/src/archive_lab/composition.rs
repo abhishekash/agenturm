@@ -2958,7 +2958,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 22] = [
+const D08R_PROOF_TESTS: [&str; 23] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2969,6 +2969,7 @@ const D08R_PROOF_TESTS: [&str; 22] = [
     "v2_d08r_d07_corrupt_candidate_rejects_backup_reads_and_restore",
     "v2_d08r_d07_locator_map_corruption_fails_closed",
     "v2_d08r_d07_locator_map_frame_tamper_fails_closed",
+    "v2_d08r_d07_locator_map_record_count_tamper_fails_closed",
     "v2_d08r_d07_mixed_candidate_backup_restore_table_parity",
     "v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation",
     "v2_d08r_decode_memory_approval_controls",
@@ -3155,7 +3156,7 @@ fn candidate_bound_d08r_evidence(candidate_sha: &str, d14_evidence: &Value) -> V
         "candidate_bound_proofs": {
             "a03_parity": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[0..2]),
             "a04_fault_recovery": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[2..4]),
-            "d07_access_revocation_backup_restore": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[4..11]),
+            "d07_access_revocation_backup_restore": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[4..13]),
             "strict_pager_runtime_accounting_and_exact_cap": if pager_passes { "PASS" } else { "BLOCKED" },
             "strict_pager_marker": pager_raw,
             "decode_memory_probe_qualification": if decode_passes { "PASS" } else { "BLOCKED" },
@@ -3190,7 +3191,7 @@ fn d08r_candidate_bound_evidence_reports_complete_suite_without_promoting() {
     let evidence = candidate_bound_d08r_evidence(&candidate_sha, &json!({"workloads": []}));
     let proof_suite = &evidence["proof_suite"];
     assert_eq!(proof_suite["status"], "PASS");
-    assert_eq!(proof_suite["passed"], 22);
+    assert_eq!(proof_suite["passed"], 23);
     assert_eq!(proof_suite["failed"], 0);
     assert_eq!(proof_suite["ignored_child_probes"], 3);
     assert_eq!(proof_suite["all_expected_tests_present"], true);
@@ -4804,7 +4805,7 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         {
             return Err(format!("{context}: invalid fixture digest"));
         }
-        require_object(workload, "admission", &context)?;
+        let admission = require_object(workload, "admission", &context)?;
         let compaction = require_object(workload, "compaction", &context)?;
         if compaction.get("api").and_then(Value::as_str) != Some(D14_CANDIDATE_COMPACTION_API)
             || require_u64(compaction, "archived_records", &context)? == 0
@@ -5002,6 +5003,20 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
             }
             let payload_rows = require_u64(payload_table, "rows", &context)?;
             let payload_raw_bytes = require_u64(payload_table, "raw_bytes", &context)?;
+            let admission_payload_rows = require_u64(admission, "payload_rows", &context)?;
+            let admission_payload_bytes = require_u64(admission, "payload_bytes", &context)?;
+            if payload_rows != admission_payload_rows {
+                return Err(format!(
+                    "{context}: post-compaction payload rows differ from independent admission oracle"
+                ));
+            }
+            // admission.payload_bytes is raw UTF-8 text, while payload_table.raw_bytes
+            // is canonical uncompressed JSON with serialization overhead.
+            if payload_raw_bytes < admission_payload_bytes {
+                return Err(format!(
+                    "{context}: uncompressed payload JSON bytes fall below admitted raw-text lower bound"
+                ));
+            }
             if payload_rows == 0 || payload_raw_bytes == 0 {
                 return Err(format!(
                     "{context}: payload-heavy omits retained attached payload rows/bytes"
@@ -5338,7 +5353,8 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             let payload_table = json!({
                 "measurement_stage": "post_compaction",
                 "rows": 4000,
-                "raw_bytes": 16_384_000,
+                "raw_bytes": 16_480_000,
+                "uncompressed_json_bytes": 16_480_000,
                 "archived_rows": 4000,
                 "history_sequence_rows": 4000,
                 "archive_locator_rows": 4000,
@@ -5367,7 +5383,12 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             "candidate_sha": candidate_sha,
             "status": status,
             "fixture_digest": fixture_digest,
-            "admission": {"baseline": "V1", "candidate": "D10/D11 research candidate"},
+            "admission": {
+                "baseline": "V1",
+                "candidate": "D10/D11 research candidate",
+                "payload_rows": if name == "payload-heavy" { 4000 } else { 0 },
+                "payload_bytes": if name == "payload-heavy" { 16_384_000 } else { 0 }
+            },
             "compaction": {
                 "api": D14_CANDIDATE_COMPACTION_API,
                 "archived_records": 1,
