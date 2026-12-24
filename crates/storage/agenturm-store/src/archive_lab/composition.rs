@@ -2958,7 +2958,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 23] = [
+const D08R_PROOF_TESTS: [&str; 24] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2982,6 +2982,7 @@ const D08R_PROOF_TESTS: [&str; 23] = [
     "v2_d08r_telemetry_payload_rejects_same_source_event_and_request_reassociation",
     "v2_d08r_telemetry_payload_replay_correction_tamper_and_restore",
     "v2_d14_candidate_counts_report_uncompressed_telemetry_payload_bytes",
+    "v2_d08r_integrity_rejects_duplicate_exact_key_across_blocks",
 ];
 
 const D08R_IGNORED_CHILD_PROBES: [&str; 3] = [
@@ -3191,7 +3192,7 @@ fn d08r_candidate_bound_evidence_reports_complete_suite_without_promoting() {
     let evidence = candidate_bound_d08r_evidence(&candidate_sha, &json!({"workloads": []}));
     let proof_suite = &evidence["proof_suite"];
     assert_eq!(proof_suite["status"], "PASS");
-    assert_eq!(proof_suite["passed"], 23);
+    assert_eq!(proof_suite["passed"], 24);
     assert_eq!(proof_suite["failed"], 0);
     assert_eq!(proof_suite["ignored_child_probes"], 3);
     assert_eq!(proof_suite["all_expected_tests_present"], true);

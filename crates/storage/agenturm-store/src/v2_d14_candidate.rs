@@ -1629,6 +1629,7 @@ impl CandidateStore {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         let mut expected_revisions = BTreeSet::new();
+        let mut archived_exact_keys = BTreeSet::new();
         let mut archived_observations: ArchivedObservationIndex = BTreeMap::new();
         for (block_id, access_domain, session_id) in block_rows {
             let block = archive_lab::verify_compact_block_persisted(&self.connection, block_id)?;
@@ -1698,15 +1699,11 @@ impl CandidateStore {
                 )));
             }
             for key in &actual_keys {
-                archived_observations.insert(
-                    (
-                        key.source_key,
-                        key.event_id.clone(),
-                        key.revision,
-                        key.history_sequence,
-                    ),
-                    (key.block_id, key.record_ordinal),
-                );
+                record_archived_observation(
+                    &mut archived_exact_keys,
+                    &mut archived_observations,
+                    key,
+                )?;
             }
             for entry in &block.entries {
                 if entry.locator.revision > 0 {
@@ -2497,7 +2494,37 @@ fn key_cmp(left: &(i64, &str, i64), right: &(i64, &str, i64)) -> Ordering {
         .then_with(|| left.2.cmp(&right.2))
 }
 
+type ArchivedExactKey = (i64, String, i64);
 type ArchivedObservationIndex = BTreeMap<(i64, String, i64, i64), (i64, u8)>;
+
+fn record_archived_observation(
+    archived_exact_keys: &mut BTreeSet<ArchivedExactKey>,
+    archived_observations: &mut ArchivedObservationIndex,
+    key: &CandidateLocatorMapKeyRow,
+) -> Result<(), CandidateError> {
+    if !archived_exact_keys.insert((key.source_key, key.event_id.clone(), key.revision)) {
+        return Err(CandidateError::Corrupt(
+            "duplicate archived exact key across locator maps".into(),
+        ));
+    }
+    if archived_observations
+        .insert(
+            (
+                key.source_key,
+                key.event_id.clone(),
+                key.revision,
+                key.history_sequence,
+            ),
+            (key.block_id, key.record_ordinal),
+        )
+        .is_some()
+    {
+        return Err(CandidateError::Corrupt(
+            "duplicate archived history slot".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CandidateLocatorMapKeyRow {
@@ -4073,4 +4100,49 @@ where
         coverage,
         work: engine.work,
     })
+}
+
+#[cfg(test)]
+mod d08r_integrity_tests {
+    use super::{
+        ArchivedObservationIndex, CandidateError, CandidateLocatorMapKeyRow,
+        record_archived_observation,
+    };
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn v2_d08r_integrity_rejects_duplicate_exact_key_across_blocks() {
+        let mut archived_exact_keys = BTreeSet::new();
+        let mut archived_observations = ArchivedObservationIndex::new();
+        let first = CandidateLocatorMapKeyRow {
+            source_key: 7,
+            block_id: 100,
+            event_id: "same-event".into(),
+            revision: 1,
+            event_digest: [1; 32],
+            record_digest: [2; 32],
+            record_ordinal: 0,
+            observed_at_unix_ns: 1_000,
+            history_sequence: 40,
+        };
+        let second = CandidateLocatorMapKeyRow {
+            block_id: 101,
+            history_sequence: 41,
+            ..first.clone()
+        };
+        record_archived_observation(&mut archived_exact_keys, &mut archived_observations, &first)
+            .expect("first archived exact key");
+
+        let error = record_archived_observation(
+            &mut archived_exact_keys,
+            &mut archived_observations,
+            &second,
+        )
+        .expect_err("same source/event/revision across blocks must fail closed");
+        assert!(matches!(
+            error,
+            CandidateError::Corrupt(message)
+                if message == "duplicate archived exact key across locator maps"
+        ));
+    }
 }
