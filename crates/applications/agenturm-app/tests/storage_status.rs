@@ -924,7 +924,9 @@ fn v2_g07_saved_budget_cli_restart_rejection_and_preview_are_safe() {
     const MIB: u64 = 1024 * 1024;
     let scratch = Scratch::new("g07-saved-budget");
     let db = scratch.root.join("history.sqlite");
+    let control_db = scratch.root.join("control.sqlite");
     drop(Store::open(&db).expect("synthetic legacy history"));
+    drop(Store::open(&control_db).expect("matched control history"));
 
     run_storage_ok(
         &scratch,
@@ -981,6 +983,16 @@ fn v2_g07_saved_budget_cli_restart_rejection_and_preview_are_safe() {
     let preview = json(&preview);
     assert_eq!(preview["dry_run"], true);
     assert_eq!(directory_snapshot(&scratch.root), before_preview);
+    let control_preview = json(&run_storage_ok(
+        &scratch,
+        &["cleanup", "--dry-run", "--db", path(&control_db), "--json"],
+    ));
+    for field in ["policy", "categories", "logical_estimate", "protected"] {
+        assert_eq!(
+            preview[field], control_preview[field],
+            "saved preference changed cleanup preview field {field}"
+        );
+    }
     let final_status = json(&run_storage_ok(
         &scratch,
         &["status", "--db", path(&db), "--json"],
