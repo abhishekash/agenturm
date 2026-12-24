@@ -482,6 +482,20 @@ The test passed 1/1 in 218.50 s. Report `/tmp/opencode/c10-roster-batched-maxseq
 
 Across the two arms, roster-refresh p50 fell 8.64 ms (28.2655%) and p95 fell 17.050449 ms (39.9241%). With nearest-rank p95 and 12 samples, p95 is the maximum sample. The traced 200-row roster used 805 total SQL calls and 200 max-sequence calls on compact versus 606 total and one max-sequence call on the batched path; traced total query time fell from 27.300519 ms to 20.434385 ms (25.1502%). This is a bounded diagnostic result only: the run had no indexed arm, no distinct release baseline/candidate, no candidate-bound A03/A04 and no H02 evidence. It does not establish C10's no-p95-regression gate, authorize production dispatch, or change `qualified=false`; all C10 promotion blockers remain.
 
+### Matched indexed, hybrid and hybrid + batching diagnostic (2026-12-24)
+
+Six release-mode rounds used all six arm orderings. Both formats admitted the same deterministic million observations, source cursors and append; each round timed refresh of a 200-row page. Hybrid and hybrid + batching returned identical complete pages, including tokens. Indexed matched all visible fields, retained counts and continuation sort keys, excluding format-specific snapshot and receipt tokens.
+
+| Test-only arm | Refresh p50 / nearest-rank p95 (ms) |
+| --- | ---: |
+| Indexed legacy | 1.8384 / 1.9363 |
+| Hybrid | 28.3992 / 34.5431 |
+| Hybrid + max-sequence batching | 20.4880 / 31.1016 |
+
+Batching cuts hybrid p95 by 9.96%, but batched hybrid is still **16.06×** indexed on this matched fixture. At six samples p95 is the maximum. Tracing records 805 → 606 total SQL calls and 200 → 1 max-sequence calls. The remaining 200 relationship calls took 14.0574 ms out of 19.2027 ms traced query time in the batched arm, making relationship lookup the next profiling target. Trace timings are from one separate traced refresh, not medians. These release-mode results use one test binary, not shipped release builds or H02; they neither change production nor qualify C10.
+
+Source `30e1f49908fa3d136d2636b0167fd645be25ba0c` (base `25917a1c625fc43b9cfb4218919ee9ecd52338aa`); 1 test passed in 465.98 s. Evidence: `/tmp/opencode/c10-matched-roster-30e1f499/report.json`, SHA-256 `c8c22b45048afb2422a83b8ee52dd4c69aeed9ba1ae351042aa013f4d9499eab`; run log SHA-256 `40d5aefa095738fc73e9226b531e7bace7a467b0c1cadfa29ad1b6087e3ec234`; test binary SHA-256 `eb035565bbeb4181bd1798d64ad398b32c8ad2f1f7b4333bfe1d2c76b825501d`. `qualified=false`.
+
 ### Promotion recommendation and unmet gates
 
 Measured recommendation before any durable production switch:
