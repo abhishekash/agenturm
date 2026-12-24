@@ -1287,6 +1287,158 @@ fn v2_d08r_telemetry_payload_decode_limit_is_inclusive_and_bounded() {
     );
 }
 
+#[test]
+fn v2_d08r_telemetry_payload_rejects_oversize_stored_frame_before_rust_copy() {
+    let scratch = Scratch::new("d08r-payload-precopy-bound");
+    let source = "otlp.fixture-d08r";
+    let binding = candidate_payload_binding(source);
+    let batch = candidate_payload_batch(source, None, "payload-cursor-a", 0);
+    let payload = source_distinct_payload(31);
+    let mut archive = CandidateStore::create_fresh(&scratch.root.join("candidate.sqlite"))
+        .expect("create payload candidate");
+    let grant = candidate_payload_grant(&mut archive, &binding, "d08r:payload:precopy");
+    archive
+        .admit_telemetry_batch(
+            &batch,
+            &binding,
+            std::slice::from_ref(&payload),
+            Some(&grant),
+        )
+        .expect("admit valid payload");
+    assert_eq!(
+        archive
+            .read_telemetry_payload(&binding, &payload.event_id, &grant)
+            .unwrap(),
+        Some(payload.payload.clone())
+    );
+
+    let connection = archive.diagnostic_connection();
+    connection
+        .pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    let oversized = 1_048_576i64;
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE d14_payloads SET payload_frame = zeroblob(?1)",
+                [oversized]
+            )
+            .unwrap(),
+        1
+    );
+    connection
+        .pragma_update(None, "ignore_check_constraints", false)
+        .unwrap();
+    let (result, work) =
+        alloc::measure(|| archive.read_telemetry_payload(&binding, &payload.event_id, &grant));
+    assert!(result.unwrap_err().contains("stored frame bounds"));
+    assert!(
+        work.peak_delta_bytes < oversized as u64,
+        "oversize BLOB must not be copied into Rust: {work:?}"
+    );
+    let replay_error = archive
+        .admit_telemetry_batch(
+            &batch,
+            &binding,
+            std::slice::from_ref(&payload),
+            Some(&grant),
+        )
+        .expect_err("replayed admission must reject the same stored frame");
+    assert!(
+        replay_error.contains("stored frame bounds"),
+        "{replay_error}"
+    );
+    assert!(archive.check_integrity().is_err());
+}
+
+#[test]
+fn v2_d08r_external_exact_replay_streams_and_checks_later_blocks() {
+    let scratch = Scratch::new("d08r-external-replay-stream");
+    let mut archive = CandidateStore::create_fresh(&scratch.root.join("candidate.sqlite")).unwrap();
+    let session = "session-replay-stream";
+    let grant = persist_tool_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:replay:stream",
+        &[session],
+    )
+    .unwrap();
+    let handle = grant.session_handle(Some(session.to_owned()));
+    let append = |archive: &mut CandidateStore, index: usize| {
+        let rows = (0..32)
+            .map(|row| {
+                tool_row(
+                    &format!("stream-{index}-{row}"),
+                    0,
+                    session,
+                    BASE_TIME_NS + (index * 32 + row) as u64,
+                    "succeeded",
+                )
+            })
+            .collect();
+        let previous = (index > 0).then(|| format!("stream-{}", index - 1));
+        let batch = make_batch(
+            D08R_SOURCE_A,
+            previous.as_deref(),
+            &format!("stream-{index}"),
+            rows,
+        );
+        admit_committed(archive, &batch).unwrap();
+        archive
+            .compact_grant(&grant.handle, &[Some(session.to_owned())])
+            .unwrap();
+    };
+    append(&mut archive, 0);
+    let source_key = candidate_source_key(&archive, D08R_SOURCE_A).unwrap();
+    let measure = |archive: &CandidateStore| {
+        let (result, work) =
+            alloc::measure(|| archive.exact_replay(&handle, source_key, "stream-0-0", 0));
+        assert!(matches!(
+            result.unwrap(),
+            Some(CandidateReplay::Archived { .. })
+        ));
+        work.peak_delta_bytes
+    };
+    let one_block_peak = measure(&archive);
+    for index in 1..16 {
+        append(&mut archive, index);
+    }
+    let connection = archive.diagnostic_connection();
+    let block_count: i64 = connection
+        .query_row("SELECT count(*) FROM d10_compact_blocks", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(block_count, 16);
+    let many_block_peak = measure(&archive);
+    assert!(
+        many_block_peak < one_block_peak + 32_768,
+        "Rust peak should not grow by retaining prior blocks: {one_block_peak} → {many_block_peak}"
+    );
+    assert!(
+        archive
+            .exact_replay(&handle, source_key, "missing", 0)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE d10_compact_blocks SET frame = zeroblob(length(frame))
+         WHERE block_id = (SELECT max(block_id) FROM d10_compact_blocks)",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        archive
+            .exact_replay(&handle, source_key, "stream-0-0", 0)
+            .is_err(),
+        "an early hit must not hide a corrupt later block"
+    );
+}
+
 fn fault_compact_rows() -> Vec<StoredObservation> {
     vec![
         usage_row(
