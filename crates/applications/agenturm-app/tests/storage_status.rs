@@ -815,6 +815,30 @@ fn v2_f03_preferences_survive_process_restarts_and_preset_resets_override() {
         balanced["saved_preferences"]["effective_limits"]["max_bytes"]["origin"],
         "override"
     );
+    assert_eq!(balanced["saved_budget"]["advisory"], true);
+    assert_eq!(balanced["saved_budget"]["state"], "valid");
+    assert_eq!(balanced["saved_budget"]["profile"], "balanced");
+    assert_eq!(balanced["saved_budget"]["max_bytes"], 250 * MIB);
+    assert_eq!(
+        balanced["saved_budget"]["pressure"]["measured_bytes"],
+        balanced["footprint"]["raw_allocation_bytes"]
+    );
+    assert_eq!(
+        balanced["saved_budget"]["pressure"]["budget_bytes"],
+        250 * MIB
+    );
+    assert_eq!(balanced["saved_budget"]["pressure"]["level"], "normal");
+    assert_eq!(balanced["saved_budget"]["pressure"]["overage_bytes"], 0);
+    let human = String::from_utf8(run_storage_ok(&scratch, &["status", "--db", path(&db)]).stdout)
+        .expect("human status output");
+    assert!(
+        human.contains("Saved budget (advisory): pressure normal"),
+        "{human}"
+    );
+    assert!(
+        human.contains("Active policy above is independent of saved preferences."),
+        "{human}"
+    );
 
     run_storage_ok(
         &scratch,
@@ -838,6 +862,12 @@ fn v2_f03_preferences_survive_process_restarts_and_preset_resets_override() {
         lightweight["active_policy"]["limits"]["max_bytes"]["unlimited"],
         true
     );
+    assert_eq!(lightweight["saved_budget"]["max_bytes"], 100 * MIB);
+    assert_eq!(
+        lightweight["saved_budget"]["pressure"]["budget_bytes"],
+        100 * MIB
+    );
+    assert_eq!(lightweight["saved_budget"]["pressure"]["level"], "normal");
 
     run_storage_ok(
         &scratch,

@@ -7,14 +7,15 @@
 use super::tests::{press, workspace_text};
 use super::*;
 use crate::{
-    StorageAccess, StorageAgeLimit, StorageByteLimit, StorageCleanupCategory,
-    StorageCleanupCoverage, StorageCleanupPolicyCategory, StorageCleanupPreview,
-    StorageCleanupProtection, StorageCleanupQuery, StorageFileView, StorageFiles,
-    StorageHumanBytes, StorageLimitOrigin, StorageLimits, StorageLogicalEstimate,
+    StorageAccess, StorageAgeLimit, StorageBudgetPressure, StorageByteLimit,
+    StorageCleanupCategory, StorageCleanupCoverage, StorageCleanupPolicyCategory,
+    StorageCleanupPreview, StorageCleanupProtection, StorageCleanupQuery, StorageFileView,
+    StorageFiles, StorageHumanBytes, StorageLimitOrigin, StorageLimits, StorageLogicalEstimate,
     StorageMaintenance, StoragePolicy, StoragePressure, StorageProfileKind, StorageProfileState,
     StorageProtected, StorageProtectedComponent, StorageProtectionDimension,
-    StorageProtectionState, StorageReplayOverhead, StorageSettingsQuery, StorageSettingsView,
-    StorageStatusKind, StorageUsage,
+    StorageProtectionState, StorageReplayOverhead, StorageSavedPreferences,
+    StorageSavedPreferencesState, StorageSettingsQuery, StorageSettingsView, StorageStatusKind,
+    StorageUsage,
 };
 use std::collections::BTreeMap;
 
@@ -156,6 +157,18 @@ fn balanced_view() -> StorageSettingsView {
             reason: None,
         },
         policy,
+        saved_preferences: StorageSavedPreferences {
+            state: StorageSavedPreferencesState::Valid,
+            profile: Some(StorageProfileKind::Balanced),
+            max_bytes: byte_limit(500 * MIB, "500.00", StorageLimitOrigin::Profile),
+            pressure: StorageBudgetPressure {
+                level: StoragePressure::Normal,
+                measured_bytes: Some(0),
+                budget_bytes: Some(500 * MIB),
+                overage_bytes: Some(0),
+                reason: None,
+            },
+        },
         files,
         usage,
         protected,
@@ -288,6 +301,7 @@ fn storage_workbench(workspace: &mut Workspace, view: StorageSettingsView) {
         WorkResult::StorageSettings {
             view: Box::new(view),
             expected_policy: None,
+            expected_saved_preferences: None,
         },
         None,
     ));
@@ -315,6 +329,7 @@ fn open_storage_from_palette(
                 StorageSettingsQuery {
                     scope: None,
                     expected_policy: None,
+                    expected_saved_preferences: None,
                 }
             );
         }
@@ -323,6 +338,7 @@ fn open_storage_from_palette(
     workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::StorageSettings {
         view: Box::new(view),
         expected_policy: None,
+        expected_saved_preferences: None,
     })));
 }
 
@@ -378,7 +394,7 @@ fn v2_g06_status() {
         "{text}"
     );
     assert!(
-        text.contains("Down/Up choose  Enter stage profile  Esc back  P preview  R refresh"),
+        text.contains("Down/Up choose  Enter stage preference  Esc back  P preview  R refresh"),
         "{text}"
     );
 
@@ -530,9 +546,12 @@ fn v2_g06_profile() {
         "first Enter only stages a profile"
     );
     let staged = workspace_text(&mut workspace, 150, 70);
-    assert!(staged.contains("Staged profile: observatory"), "{staged}");
     assert!(
-        staged.contains("Change profile: observatory · staged"),
+        staged.contains("Staged preference: observatory"),
+        "{staged}"
+    );
+    assert!(
+        staged.contains("Save profile preference: observatory · staged"),
         "{staged}"
     );
 
@@ -545,7 +564,7 @@ fn v2_g06_profile() {
     assert!(requests.try_recv().is_err());
     let cancelled = workspace_text(&mut workspace, 150, 70);
     assert!(
-        cancelled.contains("Profile change cancelled · no changes applied"),
+        cancelled.contains("Preference change cancelled · no changes applied"),
         "{cancelled}"
     );
     assert!(cancelled.contains("selected balanced"), "{cancelled}");
@@ -559,79 +578,61 @@ fn v2_g06_profile() {
         WorkspaceRequest::Work(WorkCommand::ChangeStorageProfile {
             scope,
             expected_policy: expected,
+            expected_saved_preferences,
             profile,
         }) => {
             assert_eq!(scope, SCOPE);
             assert_eq!(expected, expected_policy);
+            assert_eq!(expected_saved_preferences, view.saved_preferences);
             assert_eq!(profile, StorageProfileKind::Observatory);
         }
         other => panic!("unexpected profile request: {}", request_kind(&other)),
     }
 
     let mut persisted = balanced_view();
-    persisted.policy.profile = Some(StorageProfileKind::Observatory);
-    persisted.policy.limits = StorageLimits {
-        max_bytes: StorageByteLimit {
-            bytes: None,
-            mib: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
-        operations: StorageAgeLimit {
-            age_ns: None,
-            human: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
-        telemetry: StorageAgeLimit {
-            age_ns: None,
-            human: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
-        host_detail: StorageAgeLimit {
-            age_ns: None,
-            human: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
-        summaries: StorageAgeLimit {
-            age_ns: None,
-            human: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
-        daily_totals: StorageAgeLimit {
-            age_ns: None,
-            human: None,
-            unlimited: Some(true),
-            origin: Some(StorageLimitOrigin::Profile),
-            reason: None,
-        },
+    persisted.saved_preferences.profile = Some(StorageProfileKind::Observatory);
+    persisted.saved_preferences.max_bytes = StorageByteLimit {
+        bytes: None,
+        mib: None,
+        unlimited: Some(true),
+        origin: Some(StorageLimitOrigin::Profile),
+        reason: None,
+    };
+    persisted.saved_preferences.pressure = StorageBudgetPressure {
+        level: StoragePressure::Unlimited,
+        measured_bytes: Some(1_048_576),
+        budget_bytes: None,
+        overage_bytes: None,
+        reason: Some("budget_unlimited".into()),
     };
     workspace.finish(Ok(WorkspaceResponse::Work(
         WorkResult::StorageProfileChanged {
             scope: SCOPE.into(),
             expected_policy,
+            expected_saved_preferences: view.saved_preferences.clone(),
             result: Ok(Box::new(persisted.clone())),
         },
     )));
     let saved = workspace_text(&mut workspace, 150, 70);
     assert!(
-        saved.contains("Storage profile saved: observatory"),
+        saved.contains("Saved storage preference: observatory"),
         "{saved}"
     );
-    assert!(saved.contains("selected observatory"), "{saved}");
+    assert!(saved.contains("selected balanced"), "{saved}");
     assert!(
-        saved.contains("Change profile: observatory · current"),
+        saved.contains("Save profile preference: observatory · current"),
         "{saved}"
     );
-    assert!(saved.contains("pressure: unlimited"), "{saved}");
+    assert!(
+        saved.contains(
+            "Saved budget (advisory): state valid · profile observatory · limit unlimited"
+        ),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("active retention policy above is unchanged"),
+        "{saved}"
+    );
 
     // Reopening from the palette reflects the persisted profile from the handler.
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -639,12 +640,12 @@ fn v2_g06_profile() {
     assert!(requests.try_recv().is_err());
     open_storage_from_palette(&mut workspace, &sender, &requests, persisted);
     let reopened = workspace_text(&mut workspace, 150, 70);
-    assert!(reopened.contains("selected observatory"), "{reopened}");
+    assert!(reopened.contains("selected balanced"), "{reopened}");
     assert!(
-        reopened.contains("Change profile: observatory · current"),
+        reopened.contains("Save profile preference: observatory · current"),
         "{reopened}"
     );
-    assert!(!reopened.contains("selected balanced"), "{reopened}");
+    assert!(reopened.contains("profile observatory"), "{reopened}");
 }
 
 #[test]
@@ -663,7 +664,7 @@ fn v2_g06_busy() {
         "{text}"
     );
     assert!(
-        text.contains("Profile change: Storage is read-only · profile changes are disabled"),
+        text.contains("Preference save: Storage is read-only · preference saves are disabled"),
         "{text}"
     );
     assert!(!press(&mut workspace, &sender, KeyCode::Enter));
@@ -673,7 +674,7 @@ fn v2_g06_busy() {
     );
     let feedback = workspace_text(&mut workspace, 150, 70);
     assert!(
-        feedback.contains("Storage is read-only · profile changes are disabled"),
+        feedback.contains("Storage is read-only · preference saves are disabled"),
         "{feedback}"
     );
 
@@ -717,7 +718,7 @@ fn v2_g06_busy() {
         "{text}"
     );
     assert!(
-        text.contains("Profile change: Storage is busy · finish active maintenance or the current writer first"),
+        text.contains("Preference save: Storage is busy · finish active maintenance or the current writer first"),
         "{text}"
     );
     assert!(!press(&mut workspace, &sender, KeyCode::Enter));
@@ -746,7 +747,9 @@ fn v2_g06_busy() {
         "{text}"
     );
     assert!(
-        text.contains("Profile change: Storage profile changes are unsupported for this database"),
+        text.contains(
+            "Preference save: Storage preference saves are unsupported for this database"
+        ),
         "{text}"
     );
     assert!(
@@ -771,6 +774,7 @@ fn v2_g06_stale() {
                 StorageSettingsQuery {
                     scope: Some(SCOPE.into()),
                     expected_policy: Some(first.policy.stamp()),
+                    expected_saved_preferences: Some(first.saved_preferences.clone()),
                 }
             );
         }
@@ -790,6 +794,7 @@ fn v2_g06_stale() {
     workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::StorageSettings {
         view: Box::new(newer.clone()),
         expected_policy: Some(first.policy.stamp()),
+        expected_saved_preferences: Some(first.saved_preferences.clone()),
     })));
     let updated = workspace_text(&mut workspace, 420, 70);
     assert!(updated.contains("selected observatory"), "{updated}");
@@ -806,6 +811,7 @@ fn v2_g06_stale() {
         .apply(WorkResult::StorageSettings {
             view: Box::new(first.clone()),
             expected_policy: Some(first.policy.stamp()),
+            expected_saved_preferences: Some(first.saved_preferences.clone()),
         });
     workspace
         .work
@@ -838,6 +844,7 @@ fn v2_g06_stale() {
         .apply(WorkResult::StorageSettings {
             view: Box::new(other),
             expected_policy: Some(newer.policy.stamp()),
+            expected_saved_preferences: Some(newer.saved_preferences.clone()),
         });
     let other_scope = workspace_text(&mut workspace, 420, 70);
     assert!(

@@ -5460,6 +5460,7 @@ impl Workspace {
                     WorkspaceRequest::Work(WorkCommand::StorageSettings(StorageSettingsQuery {
                         scope: None,
                         expected_policy: None,
+                        expected_saved_preferences: None,
                     })),
                     Change::Work(None),
                 );

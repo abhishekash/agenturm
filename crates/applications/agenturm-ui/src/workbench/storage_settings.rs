@@ -109,6 +109,9 @@ impl StorageAccess {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoragePressure {
+    Normal,
+    Warning,
+    High,
     WithinBudget,
     AtLimit,
     OverBudget,
@@ -119,12 +122,59 @@ pub enum StoragePressure {
 impl StoragePressure {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::High => "high",
             Self::WithinBudget => "within_budget",
             Self::AtLimit => "at_limit",
             Self::OverBudget => "over_budget",
             Self::Unlimited => "unlimited",
             Self::Unknown => "unknown",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageSavedPreferencesState {
+    Absent,
+    Valid,
+    Invalid,
+    Unavailable,
+}
+
+impl StorageSavedPreferencesState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageBudgetPressure {
+    pub level: StoragePressure,
+    pub measured_bytes: Option<u64>,
+    pub budget_bytes: Option<u64>,
+    pub overage_bytes: Option<u64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageSavedPreferences {
+    pub state: StorageSavedPreferencesState,
+    pub profile: Option<StorageProfileKind>,
+    pub max_bytes: StorageByteLimit,
+    pub pressure: StorageBudgetPressure,
+}
+
+impl StorageSavedPreferences {
+    pub fn same_selection(&self, other: &Self) -> bool {
+        self.state == other.state
+            && self.profile == other.profile
+            && self.max_bytes == other.max_bytes
     }
 }
 
@@ -320,6 +370,7 @@ pub struct StorageSettingsView {
     pub access_reason: Option<String>,
     pub maintenance: StorageMaintenance,
     pub policy: StoragePolicy,
+    pub saved_preferences: StorageSavedPreferences,
     pub files: StorageFiles,
     pub usage: StorageUsage,
     pub protected: StorageProtected,
@@ -342,19 +393,19 @@ impl StorageSettingsView {
 
     pub fn profile_change_refusal(&self) -> Option<&'static str> {
         match self.access {
-            StorageAccess::ReadOnly => Some("Storage is read-only · profile changes are disabled"),
+            StorageAccess::ReadOnly => Some("Storage is read-only · preference saves are disabled"),
             StorageAccess::Busy => {
                 Some("Storage is busy · finish active maintenance or the current writer first")
             }
             StorageAccess::Unsupported => {
-                Some("Storage profile changes are unsupported for this database")
+                Some("Storage preference saves are unsupported for this database")
             }
-            StorageAccess::Missing => Some("Storage database is missing · no profile to change"),
+            StorageAccess::Missing => Some("Storage database is missing · no preference to save"),
             StorageAccess::Unavailable => {
-                Some("Storage is unavailable · profile changes are disabled")
+                Some("Storage is unavailable · preference saves are disabled")
             }
             StorageAccess::Ready if self.maintenance.active => {
-                Some("Retention maintenance is active · change the profile after it finishes")
+                Some("Retention maintenance is active · save the preference after it finishes")
             }
             StorageAccess::Ready => None,
         }
@@ -516,6 +567,7 @@ pub struct StorageCleanupPolicyCategory {
 pub struct StorageSettingsQuery {
     pub scope: Option<String>,
     pub expected_policy: Option<StoragePolicyStamp>,
+    pub expected_saved_preferences: Option<StorageSavedPreferences>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -676,10 +728,19 @@ impl Settings {
         &mut self,
         view: StorageSettingsView,
         expected_policy: Option<&StoragePolicyStamp>,
+        expected_saved_preferences: Option<&StorageSavedPreferences>,
     ) {
-        if expected_policy != Some(&self.view.policy.stamp()) || view.scope != self.view.scope {
+        if expected_policy != Some(&self.view.policy.stamp())
+            || !expected_saved_preferences
+                .is_some_and(|expected| self.view.saved_preferences.same_selection(expected))
+            || view.scope != self.view.scope
+        {
             self.notice = Some(if view.scope != self.view.scope {
                 "Discarded a storage status response for another scope".into()
+            } else if !expected_saved_preferences
+                .is_some_and(|expected| self.view.saved_preferences.same_selection(expected))
+            {
+                "Discarded a stale saved-preference response".into()
             } else {
                 "Discarded a stale storage status response".into()
             });
@@ -730,30 +791,38 @@ impl Settings {
         &mut self,
         scope: &str,
         expected_policy: Option<&StoragePolicyStamp>,
+        expected_saved_preferences: Option<&StorageSavedPreferences>,
         result: Result<StorageSettingsView, String>,
     ) {
-        if scope != self.view.scope || expected_policy != Some(&self.view.policy.stamp()) {
-            self.notice = Some("Discarded a stale profile change result".into());
+        if scope != self.view.scope
+            || expected_policy != Some(&self.view.policy.stamp())
+            || !expected_saved_preferences
+                .is_some_and(|expected| self.view.saved_preferences.same_selection(expected))
+        {
+            self.notice = Some("Discarded a stale preference save result".into());
             return;
         }
         self.staged_profile = None;
         match result {
             Ok(view) if view.scope == self.view.scope => {
-                let selected = view.policy.profile.map(StorageProfileKind::label);
-                let changed = view.policy.stamp() != self.view.policy.stamp();
+                let selected = view
+                    .saved_preferences
+                    .profile
+                    .map(StorageProfileKind::label);
+                let changed = view.saved_preferences != self.view.saved_preferences;
                 self.view = view;
                 self.view.cleanup_preview = None;
                 self.notice = Some(match (changed, selected) {
-                    (true, Some(profile)) => format!("Storage profile saved: {profile}"),
-                    (true, None) => "Storage profile saved".into(),
-                    (false, _) => "Storage profile unchanged".into(),
+                    (true, Some(profile)) => format!("Saved storage preference: {profile}"),
+                    (true, None) => "Storage preference saved".into(),
+                    (false, _) => "Storage preference unchanged".into(),
                 });
             }
             Ok(_) => {
-                self.notice = Some("Discarded a profile response for another scope".into());
+                self.notice = Some("Discarded a preference response for another scope".into());
             }
             Err(reason) => {
-                self.notice = Some(format!("Profile change not applied: {reason}"));
+                self.notice = Some(format!("Preference not saved: {reason}"));
             }
         }
     }
@@ -763,6 +832,7 @@ impl Settings {
         WorkInput::Command(WorkCommand::StorageSettings(StorageSettingsQuery {
             scope: Some(self.view.scope.clone()),
             expected_policy: Some(self.view.policy.stamp()),
+            expected_saved_preferences: Some(self.view.saved_preferences.clone()),
         }))
     }
 
@@ -792,6 +862,7 @@ impl Settings {
         WorkInput::Command(WorkCommand::ChangeStorageProfile {
             scope: self.view.scope.clone(),
             expected_policy: self.view.policy.stamp(),
+            expected_saved_preferences: self.view.saved_preferences.clone(),
             profile,
         })
     }
@@ -804,16 +875,16 @@ impl Settings {
         if self.staged_profile == Some(profile) {
             return;
         }
-        if self.staged_profile.is_none() && self.view.policy.profile == Some(profile) {
+        if self.staged_profile.is_none() && self.view.saved_preferences.profile == Some(profile) {
             self.notice = Some(format!(
-                "Storage profile already selected: {}",
+                "Storage preference already selected: {}",
                 profile.label()
             ));
             return;
         }
         self.staged_profile = Some(profile);
         self.notice = Some(format!(
-            "Staged {} · Enter again or Ctrl+S applies · Esc cancels",
+            "Staged {} preference · Enter again or Ctrl+S saves · Esc cancels",
             profile.label()
         ));
     }
@@ -823,7 +894,7 @@ impl Settings {
         match key.code {
             event::KeyCode::Esc => {
                 if self.staged_profile.take().is_some() {
-                    self.notice = Some("Profile change cancelled · no changes applied".into());
+                    self.notice = Some("Preference change cancelled · no changes applied".into());
                     return WorkInput::None;
                 }
                 self.notice = None;
@@ -933,6 +1004,22 @@ impl Settings {
             option_value(view.page_count),
             option_value(view.journal_mode.as_deref())
         )));
+        let saved = &view.saved_preferences;
+        lines.push(Line::from(format!(
+            " Saved budget (advisory): state {} · profile {} · limit {} · pressure {} · measured {} bytes · overage {} bytes",
+            saved.state.label(),
+            saved.profile.map_or("unknown", StorageProfileKind::label),
+            byte_limit_text(&saved.max_bytes),
+            saved.pressure.level.label(),
+            option_value(saved.pressure.measured_bytes),
+            option_value(saved.pressure.overage_bytes),
+        )));
+        if let Some(reason) = &saved.pressure.reason {
+            lines.push(Line::from(format!(" Saved budget reason: {reason}")));
+        }
+        lines.push(Line::from(
+            " Saved budget is advisory only · active retention policy above is unchanged",
+        ));
         lines.push(Line::from(format!(
             " Retention limits: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
             age_limit_text(&policy.limits.operations),
@@ -1244,19 +1331,19 @@ impl Settings {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
-            " Profile change: {}",
+            " Preference save: {}",
             view.profile_change_refusal()
                 .unwrap_or("ready · deliberate action required")
         )));
         let staged = self
             .staged_profile
             .map_or("none", StorageProfileKind::label);
-        lines.push(Line::from(format!(" Staged profile: {staged}")));
+        lines.push(Line::from(format!(" Staged preference: {staged}")));
         lines.push(Line::from(""));
         for (index, profile) in STORAGE_PROFILES.iter().enumerate() {
             let selected = self.cursor == index;
             let marker = if selected { "›" } else { " " };
-            let current = if view.policy.profile == Some(*profile) {
+            let current = if view.saved_preferences.profile == Some(*profile) {
                 " · current"
             } else {
                 ""
@@ -1267,7 +1354,7 @@ impl Settings {
                 ""
             };
             let text = format!(
-                "{marker} Change profile: {}{current}{staged}",
+                "{marker} Save profile preference: {}{current}{staged}",
                 profile.label()
             );
             lines.push(if selected {
@@ -1303,14 +1390,14 @@ impl Settings {
         let footer = [
             components::legend(
                 if self.staged_profile.is_some() {
-                    "Down/Up choose · Enter/Ctrl+S apply staged · Esc cancel · P preview · R refresh"
+                    "Down/Up choose · Enter/Ctrl+S save staged · Esc cancel · P preview · R refresh"
                 } else {
-                    "Down/Up choose · Enter stage profile · Esc back · P preview · R refresh"
+                    "Down/Up choose · Enter stage preference · Esc back · P preview · R refresh"
                 },
                 chunks[2],
             ),
             components::legend(
-                "Enter twice applies a profile change · Esc closes without applying",
+                "Enter twice saves the preference · Esc closes without saving",
                 chunks[2],
             ),
             Line::from(
