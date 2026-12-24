@@ -783,6 +783,112 @@ fn v2_b03_private() {
     assert_temp_clean(&scratch);
 }
 
+#[test]
+fn v2_f03_preferences_survive_process_restarts_and_preset_resets_override() {
+    const MIB: u64 = 1024 * 1024;
+    let scratch = Scratch::new("f03-restarts");
+    let db = scratch.root.join("preferences.sqlite");
+
+    // Each helper invocation spawns a new CLI process. A preset replaces the
+    // prior saved preset and clears its old size override.
+    run_storage_ok(
+        &scratch,
+        &[
+            "configure",
+            "--profile",
+            "balanced",
+            "--max-size-mib",
+            "250",
+            "--db",
+            path(&db),
+        ],
+    );
+    let balanced = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(
+        balanced["saved_preferences"]["effective_limits"]["max_bytes"]["value"],
+        250 * MIB
+    );
+    assert_eq!(
+        balanced["saved_preferences"]["effective_limits"]["max_bytes"]["origin"],
+        "override"
+    );
+
+    run_storage_ok(
+        &scratch,
+        &["configure", "--profile", "lightweight", "--db", path(&db)],
+    );
+    let lightweight = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(lightweight["saved_preferences"]["profile"], "lightweight");
+    assert_eq!(
+        lightweight["saved_preferences"]["effective_limits"]["max_bytes"]["value"],
+        100 * MIB
+    );
+    assert_eq!(
+        lightweight["saved_preferences"]["effective_limits"]["max_bytes"]["origin"],
+        "profile"
+    );
+    assert_eq!(lightweight["active_policy"]["managed"], false);
+    assert_eq!(
+        lightweight["active_policy"]["limits"]["max_bytes"]["unlimited"],
+        true
+    );
+
+    run_storage_ok(
+        &scratch,
+        &[
+            "configure",
+            "--profile",
+            "observatory",
+            "--max-size-mib",
+            "42",
+            "--db",
+            path(&db),
+        ],
+    );
+    let observatory_override = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(
+        observatory_override["saved_preferences"]["profile"],
+        "observatory"
+    );
+    assert_eq!(
+        observatory_override["saved_preferences"]["effective_limits"]["max_bytes"]["value"],
+        42 * MIB
+    );
+    assert_eq!(
+        observatory_override["saved_preferences"]["effective_limits"]["max_bytes"]["origin"],
+        "override"
+    );
+
+    // An override-only command keeps the last preset rather than resetting it.
+    run_storage_ok(
+        &scratch,
+        &["configure", "--max-size-mib", "77", "--db", path(&db)],
+    );
+    let override_only = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(override_only["saved_preferences"]["profile"], "observatory");
+    assert_eq!(
+        override_only["saved_preferences"]["effective_limits"]["max_bytes"]["value"],
+        77 * MIB
+    );
+    assert_eq!(override_only["active_policy"]["managed"], false);
+    assert_eq!(
+        override_only["active_policy"]["limits"]["max_bytes"]["unlimited"],
+        true
+    );
+}
+
 struct Scratch {
     root: PathBuf,
     home: PathBuf,
