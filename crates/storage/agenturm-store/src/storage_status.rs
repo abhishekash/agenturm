@@ -872,10 +872,7 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         note: ACTIVE_LOGICAL_NOTE,
     };
     let profile = profile_status(opened.profile_metadata.as_deref());
-    let pressure = storage_pressure_status(
-        footprint.raw_allocation_bytes,
-        profile.limits.max_bytes.bytes,
-    );
+    let pressure = pressure_for_profile(footprint.raw_allocation_bytes, &profile.limits.max_bytes);
     let protected = ok_protected(&files);
     let coverage = CoverageStatus {
         physical: physical_coverage(&files, &footprint),
@@ -912,6 +909,30 @@ fn ok_report(files: FilesStatus, opened: OpenedMeasurements) -> StorageStatusRep
         protected,
         coverage,
         human,
+    }
+}
+
+fn pressure_for_profile(
+    measured_bytes: Option<u64>,
+    limit: &ByteLimitStatus,
+) -> StoragePressureStatus {
+    match limit.unlimited {
+        Some(true) => storage_pressure_status(measured_bytes, None),
+        Some(false) => match limit.bytes {
+            Some(budget_bytes) => storage_pressure_status(measured_bytes, Some(budget_bytes)),
+            None => unknown_budget_pressure(measured_bytes),
+        },
+        None => unknown_budget_pressure(measured_bytes),
+    }
+}
+
+fn unknown_budget_pressure(measured_bytes: Option<u64>) -> StoragePressureStatus {
+    StoragePressureStatus {
+        level: crate::storage_pressure::StoragePressureLevel::Unknown,
+        measured_bytes,
+        budget_bytes: None,
+        overage_bytes: None,
+        reason: Some("budget_unavailable".to_owned()),
     }
 }
 
@@ -1513,5 +1534,35 @@ fn human_age(age_ns: u64) -> String {
         format!("{} seconds", age_ns / NANOS_PER_SECOND)
     } else {
         format!("{age_ns} ns")
+    }
+}
+
+#[cfg(test)]
+mod storage_pressure_profile_tests {
+    use super::{ProfileState, pressure_for_profile, profile_status};
+    use crate::storage_pressure::StoragePressureLevel;
+
+    #[test]
+    fn v2_f02_invalid_profile_has_unknown_pressure_but_preserves_measurement() {
+        let profile = profile_status(Some("not-valid-profile-json"));
+        assert_eq!(profile.state, ProfileState::Invalid);
+        assert_eq!(profile.limits.max_bytes.unlimited, None);
+
+        let pressure = pressure_for_profile(Some(1234), &profile.limits.max_bytes);
+        assert_eq!(pressure.level, StoragePressureLevel::Unknown);
+        assert_eq!(pressure.measured_bytes, Some(1234));
+        assert_eq!(pressure.budget_bytes, None);
+        assert_eq!(pressure.reason.as_deref(), Some("budget_unavailable"));
+    }
+
+    #[test]
+    fn v2_f02_legacy_explicit_unlimited_profile_stays_unlimited() {
+        let profile = profile_status(None);
+        assert_eq!(profile.state, ProfileState::LegacyUnmanaged);
+        assert_eq!(profile.limits.max_bytes.unlimited, Some(true));
+
+        let pressure = pressure_for_profile(Some(1234), &profile.limits.max_bytes);
+        assert_eq!(pressure.level, StoragePressureLevel::Unlimited);
+        assert_eq!(pressure.measured_bytes, Some(1234));
     }
 }
