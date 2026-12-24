@@ -12,6 +12,8 @@ use std::fmt::{self, Display, Formatter};
 pub const STORAGE_PROFILE_VERSION: u32 = 1;
 /// Store metadata key for a persisted profile JSON record.
 pub const STORAGE_PROFILE_METADATA_KEY: &str = "storage_profile";
+/// User-saved preference, deliberately separate from the active maintenance policy.
+pub const STORAGE_PREFERENCES_METADATA_KEY: &str = "storage_preferences";
 
 pub const BYTES_PER_MIB: u64 = 1024 * 1024;
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
