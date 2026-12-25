@@ -1,5 +1,12 @@
 # Changelog
 
+## Rust 0.3.32 — running agents first
+
+- Agents and Home put confirmed running work before requests and review items. A stale running report stays available in the roster without appearing as current work.
+- The OpenCode adapter accepts databases up to 4 GiB on Apple Silicon macOS and Linux, up from 1 GiB. Collection keeps its existing recent-session, WAL, record, and response limits.
+
+[Rust 0.3.32 release notes](docs/releases/rust-0.3.32.html)
+
 ## Rust 0.3.31 — saved storage budget preferences
 
 - Save lightweight, balanced, or observatory storage preferences from the CLI or Settings and verify them after restart. A preset resets an old size override; a same-command override wins, while an override-only update keeps the selected preset.

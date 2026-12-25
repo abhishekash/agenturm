@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agenturm Rust 0.3.32 — running agents first</title>
+  <style>
+    :root { color-scheme: light dark; --bg: #f6f7fb; --panel: #fff; --ink: #172033; --line: #d8deea; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #101522; --panel: #171f30; --ink: #e8edf8; --line: #303b50; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.65 system-ui, sans-serif; }
+    main { width: min(52rem, calc(100% - 2rem)); margin: 3rem auto; padding: clamp(1.25rem, 4vw, 3rem); background: var(--panel); border: 1px solid var(--line); border-radius: 1rem; }
+    h1, h2 { line-height: 1.2; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.7rem); margin-top: 0; }
+    h2 { margin-top: 2rem; }
+    p { max-width: 76ch; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Agenturm Rust 0.3.32</h1>
+  <h2>Running agents first</h2>
+  <p>Agents and Home put confirmed running work at the top, ahead of approval requests and work awaiting review. Stale running reports remain visible in the roster as last-reported state without appearing under Working.</p>
+  <h2>Larger OpenCode histories</h2>
+  <p>The OpenCode adapter now reads databases up to 4 GiB on Apple Silicon macOS and Linux. The previous 1 GiB limit could leave recent OpenCode sessions missing from the cockpit. The adapter still reads OpenCode history in read-only mode and keeps the existing limits for recent sessions, WAL size, records, and responses.</p>
+  <p>Installing this update requires no Agenturm history migration.</p>
+</main>
+</body>
+</html>
