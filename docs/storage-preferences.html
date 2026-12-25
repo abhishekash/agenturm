@@ -49,6 +49,20 @@ agenturm storage configure --max-size-mib 300 --db ./history.sqlite</code></pre>
   <p>When storage measurement or the preference is unavailable, status reports unknown with a reason. Unknown is not zero or unlimited. Unlimited is reported only when the saved budget is explicitly unlimited.</p>
   <p>Writes may be refused if the request is stale, the history is read-only or busy, or the database format is unsupported. A refused write does not replace the prior preference. Resolve the reported condition, retry, and verify with <code>storage status</code>.</p>
 
+  <h2>Reclaim free pages when over budget</h2>
+  <p>Stop the cockpit and collectors using this local Linux or macOS history. Preview first. The second command can run in a scheduled offline maintenance window.</p>
+  <pre><code>agenturm storage compact --if-over-budget --dry-run --db ./history.sqlite
+agenturm storage compact --if-over-budget --db ./history.sqlite --json</code></pre>
+  <p>Compaction checks the saved limit under the writer lock. It skips work without a finite budget, at or below the limit, or without free SQLite pages. It never expires observations. Check <code>saved_budget.skipped</code> and <code>saved_budget.remaining_overage_bytes</code>. Compaction cannot shrink live data or enforce a hard cap. A busy history or failed verification returns a nonzero exit code.</p>
+  <p>For a nightly check in a user crontab on Linux or macOS, adapt both paths and choose an offline window. Remove the entry to stop. Saving preferences never installs a schedule.</p>
+  <pre><code>15 3 * * * /absolute/path/to/agenturm storage compact --if-over-budget --db /absolute/path/to/history.sqlite --json</code></pre>
+  <h2>Expire a batch explicitly</h2>
+  <p>Use this only to delete old observations according to the <strong>saved preset's age limits</strong>, even below budget. Balanced expires eligible operations older than seven days. Back up history and workspace first. Initialize protection once only if this history has never tracked evidence pins. Restore a lost workspace instead.</p>
+  <pre><code>agenturm storage cleanup --init-protection --db ./history.sqlite
+agenturm storage cleanup --dry-run --use-saved --db ./history.sqlite --json</code></pre>
+  <p>Review <code>eligible</code>, then replace <code>TOKEN</code> with the returned <code>preview</code> value:</p>
+  <pre><code>agenturm storage cleanup --apply --use-saved --preview TOKEN --db ./history.sqlite</code></pre>
+  <p>Confirmation covers at most 500 candidates for 15 minutes. A changed history snapshot, saved limits or selected rows require a new preview. Missing or unverifiable protection blocks cleanup. If <code>more_possible</code> is true, preview the next batch. Progress survives restart. Replay identities and automatic retention are preserved. Logical deletion is not secure erasure; SQLite pages, backups and original source logs may retain data. Compact separately to reclaim free pages.</p>
   <footer>Self-contained offline guide. No external assets or scripts are required.</footer>
 </main>
 </body>

@@ -72,6 +72,7 @@ mod host_inventory;
 mod host_rollup;
 mod linked_trace;
 mod maintenance;
+pub mod manual_cleanup;
 pub mod metric_history;
 pub mod native_attention;
 mod native_codex_metadata;
@@ -1219,6 +1220,12 @@ impl Store {
             "INSERT INTO agenturm_store_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![storage_profile::STORAGE_PREFERENCES_METADATA_KEY, encoded],
+        )?;
+        // The next saved-profile cleanup must reconsider rows already scanned
+        // under the previous policy. This cursor is never used by maintenance.
+        transaction.execute(
+            "DELETE FROM agenturm_store_meta WHERE key = ?1",
+            [manual_cleanup::CURSOR],
         )?;
         transaction.commit()?;
         Ok(())

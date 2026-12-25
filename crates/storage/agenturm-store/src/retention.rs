@@ -508,6 +508,7 @@ pub(super) fn prune_bounded_in(
     })
 }
 
+#[derive(Serialize)]
 struct PlannedObservation {
     source_id: String,
     event_id: String,
@@ -625,9 +626,47 @@ pub(super) fn prune_bounded_classified_in(
     context: &RetentionPlanContext,
     facts: &RetentionFactSnapshot,
     protection: &RetentionProtectionSnapshot,
-    mut cursor: Option<RetentionCursor>,
+    cursor: Option<RetentionCursor>,
     limit: usize,
 ) -> Result<RetentionBatchOutcome> {
+    let batch = plan_classified_batch(transaction, context, facts, protection, cursor, limit)?;
+    apply_classified_batch(transaction, batch)
+}
+
+/// Kept inside the Store: only counts and a snapshot fingerprint leave the writer.
+#[derive(Serialize)]
+pub(super) struct ClassifiedBatch {
+    rows: Vec<PlannedObservation>,
+    pub scanned: usize,
+    pub cursor: Option<RetentionCursor>,
+    pub exhausted: bool,
+}
+
+impl ClassifiedBatch {
+    pub fn eligible(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn eligible_by_category(&self) -> Result<std::collections::BTreeMap<&'static str, usize>> {
+        let mut totals = std::collections::BTreeMap::new();
+        for row in &self.rows {
+            let kind = serde_json::from_str(&row.kind_json)?;
+            let category = retention_category_for_kind(&kind)
+                .ok_or(StoreError::Invalid("unrecognized cleanup category"))?;
+            *totals.entry(category.as_str()).or_default() += 1;
+        }
+        Ok(totals)
+    }
+}
+
+pub(super) fn plan_classified_batch(
+    transaction: &Transaction<'_>,
+    context: &RetentionPlanContext,
+    facts: &RetentionFactSnapshot,
+    protection: &RetentionProtectionSnapshot,
+    mut cursor: Option<RetentionCursor>,
+    limit: usize,
+) -> Result<ClassifiedBatch> {
     if !(1..=MAX_RETENTION_BATCH_RECORDS).contains(&limit) {
         return Err(StoreError::Invalid(
             "retention maintenance batch limit must be 1..=500",
@@ -638,8 +677,9 @@ pub(super) fn prune_bounded_classified_in(
         .filter_map(|category| context.category_cutoff_unix_ns(*category))
         .max()
     else {
-        return Ok(RetentionBatchOutcome {
-            removed_observations: 0,
+        return Ok(ClassifiedBatch {
+            rows: Vec::new(),
+            scanned: 0,
             cursor,
             exhausted: true,
         });
@@ -665,107 +705,100 @@ pub(super) fn prune_bounded_classified_in(
                   agenturm_observations.revision
          LIMIT ?5"
     );
-    let mut remaining = limit;
-    let mut removed_observations = 0usize;
-    let mut exhausted = false;
+    let mut rows = {
+        let mut statement = transaction.prepare_cached(&select_sql)?;
+        let mapped = statement.query_map(
+            params![
+                max_cutoff,
+                cursor.as_ref().map(|cursor| cursor.source_id.as_str()),
+                cursor.as_ref().map(|cursor| cursor.event_id.as_str()),
+                cursor.as_ref().map(|cursor| i64::from(cursor.revision)),
+                i64::try_from(limit)
+                    .map_err(|_| StoreError::Invalid("retention batch budget is invalid"))?,
+            ],
+            |row| {
+                let revision: i64 = row.get(2)?;
+                let revision = u32::try_from(revision).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Integer,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(PlannedObservation {
+                    source_id: row.get(0)?,
+                    event_id: row.get(1)?,
+                    revision,
+                    session_id: row.get(3)?,
+                    request_id: row.get(4)?,
+                    scope: row.get(5)?,
+                    worker_id: row.get(6)?,
+                    turn_id: row.get(7)?,
+                    operation_id: row.get(8)?,
+                    observed_at_unix_ns: row.get(9)?,
+                    kind_json: row.get(10)?,
+                    admitted_at_unix_ns: row.get(11)?,
+                })
+            },
+        )?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let scanned = rows.len();
+    if let Some(last) = rows.last() {
+        cursor = Some(RetentionCursor {
+            source_id: last.source_id.clone(),
+            event_id: last.event_id.clone(),
+            revision: last.revision,
+        });
+    }
+    rows.retain(|row| {
+        classify_planned_row(context, facts, protection, row)
+            == RetentionDisposition::EligibleExpiration
+    });
+    Ok(ClassifiedBatch {
+        rows,
+        scanned,
+        cursor,
+        exhausted: scanned < limit,
+    })
+}
+
+pub(super) fn apply_classified_batch(
+    transaction: &Transaction<'_>,
+    batch: ClassifiedBatch,
+) -> Result<RetentionBatchOutcome> {
     let mut affected_sessions = BTreeSet::<(String, String)>::new();
     let mut affected_requests = BTreeSet::<String>::new();
-
-    while remaining > 0 {
-        let requested = remaining;
-        let rows = {
-            let mut statement = transaction.prepare_cached(&select_sql)?;
-            let mapped = statement.query_map(
-                params![
-                    max_cutoff,
-                    cursor.as_ref().map(|cursor| cursor.source_id.as_str()),
-                    cursor.as_ref().map(|cursor| cursor.event_id.as_str()),
-                    cursor.as_ref().map(|cursor| i64::from(cursor.revision)),
-                    i64::try_from(requested)
-                        .map_err(|_| StoreError::Invalid("retention batch budget is invalid"))?,
-                ],
-                |row| {
-                    let revision: i64 = row.get(2)?;
-                    let revision = u32::try_from(revision).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Integer,
-                            Box::new(error),
-                        )
-                    })?;
-                    Ok(PlannedObservation {
-                        source_id: row.get(0)?,
-                        event_id: row.get(1)?,
-                        revision,
-                        session_id: row.get(3)?,
-                        request_id: row.get(4)?,
-                        scope: row.get(5)?,
-                        worker_id: row.get(6)?,
-                        turn_id: row.get(7)?,
-                        operation_id: row.get(8)?,
-                        observed_at_unix_ns: row.get(9)?,
-                        kind_json: row.get(10)?,
-                        admitted_at_unix_ns: row.get(11)?,
-                    })
-                },
-            )?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if rows.is_empty() {
-            exhausted = true;
-            break;
-        }
-        let selected = rows.len();
-        remaining = remaining.saturating_sub(selected);
-        let mut deleted_in_page = 0usize;
-        for row in &rows {
-            if classify_planned_row(context, facts, protection, row)
-                != RetentionDisposition::EligibleExpiration
-            {
-                continue;
-            }
-            transaction.execute(
-                "INSERT OR IGNORE INTO agenturm_retired_observations
+    let removed_observations = batch.eligible();
+    for row in &batch.rows {
+        transaction.execute(
+            "INSERT OR IGNORE INTO agenturm_retired_observations
                     (source_id, event_id, revision, event_digest)
                  SELECT source_id, event_id, revision, event_digest
                  FROM agenturm_observations
                  WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3",
-                params![row.source_id, row.event_id, i64::from(row.revision)],
-            )?;
-            transaction.execute(
-                "UPDATE agenturm_telemetry_payloads SET payload_json = NULL
+            params![row.source_id, row.event_id, i64::from(row.revision)],
+        )?;
+        transaction.execute(
+            "UPDATE agenturm_telemetry_payloads SET payload_json = NULL
                  WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3
                    AND payload_json IS NOT NULL",
-                params![row.source_id, row.event_id, i64::from(row.revision)],
-            )?;
-            let deleted = transaction.execute(
-                "DELETE FROM agenturm_observations
+            params![row.source_id, row.event_id, i64::from(row.revision)],
+        )?;
+        let deleted = transaction.execute(
+            "DELETE FROM agenturm_observations
                  WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3",
-                params![row.source_id, row.event_id, i64::from(row.revision)],
-            )?;
-            if deleted != 1 {
-                return Err(StoreError::Invalid(
-                    "retention batch changed an unexpected observation count",
-                ));
-            }
-            deleted_in_page += 1;
-            if let Some(session_id) = &row.session_id {
-                affected_sessions.insert((row.source_id.clone(), session_id.clone()));
-            }
-            affected_requests.insert(row.request_id.clone());
+            params![row.source_id, row.event_id, i64::from(row.revision)],
+        )?;
+        if deleted != 1 {
+            return Err(StoreError::Invalid(
+                "retention batch changed an unexpected observation count",
+            ));
         }
-        removed_observations = removed_observations
-            .checked_add(deleted_in_page)
-            .ok_or(StoreError::Invalid("retention removed count overflow"))?;
-        cursor = rows.last().map(|row| RetentionCursor {
-            source_id: row.source_id.clone(),
-            event_id: row.event_id.clone(),
-            revision: row.revision,
-        });
-        if selected < requested {
-            exhausted = true;
-            break;
+        if let Some(session_id) = &row.session_id {
+            affected_sessions.insert((row.source_id.clone(), session_id.clone()));
         }
+        affected_requests.insert(row.request_id.clone());
     }
 
     let head = receipt_head(transaction)?;
@@ -796,8 +829,8 @@ pub(super) fn prune_bounded_classified_in(
     crate::request_index::discard_old_intervals(transaction, head)?;
     Ok(RetentionBatchOutcome {
         removed_observations,
-        cursor,
-        exhausted,
+        cursor: batch.cursor,
+        exhausted: batch.exhausted,
     })
 }
 

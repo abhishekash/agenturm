@@ -11,7 +11,12 @@ use agenturm_store::storage_status::{
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage configure [--profile lightweight|balanced|observatory] [--max-size-mib N] [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]\n       agenturm storage compact [--dry-run] [--db <path>] [--json]";
+const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]
+       agenturm storage configure [--profile lightweight|balanced|observatory] [--max-size-mib N] [--db <path>] [--json]
+       agenturm storage cleanup --dry-run [--use-saved] [--db <path>] [--json]
+       agenturm storage cleanup --init-protection --db <path> [--json]
+       agenturm storage cleanup --apply --use-saved --preview <token> --db <path> [--json]
+       agenturm storage compact [--dry-run] [--if-over-budget] [--db <path>] [--json]";
 
 /// Options for `agenturm storage`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,6 +26,10 @@ pub struct StorageOptions {
     pub cleanup: bool,
     pub compact: bool,
     pub dry_run: bool,
+    pub use_saved: bool,
+    pub init_protection: bool,
+    pub preview: Option<String>,
+    pub if_over_budget: bool,
     pub configure: bool,
     pub profile: Option<agenturm_store::storage_profile::StorageProfileKind>,
     pub max_size_mib: Option<u64>,
@@ -47,11 +56,36 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
     let mut db = None;
     let mut json = false;
     let mut dry_run = false;
+    let mut apply = false;
+    let mut use_saved = false;
+    let mut init_protection = false;
+    let mut preview = None;
+    let mut if_over_budget = false;
     let mut profile = None;
     let mut max_size_mib = None;
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
+            "--init-protection" if cleanup && !init_protection => {
+                init_protection = true;
+                index += 1;
+            }
+            "--if-over-budget" if compact && !if_over_budget => {
+                if_over_budget = true;
+                index += 1;
+            }
+            "--apply" if cleanup && !apply => {
+                apply = true;
+                index += 1;
+            }
+            "--use-saved" if cleanup && !use_saved => {
+                use_saved = true;
+                index += 1;
+            }
+            "--preview" if cleanup && preview.is_none() => {
+                preview = Some(flags.get(index + 1).ok_or(USAGE)?.clone());
+                index += 2;
+            }
             "--json" if !json => {
                 json = true;
                 index += 1;
@@ -100,8 +134,21 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    if cleanup && !dry_run {
-        return Err(format!("cleanup requires --dry-run\n{USAGE}"));
+    if init_protection && (apply || dry_run || use_saved || preview.is_some() || db.is_none()) {
+        return Err(USAGE.into());
+    }
+    if cleanup
+        && !init_protection
+        && (apply == dry_run
+            || apply != preview.is_some()
+            || (apply && (!use_saved || db.is_none())))
+    {
+        return Err(format!(
+            "cleanup requires --dry-run or --apply --use-saved --preview <token> --db <path>\n{USAGE}"
+        ));
+    }
+    if configure && profile.is_none() && max_size_mib.is_none() {
+        return Err(USAGE.into());
     }
     Ok(StorageOptions {
         db,
@@ -109,6 +156,10 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
         cleanup,
         compact,
         dry_run,
+        use_saved,
+        init_protection,
+        preview,
+        if_over_budget,
         configure,
         profile,
         max_size_mib,
@@ -188,16 +239,40 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         });
     }
     if options.compact {
-        let report = compact_database(&db, options.dry_run);
+        let (report, budget) = if options.if_over_budget {
+            let (report, decision) =
+                agenturm_store::physical_compaction::compact_if_over_budget(&db, options.dry_run);
+            (report, Some(decision))
+        } else {
+            (compact_database(&db, options.dry_run), None)
+        };
         let output = if options.json {
-            serde_json::to_string_pretty(&report)
+            let mut value = serde_json::to_value(&report)
+                .map_err(|_| "cannot encode storage compaction report")?;
+            if let Some(decision) = &budget {
+                value["saved_budget"] = serde_json::json!(decision);
+            }
+            serde_json::to_string_pretty(&value)
                 .map(|mut text| {
                     text.push('\n');
                     text
                 })
                 .map_err(|_| "cannot encode storage compaction report".to_owned())?
         } else {
-            render_compaction_human(&report)
+            let mut text = render_compaction_human(&report);
+            if let Some(decision) = budget {
+                if let Some(reason) = decision.skipped {
+                    let _ = writeln!(text, "Compaction skipped: {reason}");
+                }
+                if let Some(bytes) = decision.remaining_overage_bytes {
+                    let _ = writeln!(
+                        text,
+                        "Remaining overage{}: {bytes} bytes",
+                        if options.dry_run { " (projected)" } else { "" }
+                    );
+                }
+            }
+            text
         };
         let exit_code = match report.status {
             CompactionStatus::Ok => 0,
@@ -206,6 +281,67 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         return Ok(StorageCommandOutput { output, exit_code });
     }
     if options.cleanup {
+        if options.init_protection {
+            if options.db.is_none()
+                || options.dry_run
+                || options.use_saved
+                || options.preview.is_some()
+            {
+                return Err(USAGE.into());
+            }
+            agenturm_store::manual_cleanup::initialize_protection(&db)
+                .map_err(|e| e.to_string())?;
+            return Ok(StorageCommandOutput {
+                output: if options.json {
+                    "{\"protection_initialized\":true}\n"
+                } else {
+                    "Workspace protection initialized. No history removed.\n"
+                }
+                .into(),
+                exit_code: 0,
+            });
+        }
+        if options.use_saved {
+            let batch = match (options.dry_run, options.preview.as_deref()) {
+                (true, None) => agenturm_store::manual_cleanup::preview(&db),
+                (false, Some(token)) if options.db.is_some() => {
+                    agenturm_store::manual_cleanup::apply(&db, token)
+                }
+                _ => return Err(USAGE.into()),
+            }
+            .map_err(|error| error.to_string())?;
+            let output = if options.json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&batch)
+                        .map_err(|_| "cannot encode cleanup report")?
+                )
+            } else {
+                let mut text = format!(
+                    "Saved profile: {} · scanned {} · eligible {} · removed {} · more possible: {}\n",
+                    profile_label_value(batch.profile),
+                    batch.scanned,
+                    batch.eligible,
+                    batch.removed,
+                    batch.more_possible
+                );
+                for (category, count) in &batch.eligible_by_category {
+                    let _ = writeln!(text, "  {category}: {count} eligible");
+                }
+                if let Some(token) = batch.preview {
+                    let _ = writeln!(
+                        text,
+                        "Preview only. To delete this batch within 15 minutes, run storage cleanup --apply --use-saved --preview {token} --db <path>"
+                    );
+                }
+                text.push_str("Logical cleanup does not guarantee disk savings or activate automatic retention.\n");
+                text
+            };
+            return Ok(StorageCommandOutput {
+                output,
+                exit_code: 0,
+            });
+        }
         if !options.dry_run {
             return Err("cleanup requires --dry-run".to_owned());
         }
@@ -333,6 +469,9 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 text,
                 "Active policy above is independent of saved preferences."
             );
+            if pressure.overage_bytes.is_some_and(|bytes| bytes > 0) {
+                text.push_str("Over budget: preview free-page reclamation with storage compact --if-over-budget --dry-run, or inspect expiry with storage cleanup --dry-run --use-saved.\n");
+            }
         } else {
             let _ = writeln!(
                 text,
@@ -1052,6 +1191,10 @@ mod v2_f03_tests {
             cleanup: false,
             compact: false,
             dry_run: false,
+            use_saved: false,
+            init_protection: false,
+            preview: None,
+            if_over_budget: false,
             configure: true,
             profile,
             max_size_mib: mib,
@@ -1091,6 +1234,10 @@ mod v2_f03_tests {
             cleanup: false,
             compact: false,
             dry_run: false,
+            use_saved: false,
+            init_protection: false,
+            preview: None,
+            if_over_budget: false,
             configure: false,
             profile: None,
             max_size_mib: None,
@@ -1149,6 +1296,10 @@ mod v2_f03_tests {
             cleanup: false,
             compact: false,
             dry_run: false,
+            use_saved: false,
+            init_protection: false,
+            preview: None,
+            if_over_budget: false,
             configure: false,
             profile: None,
             max_size_mib: None,

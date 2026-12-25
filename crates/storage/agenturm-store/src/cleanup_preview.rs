@@ -350,6 +350,26 @@ pub fn inspect_cleanup_preview_at(path: &Path, evaluated_at_unix_ns: u64) -> Cle
     )
 }
 
+/// Run a bounded saved-policy preview without opening the live WAL or creating SHM.
+pub(super) fn with_history_snapshot<T>(
+    path: &Path,
+    inspect: impl FnOnce(&Store) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let temp = PrivateSnapshotDir::create().ok_or(StoreError::Invalid(
+        "private snapshot directory is unavailable",
+    ))?;
+    let snapshot = temp.path().join("history.sqlite");
+    let source = inspect_source(path);
+    if !matches!(source.state, SourceState::Regular)
+        || copy_snapshot_set(path, &snapshot, &source).is_err()
+    {
+        return Err(StoreError::Invalid(
+            "cannot take a consistent history snapshot",
+        ));
+    }
+    inspect(&Store::open_read_only(snapshot)?)
+}
+
 struct SnapshotMetadata {
     user_version: u64,
     journal_mode: String,
@@ -1226,8 +1246,13 @@ pub(crate) fn load_writer_protection(
     if !loaded.dimension.verified || !loaded.pinned_dimension.verified {
         return Err(());
     }
-    let anchors = loaded
-        .anchors
+    Ok((retention_anchors(loaded.anchors), loaded.pins))
+}
+
+fn retention_anchors(
+    anchors: Vec<ProtectionAnchor>,
+) -> Vec<crate::retention_plan::RetentionAnchor> {
+    anchors
         .into_iter()
         .map(|anchor| crate::retention_plan::RetentionAnchor {
             source_id: anchor.source_id,
@@ -1235,8 +1260,25 @@ pub(crate) fn load_writer_protection(
             worker_id: anchor.worker_id,
             turn_id: anchor.turn_id,
         })
-        .collect();
-    Ok((anchors, loaded.pins))
+        .collect()
+}
+
+/// Read from the reserved workspace transaction itself, not another file
+/// descriptor that could release process-scoped SQLite locks when closed.
+pub(super) fn locked_protection(
+    workspace: &rusqlite::Transaction<'_>,
+    binding: [u8; 32],
+    history: &rusqlite::Transaction<'_>,
+) -> crate::Result<crate::retention_plan::RetentionProtectionSnapshot> {
+    let identity = crate::read_history_identity(history)?;
+    let (_, anchors, pins) = read_workspace_connection(workspace, binding, Some(&identity))
+        .map_err(|_| StoreError::Invalid("workspace protection could not be verified"))?;
+    Ok(crate::retention_plan::RetentionProtectionSnapshot {
+        saved_anchors: retention_anchors(anchors),
+        pending_sessions: crate::retention_plan::load_writer_pending_sessions(history)?,
+        pins: pins.map_err(|_| StoreError::Invalid("pinned evidence could not be verified"))?,
+        verified: true,
+    })
 }
 
 type WorkspaceSnapshotRead = (u64, Vec<ProtectionAnchor>, Result<Vec<PinnedEvidence>, ()>);
@@ -1251,6 +1293,14 @@ fn read_workspace_snapshot(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| ())?;
+    read_workspace_connection(&connection, binding, expected_history_identity)
+}
+
+fn read_workspace_connection(
+    connection: &Connection,
+    binding: [u8; 32],
+    expected_history_identity: Option<&str>,
+) -> Result<WorkspaceSnapshotRead, ()> {
     let application_id: i64 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(|_| ())?;
@@ -1407,7 +1457,7 @@ fn read_workspace_snapshot(
     }
     let pins = match expected_history_identity {
         Some(identity) => {
-            crate::evidence_protection::read_snapshot_evidence_pins(&connection, identity)
+            crate::evidence_protection::read_snapshot_evidence_pins(connection, identity)
                 .map_err(|_| ())
         }
         None => Err(()),

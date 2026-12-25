@@ -156,7 +156,29 @@ pub(crate) enum FaultPoint {
 /// without acquiring or writing any caller state.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
-    platform::compact_database(path, dry_run)
+    platform::compact_database(path, dry_run, None)
+}
+
+#[derive(Default, Serialize)]
+pub struct BudgetDecision {
+    pub budget_bytes: Option<u64>,
+    pub skipped: Option<&'static str>,
+    pub remaining_overage_bytes: Option<u64>,
+}
+
+/// A scheduler can invoke this offline without granting permission to expire history.
+pub fn compact_if_over_budget(path: &Path, dry_run: bool) -> (CompactionReport, BudgetDecision) {
+    let mut decision = BudgetDecision::default();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let report = platform::compact_database(path, dry_run, Some(&mut decision));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let report = compact_database(path, dry_run);
+    if report.status == CompactionStatus::Ok
+        && let (Some(limit), Some(after)) = (decision.budget_bytes, report.after.as_ref())
+    {
+        decision.remaining_overage_bytes = Some(after.total_bytes.saturating_sub(limit));
+    }
+    (report, decision)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -246,10 +268,14 @@ mod platform {
         }
     }
 
-    pub(super) fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
+    pub(super) fn compact_database(
+        path: &Path,
+        dry_run: bool,
+        budget: Option<&mut super::BudgetDecision>,
+    ) -> CompactionReport {
         let mut report = CompactionReport::new(dry_run);
         report.supported_local_mode = true;
-        match execute(path, dry_run, &mut report) {
+        match execute(path, dry_run, &mut report, budget) {
             Ok(()) => {
                 report.status = CompactionStatus::Ok;
                 report.reason = None;
@@ -262,7 +288,49 @@ mod platform {
         report
     }
 
-    fn execute(path: &Path, dry_run: bool, report: &mut CompactionReport) -> Result<(), Failure> {
+    fn skip_compaction(
+        db: &Connection,
+        before: &CompactionFootprint,
+        report: &mut CompactionReport,
+        budget: &mut super::BudgetDecision,
+    ) -> Result<bool, Failure> {
+        use crate::storage_profile::{STORAGE_PREFERENCES_METADATA_KEY, StorageProfile};
+        use rusqlite::OptionalExtension;
+        validate_history(db)?;
+        let encoded: Option<String> = db
+            .query_row(
+                "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+                [STORAGE_PREFERENCES_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| Failure::error("saved storage preference is unavailable"))?;
+        let profile = encoded
+            .as_deref()
+            .map(StorageProfile::from_json)
+            .transpose()
+            .map_err(|_| Failure::error("invalid saved storage preference"))?;
+        budget.budget_bytes = profile.and_then(|p| p.effective().max_bytes.value);
+        let pages = read_pages(db)?;
+        budget.skipped = match budget.budget_bytes {
+            None => Some("no_finite_saved_budget"),
+            Some(limit) if before.total_bytes <= limit => Some("within_budget"),
+            Some(_) if pages.free_pages == 0 => Some("no_free_pages"),
+            Some(_) => return Ok(false),
+        };
+        report.pages_before = Some(pages.clone());
+        report.pages_after = Some(pages);
+        report.after = Some(before.clone());
+        report.reclaimed_bytes = Some(0);
+        Ok(true)
+    }
+
+    fn execute(
+        path: &Path,
+        dry_run: bool,
+        report: &mut CompactionReport,
+        budget: Option<&mut super::BudgetDecision>,
+    ) -> Result<(), Failure> {
         let absolute = std::path::absolute(path)
             .map_err(|_| Failure::error("database path could not be resolved"))?;
         let metadata = match fs::symlink_metadata(&absolute) {
@@ -313,6 +381,11 @@ mod platform {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .map_err(|_| Failure::error("staged snapshot could not be opened"))?;
+            if let Some(decision) = budget
+                && skip_compaction(&snapshot_connection, &before, report, decision)?
+            {
+                return Ok(());
+            }
             #[cfg(test)]
             test_faults::observe_snapshot(staging_directory_bytes(work.path(), 0));
             build_candidate_from(&snapshot_connection, &candidate)?;
@@ -357,10 +430,14 @@ mod platform {
             .map_err(|_| Failure::error("writer lease became invalid before compaction"))?;
         let destination = open_exclusive_destination(&lease, report)?;
         let identity_under_lock = DatabaseIdentity::capture(&canonical)?;
-        cleanup_stale_staging(target_parent, &identity_under_lock);
-
         let under_lock = collect_footprint(&absolute, report)?;
         report.before = Some(under_lock.clone());
+        if let Some(decision) = budget
+            && skip_compaction(&destination, &under_lock, report, decision)?
+        {
+            return Ok(());
+        }
+        cleanup_stale_staging(target_parent, &identity_under_lock);
         let required = required_candidate_space(&under_lock)?;
         report.free_space.required_bytes = Some(required);
         let available = available_space(target_parent)?;
@@ -1406,10 +1483,7 @@ mod platform {
             .map_err(|_| Failure::error("compaction staging file could not be synced"))
     }
 
-    fn inspect_live_destination(
-        connection: &Connection,
-        report: &mut CompactionReport,
-    ) -> Result<LogicalDigest, Failure> {
+    fn validate_history(connection: &Connection) -> Result<(), Failure> {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|_| Failure::error("database schema version could not be read"))?;
@@ -1424,7 +1498,14 @@ mod platform {
                 Failure::error("database is not a recognized Agenturm store")
             }
             _ => Failure::error("database is not a recognized Agenturm store"),
-        })?;
+        })
+    }
+
+    fn inspect_live_destination(
+        connection: &Connection,
+        report: &mut CompactionReport,
+    ) -> Result<LogicalDigest, Failure> {
+        validate_history(connection)?;
         let integrity = verify_database_integrity(connection)
             .map_err(|_| Failure::error("database integrity verification failed"))?;
         if !integrity {

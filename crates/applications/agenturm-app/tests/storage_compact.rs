@@ -83,6 +83,56 @@ fn event_ids(db: &Path) -> Vec<String> {
 }
 
 #[test]
+fn conditional_compaction_respects_saved_budget_without_deleting_history() {
+    let scratch = Scratch::new("conditional");
+    let db = scratch.root.join("history.sqlite");
+    create_fixture(&db, "session", "work");
+    let ids = event_ids(&db);
+    let run = || {
+        json(&run_storage_ok(
+            &scratch,
+            &["compact", "--if-over-budget", "--db", path(&db), "--json"],
+        ))
+    };
+    let configure = |mib: &str| {
+        run_storage_ok(
+            &scratch,
+            &["configure", "--max-size-mib", mib, "--db", path(&db)],
+        )
+    };
+    assert_eq!(run()["saved_budget"]["skipped"], "no_finite_saved_budget");
+    configure("100");
+    assert_eq!(run()["saved_budget"]["skipped"], "within_budget");
+    configure("1");
+    let before = directory_snapshot(&scratch.root);
+    let preview = json(&run_storage_ok(
+        &scratch,
+        &[
+            "compact",
+            "--if-over-budget",
+            "--dry-run",
+            "--db",
+            path(&db),
+            "--json",
+        ],
+    ));
+    assert_eq!(directory_snapshot(&scratch.root), before);
+    assert_eq!(preview["saved_budget"]["budget_bytes"], 1048576);
+    let result = run();
+    assert_eq!(result["logical_equivalence_verified"], true);
+    assert!(result["reclaimed_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        result["saved_budget"]["remaining_overage_bytes"],
+        result["after"]["total_bytes"]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(1048576)
+    );
+    assert!(run()["saved_budget"]["skipped"].is_string());
+    assert_eq!(event_ids(&db), ids);
+}
+
+#[test]
 fn compact_cli_contract() {
     let scratch = Scratch::new("contract");
     let db = scratch.root.join("history.sqlite");
