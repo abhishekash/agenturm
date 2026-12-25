@@ -22,9 +22,10 @@ pub(crate) mod roster;
 const MAX_ROW_BYTES: i64 = 64 * 1024;
 const MAX_SCAN_ROWS: usize = 256;
 const MAX_STRUCTURAL_TOKENS: usize = 8192;
-// SQLite reads only the admitted rows and bounded fields. The database
-// file can include content from fields that the adapter never projects.
-const MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
+// This is an on-disk safety ceiling, not a read budget. A large OpenCode
+// history can include gigabytes of content that the adapter never projects.
+// The recent-session, row, frame and WAL limits still apply to every poll.
+const MAX_DATABASE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_WAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SOURCE_ROWS: i64 = 50_000;
 // Up to six row proofs fit in the 800-byte host cursor even at the largest

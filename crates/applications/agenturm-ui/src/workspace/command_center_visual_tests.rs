@@ -1377,6 +1377,7 @@ fn command_center_home_projects_exact_waits_independently_of_roster_filtering() 
     );
     assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
     assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
+    assert_eq!(home.rows().next(), Some(HomeRow::Working { session: 4 }));
     assert_eq!(home.rows().count(), 5);
 }
 
@@ -1422,16 +1423,16 @@ fn command_center_pinned_frames_keep_home_readable() {
         assert_eq!(buffer.area, Rect::new(0, 0, width, height));
         assert!(rows[0].contains("Agenturm  Agents") && rows[0].contains(crate::VERSION_BADGE));
         assert!(rows[0].ends_with("Live"));
-        assert!(rows[1].starts_with("Needs you"));
-        assert!(rows[2].starts_with("› Approve cargo test -p billing"));
-        assert!(rows[3].starts_with("  billing · Codex · Invoice rounding"));
-        assert!(rows[4].starts_with("  Input requested"));
-        assert!(rows[5].starts_with("  cli · Kiro · Release notes › Changelog"));
-        assert!(rows[6].starts_with("      ") && rows[7].starts_with("For review"));
-        assert!(rows[9].contains("web · Pi · Route cleanup"));
-        assert!(rows[10].starts_with("      ") && rows[11].starts_with("Working"));
-        assert!(rows[12].contains("Reading README.md"));
-        assert!(rows[13].contains("docs · Claude Code · Install guide"));
+        assert!(rows[1].starts_with("Working"));
+        assert!(rows[2].starts_with("› Reading README.md"));
+        assert!(rows[3].contains("docs · Claude Code · Install guide"));
+        assert!(rows[4].starts_with("      ") && rows[5].starts_with("Needs you"));
+        assert!(rows[6].starts_with("  Approve cargo test -p billing"));
+        assert!(rows[7].starts_with("  billing · Codex · Invoice rounding"));
+        assert!(rows[8].starts_with("  Input requested"));
+        assert!(rows[9].starts_with("  cli · Kiro · Release notes › Changelog"));
+        assert!(rows[10].starts_with("      ") && rows[11].starts_with("For review"));
+        assert!(rows[13].contains("web · Pi · Route cleanup"));
         assert_eq!(
             text.matches('›').count(),
             2,
@@ -1450,17 +1451,23 @@ fn command_center_pinned_frames_keep_home_readable() {
             assert!(!text.contains(hidden), "unexpected text: {hidden}");
         }
         let right = if wide { 65 } else { width };
-        assert_eq!(buffer[(right - 1, 2)].symbol(), "m", "right-aligned age");
+        assert_eq!(buffer[(right - 1, 6)].symbol(), "m", "right-aligned age");
         for y in 1..height - 1 {
             assert_eq!(rows[y as usize].contains('│'), wide);
             if wide {
                 assert_eq!(buffer[(65, y)].symbol(), "│");
             }
         }
-        assert_eq!(text.matches("Selected request").count(), usize::from(wide));
         if wide {
-            assert!(rows[4].split_once('│').unwrap().1.trim().is_empty());
-            assert!(rows[5].contains("Command    cargo test -p billing"));
+            let request = render_home(width, height, &agents, 1, &mut 0, "Live");
+            let request_rows = glyph_lines(&request);
+            assert!(request_rows[6].starts_with("› Approve cargo test -p billing"));
+            assert_eq!(
+                request_rows.join("\n").matches("Selected request").count(),
+                1
+            );
+            assert!(request_rows[4].split_once('│').unwrap().1.trim().is_empty());
+            assert!(request_rows[5].contains("Command    cargo test -p billing"));
         }
         if colors() {
             assert_eq!(buffer[(0, 2)].bg, theme::palette().cursor);
@@ -1493,14 +1500,14 @@ fn command_center_pinned_frames_keep_home_unicode_and_metadata_truthful() {
         fixture.catalog.sessions[0].pending_requests[0].command = Some(command.clone().into());
         let mut agents = AgentList::default();
         agents.update(fixture.catalog);
-        let buffer = render_home(width, height, &agents, 0, &mut 0, "Archive");
+        let buffer = render_home(width, height, &agents, 1, &mut 0, "Archive");
         let rows = glyph_lines(&buffer);
         assert!(rows[0].ends_with("Archive"));
-        assert!(rows[2].starts_with("› Approve cargo test -p 請求 e\u{301} "));
-        assert!(rows[2].contains('…'));
-        assert_eq!(buffer[(24, 2)].symbol(), "請");
-        assert_eq!(buffer[(26, 2)].symbol(), "求");
-        assert_eq!(buffer[(29, 2)].symbol(), "e\u{301}");
+        assert!(rows[6].starts_with("› Approve cargo test -p 請求 e\u{301} "));
+        assert!(rows[6].contains('…'));
+        assert_eq!(buffer[(24, 6)].symbol(), "請");
+        assert_eq!(buffer[(26, 6)].symbol(), "求");
+        assert_eq!(buffer[(29, 6)].symbol(), "e\u{301}");
         assert_eq!(rows.iter().any(|row| row.contains('終')), width == 120);
         assert!(rows.last().unwrap().contains("Enter inspect"));
         capture("home-long-command", &buffer);
@@ -1510,9 +1517,9 @@ fn command_center_pinned_frames_keep_home_unicode_and_metadata_truthful() {
                 .metadata_only()
                 .catalog,
         );
-        let buffer = render_home(width, height, &agents, 0, &mut 0, "Live");
+        let buffer = render_home(width, height, &agents, 1, &mut 0, "Live");
         let rows = glyph_lines(&buffer);
-        assert!(rows[2].starts_with("› Approval requested"));
+        assert!(rows[6].starts_with("› Approval requested"));
         assert!(
             !rows
                 .iter()
@@ -1540,12 +1547,12 @@ fn command_center_home_frame_keeps_whole_rows_in_view_when_scrolling() {
     assert!(offset > 0);
     let rows = glyph_lines(&buffer);
     let focused = rows.iter().position(|row| row.starts_with('›')).unwrap();
-    assert!(rows[focused].contains("Reading README.md"));
-    assert!(rows[focused + 1].contains("Install guide"));
+    assert!(rows[focused].contains("file edit recorded after the test passed"));
+    assert!(rows[focused + 1].contains("Route cleanup"));
     assert!(focused + 1 < rows.len() - 1);
     let buffer = render_home(60, 18, &agents, 0, &mut offset, "Live");
     assert_eq!(offset, 0);
-    assert!(glyph_lines(&buffer)[2].starts_with("› Approve cargo test -p billing"));
+    assert!(glyph_lines(&buffer)[2].starts_with("› Reading README.md"));
 }
 
 #[test]
@@ -1558,11 +1565,11 @@ fn command_center_home_frame_distinguishes_coverage_and_resize_notice() {
         session.pending_requests.clear();
     }
     agents.update(catalog.clone());
-    assert!(render(&agents)[1].starts_with("No open requests"));
-    assert!(render(&agents)[2].starts_with("For review"));
+    assert!(render(&agents)[1].starts_with("Working"));
+    assert!(render(&agents)[16].starts_with("No open requests"));
     catalog.sessions[0].pending_status_known = false;
     agents.update(catalog.clone());
-    assert!(render(&agents)[1].starts_with("Request history incomplete"));
+    assert!(render(&agents)[16].starts_with("Request history incomplete"));
     catalog.sessions.clear();
     agents.update(catalog);
     assert!(render(&agents)[1].starts_with("No sessions discovered"));
@@ -1595,7 +1602,10 @@ fn command_center_home_requires_material_review_and_proven_work() {
     let mut quiet = catalog.sessions[4].clone();
     quiet.session_id = "s-04a".into();
     quiet.home_evidence.working_at_unix_ns = None;
-    catalog.sessions.extend([old, quiet]);
+    let mut stale = catalog.sessions[4].clone();
+    stale.session_id = "s-stale".into();
+    stale.updated_at_unix_ns -= 3 * 60 * 60 * 1_000_000_000;
+    catalog.sessions.extend([old, quiet, stale]);
     let home = HomeSections::from_catalog(Some(&catalog));
     assert_eq!(home.request_coverage, RequestCoverage::Known);
     assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);

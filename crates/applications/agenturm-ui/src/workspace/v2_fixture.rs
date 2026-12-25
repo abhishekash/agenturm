@@ -2166,13 +2166,10 @@ mod tests {
         let home = render_home_text(&fixture, 160, 36, 0);
         let home = visible_stream(&home);
         assert!(
-            home.contains("Delayed monitor heartbeat · 遅延モニター"),
+            !home.contains("Delayed monitor heartbeat · 遅延モニター"),
             "{home}"
         );
-        assert!(
-            home.contains("Last monitor update before the delay"),
-            "{home}"
-        );
+        assert!(!home.contains("Working"), "{home}");
         for claim in expected.forbidden_claims {
             assert!(!home.contains(claim), "{claim:?} leaked:\n{home}");
         }
@@ -2184,6 +2181,14 @@ mod tests {
         assert!(!command_center::stale_working(&fresh));
         assert_eq!(command_center::status(&fresh).label(), Some("Working"));
         assert!(Filter::Active.accepts(&fresh));
+        let mut fresh_catalog = fixture.catalog.clone();
+        fresh_catalog.sessions[0] = fresh;
+        assert_eq!(
+            HomeSections::from_catalog(Some(&fresh_catalog))
+                .rows()
+                .next(),
+            Some(HomeRow::Working { session: 0 })
+        );
     }
 
     #[test]

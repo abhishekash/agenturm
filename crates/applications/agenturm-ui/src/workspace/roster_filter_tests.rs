@@ -299,8 +299,8 @@ fn status_rank_uses_filter_coverage_and_current_freshness() {
     assert_eq!(
         visible_ids(&agents),
         [
-            "requested",
             "active",
+            "requested",
             "ready",
             "idle",
             "unknown-running",

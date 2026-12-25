@@ -804,9 +804,9 @@ impl AgentList {
 }
 
 fn session_status_rank(row: &RecordedSession) -> u8 {
-    if !row.pending_requests.is_empty() {
+    if Filter::Active.accepts(row) {
         4
-    } else if Filter::Active.accepts(row) {
+    } else if !row.pending_requests.is_empty() {
         3
     } else if Filter::Finished.accepts(row) {
         2
@@ -10534,7 +10534,11 @@ mod tests {
         assert!(workspace.request_detail.is_none());
         owner.pending_requests.clear();
         owner.state = Some("running".into());
-        owner.home_evidence.working_at_unix_ns = Some(100);
+        owner.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        owner.home_evidence.working_at_unix_ns = Some(owner.updated_at_unix_ns);
         workspace.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog(vec![owner]))));
         assert!(
             matches!(&workspace.home.subject, Some(HomeSubject::Working(anchor)) if *anchor == first.owner)

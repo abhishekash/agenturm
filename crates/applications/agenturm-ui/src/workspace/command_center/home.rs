@@ -1,4 +1,4 @@
-//! Attention-first Home. Selection and pointer targets share HomeSections' row order.
+//! Working-first Home. Selection and pointer targets share HomeSections' row order.
 use super::{HomeRow, HomeSections, RequestCoverage, fallback_name, project, request_label};
 use crate::workspace::navigation::{Pointer, Target};
 use crate::workspace::{AgentList, Frame, RequestEntry, age};
@@ -122,7 +122,8 @@ pub(in crate::workspace) fn draw(
         RequestCoverage::Known => None,
     };
     let notice = message.or_else(|| agents.catalog.as_ref()?.notice.as_deref());
-    let top_coverage = sections.needs_you.is_empty() && coverage.is_some();
+    let top_coverage =
+        sections.working.is_empty() && sections.needs_you.is_empty() && coverage.is_some();
     if let Some(coverage) = coverage {
         let row = if top_coverage {
             0
@@ -147,16 +148,15 @@ pub(in crate::workspace) fn draw(
     );
 
     let rows = sections
-        .needs_you
-        .iter()
-        .map(|row| (Group::NeedsYou, *row))
-        .chain(
-            sections
-                .for_review
-                .iter()
-                .map(|row| (Group::ForReview, *row)),
-        )
-        .chain(sections.working.iter().map(|row| (Group::Working, *row)))
+        .rows()
+        .map(|row| {
+            let group = match row {
+                HomeRow::Working { .. } => Group::Working,
+                HomeRow::Request { .. } | HomeRow::MoreRequests => Group::NeedsYou,
+                HomeRow::Review { .. } => Group::ForReview,
+            };
+            (group, row)
+        })
         .collect::<Vec<_>>();
     let selected = selected.min(rows.len().saturating_sub(1));
     *offset = (*offset).min(selected);
