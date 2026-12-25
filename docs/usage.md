@@ -61,10 +61,23 @@ The available presets are `lightweight`, `balanced`, and `observatory`.
 
 The saved byte limit and pressure warning are **advisory only**. They report
 measured physical allocation against the saved budget; warnings include the
-exact overage. They do not activate retention, delete data, schedule cleanup,
+exact overage. Saving does not activate retention, delete data, schedule a job,
 checkpoint SQLite, or throttle collection. The separate active policy shown by
-status continues to control maintenance. `cleanup --dry-run` remains a
-read-only preview and does not apply the saved preference.
+status continues to control automatic maintenance.
+
+To reclaim free pages, stop Agenturm processes using this history and run
+`storage compact --if-over-budget --dry-run` first. The apply command checks the
+saved limit and skips work without a finite limit, below budget, or when no
+free pages exist. It never expires observations and cannot shrink live data.
+It is safe to schedule in an offline maintenance window.
+
+To delete expired observations, explicitly initialize workspace protection for
+a history that has never tracked pins, review a saved-policy cleanup preview,
+then apply the returned short-lived preview token. Cleanup uses the preset's
+age limits and may delete eligible history even below the byte budget. Missing
+or unverifiable saved-task or pinned-evidence state blocks deletion. Back up
+the history and workspace first. See the [offline storage guide](storage-preferences.html)
+for exact commands and retention limits.
 
 If measurement or saved preference state is unavailable, status reports
 `unknown` with a reason rather than treating it as zero or unlimited. Unlimited
