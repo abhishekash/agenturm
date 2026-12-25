@@ -856,13 +856,15 @@ mod observability_demo {
         );
         let mut rows = home.lines();
         assert!(rows.next().unwrap().ends_with("Live"), "{home}");
-        assert_eq!(rows.next().unwrap(), "Needs you", "{home}");
+        assert_eq!(rows.next().unwrap(), "Working", "{home}");
         assert!(
-            rows.next().unwrap().starts_with("› Approval requested"),
+            rows.next().unwrap().starts_with("› File operation started"),
             "{home}"
         );
-        assert!(rows.next().unwrap().contains("Invoice rounding"), "{home}");
+        assert!(rows.next().unwrap().contains("Install guide"), "{home}");
 
+        cockpit.key("j");
+        cockpit.wait(&["› Approval requested"], &[]);
         cockpit.key("\r");
         cockpit.wait(
             &[
@@ -1076,6 +1078,8 @@ mod observability_demo {
             &database,
             &[(&demo.approval, "native_approval_request"), worker],
         );
+        cockpit.key("j");
+        cockpit.wait(&["› Approval requested"], &[]);
         cockpit.key("\r");
         cockpit.wait(
             &[
@@ -1151,7 +1155,9 @@ mod observability_demo {
         exact_attention(&database, &[(&retry, "native_approval_request"), worker]);
         let mut cockpit = open_cockpit_home(&scratch);
         cockpit.wait(&["Needs you", "Invoice rounding", "Changelog"], &[]);
-        // The older Kiro request is first now; select the invoice retry.
+        // After Working, the older Kiro request precedes the invoice retry.
+        cockpit.key("j");
+        cockpit.wait(&["› Input requested"], &[]);
         cockpit.key("j");
         let home = cockpit.wait(&["› Approval requested"], &[]);
         assert!(
