@@ -70,11 +70,11 @@ case "$os:$arch" in
 esac
 
 # Keep release pins in one place. The digest is the SHA-256 of the final archive.
-version=0.3.30
+version=0.3.32
 case "$target" in
-  macos-aarch64) digest=d52db233e22c0c93c922c776140f812301ce3b85255ea7e7b27ade0541e535e4;;
-  linux-x86_64) digest=ffe00b442444712b7cb31442f8f524c9995b344fbf47383fe6ee13a8d33fff09;;
-  linux-aarch64) digest=c167400faefc6f58b24d51d73712fa48b38b5966836265234f38753f1c39aa09;;
+  macos-aarch64) digest=e83917650ee337cb151bb9f52200e4c272d7f0f4e53aa9a74118497b16427424;;
+  linux-x86_64) digest=98016b6a5525f2132cb52824cd90495af67cb280974d311ed1f08c4898901388;;
+  linux-aarch64) digest=9d1f3e62659b543558e05fc55af3b185e2f718a21769f78efffd9ed325f77894;;
 esac
 
 if [[ $target == macos-* ]]; then

@@ -1,6 +1,6 @@
 # Install Agenturm
 
-Agenturm 0.3.30 is a native Rust application. The installer detects your system,
+Agenturm is a native Rust application. The curl installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 `agenturm` command. No compiler or runtime is required.
 
@@ -43,8 +43,14 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 On Linux and macOS, open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-## Upgrading to 0.3.30
+## Upgrading to 0.3.32
+
+Quit older cockpits and stop older collectors before running the curl
+installer again. Confirm `agenturm --version` reports `agenturm 0.3.32`, then
+start a new cockpit. Existing 0.3.30 and 0.3.31 histories need no migration.
+See the [0.3.32 release notes](releases/rust-0.3.32.html) for running agents
+first and support for larger OpenCode databases.
+
+## Compatibility with older histories
 
 Quit older cockpits and stop older collectors before replacing the executable. Existing 0.3.29 histories use schema 35; this release keeps schema 35. On first writable open, a history created before generic configured-provider content support has its content-grant table constraint rebuilt in place to admit `generic.user_text`, preserving existing grant rows; no history rows are migrated and read-only opens never rewrite the file. Older binaries that predate schema 35 cannot open that store, and binaries predating this constraint rebuild cannot grant generic content on the upgraded store; keep a backup if you need to roll back across that boundary. See the [H01 compatibility notes](reviews/v2-h01-compatibility.html).
-
-Confirm `agenturm --version` reports `agenturm 0.3.30`, then start a new cockpit. See the [0.3.30 release notes](releases/rust-0.3.30.html) for the native macOS qualification, cockpit responsiveness and release-automation changes.
