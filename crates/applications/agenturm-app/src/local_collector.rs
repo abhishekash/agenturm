@@ -1662,8 +1662,26 @@ while True:
             );
         }
 
-        let resumed = collector.refresh();
-        assert!(!resumed.has_failures(), "{}", resumed.summary);
+        // The catalog step has a 50 ms wall budget. CI contention can make the
+        // 4,097-row indexes need more than one retry tick even though each
+        // individual batch succeeds. Keep the behavioral assertion exact but
+        // avoid assuming the scheduler receives a fixed amount of CPU time.
+        for tick in 33..=96 {
+            let resumed = collector.refresh();
+            assert!(!resumed.has_failures(), "tick {tick}: {}", resumed.summary);
+            if collector.catalog_maintenance.is_none() {
+                break;
+            }
+            assert_eq!(observation_count(&collector), 4097, "tick {tick}");
+            assert!(
+                collector
+                    .store
+                    .retention_maintenance_status()
+                    .unwrap()
+                    .is_none(),
+                "tick {tick}"
+            );
+        }
         assert!(collector.catalog_maintenance.is_none());
         assert_eq!(observation_count(&collector), 3597);
         let status = collector
