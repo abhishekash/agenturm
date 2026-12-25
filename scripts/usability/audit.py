@@ -178,7 +178,7 @@ def replay(f, width, height, save_cells, check_fixed):
         key("\x1b")
         palette("Home")
         sample("Home", [], "No open requests", "For review", "Working")
-        sample("Exact-turn review", "\r", "Review · exact turn", "Tool")
+        sample("Exact-turn review", ["j", "\r"], "Review · exact turn", "Tool")
         roster()
         sample("Workspace work log", "2", "Work log", "Activity · session_", "Action")
         sample(
