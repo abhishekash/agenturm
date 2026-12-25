@@ -23,6 +23,206 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const DAY_NS: u64 = 86_400 * 1_000_000_000;
 
 #[test]
+fn saved_cleanup_requires_fresh_confirmation_and_preserves_protected_history() {
+    let scratch = Scratch::new("manual");
+    let db = scratch.root.join("manual.sqlite");
+    let rows = [
+        observation("old-private-event", "old", 1),
+        observation("protected-event", "saved", 1),
+        observation("recent-event", "recent", i64::MAX as u64),
+    ];
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .commit("harness.fixture", None, "cursor", &rows)
+            .unwrap();
+        store
+            .save_storage_preferences(&StorageProfile::balanced())
+            .unwrap();
+    }
+    let preview = || {
+        run_cleanup(
+            &scratch,
+            &["--dry-run", "--use-saved", "--db", path(&db), "--json"],
+        )
+    };
+    let apply = |token: &str| {
+        run_cleanup(
+            &scratch,
+            &[
+                "--apply",
+                "--use-saved",
+                "--preview",
+                token,
+                "--db",
+                path(&db),
+                "--json",
+            ],
+        )
+    };
+    let init = || run_cleanup(&scratch, &["--init-protection", "--db", path(&db)]);
+    assert!(!preview().status.success());
+    assert!(!sidecar(&db, ".workspace.sqlite").exists());
+    let enrolled = init();
+    assert!(
+        enrolled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enrolled.stderr)
+    );
+    let before = directory_snapshot(&scratch.root);
+    let first = json(&preview());
+    assert_eq!(directory_snapshot(&scratch.root), before);
+    assert_eq!(first["eligible"], 2);
+    assert_eq!(first["eligible_by_category"]["operations"], 2);
+    assert!(!first.to_string().contains("old-private-event"));
+    let token = first["preview"].as_str().unwrap();
+    assert!(
+        !run_cleanup(&scratch, &["--apply", "--use-saved", "--db", path(&db)])
+            .status
+            .success()
+    );
+    assert!(
+        !run_cleanup(
+            &scratch,
+            &[
+                "--apply",
+                "--dry-run",
+                "--use-saved",
+                "--preview",
+                token,
+                "--db",
+                path(&db)
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(!apply(&format!("1.{}", "a".repeat(64))).status.success());
+    assert_eq!(directory_snapshot(&scratch.root), before);
+    let ledger = WorkspaceLedger::open(&db).unwrap();
+    ledger
+        .create_task(
+            Some(&WorkspaceAnchor {
+                harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+                session_id: "saved".into(),
+                worker_id: None,
+                turn_id: None,
+            }),
+            "Synthetic task",
+            "",
+        )
+        .unwrap();
+    assert!(!apply(first["preview"].as_str().unwrap()).status.success());
+    let second = json(&preview());
+    assert_eq!(second["eligible"], 1);
+    let token = second["preview"].as_str().unwrap();
+    let writer = Store::open(&db).unwrap();
+    assert!(!apply(token).status.success());
+    drop(writer);
+    let side = rusqlite::Connection::open(sidecar(&db, ".workspace.sqlite")).unwrap();
+    side.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(!apply(token).status.success());
+    side.execute_batch("ROLLBACK").unwrap();
+    drop(side);
+    // Fail after row deletion but before the visibility barrier commits.
+    // Reusing the same preview must work after rollback.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_barrier BEFORE UPDATE ON agenturm_retention_state
+                        BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END;",
+    )
+    .unwrap();
+    assert!(!apply(token).status.success());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM agenturm_observations", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM agenturm_retired_observations",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    conn.execute_batch("DROP TRIGGER fail_barrier").unwrap();
+    drop(conn);
+    let result = apply(token);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(json(&result)["removed"], 1);
+    assert!(!apply(token).status.success());
+    assert_eq!(json(&preview())["eligible"], 0);
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .commit("harness.fixture", None, "cursor", &rows)
+            .unwrap();
+        let page = store
+            .query_observations(&ObservationQuery::latest(10))
+            .unwrap();
+        assert_eq!(page.observations.len(), 2);
+        assert!(
+            page.observations
+                .iter()
+                .all(|row| row.event_id != "old-private-event")
+        );
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+    }
+    fs::remove_file(sidecar(&db, ".workspace.sqlite")).unwrap();
+    assert!(!init().status.success());
+    assert!(!preview().status.success());
+}
+
+#[test]
+fn saved_cleanup_resumes_bounded_batches_across_restarts() {
+    let scratch = Scratch::new("manual-batch");
+    let db = scratch.root.join("history.sqlite");
+    {
+        let mut store = Store::open(&db).unwrap();
+        let rows: Vec<_> = (0..501)
+            .map(|i| observation(&format!("old-{i}"), "old", 1))
+            .collect();
+        store
+            .commit("harness.fixture", None, "cursor", &rows)
+            .unwrap();
+        store
+            .save_storage_preferences(&StorageProfile::lightweight())
+            .unwrap();
+    }
+    run_cleanup_ok(&scratch, &["--init-protection", "--db", path(&db)]);
+    for expected in [500, 1, 0] {
+        let report = json(&run_cleanup_ok(
+            &scratch,
+            &["--dry-run", "--use-saved", "--db", path(&db), "--json"],
+        ));
+        assert_eq!(report["eligible"], expected);
+        let result = json(&run_cleanup_ok(
+            &scratch,
+            &[
+                "--apply",
+                "--use-saved",
+                "--preview",
+                report["preview"].as_str().unwrap(),
+                "--db",
+                path(&db),
+                "--json",
+            ],
+        ));
+        assert_eq!(result["removed"], expected);
+        assert_eq!(result["more_possible"], expected == 500);
+    }
+}
+
+#[test]
 fn v2_b04_boundary() {
     let scratch = Scratch::new("boundary");
     let db = scratch.root.join("boundary.sqlite");

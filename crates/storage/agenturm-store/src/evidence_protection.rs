@@ -419,6 +419,22 @@ fn read_protection_meta(
     Ok(ProtectionMeta { history_identity })
 }
 
+pub(super) fn initialize_history_protection(
+    ledger: &WorkspaceLedger,
+    history_identity: &str,
+) -> Result<(), ProtectionError> {
+    ledger.ensure_protection_sidecar()?;
+    let mut connection = ledger
+        .open_protection_connection(true)?
+        .ok_or(ProtectionError::MissingWorkspaceLedger)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_current_workspace_schema(&transaction)?;
+    ensure_or_create_protection_meta(&transaction, history_identity)?;
+    ledger.verify_protection_history()?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn ensure_or_create_protection_meta(
     connection: &Connection,
     expected_identity: &str,

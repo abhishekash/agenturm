@@ -141,6 +141,10 @@ fn write_job(connection: &Connection, job: &RetentionMaintenanceJob) -> Result<(
     Ok(())
 }
 
+pub(super) fn active_job(connection: &Connection) -> Result<bool> {
+    Ok(read_job(connection)?.is_some_and(|job| job.state == RetentionMaintenanceState::Active))
+}
+
 fn scheduled_cutoff(connection: &Connection, now_unix_ns: u64) -> Result<Option<u64>> {
     let origin_raw: Option<String> = connection
         .query_row(
@@ -335,7 +339,7 @@ fn writer_plan_context(
     .map_err(|_| StoreError::Invalid("retention plan context is outside the supported clock range"))
 }
 
-fn writer_protection(
+pub(super) fn writer_protection(
     transaction: &Transaction<'_>,
     database: &Path,
 ) -> Result<RetentionProtectionSnapshot> {
