@@ -555,6 +555,14 @@ mod tests {
             insert_session(&session, now);
             add_messages(&session, if index == 0 { 350 } else { 1 });
         }
+        // Grow the file sparsely beyond the old ceiling without allocating a
+        // gigabyte of test data. SQLite's logical page count is unchanged.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024 + 4096)
+            .unwrap();
         let (epoch, signature) = fingerprint(&path).unwrap();
         let legacy = format!(
             "oc5:{epoch}:{signature}:{}:14:m:1700:3512:0:13:3512:0:13",

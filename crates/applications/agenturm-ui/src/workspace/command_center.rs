@@ -174,8 +174,8 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
 
 fn status_band_label(rank: u8) -> &'static str {
     match rank {
-        4 => "Requests",
-        3 => "Working",
+        4 => "Working",
+        3 => "Requests",
         2 => "Ready",
         1 => "Attention",
         _ => "Other",
@@ -404,7 +404,7 @@ pub enum RequestCoverage {
     EmptyCatalog,
 }
 
-/// Attention-first projection of the catalog; independent of roster filters,
+/// Working-first projection of the catalog; independent of roster filters,
 /// collapsed groups and display labels. Row references remain snapshot-bound.
 #[derive(Debug)]
 pub struct HomeSections {
@@ -494,6 +494,7 @@ impl HomeSections {
                 in_review = true;
             }
             if !in_review
+                && !stale_working(row)
                 && matches!(
                     row.state.as_deref(),
                     Some("started" | "running" | "restored")
@@ -537,10 +538,10 @@ impl HomeSections {
     }
 
     pub fn rows(&self) -> impl Iterator<Item = HomeRow> + Clone + '_ {
-        self.needs_you
+        self.working
             .iter()
+            .chain(&self.needs_you)
             .chain(&self.for_review)
-            .chain(&self.working)
             .copied()
     }
 }

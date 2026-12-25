@@ -164,9 +164,16 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     cockpit.wait(&["Open requests, recent results and recorded work"], &[]);
     cockpit.key("\r");
     cockpit.wait(
-        &["Needs you", "› Approval requested", "Input requested"],
+        &[
+            "Working",
+            "› File operation succeeded",
+            "Needs you",
+            "Input requested",
+        ],
         &[],
     );
+    cockpit.key("j");
+    cockpit.wait(&["› Approval requested"], &[]);
     cockpit.key("\r");
     cockpit.wait(
         &[
