@@ -2631,6 +2631,23 @@ impl Workbench {
                 Paragraph::new(" Agenturm / Task decisions").style(heading_style()),
                 header,
             );
+            if decisions.items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No decisions recorded").block(panel(" Versions ")),
+                    body,
+                );
+                let hints = crate::components::legend("n Add · Esc Back", footer);
+                let notice = status
+                    .or(pending.then_some("Loading…"))
+                    .map_or_else(Line::default, |message| {
+                        Line::styled(visible_text(message), theme::muted())
+                    });
+                frame.render_widget(
+                    Paragraph::new(vec![hints, notice]).style(theme::footer()),
+                    footer,
+                );
+                return;
+            }
             let items = decisions.items.iter().enumerate().map(|(index, item)| {
                 let marker = if index == decisions.selected {
                     "›"
@@ -3433,6 +3450,31 @@ mod tests {
             })
             .unwrap();
         terminal.backend().to_string()
+    }
+
+    #[test]
+    fn empty_decisions_offer_add_and_back_without_selection_actions() {
+        let mut work = Workbench::new(tasks(), None);
+        work.apply(WorkResult::TaskDecisions {
+            id: 1,
+            revision: Some(4),
+            items: vec![],
+        });
+        for (width, height) in [(60, 18), (80, 24), (120, 30)] {
+            let frame = render(&mut work, width, height, None);
+            assert!(frame.contains("No decisions recorded"));
+            assert!(frame.contains("n Add"));
+            assert!(frame.contains("Esc Back"));
+            assert!(!frame.contains("supersede"));
+            assert!(!frame.contains("↑↓ select"));
+        }
+        let _ = work.key(key(KeyCode::Char('s')));
+        assert!(work.decision_draft.is_none());
+        let _ = work.key(key(KeyCode::Char('n')));
+        assert!(work.decision_draft.is_some());
+        let _ = work.key(key(KeyCode::Esc));
+        let _ = work.key(key(KeyCode::Esc));
+        assert_eq!(work.task_at(0).unwrap().id, 1);
     }
 
     #[test]
