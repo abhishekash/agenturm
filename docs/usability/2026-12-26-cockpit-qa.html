@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm cockpit usability QA — 26 December 2026</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm cockpit usability QA — 26 December 2026</h1>
+<p><strong>Verdict: failure triage is not reliable from the default Agents screen.</strong> The reported symptom is reproducible with a synthetic session: <strong>P</strong> opens the recorded prompt; <strong>E Errors</strong> says “No matching failures on this page”; <strong>7 Findings</strong> shows that session's failed check and failed shell execution. The check was collected. The screens answer different questions, and the cockpit does not make that difference clear enough to act on it.</p>
+<p><strong>Recommended order:</strong> make a selected run's recorded failures discoverable, retrieve matching evidence before paging, and make the result identify the correct run. Keep run outcome, individual operation outcome, collector health, and private text separate. No product changes were made in this review.</p>
+<h2 id="what-errors-are-not-shown-can-mean">What “errors are not shown” can mean</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>What the user saw</th>
+<th>What QA established</th>
+<th>How to check today</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The request opens, but <strong>Agents → E Errors</strong> is empty.</td>
+<td><strong>Reproduced.</strong> A failed operation/check followed by a passing retry and a completed run can appear <strong>Ready</strong>, with no Errors match. The roster predicate uses failed/interrupted lifecycle and worker failures, not all tool, check, or telemetry failures.</td>
+<td>On the selected row, use <strong>s → f</strong> until <strong>Errors</strong> to see failed work-log entries on the loaded page. <strong>7</strong> opens workspace Findings. The palette action <strong>Investigate failures</strong> starts with the selected owner when available; press <strong>Enter</strong> to run it.</td>
+</tr>
+<tr>
+<td><strong>Findings</strong> is open, but the error still isn't there.</td>
+<td><strong>Reproduced.</strong> After enough newer routine observations, the latest 500 contain no findings. The failure appears on an older page. Results describe the loaded page only.</td>
+<td>Use <strong>] Older page</strong> while older history is available, or narrow the scope with <strong>Investigate failures</strong> and follow <strong>PgDn more</strong>. Neither page's empty result is a search of the whole archive.</td>
+</tr>
+<tr>
+<td>The app says a call failed but does not show the actual error message.</td>
+<td>A different case. Native prompt text has an exact-source reader. Findings can show reported failure metadata; private log or command text is a separate capture, authorization and exact-source route. Some failures have no retained payload or supported reveal. A visible prompt does not prove error text was captured.</td>
+<td>Inspect the occurrence and its <strong>Source route</strong>; if a permitted source is present, follow the offered action. If only metadata is available, check the owning agent terminal or configured exporter.</td>
+</tr>
+<tr>
+<td>The agent terminal showed a provider error but Agenturm records no failure at all.</td>
+<td>The original provider, event type and capture mode were not supplied. The Pi/Claude fixtures and retained CLI checks cannot establish whether a specific real-world error was unreported, unsupported, outside collection scope, delayed or expired.</td>
+<td>Record runtime/version, approximate time, source mode, selected owner, and whether retained failure search found a match. Use a sanitized event shape if parser confirmation is needed; no private transcript or raw payload is needed for initial triage.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="ranked-issue-list">Ranked issue list</h2>
+<p><strong>P1</strong> can hide evidence needed to act, send the operator to the wrong run, or make a normal failure path unusable. <strong>P2</strong> materially slows investigation or makes recovery ambiguous. <strong>Replayed</strong> means observed in current terminal cells; <strong>code-confirmed</strong> means the path is established from source, without a dedicated PTY reproduction. None of the observed gaps establishes a P0 data-integrity or privacy failure.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>ID / severity</th>
+<th>Finding and evidence</th>
+<th>Acceptance criterion</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>QA-01 · P1 · Replayed</strong></td>
+<td><strong>“Errors” misses operation failures.</strong> The synthetic Pi session shows <strong>Ready</strong> after one failed shell check and a passing retry. <strong>E</strong> hides the row with “No matching failures”; <strong>P</strong> and <strong>7</strong> show the request and actual failure respectively. The zero-count Errors chip is hidden until activated. Roster Errors, Work log Errors, Findings and Investigate failures all use different predicates. See <a href="../../crates/applications/agenturm-ui/src/workspace.rs"><code>errors_only</code> and <code>toggle_errors</code></a> and the <a href="filters.md">filter contract</a>.</td>
+<td>Preserve accurate <strong>Completed</strong>/run status after recovery. Label the lifecycle filter <strong>Failed/interrupted runs</strong>, and expose a distinct <strong>Recorded failures</strong> route from the selected task—even after recovery. A completed run with a failed tool/check reaches its scoped evidence in at most two actions.</td>
+</tr>
+<tr>
+<td><strong>QA-02 · P1 · Replayed</strong></td>
+<td><strong>Page-first filtering hides retained failures.</strong> At 80×24, 500 newer routine observations yield <code>0 groups · 0 occurrences</code> and “No findings on this page.” <strong>]</strong> reaches the older failed tool/check. Findings groups the general observation page; failure investigation also takes a bounded observation page before testing failure kinds. Work log and Traces already have examples of projecting before the page limit. See <a href="../../crates/applications/agenturm-app/src/lib.rs"><code>load_workspace_history</code></a> and <a href="../../crates/applications/agenturm-app/src/investigate_cli/failures.rs"><code>failures::scan</code></a>.</td>
+<td>Seed one failure behind &gt;500 non-failures. The retained-failure route either returns it on its first results page or explicitly says it is still scanning and offers continuation. Separate <strong>no failures in exhausted scope</strong> from <strong>no matches in this page</strong>. Preserve bounded work, corrections and the pinned cursor.</td>
+</tr>
+<tr>
+<td><strong>QA-03 · P1 · Replayed</strong></td>
+<td><strong>The failure chooser makes users identify runs by internal IDs.</strong> Findings occurrences show session UUID, turn/worker IDs and revision. At 80×24, investigation results lead with raw source/session strings and truncate event IDs; readable time is missing. At 60×18, the occurrence receipt initially shows provenance while the owner is below the fold. This risks selecting the wrong same-ID run. See <a href="../../crates/applications/agenturm-ui/src/findings.rs"><code>findings.rs</code></a> and <a href="../../crates/applications/agenturm-ui/src/workbench/investigation.rs"><code>investigation.rs</code></a>.</td>
+<td>First screen shows task, project/runtime, observed time, result, and safe action/target or “not reported.” Two same-title tasks and three sources reusing a session ID remain distinguishable at 60×18 and 80×24. Keep the exact IDs/snapshot in References; back returns to the same selection.</td>
+</tr>
+<tr>
+<td><strong>QA-04 · P1 · Code-confirmed</strong></td>
+<td><strong>A worker-scoped failure search can refuse a valid selection.</strong> The selected worker's <code>WorkAnchor</code> can have a worker ID without a turn; the failure request rejects that shape with “Invalid investigation session, turn, or worker scope.” The palette path does not first ask for a turn. See <a href="../../crates/applications/agenturm-ui/src/workbench.rs"><code>WorkAnchor::from</code></a>, <a href="../../crates/applications/agenturm-ui/src/workspace.rs"><code>open_investigation</code></a>, and <a href="../../crates/applications/agenturm-app/src/investigate_cli/failures.rs"><code>FailureSearch::for_cockpit</code></a>.</td>
+<td>Select a worker in a session with two workers and reused turn IDs. Search the exact worker across turns, or offer an explicit turn chooser first. Never silently broaden to both workers. Test returning to the same selected worker.</td>
+</tr>
+<tr>
+<td><strong>QA-05 · P1 · Code-confirmed</strong></td>
+<td><strong>One unavailable-source message conflates capture and access.</strong> Findings maps an absent route to “no private source is retained or permitted”; that can also mean the kind has no private reader. For example, the projector only attempts specific command, span, log and evaluation routes, not a generic reveal for every tool failure. Users cannot tell whether to check native output, configure collection, request access, or retry. See <a href="../../crates/applications/agenturm-app/src/findings.rs">Findings source projection</a> and <a href="../../crates/applications/agenturm-ui/src/findings.rs"><code>source_route</code></a>.</td>
+<td>Show <strong>recorded metadata only</strong>, <strong>not captured</strong>, <strong>unsupported for this evidence</strong>, <strong>source unavailable</strong>, or <strong>permission required</strong>, only as supported by known evidence. Give one safe next action without disclosing inaccessible data or enabling capture by default.</td>
+</tr>
+<tr>
+<td><strong>QA-06 · P1 · Code-confirmed</strong></td>
+<td><strong>Findings search matches groups, then displays nonmatching owners.</strong> A session/worker term can match one occurrence, but opening the group shows every occurrence, initially selecting its first row. That is documented as group filtering, yet is easy to mistake for exact owner scoping when triaging. See <a href="../../crates/applications/agenturm-ui/src/findings.rs"><code>apply_filter</code> and <code>draw_occurrences</code></a>.</td>
+<td>Use a group with two sessions and make the searched session the older occurrence. Opening from a session search selects the match and clearly marks any other rows, or shows matched occurrences only. Do not fetch private source for the other owner.</td>
+</tr>
+<tr>
+<td><strong>QA-07 · P1 · Replayed</strong></td>
+<td><strong>Review lacks the timeline needed to judge whether a change was verified.</strong> Session Review shows <code>File change 1 files</code>, <code>test · failed</code>, <code>test · passed</code>, and later operations grouped by type, without their order or proof strength in that view. In the fixture the passing check precedes the later reported change. “Ready” is a lifecycle state, not evidence that the final change was tested.</td>
+<td>Given <strong>fail → pass → later change reported</strong>, show the sequence and “No later check recorded in this scope.” Keep <strong>reported target</strong> distinct from a verified write. A test from session scope must not be borrowed into an exact turn.</td>
+</tr>
+<tr>
+<td><strong>QA-08 · P2 · Code-confirmed</strong></td>
+<td><strong>“Open diagnostics” is a route to Findings, not a collector-health explanation.</strong> The palette advertises “Recorded findings and collection health” for <strong>d</strong>, but the action opens workspace Findings. Live collection issues have a separate status/help report, and an empty failure view does not explain the <a href="../usage.md#recent-backfill-and-saved-history">recent backfill limit</a> or that opening saved history does not start collection. See <a href="../../crates/applications/agenturm-ui/src/keymap.rs">keymap</a>, <a href="../../crates/applications/agenturm-ui/src/workspace.rs">navigation</a> and <a href="../../crates/applications/agenturm-app/src/cockpit_startup.rs">collection notices</a>.</td>
+<td>With a source read failure and a separate agent failure, the operator can tell which happened from the first view and reach its details. Report source, freshness/coverage and “showing saved history” where applicable. Name the two commands for their distinct jobs.</td>
+</tr>
+<tr>
+<td><strong>QA-09 · P2 · Replayed</strong></td>
+<td><strong>Visible counts look like independent failures or calls.</strong> One failed Pi shell execution emits a <strong>Tool</strong> and a <strong>Check</strong> signal at the same exact operation; they appear as two groups. MCP inventory shows <code>Page calls 2</code> / <code>Errors 1</code> for the start and failure records of one fixture invocation. Both signals can be valid; the counting unit is unclear.</td>
+<td>Label <strong>signals</strong>, <strong>records</strong>, and <strong>invocations</strong> distinctly. Where an exact common operation is known, lead with one invocation and show its contributing signals. Never merge across owners or guess a shared cause.</td>
+</tr>
+<tr>
+<td><strong>QA-10 · P2 · Replayed</strong></td>
+<td><strong>Nearby views change scope and provenance vocabulary.</strong> From a session, <strong>K Metrics</strong> opens <strong>All authorized metric sources</strong>; <strong>t Traces</strong> correctly shows no explicitly linked trace when only the session string matches. The metrics scope is labeled, but the caller has to notice the scope change; trace details, the turn chooser and workflow incidents also alternate between opaque keys and raw Unix nanoseconds.</td>
+<td>Announce <strong>selected session</strong> vs <strong>all authorized sources</strong> before or as the view opens, and lead with local/UTC human time, duration and safe owner labels. Keep precise machine metadata available. No association based on a reused session ID.</td>
+</tr>
+<tr>
+<td><strong>QA-11 · P2 · Replayed</strong></td>
+<td><strong>Compact help and empty actions obstruct recovery.</strong> At 80×24, help breaks ordinary words (<code>remain i</code> / <code>n History</code>, <code>E</code> / <code>sc</code>) and scrolls the session actions out of the initial page. Task Decisions for an undecided task is a blank list with a <strong>supersede</strong> hint; Saved Tasks has two indistinguishable <code>Checkout review</code> rows despite different projects.</td>
+<td>Word-wrap help and show the current view's top three actions first. Empty Decisions says “No decisions recorded” and offers add/back; no supersede hint until a version is selected. In Saved Tasks, show the project/runtime before selection and confirm the same owner in From/To.</td>
+</tr>
+<tr>
+<td><strong>QA-12 · P2 · Code-confirmed</strong></td>
+<td><strong>Storage guidance loses the selected database.</strong> Over-budget <code>storage status --db &lt;archive&gt;</code> suggests follow-up dry-run commands without <code>--db</code>; those resolve the default history. The confirmed apply path does require an explicit DB and binds the preview, but a copied preview command can still inspect the wrong archive. See <a href="../../crates/applications/agenturm-app/src/storage_cli.rs"><code>storage_cli.rs</code></a>.</td>
+<td>Open two disposable histories of different sizes. Every suggested follow-up retains the chosen target or says to repeat the same <code>--db</code>; both preview and confirmation identify the target without publishing personal paths in diagnostics. Saving stays advisory.</td>
+</tr>
+</tbody>
+</table></div>
+<h3>Open reports to keep separate</h3>
+<ul>
+<li><a href="https://github.com/abhishekash/agenturm/issues/24">#24: intermittent inspector wrapping/JSON indentation</a>. The help word-break above is real in this replay; this run did <strong>not</strong> reproduce one-character wrapping of inspector content or establish a JSON resize regression. Reproduce independently with long prose, nested JSON, expand/collapse, shrink/grow, and the same selected record.</li>
+<li><a href="https://github.com/abhishekash/agenturm/issues/473">#473: independent visual sign-off</a> remains a human review, separate from terminal assertions.</li>
+<li>The <a href="panel-ledger.md">earlier panel ledger</a> and <a href="filters.md">filter audit</a> cover other sampled routes and previously fixed regressions. Historical flags are not automatically still open.</li>
+</ul>
+<h2 id="verification-and-release-acceptance">Verification and release acceptance</h2>
+<p><strong>Current evidence.</strong> Linux x86-64, Rust 1.100.0, local debug build reporting Agenturm 0.3.32, cockpit implementation at <code>dcb8ab46</code> (<code>379175e083c9</code> binary SHA-256 prefix). All data were synthetic. This was not a replay of a user's archive or proof that the published binary exhibits every finding.</p>
+<ul>
+<li><strong>Focused controlling PTY:</strong> at <strong>120×30, 80×24, 60×18</strong>, one Pi prompt, failed <code>bashExecution</code> (<code>exitCode: 1</code>), passing retry, and completed turn. The prompt opened, the roster Errors filter omitted the session, Findings showed both reported signals, and exact evidence remained reachable. At 60×18 the owner required scrolling in the receipt. At 80×24 another run added <strong>510</strong> later ordinary assistant records; the newest Findings page was empty and older paging recovered both signals. The CLI independently identified the two signals as sharing the same operation.</li>
+<li><strong>Existing broad replay:</strong> <code>scripts/usability/audit.py --bin-dir target/debug --cells</code> completed all three sizes (<strong>60×18, 80×24, 120×36</strong>), <strong>183</strong> total populated screen samples, <strong>30</strong> empty-archive routes, and the exact-scope CLI checks. It returned <strong>1</strong>, its defined outcome for open findings: <strong>37 of 162 ordinary viewport samples</strong>, across <strong>13 distinct screens</strong>, hit mechanical identifier/time patterns. Those counts are not a defect count or a participant score. The synthetic private-payload canary stayed absent in sampled cells.</li>
+<li><strong>Existing controls:</strong> <code>scripts/usability/filters.py --bin-dir target/debug</code> passed; six focused UI Findings tests and four CLI failure investigation tests passed. These checks cover known routes and data guards; they do not prove discoverability or completeness.</li>
+</ul>
+<p><strong>Definition of done for the first fix:</strong> start on Agents with two same-title runs, one recovered tool failure and one terminal provider failure. At <strong>80×24</strong>, without a cheat sheet, a reviewer must identify who needs attention, open the exact failed evidence in at most two actions from the selected run, explain whether the cause is available, and return to the same row. Repeat at 60×18, 120×30 and in monochrome; include 500+ newer non-failures, same-ID sources, worker-only scope, an unlinked trace, permission denied, metadata-only capture, and a delayed collector. Exercise a late response after changing owner/page and assert it never shows under the new owner. Run a small blinded human trial separately; record wrong-run choices, hints needed, and time to evidence.</p>
+<p><strong>Not qualified here:</strong> native macOS/emulator rendering, screen reader and contrast behavior, OSC/OS clipboard, remote broker/receiver parity, live provider/version capture coverage (including the original reported event), and every user theme. No automatic changes to capture, grants, or retention are proposed.</p>
+<footer><a href="2026-12-26-cockpit-qa.md">Markdown source</a></footer></main></body></html>
