@@ -744,7 +744,9 @@ mod tests {
             };
             let grouped = render(&mut browser);
             for marker in [
-                "1 group · 2 occurrences · 7 examined on this page",
+                "1 group · 2 occurrences",
+                "] Older page",
+                "7 eligible records",
                 "Count",
                 "Recorded fixture",
                 source.as_str(),

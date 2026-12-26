@@ -6473,14 +6473,17 @@ mod tests {
             }
         };
         let mut observations = vec![
-            seed(
-                "diagnostic",
-                3,
-                ObservationKind::Diagnostic {
-                    code: "fixture_warning".into(),
-                    severity: "warning".into(),
-                },
-            ),
+            Observation {
+                identity: agenturm_kernel::ObservationIdentity::source(),
+                ..seed(
+                    "diagnostic",
+                    3,
+                    ObservationKind::Diagnostic {
+                        code: "possible_source_gap".into(),
+                        severity: "warning".into(),
+                    },
+                )
+            },
             seed(
                 "approval",
                 4,
