@@ -34,6 +34,9 @@ pub(crate) const NAVIGATION: &[(char, Destination, &str)] = &[
 /// Unoccupied action key for the primary Inspect picker. Lowercase `i` stays
 /// owned by the MCP operation inventory; numeric 1..7 stay on their views.
 pub(crate) const INSPECT_PICKER_KEY: char = 'I';
+pub(crate) const RECORDED_FAILURES_KEY: char = 'N';
+pub(crate) const RECORDED_FAILURES_LABEL: &str = "Recorded failures";
+pub(crate) const FAILED_RUNS_LABEL: &str = "Failed/interrupted runs";
 
 /// Rust-only destinations. They stay outside `1`..`7` so the reference root
 /// destinations remain recognizable, and are exposed through help and the
@@ -72,7 +75,7 @@ pub(crate) mod id {
     pub(crate) const SESSION_CHOOSER: &str = "session.choose";
     pub(crate) const SCOPE_TODAY: &str = "session.today";
     pub(crate) const SCOPE_HISTORY: &str = "session.history";
-    pub(crate) const SESSION_ERRORS: &str = "session.errors";
+    pub(crate) const FAILED_RUNS: &str = "session.failed-runs";
     pub(crate) const SESSION_SUBTREE: &str = "evidence.scope.subtree";
     pub(crate) const SCOPE_SELECTED: &str = "evidence.scope.session";
     pub(crate) const SCOPE_ALL: &str = "evidence.scope.all";
@@ -84,6 +87,7 @@ pub(crate) mod id {
     pub(crate) const HISTORY_COMMANDS: &str = "history.commands";
     pub(crate) const HISTORY_INSTRUCTIONS: &str = "history.instructions";
     pub(crate) const HISTORY_FAILURES: &str = "history.failures";
+    pub(crate) const RECORDED_FAILURES: &str = "session.recorded-failures";
     pub(crate) const HISTORY_FAILED_COMMAND: &str = "history.failed-command";
     pub(crate) const REVIEW: &str = "view.review";
     pub(crate) const PROMPTS: &str = "view.prompts";
@@ -391,10 +395,10 @@ pub(crate) const ACTIONS: &[Action] = &[
         &[Context::CommandCenter],
     ),
     action(
-        id::SESSION_ERRORS,
+        id::FAILED_RUNS,
         "E",
-        "Errors only",
-        "Recorded failed or interrupted runs on the loaded page",
+        FAILED_RUNS_LABEL,
+        "Filter the loaded roster by failed or interrupted lifecycle or a worker failure",
         Group::Session,
         &[Context::CommandCenter],
     ),
@@ -573,6 +577,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Read recorded requests for the selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
+    ),
+    action(
+        id::RECORDED_FAILURES,
+        "N",
+        RECORDED_FAILURES_LABEL,
+        "N · Search retained failure metadata for the exact selected Agents row at its snapshot",
+        Group::Evidence,
+        &[Context::CommandCenter],
     ),
     action(
         id::PROMPT_READ,

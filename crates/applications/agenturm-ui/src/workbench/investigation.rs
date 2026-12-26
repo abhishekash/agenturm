@@ -101,6 +101,7 @@ pub(crate) struct Investigation {
     history_identity: Option<String>,
     snapshot_id: Option<ReadSnapshot>,
     all_sources: bool,
+    recorded_failures: bool,
     kind: usize,
     query: String,
     page: Option<InvestigationPage>,
@@ -120,6 +121,7 @@ impl Investigation {
     ) -> Self {
         Self {
             all_sources: owner.is_none(),
+            recorded_failures: false,
             owner,
             history_identity,
             snapshot_id,
@@ -131,6 +133,28 @@ impl Investigation {
             advancing: false,
             selection: ListState::default(),
         }
+    }
+
+    pub fn recorded_failures(
+        owner: WorkAnchor,
+        history_identity: Option<String>,
+        snapshot_id: ReadSnapshot,
+    ) -> Self {
+        let mut investigation = Self::new(Some(owner), history_identity, Some(snapshot_id));
+        investigation.recorded_failures = true;
+        investigation
+    }
+
+    fn needs_worker_turn(&self) -> bool {
+        self.recorded_failures
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.worker.is_some() && owner.turn.is_none())
+    }
+
+    pub fn initial_failure_read(&self) -> Option<Box<InvestigationRead>> {
+        (!self.needs_worker_turn()).then(|| self.request(None))
     }
 
     pub fn apply(&mut self, page: InvestigationPage) {
@@ -161,10 +185,10 @@ impl Investigation {
         self.advancing = false;
     }
 
-    fn request(&self, cursor: Option<String>) -> InvestigationInput {
+    fn request(&self, cursor: Option<String>) -> Box<InvestigationRead> {
         let kind = InvestigationKind::ALL[self.kind];
         let all = !kind.is_private() && self.all_sources;
-        InvestigationInput::Read(Box::new(InvestigationRead {
+        Box::new(InvestigationRead {
             kind,
             query: if kind.is_private() {
                 self.query.clone()
@@ -175,7 +199,7 @@ impl Investigation {
             history_identity: self.history_identity.clone(),
             snapshot_id: self.snapshot_id,
             cursor,
-        }))
+        })
     }
 
     pub fn key(&mut self, event: KeyEvent, loading: bool) -> InvestigationInput {
@@ -183,7 +207,7 @@ impl Investigation {
         if key == KeyCode::Esc {
             return InvestigationInput::Close;
         }
-        if loading {
+        if loading || self.needs_worker_turn() {
             return InvestigationInput::Handled;
         }
         let kind = InvestigationKind::ALL[self.kind];
@@ -194,7 +218,7 @@ impl Investigation {
             MAX_INVESTIGATION_QUERY_BYTES
         };
         match key {
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab | KeyCode::BackTab if !self.recorded_failures => {
                 let modes = InvestigationKind::ALL.len();
                 let advance = if key == KeyCode::Tab { 1 } else { modes - 1 };
                 self.kind = (self.kind + advance) % modes;
@@ -202,7 +226,7 @@ impl Investigation {
                 self.reset_pages();
                 return InvestigationInput::Edited;
             }
-            KeyCode::Char('s') if !private && self.owner.is_some() => {
+            KeyCode::Char('s') if !self.recorded_failures && !private && self.owner.is_some() => {
                 self.all_sources = !self.all_sources;
                 self.reset_pages();
                 return InvestigationInput::Edited;
@@ -220,14 +244,14 @@ impl Investigation {
                     };
                 }
                 self.reset_pages();
-                return self.request(None);
+                return InvestigationInput::Read(self.request(None));
             }
             KeyCode::PageDown
                 if let Some(next) =
                     self.page.as_ref().and_then(|page| page.next_cursor.clone()) =>
             {
                 self.advancing = true;
-                return self.request(Some(next));
+                return InvestigationInput::Read(self.request(Some(next)));
             }
             KeyCode::PageUp if !self.previous.is_empty() => {
                 if let Some(previous) = self.previous.pop() {
@@ -307,10 +331,14 @@ impl Investigation {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled("Investigate retained history", heading_style()),
-                Line::from(vec![
-                    Span::styled(kind.label(), heading_style()),
-                    Span::raw("  ·  Tab mode"),
-                ]),
+                if self.recorded_failures {
+                    Line::styled(crate::keymap::RECORDED_FAILURES_LABEL, heading_style())
+                } else {
+                    Line::from(vec![
+                        Span::styled(kind.label(), heading_style()),
+                        Span::raw("  ·  Tab mode"),
+                    ])
+                },
                 Line::from(scope),
                 query,
             ])
@@ -359,14 +387,16 @@ impl Investigation {
             &mut self.selection,
         );
         if self.page.as_ref().is_none_or(|page| page.rows.is_empty()) {
-            let empty = if loading {
+            let empty = if self.needs_worker_turn() {
+                "Worker-wide failure search is unavailable.\nOpen session details and use T to select an exact worker turn, then Ctrl+F and Enter to search."
+            } else if loading {
                 "Searching retained evidence…"
             } else if self.page.is_some() {
                 "No matches on this bounded page."
             } else {
                 "Press Enter to search."
             };
-            frame.render_widget(Paragraph::new(empty), inner);
+            frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: true }), inner);
         }
         let coverage = self.page.as_ref().map(|page| {
             let mut text = format!("{} matches / {} inspected", page.rows.len(), page.inspected);
@@ -395,7 +425,7 @@ impl Investigation {
                 }
             )
         });
-        let scope_hint = if !kind.is_private() && self.owner.is_some() {
+        let scope_hint = if !self.recorded_failures && !kind.is_private() && self.owner.is_some() {
             " · s scope"
         } else {
             ""
@@ -421,7 +451,11 @@ impl Investigation {
         } else {
             "Enter search"
         };
-        let keys = format!("{enter}{scope_hint}{paging} · Esc back");
+        let keys = if self.needs_worker_turn() {
+            "Esc back".to_owned()
+        } else {
+            format!("{enter}{scope_hint}{paging} · Esc back")
+        };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(status, crate::theme::muted()),

@@ -28,10 +28,12 @@ def reply(**value):
     print(json.dumps(value), flush=True)
 
 
-def main(binary, home, width, height, archive=None):
+def main(binary, home, width, height, archive=None, *, monochrome=False):
     home = Path(home).resolve()
     # Do not inherit a live user's config, source settings, or multiplexer socket.
     env = {"PATH": os.defpath, "TERM": "xterm-256color", "LANG": "C.UTF-8", "HOME": str(home)}
+    if monochrome:
+        env["NO_COLOR"] = "1"
     for name, path in {
         "XDG_CONFIG_HOME": home / ".config",
         "XDG_STATE_HOME": home / ".local/state",
@@ -64,6 +66,7 @@ def main(binary, home, width, height, archive=None):
     stream = pyte.Stream(screen)
     utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
     transcript = b""
+    reaped = False
 
     def visible():
         return "\n".join(row.rstrip() for row in screen.display)
@@ -79,7 +82,7 @@ def main(binary, home, width, height, archive=None):
                 raise
             chunk = b""
         if not chunk:
-            raise RuntimeError("cockpit closed its PTY")
+            raise EOFError("cockpit closed its PTY")
         transcript = (transcript + chunk)[-2048:]
         stream.feed(utf8.decode(chunk))
         return True
@@ -109,6 +112,26 @@ def main(binary, home, width, height, archive=None):
                 screen.resize(lines=height, columns=width)
                 set_size(fd, width, height)
                 reply(ok=None)
+            elif op == "wait-exit":
+                deadline = time.monotonic() + TIMEOUT
+                try:
+                    while time.monotonic() < deadline:
+                        pump(max(0, deadline - time.monotonic()))
+                except EOFError:
+                    while time.monotonic() < deadline:
+                        child, status = os.waitpid(pid, os.WNOHANG)
+                        if child == pid:
+                            reaped = True
+                            if os.waitstatus_to_exitcode(status) != 0:
+                                raise RuntimeError(f"cockpit exited with status {status}")
+                            if b"\x1b[?1049l" not in transcript or b"\x1b[?25h" not in transcript:
+                                raise RuntimeError("cockpit did not restore the alternate screen and cursor")
+                            reply(ok=None)
+                            break
+                        time.sleep(0.01)
+                if not reaped:
+                    raise TimeoutError("cockpit did not exit")
+                break
             elif op == "wait":
                 deadline = time.monotonic() + command.get("timeout", TIMEOUT)
                 soft = bool(command.get("soft", False))
@@ -132,6 +155,10 @@ def main(binary, home, width, height, archive=None):
                     ))
                     if (active and all(s in text for s in command["present"])
                             and not any(s in text for s in command["absent"])):
+                        if monochrome and any(
+                                cell.fg != "default" or cell.bg != "default"
+                                for row in screen.buffer.values() for cell in row.values()):
+                            raise ValueError("NO_COLOR cockpit painted a color")
                         reply(ok={"matched": True, "text": text} if soft else text)
                         break
             else:
@@ -145,17 +172,19 @@ def main(binary, home, width, height, archive=None):
     finally:
         # The cockpit owns its PTY session/process group. Never leave it running
         # when the Rust test drops the driver (including after an assertion).
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            # forkpty's child may not have called setsid yet after a startup error.
+        if not reaped:
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                # forkpty's child may not have called setsid yet after a startup error.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.waitpid(pid, 0)
         os.close(fd)
-        os.waitpid(pid, 0)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main(*(arg for arg in sys.argv[1:] if arg != "--monochrome"),
+         monochrome="--monochrome" in sys.argv[1:])

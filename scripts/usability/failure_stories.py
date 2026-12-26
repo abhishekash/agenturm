@@ -2,8 +2,8 @@
 """Replay failure triage against disposable synthetic archives.
 
 Run one story with --story NAME or all stories by default. The default checks
-retained fixture evidence. Add --baseline for the known dcb8ab46 cockpit
-behavior; those PTY assertions should change when the corresponding UI is fixed.
+retained fixture evidence and fixed cockpit paths. Add --baseline to replay
+the known dcb8ab46 behavior instead of the corresponding fixed paths.
 
 Stories: recovered (QA-01), older-page (QA-02), owner-match (QA-03/06),
 workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
@@ -37,8 +37,8 @@ def private_free(text):
 
 
 @contextmanager
-def cockpit(fixture, size):
-    with terminal(fixture, *size) as send:
+def cockpit(fixture, size, *, monochrome=False, verify_exit=False):
+    with terminal(fixture, *size, monochrome=monochrome) as send:
         def key(value):
             send("key", key=value)
             if value == "\x1b":
@@ -52,6 +52,8 @@ def cockpit(fixture, size):
             send("resize", width=width, height=height)
 
         yield key, wait, resize
+        if verify_exit:
+            send("wait-exit")
 
 
 def recovered_fixture(root, binaries, *, newer=0):
@@ -185,6 +187,52 @@ def recovered(root, binaries, baseline):
                 key("7")
                 wait("2 groups · 2 occurrences", "test · failed", "shell · failed")
                 check_receipt(key, wait, size, check)
+        return
+
+    scope = f"{RECOVERED_SOURCE} / {RECOVERED_SESSION}"
+    for size, monochrome in [(size, False) for size in SIZES] + [((80, 24), True)]:
+        with cockpit(f, size, monochrome=monochrome, verify_exit=True) as (key, wait, resize):
+            agent = wait("Pi session", "Ready", "saved history", "Prompt history", "Recorded failures")
+            actions = "\n".join(agent.splitlines()[-7:])
+            require(re.search(r"\bP +Prompt history", actions) and re.search(r"\bN +Recorded failures", actions),
+                    f"direct actions missing or clipped at {size}\n{agent}")
+            key("E")
+            chip = "E Failed/interrupted" if size[0] < 100 else "E Failed/interrupted runs"
+            wait(f"[{chip} 0]", "No matching failed/interrupted runs", "E clears the run filter",
+                 absent=("Pi session", "E Errors"))
+            key("E")
+            wait("›   Pi session", "Ready")
+            key("P")
+            wait("Prompt", PROMPT)
+            key("\x1b")
+            wait("›   Pi session", "Ready")
+            key("/Pi\r")
+            narrowed = wait("/  Pi", "1 shown", "›   Pi session", "Esc clear search")
+
+            key("N")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back",
+                 absent=("All authorized sources", "s scope", "Tab mode"))
+            key("s\t")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", absent=("All authorized sources",))
+            if size == (80, 24) and not monochrome:
+                resize(60, 18)
+                wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+                resize(*size)
+                wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+            key("\x1b")
+            restored = wait("›   Pi session", "Ready", "1 shown", "Esc clear search",
+                            absent=("Investigate retained history",))
+            require(restored.splitlines()[-4:] == narrowed.splitlines()[-4:],
+                    f"search or roster position changed after Esc at {size}\n{restored}")
+
+            key(":recorded failures")
+            wait("Command palette", "› Recorded failures", "N · Search")
+            key("\r")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+            key("\x1b")
+            wait("›   Pi session", "Ready", "Esc clear search")
+            key("q")
+    print("recovered: recorded-failure key/palette, pinned scope, Esc, resize, monochrome and PTY exit")
 
 
 def older_page(root, binaries, baseline):
@@ -483,7 +531,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin-dir", required=True, type=Path, help="directory with Agenturm, host, Pi and Claude adapters")
     parser.add_argument("--story", action="append", choices=STORIES, help="run only this story (repeatable)")
-    parser.add_argument("--baseline", action="store_true", help="also assert the known dcb8ab46 PTY behavior")
+    parser.add_argument("--baseline", action="store_true", help="assert the known dcb8ab46 PTY behavior")
     args = parser.parse_args()
     for name in args.story or STORIES:
         with tempfile.TemporaryDirectory(prefix=f"agenturm-failure-{name}-") as root:

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::keymap::{self, Destination};
-use crate::workbench::investigation::{Investigation, InvestigationInput};
+use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
@@ -407,7 +407,7 @@ struct AgentList {
     collapsed: BTreeSet<(String, String)>,
     time_scope: TimeScope,
     session_scope: Option<(String, String)>,
-    errors_only: bool,
+    failed_runs_only: bool,
     /// Include confirmed delegated descendants of `session_scope`.
     subtree_scope: bool,
     scope_members: Option<BTreeSet<(String, String)>>,
@@ -856,10 +856,8 @@ fn session_key(row: &RecordedSession) -> (String, String) {
     (row.harness_id.clone(), row.session_id.clone())
 }
 
-/// Recorded failure filter. This is a page filter over recorded lifecycle, not
-/// a claim about unseen errors or current process health; the footer and help
-/// say so.
-fn errors_only(row: &RecordedSession) -> bool {
+/// Roster facet over recorded lifecycle and worker failures.
+fn failed_or_interrupted_run(row: &RecordedSession) -> bool {
     !row.worker_failures.is_empty()
         || matches!(row.state.as_deref(), Some("failed" | "interrupted"))
 }
@@ -1192,6 +1190,9 @@ enum Change {
     FindingSource {
         cancelled: bool,
     },
+    FailureMetadata {
+        cancelled: bool,
+    },
     Investigation,
 }
 
@@ -1210,6 +1211,7 @@ impl Change {
                 | Self::MetricHistory { .. }
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
+                | Self::FailureMetadata { .. }
                 | Self::RequestLive(_)
                 | Self::MoreRequests(_)
                 | Self::RequestHandoff {
@@ -1413,7 +1415,10 @@ impl Workspace {
             return;
         }
         if self.pending.is_some() && !self.cancel_foreground_read() {
-            if matches!(self.pending, Some(Change::RefreshSessions)) {
+            if matches!(
+                self.pending,
+                Some(Change::RefreshSessions | Change::FailureMetadata { cancelled: true })
+            ) {
                 self.deferred_request = Some((request, change));
             }
             return;
@@ -1616,7 +1621,7 @@ impl Workspace {
             || (self.agents.filter == Filter::All
                 && self.agents.time_scope == TimeScope::History
                 && self.agents.search.is_empty()
-                && !self.agents.errors_only
+                && !self.agents.failed_runs_only
                 && self.agents.session_scope.is_none())
         {
             self.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog)));
@@ -1773,6 +1778,9 @@ impl Workspace {
         };
         let generation = self.pending_generation.take();
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
+        if matches!(change, Change::FailureMetadata { cancelled: true }) {
+            return;
+        }
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
             if !matches!(
@@ -1798,7 +1806,11 @@ impl Workspace {
         if matches!(change, Change::FindingSource { cancelled: true }) {
             return;
         }
-        if matches!(change, Change::Investigation) && self.investigation.is_none() {
+        if matches!(
+            change,
+            Change::Investigation | Change::FailureMetadata { .. }
+        ) && self.investigation.is_none()
+        {
             return;
         }
         if let Change::RequestHandoff { request, action } = change {
@@ -1980,6 +1992,7 @@ impl Workspace {
                 Change::Work(_)
                 | Change::WorkflowResume(_)
                 | Change::FindingSource { .. }
+                | Change::FailureMetadata { .. }
                 | Change::Investigation,
                 Ok(WorkspaceResponse::Work(WorkResult::Status(status))),
             ) => {
@@ -1987,7 +2000,7 @@ impl Workspace {
                 self.message = (!status.is_empty()).then_some(status);
             }
             (
-                Change::Investigation,
+                Change::Investigation | Change::FailureMetadata { .. },
                 Ok(WorkspaceResponse::Work(WorkResult::Investigation(page))),
             ) => {
                 if let Some(investigation) = &mut self.investigation {
@@ -3519,16 +3532,8 @@ impl Workspace {
         }
         if let Some(investigation) = &mut self.investigation {
             match investigation.key(key, self.pending.is_some()) {
-                InvestigationInput::Close => {
-                    self.investigation = None;
-                    self.prompt_receiver = None;
-                    self.message = None;
-                }
-                InvestigationInput::Read(request) => self.request(
-                    sender,
-                    WorkspaceRequest::Work(WorkCommand::Investigate(request)),
-                    Change::Investigation,
-                ),
+                InvestigationInput::Close => self.close_investigation(),
+                InvestigationInput::Read(request) => self.read_investigation(sender, request),
                 InvestigationInput::Reveal {
                     reference,
                     history_identity,
@@ -4463,6 +4468,73 @@ impl Workspace {
         self.message = None;
     }
 
+    fn open_recorded_failures(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
+        if self.pending.is_some()
+            && self.foreground_read.is_none()
+            && !matches!(
+                self.pending,
+                Some(Change::RefreshSessions | Change::FailureMetadata { cancelled: true })
+            )
+        {
+            return;
+        }
+        let Some(row) = self.agents.current() else {
+            self.message = Some("Select an Agents row first".into());
+            return;
+        };
+        let investigation = Investigation::recorded_failures(
+            WorkAnchor::from(row),
+            row.history_identity.clone(),
+            row.snapshot_id,
+        );
+        let read = investigation.initial_failure_read();
+        self.cancel_foreground_read();
+        self.roster_refresh = None;
+        self.enriching_roster = None;
+        self.investigation = Some(investigation);
+        self.message = None;
+        if let Some(read) = read {
+            self.read_investigation(sender, read);
+        }
+    }
+
+    fn read_investigation(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        request: Box<InvestigationRead>,
+    ) {
+        let change = if request.kind.is_private() {
+            Change::Investigation
+        } else {
+            Change::FailureMetadata { cancelled: false }
+        };
+        self.request(
+            sender,
+            WorkspaceRequest::Work(WorkCommand::Investigate(request)),
+            change,
+        );
+    }
+
+    fn close_investigation(&mut self) {
+        self.investigation = None;
+        self.prompt_receiver = None;
+        self.message = None;
+        if matches!(
+            self.deferred_request,
+            Some((_, Change::FailureMetadata { .. }))
+        ) {
+            self.deferred_request = None;
+        }
+        // The native read lane drops its ticket immediately. Older loaders
+        // use an ordered channel, so ignore the closed view's reply before
+        // starting a queued replacement.
+        if matches!(self.pending, Some(Change::FailureMetadata { .. }))
+            && !self.cancel_foreground_read()
+        {
+            self.pending = Some(Change::FailureMetadata { cancelled: true });
+        }
+    }
+
     /// Opens the investigation overlay on a specific retained query kind. The
     /// kind order belongs to UI-04; the shell only selects the documented row.
     fn open_investigation_kind(&mut self, tabs: usize) {
@@ -4745,7 +4817,7 @@ impl Workspace {
         }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
-            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles errors. Esc clears a finished search; a resets all roster filters.".into());
+            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles Failed/interrupted runs. Esc clears a finished search; a resets all roster filters.".into());
             current.push("Last state: an open request takes priority. With incomplete request history, Running or Completed is the last reported lifecycle, not a claim that the agent is working or ready now. A dash (—) means no state to summarize.".into());
             current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
@@ -4940,7 +5012,9 @@ impl Workspace {
             keymap::id::SESSION_CHOOSER | keymap::id::SCOPE_TODAY | keymap::id::SCOPE_HISTORY => {
                 (!catalog_ready).then_some("No session page is loaded")
             }
-            keymap::id::SESSION_ERRORS => (!catalog_ready).then_some("No session page is loaded"),
+            keymap::id::FAILED_RUNS => (!catalog_ready).then_some("No session page is loaded"),
+            keymap::id::RECORDED_FAILURES => (self.home.active || self.agents.current().is_none())
+                .then_some("Select an Agents row first"),
             keymap::id::SESSION_SUBTREE => (self.agents.session_scope.is_none())
                 .then_some("Choose an exact agent session first"),
             keymap::id::INSPECTOR_SECTIONS => self
@@ -5278,15 +5352,11 @@ impl Workspace {
         }
     }
 
-    fn toggle_errors(&mut self) {
-        self.agents.errors_only = !self.agents.errors_only;
+    fn toggle_failed_runs(&mut self) {
+        self.agents.failed_runs_only = !self.agents.failed_runs_only;
         let identity = self.agents.current().map(session_key);
         self.agents.apply_filters(identity.as_ref());
-        self.message = Some(if self.agents.errors_only {
-            "Errors only · recorded failed or interrupted runs on this page".into()
-        } else {
-            "Errors filter cleared".into()
-        });
+        self.message = None;
     }
 
     fn toggle_subtree(&mut self) {
@@ -5387,7 +5457,10 @@ impl Workspace {
             keymap::id::SESSION_CHOOSER => self.open_session_chooser(),
             keymap::id::SCOPE_TODAY => return self.send_key(sender, plain_key('T')),
             keymap::id::SCOPE_HISTORY => return self.send_key(sender, plain_key('O')),
-            keymap::id::SESSION_ERRORS => return self.send_key(sender, plain_key('E')),
+            keymap::id::FAILED_RUNS => return self.send_key(sender, plain_key('E')),
+            keymap::id::RECORDED_FAILURES => {
+                return self.send_key(sender, plain_key(keymap::RECORDED_FAILURES_KEY));
+            }
             keymap::id::SESSION_SUBTREE => return self.send_key(sender, plain_key('S')),
             keymap::id::SCOPE_SELECTED => {
                 let turn = self.history.last().and_then(|view| match &view.selection {
@@ -5580,6 +5653,10 @@ impl Workspace {
             self.agents.apply_filters(identity.as_ref());
             return false;
         }
+        if key == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
+            self.open_recorded_failures(sender);
+            return false;
+        }
         self.agents.wheel_scrolling = false;
         if event.modifiers == KeyModifiers::ALT
             && matches!(event.code, KeyCode::Up | KeyCode::Down | KeyCode::Right)
@@ -5629,7 +5706,7 @@ impl Workspace {
                 self.agents.search.clear();
                 self.agents.filter = Filter::All;
                 self.agents.time_scope = TimeScope::History;
-                self.agents.errors_only = false;
+                self.agents.failed_runs_only = false;
                 self.agents.session_scope = None;
                 self.agents.subtree_scope = false;
                 self.agents.apply_filters(identity.as_ref());
@@ -5637,7 +5714,7 @@ impl Workspace {
             }
             KeyCode::Char('T') => self.set_time_scope(TimeScope::Today),
             KeyCode::Char('O') => self.set_time_scope(TimeScope::History),
-            KeyCode::Char('E') => self.toggle_errors(),
+            KeyCode::Char('E') => self.toggle_failed_runs(),
             KeyCode::Char('S') => self.toggle_subtree(),
             KeyCode::Char('Y') => self.set_filter(Filter::ToReview),
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('F') => {
@@ -8883,6 +8960,64 @@ mod tests {
     }
 
     #[test]
+    fn worker_recorded_failures_require_an_exact_turn() {
+        let mut workspace = Workspace::new();
+        let mut row = session("harness.pi.workers", "session", "failed", None);
+        row.worker_id = Some("selected-worker".into());
+        row.turn_id = Some("last-lifecycle-turn".into());
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let (sender, requests) = mpsc::channel();
+        press(
+            &mut workspace,
+            &sender,
+            KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
+        );
+        let screen = workspace_text(&mut workspace, 60, 18);
+        assert!(screen.contains("Worker-wide failure search is unavailable"));
+        assert!(screen.contains("Ctrl+F"));
+        for key in [KeyCode::Enter, KeyCode::Char('s'), KeyCode::Tab] {
+            press(&mut workspace, &sender, key);
+        }
+        assert!(requests.try_recv().is_err());
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(workspace.agents.current(), Some(&row));
+
+        let turn = RecordedTurn {
+            harness_id: row.harness_id.clone(),
+            session_id: row.session_id.clone(),
+            worker_id: row.worker_id.clone(),
+            turn_id: "explicitly-selected-turn".into(),
+            snapshot_id: row.snapshot_id,
+            lifecycle: None,
+        };
+        let mut page = empty_history_page();
+        page.snapshot.history_snapshot_id = turn.snapshot_id;
+        workspace
+            .history
+            .push(HistoryView::new(HistorySelection::Turn(turn.clone()), page));
+        workspace.key(
+            &sender,
+            event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        );
+        press(&mut workspace, &sender, KeyCode::Enter);
+        let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = requests.try_recv().unwrap()
+        else {
+            panic!("expected an exact worker-turn investigation");
+        };
+        assert_eq!(read.kind, InvestigationKind::Failures);
+        assert_eq!(
+            read.owner,
+            Some(WorkAnchor {
+                source: turn.harness_id,
+                session: turn.session_id,
+                worker: turn.worker_id,
+                turn: Some(turn.turn_id),
+            })
+        );
+        assert_eq!(read.snapshot_id, Some(row.snapshot_id));
+    }
+
+    #[test]
     fn numeric_shortcuts_route_recorded_views_and_return_to_the_same_agent() {
         let mut workspace = Workspace::new();
         let selected = session("harness.pi", "selected", "completed", None);
@@ -10122,7 +10257,7 @@ mod tests {
         });
         assert_eq!(row.state.as_deref(), Some("running"));
         assert!(Filter::Attention.accepts(&row));
-        assert!(errors_only(&row));
+        assert!(failed_or_interrupted_run(&row));
         assert_eq!(
             command_center::outcome_context(&row).as_deref(),
             Some("Worker failed · worker-1 · turn turn-2")
@@ -10140,7 +10275,7 @@ mod tests {
         });
         assert_eq!(row.state.as_deref(), Some("running"));
         assert!(Filter::Attention.accepts(&row));
-        assert!(errors_only(&row));
+        assert!(failed_or_interrupted_run(&row));
         assert_eq!(
             command_center::outcome_context(&row).as_deref(),
             Some("Worker interrupted · worker-pi · turn turn-3")
@@ -11024,7 +11159,7 @@ mod tests {
             "Internal reviews",
             "Choose agent session",
             "Show Today",
-            "Errors only",
+            keymap::FAILED_RUNS_LABEL,
         ] {
             assert!(inventory.contains(key), "missing {key} in shared inventory");
         }
@@ -11755,12 +11890,12 @@ mod tests {
         assert_eq!(workspace.agents.current(), Some(&renamed));
         assert!(!workspace.agents.lost_selection);
 
-        // Errors is an independent facet over recorded failure states.
+        // Failed/interrupted runs is an independent facet over recorded run states.
         workspace.agents.session_scope = None;
         workspace.agents.subtree_scope = false;
         workspace.agents.apply_filters(Some(&session_key(&failed)));
-        workspace.run_action(&sender, keymap::id::SESSION_ERRORS);
-        assert!(workspace.agents.errors_only);
+        workspace.run_action(&sender, keymap::id::FAILED_RUNS);
+        assert!(workspace.agents.failed_runs_only);
         assert_eq!(workspace.agents.current(), Some(&failed));
         assert!(
             workspace
@@ -11772,10 +11907,10 @@ mod tests {
                     .catalog
                     .as_ref()
                     .map(|c| &c.sessions[item.index]))
-                .all(errors_only)
+                .all(failed_or_interrupted_run)
         );
-        workspace.run_action(&sender, keymap::id::SESSION_ERRORS);
-        assert!(!workspace.agents.errors_only);
+        workspace.run_action(&sender, keymap::id::FAILED_RUNS);
+        assert!(!workspace.agents.failed_runs_only);
         assert_eq!(workspace.agents.current(), Some(&failed));
     }
 

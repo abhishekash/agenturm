@@ -371,7 +371,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("other/项目 · 1"),
         "{text}"
     );
-    assert!(text.contains("Errors 1"), "{text}");
+    assert!(text.contains("Failed/interrupted 1"), "{text}");
     assert!(
         text.matches("修复 retained task").count() >= 2,
         "both duplicate rows stay visible without a duplicate caption: {text}"
@@ -384,7 +384,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("[Ready 1]"),
         "{text}"
     );
-    assert!(!text.contains("Errors 1"), "{text}");
+    assert!(!text.contains("Failed/interrupted"), "{text}");
     let identity = agents.current().map(session_key).unwrap();
     let mut row = agents.current().unwrap().clone();
     row.task_title = Some("修复 enriched task".into());
@@ -398,7 +398,9 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
     assert_eq!(agents.current().map(session_key), Some(identity));
     assert!(
-        text.contains("项目 · 1") && !text.contains("primary/项目") && !text.contains("Errors 1"),
+        text.contains("项目 · 1")
+            && !text.contains("primary/项目")
+            && !text.contains("Failed/interrupted"),
         "{text}"
     );
     assert!(text.contains("›   修复 enriched task"), "{text}");
@@ -763,9 +765,15 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             "Tasks",
             "Implement agent tool",
             "All 14",
-            "Errors 1",
+            if width < 100 {
+                "E Failed/interrupted 1"
+            } else {
+                "E Failed/interrupted runs 1"
+            },
             "Enter inspect",
             "? help",
+            "Prompt history",
+            "Recorded failures",
         ] {
             assert!(
                 text.contains(expected),
