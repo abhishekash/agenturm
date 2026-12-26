@@ -1,10 +1,10 @@
 //! Keyboard editor and bounded evidence results for the investigation overlay.
 
-use super::WorkAnchor;
+use super::{WorkAnchor, WorkCommand};
 use crate::theme;
 use crate::time_format;
 use crate::workspace::command_center::CatalogLabels;
-use crate::{heading_style, label_style, panel, surface, visible_text};
+use crate::{RecordedTurn, heading_style, label_style, panel, surface, visible_text};
 use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{ObservationPosition, ReadSnapshot};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -123,8 +123,9 @@ pub(crate) struct Investigation {
     all_sources: bool,
     recorded_failures: bool,
     local_history_file: Option<LocalHistoryFile>,
-    kind: usize,
+    kind: InvestigationKind,
     query: String,
+    worker_turns: Option<(Vec<RecordedTurn>, bool)>,
     page: Option<InvestigationPage>,
     previous: Vec<InvestigationPage>,
     page_number: usize,
@@ -140,6 +141,7 @@ impl Investigation {
         owner: Option<WorkAnchor>,
         history_identity: Option<String>,
         snapshot_id: Option<ReadSnapshot>,
+        kind: InvestigationKind,
     ) -> Self {
         Self {
             all_sources: owner.is_none(),
@@ -148,8 +150,9 @@ impl Investigation {
             owner,
             history_identity,
             snapshot_id,
-            kind: 0,
+            kind,
             query: String::new(),
+            worker_turns: None,
             page: None,
             previous: Vec::new(),
             page_number: 0,
@@ -165,22 +168,49 @@ impl Investigation {
         snapshot_id: ReadSnapshot,
         local_history_file: Option<LocalHistoryFile>,
     ) -> Self {
-        let mut investigation = Self::new(Some(owner), history_identity, Some(snapshot_id));
+        let mut investigation = Self::new(
+            Some(owner),
+            history_identity,
+            Some(snapshot_id),
+            InvestigationKind::Failures,
+        );
         investigation.recorded_failures = true;
         investigation.local_history_file = local_history_file;
         investigation
     }
 
     fn needs_worker_turn(&self) -> bool {
-        self.recorded_failures
-            && self
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.worker.is_some() && owner.turn.is_none())
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.worker.is_some() && owner.turn.is_none())
+    }
+
+    pub fn worker_turn_request(&self) -> Option<WorkCommand> {
+        self.needs_worker_turn().then_some(())?;
+        Some(WorkCommand::InvestigationTurns {
+            owner: self.owner.clone()?,
+            snapshot_id: self.snapshot_id?,
+            history_identity: self.history_identity.clone(),
+        })
+    }
+
+    pub fn apply_worker_turns(&mut self, mut turns: Vec<RecordedTurn>, has_more: bool) {
+        let Some(owner) = self.owner.as_ref().filter(|_| self.needs_worker_turn()) else {
+            return;
+        };
+        turns.retain(|turn| {
+            Some(turn.snapshot_id) == self.snapshot_id
+                && turn.harness_id == owner.source
+                && turn.session_id == owner.session
+                && turn.worker_id == owner.worker
+                && !turn.turn_id.is_empty()
+        });
+        self.selection = ListState::default().with_selected((!turns.is_empty()).then_some(0));
+        self.worker_turns = Some((turns, has_more));
     }
 
     pub fn initial_failure_read(&self) -> Option<Box<InvestigationRead>> {
-        (!self.needs_worker_turn()).then(|| self.request(None))
+        (self.recorded_failures && !self.needs_worker_turn()).then(|| self.request(None))
     }
 
     pub fn apply(&mut self, page: InvestigationPage) {
@@ -218,7 +248,7 @@ impl Investigation {
     }
 
     fn request(&self, cursor: Option<String>) -> Box<InvestigationRead> {
-        let kind = InvestigationKind::ALL[self.kind];
+        let kind = self.kind;
         let all = !kind.is_private() && self.all_sources;
         Box::new(InvestigationRead {
             kind,
@@ -237,6 +267,42 @@ impl Investigation {
         })
     }
 
+    fn can_toggle_scope(&self) -> bool {
+        !self.recorded_failures
+            && !self.kind.is_private()
+            && self.worker_turns.is_none()
+            && self.owner.is_some()
+    }
+
+    fn worker_turn_key(&mut self, key: KeyCode) -> InvestigationInput {
+        let Some((turns, _)) = &self.worker_turns else {
+            return InvestigationInput::Handled;
+        };
+        match key {
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
+                crate::workspace::move_selection(
+                    &mut self.selection,
+                    turns.len(),
+                    matches!(key, KeyCode::Down | KeyCode::Char('j')),
+                );
+            }
+            KeyCode::Enter
+                if let Some(turn) = self.selection.selected().and_then(|i| turns.get(i))
+                    && let Some(owner) = &mut self.owner =>
+            {
+                owner.turn = Some(turn.turn_id.clone());
+                self.selection = ListState::default();
+                return if self.kind.is_private() {
+                    InvestigationInput::Edited
+                } else {
+                    InvestigationInput::Read(self.request(None))
+                };
+            }
+            _ => {}
+        }
+        InvestigationInput::Handled
+    }
+
     pub fn key(&mut self, event: KeyEvent, loading: bool) -> InvestigationInput {
         let key = crate::keymap::plain(event).unwrap_or(KeyCode::Null);
         if let Some(scroll) = &mut self.references {
@@ -251,10 +317,13 @@ impl Investigation {
         if key == KeyCode::Esc {
             return InvestigationInput::Close;
         }
-        if loading || self.needs_worker_turn() {
+        if loading {
             return InvestigationInput::Handled;
         }
-        let kind = InvestigationKind::ALL[self.kind];
+        if self.needs_worker_turn() {
+            return self.worker_turn_key(key);
+        }
+        let kind = self.kind;
         let private = kind.is_private();
         let query_limit = if kind == InvestigationKind::Path {
             512
@@ -265,12 +334,12 @@ impl Investigation {
             KeyCode::Tab | KeyCode::BackTab if !self.recorded_failures => {
                 let modes = InvestigationKind::ALL.len();
                 let advance = if key == KeyCode::Tab { 1 } else { modes - 1 };
-                self.kind = (self.kind + advance) % modes;
+                self.kind = InvestigationKind::ALL[(self.kind as usize + advance) % modes];
                 self.query.clear();
                 self.reset_pages();
                 return InvestigationInput::Edited;
             }
-            KeyCode::Char('s') if !self.recorded_failures && !private && self.owner.is_some() => {
+            KeyCode::Char('s') if self.can_toggle_scope() => {
                 self.all_sources = !self.all_sources;
                 self.reset_pages();
                 return InvestigationInput::Edited;
@@ -366,7 +435,7 @@ impl Investigation {
             Constraint::Length(3),
         ])
         .areas(area);
-        let kind = InvestigationKind::ALL[self.kind];
+        let kind = self.kind;
         let scope = if !kind.is_private() && self.all_sources {
             "All authorized sources".to_owned()
         } else if let Some(owner) = &self.owner {
@@ -391,6 +460,73 @@ impl Investigation {
         } else {
             "Select a session or turn for private searches".into()
         };
+        if self.needs_worker_turn() {
+            let (turns, has_more) = self
+                .worker_turns
+                .as_ref()
+                .map_or((&[][..], false), |(turns, has_more)| {
+                    (turns.as_slice(), *has_more)
+                });
+            let action = if self.recorded_failures {
+                crate::keymap::RECORDED_FAILURES_LABEL
+            } else {
+                kind.label()
+            };
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled("Choose a recorded turn", heading_style()),
+                    Line::from(format!(
+                        "Worker: {}",
+                        visible_text(
+                            self.owner
+                                .as_ref()
+                                .and_then(|owner| owner.worker.as_deref())
+                                .unwrap_or_default()
+                        )
+                    )),
+                    Line::from(scope),
+                    Line::styled(action, label_style()),
+                ])
+                .style(surface(theme::palette().surface)),
+                header,
+            );
+            crate::render_turn_picker(frame, turns, &mut self.selection, body, " Worker turns ");
+            if turns.is_empty() {
+                let message = if loading {
+                    "Loading recorded worker turns…"
+                } else if self.worker_turns.is_some() {
+                    "No recorded turns in this worker's evidence page."
+                } else {
+                    "Recorded turns could not be loaded for this worker."
+                };
+                frame.render_widget(
+                    Paragraph::new(message).wrap(Wrap { trim: true }),
+                    panel(" Worker turns ").inner(body),
+                );
+            }
+            let coverage = if has_more {
+                "Only recent worker evidence was checked for turns."
+            } else {
+                "Worker records without a turn are outside this search."
+            };
+            let keys = if turns.is_empty() || loading {
+                "Esc back"
+            } else {
+                "↑↓ select · Enter choose turn · Esc back"
+            };
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(
+                        status.map_or_else(|| coverage.into(), visible_text),
+                        theme::muted(),
+                    ),
+                    crate::components::legend(keys, footer),
+                ])
+                .wrap(Wrap { trim: true }),
+                footer,
+            );
+            return;
+        }
         // This is the source-search editor itself, not metadata or a capture.
         let query = if kind.is_private() {
             crate::components::field("Query", &self.query, kind.hint(), true, area.width)
@@ -444,9 +580,7 @@ impl Investigation {
             &mut self.selection,
         );
         if self.page.as_ref().is_none_or(|page| page.rows.is_empty()) {
-            let empty = if self.needs_worker_turn() {
-                "Worker-wide failure search is unavailable.\nOpen session details and use T to select an exact worker turn, then Ctrl+F and Enter to search."
-            } else if loading {
+            let empty = if loading {
                 "Searching retained evidence…"
             } else {
                 match self.page.as_ref() {
@@ -488,10 +622,6 @@ impl Investigation {
         let status = status
             .map(visible_text)
             .or_else(|| loading.then(|| "Searching retained evidence…".into()))
-            .or_else(|| {
-                self.needs_worker_turn()
-                    .then(|| "Unavailable · exact worker turn required".into())
-            })
             .or(coverage)
             .unwrap_or_else(|| "Bounded retained evidence · page-local results".into());
         let page_status = self.page.as_ref().map_or_else(String::new, |page| {
@@ -505,7 +635,7 @@ impl Investigation {
                 }
             )
         });
-        let scope_hint = if !self.recorded_failures && !kind.is_private() && self.owner.is_some() {
+        let scope_hint = if self.can_toggle_scope() {
             " · s scope"
         } else {
             ""
@@ -534,11 +664,7 @@ impl Investigation {
             (true, false) => " · # refs",
             (false, _) => "",
         };
-        let keys = if self.needs_worker_turn() {
-            "Esc back".to_owned()
-        } else {
-            format!("{enter}{references}{scope_hint}{paging} · Esc back")
-        };
+        let keys = format!("{enter}{references}{scope_hint}{paging} · Esc back");
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(status, crate::theme::muted()),
@@ -679,7 +805,12 @@ mod tests {
 
     #[test]
     fn empty_failure_scan_offers_continuation_and_distinguishes_exhaustion() {
-        let mut investigation = Investigation::new(None, Some("history".into()), Some(0.into()));
+        let mut investigation = Investigation::new(
+            None,
+            Some("history".into()),
+            Some(0.into()),
+            InvestigationKind::Failures,
+        );
         let mut partial = page(&[], Some("older"));
         partial.failure_mode = Some(RetainedFindingMode::BoundedScan);
         investigation.apply(partial);
@@ -701,7 +832,12 @@ mod tests {
 
     #[test]
     fn paging_keeps_the_bounded_query_and_can_return_to_the_previous_page() {
-        let mut investigation = Investigation::new(None, Some("history".into()), Some(0.into()));
+        let mut investigation = Investigation::new(
+            None,
+            Some("history".into()),
+            Some(0.into()),
+            InvestigationKind::Failures,
+        );
         let InvestigationInput::Read(request) = investigation.key(key(KeyCode::Enter), false)
         else {
             panic!("Enter should request the first failures page");
@@ -766,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_unavailable_status_does_not_claim_bounded_results() {
+    fn worker_turn_chooser_isolates_turns_until_a_turn_is_chosen() {
         let mut investigation = Investigation::recorded_failures(
             WorkAnchor {
                 source: "harness.pi".into(),
@@ -779,14 +915,19 @@ mod tests {
             None,
         );
         assert!(investigation.initial_failure_read().is_none());
+        assert!(matches!(
+            investigation.worker_turn_request(),
+            Some(WorkCommand::InvestigationTurns { owner, .. })
+                if owner.worker.as_deref() == Some("worker-1")
+        ));
         for (width, height) in [(60, 18), (80, 24)] {
             let text = screen(&mut investigation, width, height);
             assert!(
-                text.contains("Worker-wide failure search is unavailable"),
+                text.contains("Choose a recorded turn"),
                 "{width}×{height}: {text}"
             );
             assert!(
-                text.contains("Unavailable · exact worker turn required"),
+                text.contains("Recorded turns could not be loaded for this worker."),
                 "{width}×{height}: {text}"
             );
             assert!(
@@ -794,11 +935,48 @@ mod tests {
                 "{width}×{height}: {text}"
             );
         }
+        let turn = |worker: &str, id: &str| RecordedTurn {
+            harness_id: "harness.pi".into(),
+            session_id: "worker-session".into(),
+            turn_id: id.into(),
+            worker_id: Some(worker.into()),
+            snapshot_id: 0.into(),
+            lifecycle: None,
+        };
+        investigation.apply_worker_turns(vec![turn("worker-2", "sibling-turn")], true);
+        let text = screen(&mut investigation, 60, 18);
+        assert!(
+            text.contains("No recorded turns in this worker's evidence page."),
+            "{text}"
+        );
+        assert!(text.contains("Only recent worker evidence was checked for turns."));
+        assert!(!text.contains("sibling-turn"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Enter), false),
+            InvestigationInput::Handled
+        ));
+        investigation.apply_worker_turns(vec![turn("worker-1", "chosen-turn")], false);
+        assert!(matches!(
+            investigation.key(key(KeyCode::Enter), false),
+            InvestigationInput::Read(request)
+                if request.owner
+                    == Some(WorkAnchor {
+                        source: "harness.pi".into(),
+                        session: "worker-session".into(),
+                        turn: Some("chosen-turn".into()),
+                        worker: Some("worker-1".into()),
+                    })
+        ));
     }
 
     #[test]
     fn paging_preserves_a_private_query_and_mode_across_pages() {
-        let mut investigation = Investigation::new(None, Some("history".into()), Some(0.into()));
+        let mut investigation = Investigation::new(
+            None,
+            Some("history".into()),
+            Some(0.into()),
+            InvestigationKind::Failures,
+        );
         assert!(matches!(
             investigation.key(key(KeyCode::Tab), false),
             InvestigationInput::Edited

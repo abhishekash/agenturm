@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod failures;
+pub(super) mod worker_turns;
 
 pub(super) const USAGE: &str = concat!(
     "agenturm investigate <instruction|path|command> <query> --source-id <id> --session-id <id> ",
