@@ -74,9 +74,19 @@ pub(super) fn add_session_trace_pane(
                 }
         })
         .collect();
-    let mut rows = vec![metric("Source", source_id), metric("Session", session_id)];
+    let scope = if own_trace_source {
+        "Selected telemetry session"
+    } else {
+        "Explicit links to the selected session"
+    };
+    let mut rows = vec![
+        metric("Scope", scope),
+        metric("Source", source_id),
+        metric("Session", session_id),
+    ];
     let (trace_rows, mut table) = trace_presentation(&evidence, ViewScope::Workspace);
-    table.context = rows.clone();
+    table.spec.title = "Traces · Selected session";
+    table.context = vec![metric("Scope", scope)];
     if !own_trace_source {
         table.spec.empty = "No trace evidence explicitly linked to this session.";
     }
@@ -2088,6 +2098,12 @@ mod tests {
         );
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.rows[0].cells, ["ok", &trace_id, "1", "0 / —"]);
+        let started = format!("Started {}", timestamp_at(1));
+        assert!(table.rows[0].details.iter().any(|detail| {
+            detail.label == "Span"
+                && detail.value.starts_with(&started)
+                && detail.value.contains(&format!("span {span_id}"))
+        }));
         let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace);
         assert_eq!(table.rows[0].cells[3], "Unavailable");
         let duplicate = usage(4, Some("root-turn"), 9999);

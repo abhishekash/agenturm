@@ -1,4 +1,6 @@
-use super::{describe_observation, duration_millis, metric, progress_description, timestamp};
+use super::{
+    describe_observation, duration_millis, metric, progress_description, timestamp, timestamp_at,
+};
 use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
 use std::collections::HashMap;
@@ -298,11 +300,15 @@ fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
 
 fn span_detail(row: &Observation, span: &TraceSpan, label: &str) -> MetricRow {
     let status = span.status.as_str();
+    let started = timestamp_at(span.started_at_unix_ns);
     let duration = duration_millis(
         row.observed_at_unix_ns
             .saturating_sub(span.started_at_unix_ns),
     );
-    let mut value = format!("{} · {status} · {duration}", span.span_id);
+    let mut value = format!(
+        "Started {started} · {status} · {duration} · span {}",
+        span.span_id
+    );
     if let Some(parent) = span.parent_span_id.as_deref() {
         value.push_str(&format!(" · parent {parent}"));
     }

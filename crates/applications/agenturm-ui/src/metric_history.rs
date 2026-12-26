@@ -692,15 +692,13 @@ impl MetricBrowser {
                 crate::components::legend(&hint, footer),
                 Line::from(status.unwrap_or_else(|| {
                     if pending || self.pending.is_some() {
-                        "Reading pinned metric history…".into()
+                        "Reading pinned metric history…"
+                    } else if self.history.is_some() {
+                        "Selected series · pinned history"
                     } else {
-                        match (&self.history, &self.source_id) {
-                            (Some(_), _) => "Selected series · pinned history",
-                            (None, Some(_)) => "Selected metric source · pinned history",
-                            (None, None) => "All authorized metric sources · pinned history",
-                        }
-                        .into()
+                        "Pinned metric history"
                     }
+                    .into()
                 })),
                 crate::components::legend("B evidence · c copy · x export · q quit", footer),
             ]),
@@ -789,6 +787,11 @@ impl MetricBrowser {
                 body
             };
             let (list, preview) = split(frame, body);
+            let title = if self.source_id.is_some() {
+                " OTLP series · Selected metric source "
+            } else {
+                " OTLP series · All authorized metric sources "
+            };
             let page = &mut self.catalog.current;
             let items = page.rows.iter().map(|row| {
                 ListItem::new(Line::from(vec![
@@ -809,17 +812,11 @@ impl MetricBrowser {
                 } else {
                     "No retained OTLP metric series."
                 };
-                render_lines(
-                    frame,
-                    list,
-                    " Metrics  ·  OTLP series ",
-                    vec![empty.into()],
-                    None,
-                );
+                render_lines(frame, list, title, vec![empty.into()], None);
             } else {
                 frame.render_stateful_widget(
                     List::new(items)
-                        .block(panel(" Metrics  ·  OTLP series "))
+                        .block(panel(title))
                         .highlight_symbol("›  ")
                         .highlight_style(selection_style()),
                     list,
@@ -1165,6 +1162,39 @@ mod tests {
             timestamp(1_000_000_007),
             "1970-01-01 00:00:01.000000007 UTC"
         );
+    }
+
+    #[test]
+    fn metric_catalog_keeps_its_scope_visible_while_reading_and_reporting_status() {
+        let source = ExtensionId::parse("otlp.fixture").unwrap();
+        for (scope, heading) in [
+            (None, "All authorized metric sources"),
+            (Some(source), "Selected metric source"),
+        ] {
+            let mut browser = MetricBrowser::scoped(
+                MetricHistoryPage::Series {
+                    snapshot_id: 4.into(),
+                    rows: vec![],
+                    next: None,
+                },
+                scope,
+            )
+            .unwrap();
+            for (width, height) in [(60, 18), (80, 24), (120, 30)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                for (status, notice) in [
+                    (None, "Reading pinned metric history"),
+                    (Some("Metric read unavailable"), "Metric read unavailable"),
+                ] {
+                    terminal
+                        .draw(|frame| browser.draw(frame, true, status))
+                        .unwrap();
+                    let text = terminal.backend().to_string();
+                    assert!(text.contains(heading));
+                    assert!(text.contains(notice));
+                }
+            }
+        }
     }
 
     #[test]
