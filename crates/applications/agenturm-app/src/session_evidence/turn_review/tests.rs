@@ -159,7 +159,7 @@ fn terminal_outcome_is_not_a_check_and_partial_coverage_is_visible() {
     let review = project(&[&end], true);
     assert_eq!(
         review.summary,
-        "Turn completed · No check recorded · partial evidence"
+        "Turn completed · No check recorded on this page. · partial evidence"
     );
     assert_eq!(selected(&review).label, "completed");
     let review = project(&[], false);
@@ -218,4 +218,32 @@ fn any_later_check_counts_even_without_a_pass() {
     );
     assert!(review.summary.contains("partial evidence"));
     assert!(!review.summary.contains("in this scope"));
+    assert!(!review.summary.contains("test passed"));
+}
+
+#[test]
+fn retry_needs_strictly_ordered_recorded_times() {
+    let pass = check(2, "test", "passed", Some("call"));
+    for time in [0, 2] {
+        let failed = Observation {
+            event_id: "early-display-failure".into(),
+            ..check(time, "test", "failed", Some("call"))
+        };
+        let review = project(&[&pass, &failed], false);
+        assert_eq!(review.summary, "Check results recorded · 1 failed check");
+    }
+}
+
+#[test]
+fn a_dated_record_cannot_hide_undated_check_or_change_evidence() {
+    let pass = check(1, "test", "passed", None);
+    let edit = event(2, ObservationKind::FileEdit(FileEdit::default()));
+    for undated in [
+        check(0, "lint", "unknown", None),
+        event(0, ObservationKind::FileEdit(FileEdit::default())),
+    ] {
+        let review = project(&[&pass, &edit, &undated], false);
+        assert!(review.summary.contains("Check/change order unknown"));
+        assert!(!review.summary.contains("No later check"));
+    }
 }

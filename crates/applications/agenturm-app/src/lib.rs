@@ -3421,12 +3421,12 @@ fn load_workspace_history(
         }
         HistorySelection::TurnReview(turn) => {
             let older_page = query.before.is_some();
-            let snapshot = app.kernel.refresh_worker_turn_with_store(
+            let snapshot = workspace_history_snapshot(app.kernel.refresh_worker_turn_with_store(
                 store,
                 query,
                 &turn.turn_id,
                 turn.worker_id.as_deref(),
-            );
+            ))?;
             let task = session_titles::review_title(store, db, &turn);
             Ok(inspector_activity::turn_review_page(
                 snapshot,

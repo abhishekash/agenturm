@@ -18,7 +18,8 @@ pub(crate) struct ReviewEntry {
     pub metadata: Vec<MetricRow>,
 }
 
-/// Resolve corrections before establishing a recorded order within the supplied scope.
+/// Resolve revisions visible on this page before sorting. On a partial raw
+/// read, a superseding revision may be on a different page.
 pub(super) fn chronological<'a>(evidence: &[&'a Observation]) -> Vec<&'a Observation> {
     let mut latest = BTreeMap::new();
     for &row in evidence {
@@ -38,26 +39,26 @@ pub(super) fn chronological<'a>(evidence: &[&'a Observation]) -> Vec<&'a Observa
 pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     let mut entries = Vec::new();
     let mut failures = BTreeMap::<_, Vec<&Observation>>::new();
+    let mut chronology = CheckChronology::default();
     let (mut latest_check, mut latest_edit, mut terminal) = (None, None, None);
     for row in chronological(evidence) {
         let index = entries.len();
         match &row.kind {
             ObservationKind::Check { category, result } => {
-                latest_check = Some((
-                    index,
-                    row.observed_at_unix_ns,
-                    category.as_str(),
-                    result.as_str(),
-                ));
-                let pending = failures.entry(category.as_str()).or_default();
-                match result.as_str() {
-                    "failed" => pending.push(row),
-                    "passed" => resolve_retry(row, pending),
-                    _ => {}
+                chronology.check(row.observed_at_unix_ns);
+                latest_check = Some((index, category.as_str(), result.as_str()));
+                if !partial {
+                    let pending = failures.entry(category.as_str()).or_default();
+                    match result.as_str() {
+                        "failed" => pending.push(row),
+                        "passed" => resolve_retry(row, pending),
+                        _ => {}
+                    }
                 }
             }
             ObservationKind::FileChange(_) | ObservationKind::FileEdit(_) => {
-                latest_edit = Some((index, row.observed_at_unix_ns));
+                chronology.change(row.observed_at_unix_ns);
+                latest_edit = Some(index);
             }
             ObservationKind::Lifecycle { .. } if turn_end(row).is_some() => {
                 terminal = turn_end(row).map(|(_, state, reason)| (index, state, reason));
@@ -81,22 +82,24 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         });
     }
 
-    let timing = latest_edit
-        .map(|(_, at)| CheckTiming::after_change(latest_check.map(|(_, at, ..)| at), at));
+    let timing = chronology.timing();
     let mut remaining_failures = failures.values().map(Vec::len).sum::<usize>();
     // The reported turn outcome is a separate detail, never a check result.
     let mut summary = match (timing, latest_check) {
-        (Some(CheckTiming::NoLaterCheck), Some((_, _, category, "passed"))) => {
+        (_, Some(_)) if partial => "Check records on this page".into(),
+        (_, Some(_)) if !chronology.has_unique_latest_check() => "Check results recorded".into(),
+        (Some(CheckTiming::NoLaterCheck), Some((_, category, "passed"))) => {
             format!("Reported change after the {category} passed")
         }
-        (_, Some((_, _, category, "failed"))) => {
+        (_, Some((_, category, "failed"))) => {
             remaining_failures -= 1; // Already named in the summary.
             format!("{category} failed")
         }
-        (_, Some((_, _, category, "passed"))) => format!("{category} passed"),
-        (_, Some((_, _, category, _))) => format!("{category} result unknown"),
+        (_, Some((_, category, "passed"))) => format!("{category} passed"),
+        (_, Some((_, category, _))) => format!("{category} result unknown"),
         (Some(CheckTiming::NoCheck), None) => String::new(),
-        _ => "No check recorded".into(),
+        (_, None) if partial => "No check recorded on this page.".into(),
+        (_, None) => "No check recorded".into(),
     };
     if let Some(note) = timing.and_then(|timing| timing.note(partial)) {
         if !summary.is_empty() {
@@ -134,7 +137,6 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         summary.push_str(" · partial evidence");
     }
     let selected = latest_edit
-        .map(|(index, _)| index)
         .max(latest_check.map(|(index, ..)| index))
         .or(terminal.map(|(index, ..)| index))
         .or_else(|| entries.len().checked_sub(1));
@@ -146,8 +148,52 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CheckChronology {
+    latest_check: Option<u64>,
+    latest_change: Option<u64>,
+    undated_check: bool,
+    undated_change: bool,
+    latest_check_tied: bool,
+}
+
+impl CheckChronology {
+    pub(super) fn check(&mut self, time: u64) {
+        self.undated_check |= time == 0;
+        if self.latest_check.is_none_or(|latest| latest <= time) {
+            self.latest_check_tied = self.latest_check == Some(time);
+            self.latest_check = Some(time);
+        }
+    }
+
+    pub(super) fn change(&mut self, time: u64) {
+        self.undated_change |= time == 0;
+        self.latest_change = self.latest_change.max(Some(time));
+    }
+
+    fn has_unique_latest_check(&self) -> bool {
+        !self.undated_check && !self.latest_check_tied
+    }
+
+    fn timing(&self) -> Option<CheckTiming> {
+        let change = self.latest_change?;
+        Some(match self.latest_check {
+            None => CheckTiming::NoCheck,
+            Some(check) if self.undated_check || self.undated_change || check == change => {
+                CheckTiming::OrderUnknown
+            }
+            Some(check) if check < change => CheckTiming::NoLaterCheck,
+            Some(_) => CheckTiming::LaterCheck,
+        })
+    }
+
+    pub(super) fn note(&self, partial: bool) -> Option<&'static str> {
+        self.timing().and_then(|timing| timing.note(partial))
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) enum CheckTiming {
+enum CheckTiming {
     NoCheck,
     NoLaterCheck,
     OrderUnknown,
@@ -155,17 +201,7 @@ pub(super) enum CheckTiming {
 }
 
 impl CheckTiming {
-    pub(super) fn after_change(check: Option<u64>, change: u64) -> Self {
-        match check {
-            None => Self::NoCheck,
-            // A stable display order does not establish a time order.
-            Some(check) if check == 0 || change == 0 || check == change => Self::OrderUnknown,
-            Some(check) if check < change => Self::NoLaterCheck,
-            Some(_) => Self::LaterCheck,
-        }
-    }
-
-    pub(super) fn note(self, partial: bool) -> Option<&'static str> {
+    fn note(self, partial: bool) -> Option<&'static str> {
         match (self, partial) {
             (Self::NoCheck, false) => Some("No check recorded in this scope."),
             (Self::NoCheck, true) => Some("No check recorded on this page."),
@@ -199,7 +235,9 @@ pub(super) fn describe_review_observation(row: &Observation) -> (&'static str, S
 }
 
 fn resolve_retry(pass: &Observation, failures: &mut Vec<&Observation>) {
-    let later = |failure: &Observation| failure.observed_at_unix_ns < pass.observed_at_unix_ns;
+    let later = |failure: &Observation| {
+        failure.observed_at_unix_ns != 0 && failure.observed_at_unix_ns < pass.observed_at_unix_ns
+    };
     if let Some(operation) = pass.identity.operation_id.as_deref() {
         let before = failures.len();
         failures.retain(|failure| {

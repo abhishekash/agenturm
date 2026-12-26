@@ -366,7 +366,7 @@ pub(super) fn turn_review_rows(
         metric(
             "Coverage",
             if partial {
-                "Partial turn history · other records may be outside this page"
+                "Partial turn history · revisions on this page may be superseded"
             } else {
                 "Recorded turn only · unrecorded work is unknown"
             },
@@ -1237,16 +1237,16 @@ fn review_rows(
         .filter_map(|row| operation_occurrence(row, "succeeded"))
         .collect();
     let mut timeline = Vec::new();
-    let (mut latest_check, mut latest_edit) = (None, None);
+    let mut chronology = turn_review::CheckChronology::default();
     for row in evidence {
         let label = match &row.kind {
             ObservationKind::PullRequestRaised { .. } => Some("Work result"),
             ObservationKind::FileEdit(_) | ObservationKind::FileChange(_) => {
-                latest_edit = Some(row.observed_at_unix_ns);
+                chronology.change(row.observed_at_unix_ns);
                 None
             }
             ObservationKind::Check { .. } => {
-                latest_check = Some(row.observed_at_unix_ns);
+                chronology.check(row.observed_at_unix_ns);
                 None
             }
             ObservationKind::Diagnostic { severity, .. } if severity == "error" => Some("Error"),
@@ -1275,15 +1275,13 @@ fn review_rows(
         timeline.push(metric(label.unwrap_or(kind), format!("{value} · {time}")));
     }
     let mut rows = Vec::new();
-    if let Some(note) = latest_edit
-        .and_then(|edit| turn_review::CheckTiming::after_change(latest_check, edit).note(partial))
-    {
+    if let Some(note) = chronology.note(partial) {
         rows.push(metric("Check timing", note));
     }
     if partial {
         rows.push(metric(
             "Coverage",
-            "Partial history · other records may be outside this page",
+            "Partial history · revisions on this page may be superseded",
         ));
     }
     rows.extend(rows_or_empty(
@@ -2847,6 +2845,165 @@ mod tests {
                 .value
                 .contains("No later check recorded on this page.")
         );
+    }
+
+    #[test]
+    fn raw_review_continuation_does_not_treat_a_superseded_check_as_current() {
+        use crate::{
+            AgenturmApp, HistorySelection, INSPECT_PAGE_SIZE, Store, load_workspace_history,
+        };
+        use agenturm_kernel::{ObservationQuery, ObservationStore};
+        let mut store = Store::open(":memory:").unwrap();
+        let mut app = AgenturmApp::empty_composition();
+        let db = std::path::Path::new("unused.sqlite");
+        let session_id = "session-a";
+        let source = "harness.codex";
+        let turn_id = "turn-1";
+        let old_pass = observation(
+            1,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "passed".into(),
+            },
+            Some(turn_id),
+        );
+        let mut edit = observation(
+            2,
+            ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                updated: 1,
+                ..Default::default()
+            }),
+            Some(turn_id),
+        );
+        edit.identity.operation_id = Some("edit".into());
+        let filler_end = INSPECT_PAGE_SIZE as u64 + 2;
+        let mut rows = vec![old_pass.clone(), edit];
+        rows.extend((3..filler_end).map(|time| {
+            observation(
+                time,
+                ObservationKind::Activity {
+                    category: "other".into(),
+                },
+                Some(turn_id),
+            )
+        }));
+        store.commit(source, None, "page-one", &rows).unwrap();
+        let correction = Observation {
+            revision: 1,
+            event_id: old_pass.event_id.clone(),
+            ..observation(
+                filler_end,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+                Some(turn_id),
+            )
+        };
+        store
+            .commit(source, Some("page-one"), "page-two", &[correction])
+            .unwrap();
+        let mut session = recorded_session(source, session_id);
+        session.snapshot_id = store
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let session_review = HistorySelection::Session(session.clone(), SessionView::Review);
+        let recent =
+            load_workspace_history(&mut app, &store, db, session_review.clone(), None, false)
+                .unwrap();
+        assert!(
+            recent
+                .snapshot
+                .observations
+                .iter()
+                .any(|row| row.event_id == old_pass.event_id && row.revision == 1)
+        );
+        let before = *recent.features.continuation.unwrap();
+        let older = load_workspace_history(
+            &mut app,
+            &store,
+            db,
+            session_review,
+            Some(before.clone()),
+            false,
+        )
+        .unwrap();
+        assert!(!older.snapshot.observations_truncated);
+        let rows = &older.snapshot.panes[older.initial_pane.as_ref().unwrap()].rows;
+        assert!(
+            rows.iter()
+                .any(|row| row.label == "Check" && row.value.starts_with("test · passed"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.value == "No later check recorded on this page.")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.value.contains("may be superseded"))
+        );
+
+        let exact = load_workspace_history(
+            &mut app,
+            &store,
+            db,
+            HistorySelection::TurnReview(Box::new(agenturm_ui::RecordedTurn {
+                harness_id: session.harness_id,
+                session_id: session.session_id,
+                worker_id: None,
+                turn_id: turn_id.into(),
+                snapshot_id: session.snapshot_id,
+                lifecycle: None,
+            })),
+            Some(before),
+            false,
+        )
+        .unwrap();
+        let table = &exact.evidence_tables[exact.initial_pane.as_ref().unwrap()];
+        assert!(
+            table
+                .rows
+                .iter()
+                .any(|row| row.cells == ["Check", "test · passed"])
+        );
+        assert!(table.context.iter().any(|row| {
+            row.label == "Checks and edits"
+                && row.value.starts_with("Check records on this page")
+                && row.value.contains("No later check recorded on this page.")
+                && !row.value.contains("test passed")
+        }));
+        assert!(
+            table
+                .context
+                .iter()
+                .any(|row| row.value.contains("may be superseded"))
+        );
+    }
+
+    #[test]
+    fn exact_turn_review_reports_read_failure_instead_of_empty_evidence() {
+        use crate::{AgenturmApp, HistorySelection, Store, load_workspace_history};
+        let store = Store::open(":memory:").unwrap();
+        let result = load_workspace_history(
+            &mut AgenturmApp::empty_composition(),
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            HistorySelection::TurnReview(Box::new(agenturm_ui::RecordedTurn {
+                harness_id: "harness.codex".into(),
+                session_id: "session-a".into(),
+                worker_id: None,
+                turn_id: "turn-1".into(),
+                snapshot_id: agenturm_kernel::ReadSnapshot::from(1),
+                lifecycle: None,
+            })),
+            None,
+            false,
+        );
+        let Err(error) = result else {
+            panic!("failed turn history must not return a Review pane");
+        };
+        assert!(error.starts_with("History unavailable · "), "{error}");
     }
 
     #[test]
