@@ -48,7 +48,10 @@ def cockpit(fixture, size):
         def wait(*present, absent=()):
             return private_free(send("wait", present=present, absent=absent))
 
-        yield key, wait
+        def resize(width, height):
+            send("resize", width=width, height=height)
+
+        yield key, wait, resize
 
 
 def recovered_fixture(root, binaries, *, newer=0):
@@ -75,6 +78,8 @@ def recovered_fixture(root, binaries, *, newer=0):
         rows.append(message(5 + i, f"routine-{i}", "assistant", stopReason="stop",
                             content=[{"type": "text", "text": "Unrelated synthetic update"}]))
     config = configured_harnesses(f, [("pi", "recovered", RECOVERED_SOURCE, rows)])
+    # Each poll is bounded. The paging story verifies the minimum retained
+    # prefix needed for the replay, without requiring the input to be drained.
     for _ in range(4 if newer else 1):
         f.cli("collect", "--config", config)
     return f
@@ -166,7 +171,7 @@ def recovered(root, binaries, baseline):
     require(checks == ["failed", "passed"] and lifecycle[-1] == "completed", "fixture did not recover")
     if baseline:
         for size in SIZES:
-            with cockpit(f, size) as (key, wait):
+            with cockpit(f, size) as (key, wait, _):
                 wait("Pi session", "Ready", "saved history")
                 key("P")
                 wait("Prompt", PROMPT)
@@ -201,10 +206,10 @@ def older_page(root, binaries, baseline):
     newest = retained(f, RECOVERED_SOURCE, RECOVERED_SESSION, NEWER_OBSERVATIONS)
     require(len(newest) == NEWER_OBSERVATIONS
             and all(int(row["observed_at_unix_ns"]) > check["position"]["observed_at_unix_ns"] for row in newest),
-            "fixture did not retain the full run of newer observations")
+            f"fixture must retain at least {NEWER_OBSERVATIONS} observations newer than the failure")
     if baseline:
         size = (80, 24)
-        with cockpit(f, size) as (key, wait):
+        with cockpit(f, size) as (key, wait, _):
             wait("Pi session")
             key("7")
             wait("0 groups · 0 occurrences · 500 examined on this page", "No findings on this page.",
@@ -212,6 +217,20 @@ def older_page(root, binaries, baseline):
             key("]")
             wait("2 groups · 2 occurrences", "test · failed", "shell · failed", absent=("No findings",))
             check_receipt(key, wait, size, check)
+
+
+def is_scoped_pi_result(screen, width, coverage):
+    scope = f"{PI} / {SESSION}"
+    foreign = ("All authorized sources", "harness.claude.", OTLP, "MCP failed")
+    lines = screen.splitlines()
+    return (
+        scope[:width] in lines
+        and f"2 matches / {coverage['observations_examined']} inspected" in lines
+        and f"Page 1 · Snapshot {coverage['snapshot_id']} · end of scope" in lines
+        and "Tool failed · harness.pi." in screen
+        and "Check failed · harness.pi." in screen
+        and not any(text in screen for text in foreign)
+    )
 
 
 def owner_match(root, binaries, baseline):
@@ -238,9 +257,12 @@ def owner_match(root, binaries, baseline):
         and intended["event_id"] != other["event_id"],
         "expected older intended and newer foreign receipts from the same source",
     )
+    pi_candidates, coverage = failure_page(f, PI, SESSION)
+    failed_test(pi_candidates)
+    require(coverage["scope_exhausted"], "selected Pi scope must fit on one page")
     if baseline:
         for size in SIZES[:2]:
-            with cockpit(f, size) as (key, wait):
+            with cockpit(f, size) as (key, wait, resize):
                 wait("Checkout review")
                 key("7")
                 wait("Recorded error log")
@@ -273,8 +295,33 @@ def owner_match(root, binaries, baseline):
                 key("Investigate failures\r")
                 wait("Investigate retained history", PI, "Press Enter to search")
                 key("\r")
-                wait("Tool failed · harness.pi.", "Check failed · harness.pi.",
-                     absent=("Checkout review", "payments-web", "search_code"))
+                screen = wait("matches /", "Snapshot", absent=("Checkout review", "payments-web"))
+                require(is_scoped_pi_result(screen, size[0], coverage),
+                        f"expected exactly two results in the pinned Pi session:\n{screen}")
+
+                # The same two Pi labels also appear on an all-source page.
+                # Prove the scoped assertion rejects that actual mixed result.
+                key("s")
+                wait("All authorized sources", "Press Enter to search")
+                key("\r")
+                mixed = wait("All authorized sources", "4 matches /", "MCP failed · harness.claude.",
+                             "Tool failed · harness.pi.", "Check failed · harness.pi.")
+                require(not is_scoped_pi_result(mixed, size[0], coverage),
+                        "the selected-owner assertion accepted an all-source result")
+
+                # The narrow header and rows clip the owner and technical
+                # references. Restore the selected search and widen its result.
+                key("s")
+                wait(PI, "Press Enter to search", absent=("All authorized sources",))
+                key("\r")
+                wait("2 matches /", "Snapshot")
+                wide_size = (120, 30)
+                resize(*wide_size)
+                references = [row["position"] for row in pi_candidates]
+                event_labels = [f"{ref['event_id']} · rev {ref['revision']}" for ref in references]
+                wide = wait(f"{PI} / {SESSION}", *event_labels)
+                require(is_scoped_pi_result(wide, wide_size[0], coverage),
+                        f"the widened result lost its pinned scope:\n{wide}")
                 key("\x1b")
                 wait("1 shown", "Checkout review")
 
@@ -326,7 +373,7 @@ def workers(root, binaries, baseline):
     if baseline:
         # The roster represents the parent; Findings exposes both exact worker
         # receipts. This replay is not the worker-only palette rejection path.
-        with cockpit(f, (80, 24)) as (key, wait):
+        with cockpit(f, (80, 24)) as (key, wait, _):
             wait("Claude Code session")
             key("7")
             wait("2 occurrences", "claude_error")
@@ -345,7 +392,7 @@ def metadata_only(root, binaries, baseline):
     require(all(row.get("source_reference") is None for row in candidates),
             "the fixture unexpectedly has a private evidence route")
     if baseline:
-        with cockpit(f, (80, 24)) as (key, wait):
+        with cockpit(f, (80, 24)) as (key, wait, _):
             wait("Pi session")
             key("P")
             wait("Prompt", PROMPT)
@@ -389,7 +436,7 @@ def review(root, binaries, baseline):
         "session-only checks entered the exact-turn review or the change was lost",
     )
     if baseline:
-        with cockpit(f, (80, 24)) as (key, wait):
+        with cockpit(f, (80, 24)) as (key, wait, _):
             wait("Checkout review")
             key(f"/{PI}\r")
             wait("1 shown")
@@ -411,7 +458,7 @@ def mcp_count(root, binaries, baseline):
         "fixture does not prove two MCP records for the same exact invocation",
     )
     if baseline:
-        with cockpit(f, (80, 24)) as (key, wait):
+        with cockpit(f, (80, 24)) as (key, wait, _):
             wait("Checkout review")
             key("3")
             wait("MCP · 2 on page", "search_code", "started", "failed")
