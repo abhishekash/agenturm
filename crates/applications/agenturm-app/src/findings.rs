@@ -130,6 +130,7 @@ pub(super) fn project(
         scanned: snapshot.observations.len(),
         has_older: snapshot.observations_truncated,
         evaluation_partial: false,
+        retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::BoundedScan,
     }
 }
 

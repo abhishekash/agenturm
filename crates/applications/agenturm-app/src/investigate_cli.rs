@@ -605,8 +605,14 @@ mod native {
     ) -> Result<(), String> {
         let db = options.db.as_deref().ok_or(USAGE)?;
         if let Action::Failures(search) = &options.action {
+            let history = local_history(db)?;
             let store = Store::open_read_only(db).map_err(|error| error.to_string())?;
-            return failures::emit_page(search, &store, &local_history(db)?, &mut output);
+            if local_history(db)? != history {
+                return Err(
+                    "Investigation history changed while opening; restart the search".into(),
+                );
+            }
+            return failures::emit_page(search, &store, &history, &mut output);
         }
         let config = options.config.as_deref().ok_or(USAGE)?;
         let (store, resolver) = crate::content_preview::open_source_authority(db, config)?;

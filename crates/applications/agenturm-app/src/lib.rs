@@ -3580,13 +3580,29 @@ fn load_workspace_history(
             Ok(page)
         }
         HistorySelection::All(view) => {
-            let history = if view == WorkspaceView::Traces {
-                let retained = store.query_projected_history(
+            use agenturm_kernel::retained_history::{FindingProjection, RetainedFindingMode};
+
+            let retained = match view {
+                WorkspaceView::Traces => Some(store.query_projected_history(
                     &query,
                     &HistoryProjection::Traces { trace_id: None },
                     None,
                     None,
-                )?;
+                )?),
+                WorkspaceView::Findings => store.query_retained_findings(
+                    &query,
+                    FindingProjection::Findings { include_reviews },
+                    None,
+                    None,
+                )?,
+                _ => None,
+            };
+            let retained_mode = if retained.is_some() {
+                RetainedFindingMode::Projected
+            } else {
+                RetainedFindingMode::BoundedScan
+            };
+            let history = if let Some(retained) = retained {
                 Snapshot {
                     observations: retained.observations,
                     observations_truncated: retained.has_more,
@@ -3596,6 +3612,7 @@ fn load_workspace_history(
             } else {
                 app.refresh_history_query(store, query)
             };
+            let examined = history.observations.len();
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
             let mut ids = session_evidence::add_workspace_panes(&mut snapshot);
             let host = store.local_host_data().then(|| {
@@ -3644,6 +3661,8 @@ fn load_workspace_history(
                 None
             });
             if view == WorkspaceView::Findings {
+                findings.retained_mode = retained_mode;
+                findings.scanned = examined;
                 findings::include_failed_evaluations(
                     &mut findings,
                     &page.snapshot,
@@ -6396,6 +6415,123 @@ mod tests {
         let pane = page.initial_pane.as_ref().unwrap();
         assert_eq!(page.evidence_tables[pane].rows.len(), 1);
         assert!(page.features.continuation.is_none());
+    }
+
+    #[test]
+    fn workspace_findings_keeps_nonfailure_diagnostics_requests_and_evaluation_support() {
+        use agenturm_kernel::native_review::{
+            NativeRequest, NativeRequestKind, NativeRequestState,
+        };
+        use agenturm_kernel::retained_history::RetainedFindingMode;
+
+        let mut store = Store::open(":memory:").unwrap();
+        let trace_source = ExtensionId::parse("otlp.fixture").unwrap();
+        let trace_id = "a".repeat(32);
+        let span_id = "b".repeat(16);
+        let trace = Observation {
+            harness_id: trace_source.clone(),
+            event_id: format!("otlp:{trace_id}:{span_id}"),
+            revision: 0,
+            identity: agenturm_kernel::ObservationIdentity::session("trace-session"),
+            observed_at_unix_ns: 2,
+            kind: ObservationKind::TraceSpan(agenturm_kernel::TraceSpan {
+                trace_id: trace_id.clone(),
+                span_id,
+                parent_span_id: None,
+                target_source_id: None,
+                target_operation_id: None,
+                started_at_unix_ns: 1,
+                status: agenturm_kernel::TraceStatus::Ok,
+            }),
+        };
+        ObservationStore::commit(&mut store, trace_source.as_str(), None, "trace", &[trace])
+            .unwrap();
+        store
+            .import_eval_outcomes(
+                &trace_source,
+                &[agenturm_store::EvalOutcome {
+                    trace_id,
+                    passed: false,
+                    task_id: None,
+                    provider_model: None,
+                    scores: Vec::new(),
+                }],
+            )
+            .unwrap();
+
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        let seed = |event_id: &str, time, kind| {
+            let mut identity = agenturm_kernel::ObservationIdentity::session("session");
+            identity.turn_id = Some("turn".into());
+            Observation {
+                harness_id: source.clone(),
+                event_id: event_id.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: time,
+                kind,
+            }
+        };
+        let mut observations = vec![
+            seed(
+                "diagnostic",
+                3,
+                ObservationKind::Diagnostic {
+                    code: "fixture_warning".into(),
+                    severity: "warning".into(),
+                },
+            ),
+            seed(
+                "approval",
+                4,
+                ObservationKind::NativeRequest(NativeRequest {
+                    request_id: "c".repeat(64),
+                    request_kind: NativeRequestKind::Approval,
+                    state: NativeRequestState::Requested,
+                }),
+            ),
+            seed(
+                "failure",
+                5,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+            ),
+        ];
+        observations.extend((0..INSPECT_PAGE_SIZE + 10).map(|i| {
+            seed(
+                &format!("routine-{i:03}"),
+                10 + i as u64,
+                ObservationKind::Message {
+                    role: "assistant".into(),
+                },
+            )
+        }));
+        ObservationStore::commit(&mut store, source.as_str(), None, "native", &observations)
+            .unwrap();
+        let page = load_workspace_history(
+            &mut AgenturmApp::empty_composition(),
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            HistorySelection::All(WorkspaceView::Findings),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(page.features.continuation.is_none());
+        let (_, findings) = page.features.findings.unwrap();
+        assert_eq!(findings.retained_mode, RetainedFindingMode::Projected);
+        assert_eq!(findings.scanned, 4);
+        assert!(!findings.evaluation_partial);
+        assert_eq!(
+            findings
+                .groups
+                .iter()
+                .map(|group| group.kind)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["Check", "Diagnostic", "Evaluation", "Request"]),
+        );
     }
 
     #[test]

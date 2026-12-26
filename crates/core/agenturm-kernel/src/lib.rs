@@ -627,6 +627,18 @@ pub trait ObservationStore {
     ) -> Result<ObservationPage, String> {
         Err("observation store does not support exact worker history queries".into())
     }
+    /// `Ok(None)` means the reader lacks the local finding projection.
+    /// Denial, invalid scopes and stale snapshots must propagate as errors.
+    /// A worker filter requires an exact source, session and turn.
+    fn query_retained_findings(
+        &self,
+        _query: &ObservationQuery,
+        _projection: retained_history::FindingProjection,
+        _turn_id: Option<&str>,
+        _worker_filter: Option<Option<&str>>,
+    ) -> Result<Option<ObservationPage>, String> {
+        Ok(None)
+    }
     fn commit(
         &mut self,
         source_id: &str,

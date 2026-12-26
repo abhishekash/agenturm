@@ -3,6 +3,7 @@
 use super::WorkAnchor;
 use crate::theme;
 use crate::{heading_style, label_style, panel, surface, visible_text};
+use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{ObservationPosition, ReadSnapshot};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -83,6 +84,7 @@ pub struct InvestigationPage {
     pub verified: Option<usize>,
     pub unavailable: usize,
     pub next_cursor: Option<String>,
+    pub failure_mode: Option<RetainedFindingMode>,
 }
 
 pub(crate) enum InvestigationInput {
@@ -361,15 +363,35 @@ impl Investigation {
         if self.page.as_ref().is_none_or(|page| page.rows.is_empty()) {
             let empty = if loading {
                 "Searching retained evidence…"
-            } else if self.page.is_some() {
-                "No matches on this bounded page."
             } else {
-                "Press Enter to search."
+                match self.page.as_ref() {
+                    Some(page) if page.failure_mode.is_some() && page.next_cursor.is_some() => {
+                        "No failures on this page. PgDn searches older history."
+                    }
+                    Some(page) if page.failure_mode == Some(RetainedFindingMode::Projected) => {
+                        "No failures in the remaining retained scope."
+                    }
+                    Some(page) if page.failure_mode == Some(RetainedFindingMode::BoundedScan) => {
+                        "No failures on this page. Observation scan exhausted."
+                    }
+                    Some(_) => "No matches on this bounded page.",
+                    None => "Press Enter to search.",
+                }
             };
             frame.render_widget(Paragraph::new(empty), inner);
         }
         let coverage = self.page.as_ref().map(|page| {
-            let mut text = format!("{} matches / {} inspected", page.rows.len(), page.inspected);
+            let mut text = match page.failure_mode {
+                Some(RetainedFindingMode::Projected) => {
+                    format!("{} recorded matches", page.rows.len())
+                }
+                Some(RetainedFindingMode::BoundedScan) => format!(
+                    "{} matches / {} scanned · may include older revisions",
+                    page.rows.len(),
+                    page.inspected
+                ),
+                None => format!("{} matches / {} inspected", page.rows.len(), page.inspected),
+            };
             if let Some(verified) = page.verified {
                 text.push_str(&format!(
                     " · {verified} verified / {} unavailable",
@@ -470,6 +492,7 @@ mod tests {
             verified: None,
             unavailable: 0,
             next_cursor: next.map(str::to_owned),
+            failure_mode: None,
         }
     }
 
@@ -485,6 +508,28 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn empty_failure_scan_offers_continuation_and_distinguishes_exhaustion() {
+        let mut investigation = Investigation::new(None, Some("history".into()), Some(0.into()));
+        let mut partial = page(&[], Some("older"));
+        partial.failure_mode = Some(RetainedFindingMode::BoundedScan);
+        investigation.apply(partial);
+        let text = screen(&mut investigation, 60, 18);
+        assert!(text.contains("PgDn searches older history"), "{text}");
+        assert!(text.contains("0 matches / 5 scanned"), "{text}");
+        assert!(matches!(
+            investigation.key(key(KeyCode::PageDown), false),
+            InvestigationInput::Read(request) if request.cursor.as_deref() == Some("older")
+        ));
+
+        let mut exhausted = page(&[], None);
+        exhausted.failure_mode = Some(RetainedFindingMode::BoundedScan);
+        investigation.apply(exhausted);
+        let text = screen(&mut investigation, 60, 18);
+        assert!(text.contains("Observation scan exhausted"), "{text}");
+        assert!(!text.contains("PgDn more"), "{text}");
     }
 
     #[test]

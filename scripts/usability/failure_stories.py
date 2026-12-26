@@ -2,8 +2,8 @@
 """Replay failure triage against disposable synthetic archives.
 
 Run one story with --story NAME or all stories by default. The default checks
-retained fixture evidence. Add --baseline for the known dcb8ab46 cockpit
-behavior; those PTY assertions should change when the corresponding UI is fixed.
+retained fixture evidence and the cockpit behavior for fixed stories. Add
+--baseline for the known dcb8ab46 cockpit behavior.
 
 Stories: recovered (QA-01), older-page (QA-02), owner-match (QA-03/06),
 workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
@@ -15,8 +15,9 @@ workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
 import argparse
 import json
 import re
+import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -37,8 +38,8 @@ def private_free(text):
 
 
 @contextmanager
-def cockpit(fixture, size):
-    with terminal(fixture, *size) as send:
+def cockpit(fixture, size, *, live=False):
+    with terminal(fixture, *size, live=live) as send:
         def key(value):
             send("key", key=value)
             if value == "\x1b":
@@ -194,6 +195,10 @@ def older_page(root, binaries, baseline):
     rows, page = failure_page(f, RECOVERED_SOURCE, RECOVERED_SESSION, *options)
     if baseline:
         require(not rows and not page["scope_exhausted"], "first retained scan did not reproduce the empty batch")
+    else:
+        require(page.get("read_mode") == "projected" and page["scope_exhausted"],
+                "local failure projection did not exhaust the small matching scope")
+        failed_test(rows)
     snapshot = page["snapshot_id"]
     for _ in range(10):
         if page["scope_exhausted"]:
@@ -217,6 +222,24 @@ def older_page(root, binaries, baseline):
             key("]")
             wait("2 groups · 2 occurrences", "test · failed", "shell · failed", absent=("No findings",))
             check_receipt(key, wait, size, check)
+    else:
+        for size in SIZES:
+            with cockpit(f, size) as (key, wait, _):
+                wait("Pi session")
+                key("7")
+                wait("end of scope", "test · failed",
+                     absent=("No findings", "] Older page"))
+        collector_db = f.home / ".local/state/agenturm-rust/history.sqlite"
+        collector_db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(sqlite3.connect(f.db)) as archive, closing(sqlite3.connect(collector_db)) as collector:
+            archive.backup(collector)
+        collector_db.chmod(0o600)
+        with cockpit(f, (80, 24), live=True) as (key, wait, _):
+            wait("Pi session", "Enable local OpenTelemetry tracing")
+            key("\x1b")
+            wait("Pi session", absent=("Enable local OpenTelemetry tracing",))
+            key("7")
+            wait("end of scope", "test · failed", absent=("No findings", "] Older page"))
 
 
 def is_scoped_pi_result(screen, width, coverage):

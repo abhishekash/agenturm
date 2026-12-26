@@ -1,6 +1,7 @@
 //! Read bounded metadata pages and identify recorded failure candidates.
 
 use super::{InvestigationOptions, MAX_PAGE, USAGE, digest, id, required, token};
+use agenturm_kernel::retained_history::{FailureKind as Kind, RetainedFindingMode};
 use agenturm_kernel::{ExtensionId, ObservationPosition, ReadSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,24 +35,16 @@ struct Filters {
     worker_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    Lifecycle,
-    Tool,
-    Mcp,
-    Check,
-    Trace,
-    Log,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
     version: u16,
     binding_sha256: String,
     before: ObservationPosition,
+    mode: RetainedFindingMode,
 }
+
+const CURSOR_VERSION: u16 = 2;
 
 pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOptions, String> {
     let (pairs, remainder) = args.as_chunks::<2>();
@@ -106,7 +99,7 @@ pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOption
     }
     let cursor: Option<Cursor> = options.remove("--cursor").map(token).transpose()?;
     if cursor.as_ref().is_some_and(|cursor| {
-        cursor.version != 1
+        cursor.version != CURSOR_VERSION
             || !digest(&cursor.binding_sha256)
             || !id(&cursor.before.event_id)
             || ExtensionId::parse(&cursor.before.harness_id).is_err()
@@ -157,7 +150,10 @@ impl FailureSearch {
             return Err("Invalid investigation session, turn, or worker scope".into());
         }
         let cursor: Option<Cursor> = request.cursor.as_deref().map(token).transpose()?;
-        if cursor.as_ref().is_some_and(|cursor| cursor.version != 1) {
+        if cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.version != CURSOR_VERSION)
+        {
             return Err("Invalid failure investigation cursor".into());
         }
         Ok(Self {
@@ -237,6 +233,7 @@ pub(super) struct Coverage {
     pub inspected: usize,
     pub matched: usize,
     pub next_cursor: Option<String>,
+    pub mode: RetainedFindingMode,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -246,16 +243,16 @@ pub(super) fn scan(
     history_binding: &str,
     mut visit: impl FnMut(FailureCandidate<'_>) -> Result<(), String>,
 ) -> Result<Coverage, String> {
-    use super::native::{encoded, hash, position};
-    use agenturm_kernel::{ObservationKind, ObservationQuery, TraceStatus};
+    use super::native::{encoded, hash};
+    use agenturm_kernel::{ObservationQuery, retained_history::FindingProjection};
 
     let binding = hash((
-        "agenturm-failure-search/1",
+        "agenturm-failure-search/2",
         history_binding,
         &search.filters,
     ))?;
     if let Some(cursor) = &search.cursor
-        && cursor.binding_sha256 != hash((&binding, &cursor.before))?
+        && cursor.binding_sha256 != hash((&binding, cursor.mode, &cursor.before))?
     {
         return Err("Failure cursor belongs to another query, history, or snapshot".into());
     }
@@ -272,46 +269,38 @@ pub(super) fn scan(
         before,
         limit: search.limit,
     };
-    let page = if let Some(turn) = &search.filters.turn_id {
-        history.query_worker_turn_observations(&query, turn, search.filters.worker_id.as_deref())?
+    let turn = search.filters.turn_id.as_deref();
+    let worker = search.filters.worker_id.as_deref();
+    let projected = history.query_retained_findings(
+        &query,
+        FindingProjection::Failures(search.filters.kind),
+        turn,
+        turn.map(|_| worker),
+    )?;
+    let mode = if projected.is_some() {
+        RetainedFindingMode::Projected
     } else {
-        history.query_observations(&query)?
+        RetainedFindingMode::BoundedScan
     };
+    if search
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.mode != mode)
+    {
+        return Err("Failure cursor belongs to another reader; restart the search".into());
+    }
+    let page = match (projected, turn) {
+        (Some(page), _) => page,
+        (None, Some(turn)) => history.query_worker_turn_observations(&query, turn, worker)?,
+        (None, None) => history.query_observations(&query)?,
+    };
+    if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
+        return Err("Failure reader returned a different snapshot".into());
+    }
     let mut matched = 0;
     for row in page.observations.iter().rev() {
-        let (kind, result, category) = match &row.kind {
-            ObservationKind::Lifecycle { state, .. }
-                if agenturm_kernel::is_failure_outcome(state) =>
-            {
-                (Kind::Lifecycle, state.as_str(), None)
-            }
-            ObservationKind::Tool { category, result } if reported_tool_failure(row) => {
-                (Kind::Tool, result.as_str(), Some(category.as_str()))
-            }
-            ObservationKind::McpCall { result, .. }
-                if matches!(result.as_str(), "failed" | "denied") =>
-            {
-                (Kind::Mcp, result.as_str(), None)
-            }
-            ObservationKind::Check { category, result } if result == "failed" => {
-                (Kind::Check, "failed", Some(category.as_str()))
-            }
-            ObservationKind::TraceSpan(span) if span.status == TraceStatus::Error => {
-                (Kind::Trace, "error", None)
-            }
-            ObservationKind::OtlpErrorLog(log) => (
-                Kind::Log,
-                if log.severity_number >= 21 {
-                    "fatal"
-                } else {
-                    "error"
-                },
-                None,
-            ),
-            ObservationKind::OtlpActivityLog(log) if log.reported_error => {
-                (Kind::Log, "error", None)
-            }
-            _ => continue,
+        let Some((kind, result, category)) = Kind::classify(&row.kind) else {
+            continue;
         };
         if search
             .filters
@@ -330,15 +319,17 @@ pub(super) fn scan(
         matched += 1;
     }
     let next_cursor = if page.has_more {
-        let row = page
-            .observations
-            .first()
+        // A compatibility scan can match nothing. Advance from the oldest
+        // row examined, never from the oldest result (or the lookahead row).
+        let before = page
+            .older_position()
+            .filter(|position| Some(position) != query.before.as_ref())
             .ok_or("Failure investigation pagination did not advance")?;
-        let before = position(row, page.snapshot_id);
         Some(encoded(&Cursor {
-            version: 1,
-            binding_sha256: hash((&binding, &before))?,
+            version: CURSOR_VERSION,
+            binding_sha256: hash((&binding, mode, &before))?,
             before,
+            mode,
         })?)
     } else {
         None
@@ -348,6 +339,7 @@ pub(super) fn scan(
         inspected: page.observations.len(),
         matched,
         next_cursor,
+        mode,
     })
 }
 
@@ -393,6 +385,7 @@ pub(super) fn emit_page(
             "type":"coverage", "format":"agenturm-investigation-failures/1",
             "snapshot_id":coverage.snapshot_id, "observations_examined":coverage.inspected,
             "matched":coverage.matched, "next_cursor":coverage.next_cursor,
+            "read_mode":coverage.mode,
             "scope_exhausted":coverage.next_cursor.is_none(),
             "retained_reported_evidence_only":true,
         }),
@@ -401,5 +394,5 @@ pub(super) fn emit_page(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reported_tool_failure(row: &agenturm_kernel::Observation) -> bool {
-    matches!(&row.kind, agenturm_kernel::ObservationKind::Tool { result, .. } if matches!(result.as_str(), "failed" | "denied"))
+    matches!(Kind::classify(&row.kind), Some((Kind::Tool, _, _)))
 }

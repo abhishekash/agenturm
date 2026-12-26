@@ -115,16 +115,18 @@ fn failure_investigation_includes_only_reported_log_errors_with_exact_scope() {
     assert_eq!(other.len(), 1);
     assert_eq!(other[0]["matched"], 0);
     let first = records(search(&["--limit", "1"]));
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["matched"], 0);
-    assert_eq!(first[0]["scope_exhausted"], false);
-    let cursor = first[0]["next_cursor"].as_str().unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["position"]["observed_at_unix_ns"], 30);
+    assert_eq!(first[1]["matched"], 1);
+    assert_eq!(first[1]["scope_exhausted"], false);
+    let cursor = first[1]["next_cursor"].as_str().unwrap();
     denied(
         search(&["--kind", "log", "--cursor", cursor]),
         "another query",
     );
     let next = records(search(&["--limit", "1", "--cursor", cursor]));
     assert_eq!(next[0]["kind"], "log");
+    assert_eq!(next[0]["position"]["observed_at_unix_ns"], 20);
     assert_eq!(next[1]["matched"], 1);
 }
 
@@ -213,17 +215,18 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
         run(&args)
     };
     let first = records(search(&["--limit", "2"]));
-    assert_eq!(
-        first.len(),
-        2,
-        "failed and interrupted runs both need investigation"
-    );
+    assert_eq!(first.len(), 3, "non-failures no longer consume slots");
     assert_eq!(first[0]["kind"], "lifecycle");
     assert_eq!(first[0]["reported_result"], "interrupted");
-    assert_eq!(first[1]["observations_examined"], 2);
-    assert_eq!(first[1]["matched"], 1);
-    assert_eq!(first[1]["scope_exhausted"], false);
-    let first_cursor = first[1]["next_cursor"].as_str().unwrap();
+    assert_eq!(first[1]["kind"], "trace");
+    assert_eq!(first[1]["reported_result"], "error");
+    assert_eq!(first[1]["span_id"], "bb".repeat(8));
+    assert!(first[1].get("source_reference").is_none());
+    assert_eq!(first[2]["observations_examined"], 2);
+    assert_eq!(first[2]["matched"], 2);
+    assert_eq!(first[2]["read_mode"], "projected");
+    assert_eq!(first[2]["scope_exhausted"], false);
+    let first_cursor = first[2]["next_cursor"].as_str().unwrap();
     denied(
         search(&["--limit", "2", "--kind", "trace", "--cursor", first_cursor]),
         "another query",
@@ -243,19 +246,9 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     .unwrap();
     let next = records(search(&["--limit", "2", "--cursor", first_cursor]));
     assert_eq!(next.len(), 2);
-    assert_eq!(next[0]["kind"], "trace");
-    assert_eq!(next[0]["reported_result"], "error");
-    assert_eq!(next[0]["span_id"], "bb".repeat(8));
-    assert!(next[0].get("source_reference").is_none());
-    assert_eq!(next[1]["snapshot_id"], first[1]["snapshot_id"]);
-    let last = records(search(&[
-        "--cursor",
-        next[1]["next_cursor"].as_str().unwrap(),
-    ]));
-    assert_eq!(last.len(), 2);
-    assert_eq!(last[0]["position"]["event_id"], "failed");
-    assert_eq!(last[1]["scope_exhausted"], true);
-    assert_eq!(last[1]["snapshot_id"], first[1]["snapshot_id"]);
+    assert_eq!(next[0]["position"]["event_id"], "failed");
+    assert_eq!(next[1]["scope_exhausted"], true);
+    assert_eq!(next[1]["snapshot_id"], first[2]["snapshot_id"]);
     let filtered = records(search(&[
         "--source-id",
         "harness.fixture",
@@ -278,6 +271,188 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
         "Invalid failure candidate kind",
     );
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
+}
+
+#[test]
+fn failure_projection_uses_pinned_current_revisions_in_legacy_and_compact_archives() {
+    use agenturm_kernel::retained_history::{FailureKind, FindingProjection};
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationQuery,
+        ObservationStore,
+    };
+    use agenturm_store::{CompactStore, ObservationBatch, Store};
+
+    let scratch = Scratch::new();
+    for (name, compact) in [("legacy.sqlite", false), ("compact.sqlite", true)] {
+        let db = scratch.0.join(name);
+        let mut legacy_writer = (!compact).then(|| Store::open_collector(&db).unwrap());
+        let mut compact_writer = compact.then(|| CompactStore::create_fresh_v4(&db).unwrap());
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        let event = |id: &str, timestamp, worker: &str, result: &str| {
+            let mut identity = ObservationIdentity::session("session");
+            identity.turn_id = Some("shared-turn".into());
+            identity.worker_id = Some(worker.into());
+            identity.operation_id = Some(id.into());
+            Observation {
+                harness_id: source.clone(),
+                event_id: id.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: timestamp,
+                kind: ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: result.into(),
+                },
+            }
+        };
+        let mut commit = |previous, next, observations: &[Observation]| {
+            if let Some(writer) = &mut compact_writer {
+                let batch = ObservationBatch::from_observations(
+                    source.as_str(),
+                    previous,
+                    next,
+                    observations,
+                )
+                .unwrap();
+                writer.admit_batch(&batch).unwrap();
+            } else {
+                ObservationStore::commit(
+                    legacy_writer.as_mut().unwrap(),
+                    source.as_str(),
+                    previous,
+                    next,
+                    observations,
+                )
+                .unwrap();
+            }
+        };
+        let mut batch = vec![
+            event("failure-one", 9, "worker-a", "failed"),
+            event("corrected", 8, "worker-a", "failed"),
+            event("failure-two", 7, "worker-a", "failed"),
+            event("separate-passing-retry", 10, "worker-a", "succeeded"),
+            event("moved", 6, "worker-a", "failed"),
+            event("sibling", 11, "worker-b", "failed"),
+        ];
+        batch.extend(
+            (0..510).map(|i| event(&format!("routine-{i:03}"), 100 + i, "worker-a", "succeeded")),
+        );
+        commit(None, "initial", &batch);
+        let reader = Store::open_read_only(&db).unwrap();
+        let query = ObservationQuery {
+            harness_id: Some(source.as_str().into()),
+            session_id: Some("session".into()),
+            ..ObservationQuery::latest(1)
+        };
+        let projection = FindingProjection::Failures(Some(FailureKind::Tool));
+        let read = |query: &ObservationQuery, worker: &str| {
+            reader.query_retained_findings(
+                query,
+                projection,
+                Some("shared-turn"),
+                Some(Some(worker)),
+            )
+        };
+        assert!(
+            reader
+                .query_retained_findings(&query, projection, None, Some(Some("worker-a")))
+                .is_err()
+        );
+        let first = read(&query, "worker-a").unwrap();
+        assert_eq!(first.observations[0].event_id, "failure-one", "{name}");
+        let pinned = ObservationQuery {
+            before: first.older_position(),
+            snapshot_id: Some(first.snapshot_id),
+            ..query.clone()
+        };
+        assert!(pinned.before.is_some());
+        assert!(read(&pinned, "worker-b").is_err());
+        assert!(
+            reader
+                .query_retained_findings(
+                    &pinned,
+                    FindingProjection::Failures(Some(FailureKind::Check)),
+                    Some("shared-turn"),
+                    Some(Some("worker-a")),
+                )
+                .is_err()
+        );
+
+        let revision = |event_id, time, worker, result| Observation {
+            revision: 1,
+            ..event(event_id, time, worker, result)
+        };
+        commit(
+            Some("initial"),
+            "corrected",
+            &[
+                revision("corrected", 900, "worker-a", "succeeded"),
+                revision("moved", 800, "worker-b", "failed"),
+                event("appended-behind-cursor", 5, "worker-a", "failed"),
+            ],
+        );
+        let ids = |page: agenturm_kernel::ObservationPage| {
+            page.observations
+                .into_iter()
+                .map(|row| row.event_id)
+                .collect::<Vec<_>>()
+        };
+        let continuing = ObservationQuery {
+            limit: 5,
+            ..pinned.clone()
+        };
+        assert_eq!(
+            ids(read(&continuing, "worker-a").unwrap()),
+            ["moved", "failure-two", "corrected"],
+            "{name}"
+        );
+        let latest = ObservationQuery { limit: 5, ..query };
+        assert_eq!(
+            ids(read(&latest, "worker-a").unwrap()),
+            ["appended-behind-cursor", "failure-two", "failure-one"],
+            "{name}"
+        );
+        assert_eq!(
+            ids(read(&latest, "worker-b").unwrap()),
+            ["sibling", "moved"],
+            "{name}"
+        );
+
+        let output = records(run(&[
+            "investigate",
+            "failures",
+            "--db",
+            db.to_str().unwrap(),
+            "--limit",
+            "2",
+        ]));
+        assert_eq!(output[0]["position"]["event_id"], "moved");
+        assert_eq!(output[1]["position"]["event_id"], "sibling");
+        assert_eq!(output[2]["read_mode"], "projected");
+        let token = output[2]["next_cursor"].as_str().unwrap();
+        let second = records(run(&[
+            "investigate",
+            "failures",
+            "--db",
+            db.to_str().unwrap(),
+            "--cursor",
+            token,
+        ]));
+        assert_eq!(second.len(), 4);
+        assert_eq!(second[0]["position"]["event_id"], "failure-one");
+        assert_eq!(second[1]["position"]["event_id"], "failure-two");
+        assert_eq!(second[2]["position"]["event_id"], "appended-behind-cursor");
+        assert_eq!(second[3]["scope_exhausted"], true);
+        assert_eq!(second[3]["snapshot_id"], output[2]["snapshot_id"]);
+
+        if let Some(writer) = &mut legacy_writer {
+            writer.prune_observations_before(6).unwrap();
+            assert!(matches!(
+                read(&pinned, "worker-a"),
+                Err(agenturm_store::StoreError::ExpiredHistorySnapshot { .. })
+            ));
+        }
+    }
 }
 
 #[test]
@@ -510,7 +685,7 @@ fn failure_candidates_stay_source_scoped_for_duplicate_ids_and_reported_evidence
         "--limit",
         "1",
     ]));
-    let cursor = first[0]["next_cursor"].as_str().unwrap();
+    let cursor = first[1]["next_cursor"].as_str().unwrap();
     denied(
         run(&[
             "investigate",
