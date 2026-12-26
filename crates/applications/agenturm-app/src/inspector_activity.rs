@@ -250,10 +250,11 @@ pub(super) fn turn_review_page(
     turn: &RecordedTurn,
     task: Option<&str>,
     preview: bool,
+    older_page: bool,
 ) -> HistoryPage {
     let mut page = turn_page(snapshot, turn);
     let (rows, table, targets) =
-        crate::session_evidence::turn_review_rows(&page.snapshot, turn, task);
+        crate::session_evidence::turn_review_rows(&page.snapshot, turn, task, older_page);
     let pane = crate::session_evidence::insert_pane(
         &mut page.snapshot,
         "app.turn-review",

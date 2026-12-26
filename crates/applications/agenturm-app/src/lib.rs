@@ -3420,6 +3420,7 @@ fn load_workspace_history(
             Ok(inspector_activity::turn_page(snapshot, &turn))
         }
         HistorySelection::TurnReview(turn) => {
+            let older_page = query.before.is_some();
             let snapshot = app.kernel.refresh_worker_turn_with_store(
                 store,
                 query,
@@ -3432,6 +3433,7 @@ fn load_workspace_history(
                 &turn,
                 task.as_deref(),
                 store.allows_private_capture(),
+                older_page,
             ))
         }
         HistorySelection::Session(session, view) => {
@@ -3464,6 +3466,7 @@ fn load_workspace_history(
             // this shared inspector page still see the full evidence.
             let work_query = (view == SessionView::Activity && session.worker_id.is_none())
                 .then(|| query.clone());
+            let older_page = query.before.is_some();
             let history = if view == SessionView::Mcp {
                 // Apply the call projection before the page limit, otherwise a
                 // busy session can hide every MCP call behind newer events.
@@ -3489,8 +3492,12 @@ fn load_workspace_history(
                 }
             };
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
-            let mut panes =
-                session_evidence::add_session_panes_for_view(&mut snapshot, &session, Some(view));
+            let mut panes = session_evidence::add_session_panes_for_view(
+                &mut snapshot,
+                &session,
+                Some(view),
+                older_page,
+            );
             session_display::add_context(&mut snapshot, &panes.overview, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.continuation = continuation.map(Box::new);

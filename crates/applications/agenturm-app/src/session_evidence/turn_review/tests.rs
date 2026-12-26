@@ -53,8 +53,15 @@ fn prioritizes_a_private_file_change_after_a_pass_without_exposing_the_commitmen
     );
     let end = completed(3);
     let review = project(&[&end, &edit, &pass], false);
-    assert_eq!(review.summary, "1 file edit recorded after the test passed");
+    assert_eq!(
+        review.summary,
+        "Reported change after the test passed · No later check recorded in this scope."
+    );
     assert_eq!(selected(&review).event_id, edit.event_id);
+    assert_eq!(
+        selected(&review).label,
+        "1 reported target · write unverified"
+    );
     assert_eq!(
         review
             .entries
@@ -175,6 +182,40 @@ fn an_edit_with_the_same_timestamp_does_not_prove_order() {
         )
     };
     let review = project(&[&edit, &pass], false);
-    assert_eq!(review.summary, "test passed");
+    assert_eq!(
+        review.summary,
+        "test passed · Check/change order unknown from recorded times."
+    );
     assert_eq!(selected(&review).event_id, edit.event_id);
+}
+
+#[test]
+fn any_later_check_counts_even_without_a_pass() {
+    let pass = check(1, "test", "passed", None);
+    let edit = event(
+        2,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+
+    for (result, summary) in [
+        ("failed", "lint failed"),
+        ("unknown", "lint result unknown"),
+    ] {
+        let later = check(3, "lint", result, None);
+        let review = project(&[&pass, &edit, &later], false);
+        assert_eq!(review.summary, summary);
+        assert_eq!(selected(&review).event_id, later.event_id);
+    }
+
+    let review = project(&[&pass, &edit], true);
+    assert!(
+        review
+            .summary
+            .contains("No later check recorded on this page.")
+    );
+    assert!(review.summary.contains("partial evidence"));
+    assert!(!review.summary.contains("in this scope"));
 }

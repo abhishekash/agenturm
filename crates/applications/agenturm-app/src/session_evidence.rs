@@ -153,7 +153,7 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
 
 #[cfg(test)]
 fn add_session_panes(snapshot: &mut Snapshot, session: &RecordedSession) -> SessionPaneIds {
-    add_session_panes_for_view(snapshot, session, None)
+    add_session_panes_for_view(snapshot, session, None, false)
 }
 
 /// Shared inspector tabs use the same retained page. The dedicated secondary
@@ -162,6 +162,7 @@ pub(super) fn add_session_panes_for_view(
     snapshot: &mut Snapshot,
     session: &RecordedSession,
     view: Option<SessionView>,
+    older_page: bool,
 ) -> SessionPaneIds {
     let needs = |mode| view.is_none_or(|view| view == mode);
     let source_id = session.harness_id.as_str();
@@ -206,8 +207,13 @@ pub(super) fn add_session_panes_for_view(
             table::usage(&evidence),
         )
     });
-    let review = needs(SessionView::Review)
-        .then(|| review_rows(&evidence, &recorded_turn_endings(&evidence)));
+    let review = needs(SessionView::Review).then(|| {
+        review_rows(
+            &evidence,
+            session,
+            snapshot.observations_truncated || older_page,
+        )
+    });
     let permissions = needs(SessionView::Permissions).then(|| permission_rows(&evidence, session));
     let traces = view
         .is_none()
@@ -320,13 +326,13 @@ pub(super) fn scope_label(scope: agenturm_kernel::permission::PermissionScope) -
     }
 }
 
-/// Review rows for one exact recorded turn. The same typed checks, edits,
-/// errors, usage and context projection as the session Review, scoped by the
-/// query the app already pinned to the turn.
+/// Review rows for one exact recorded turn, scoped to the pinned source,
+/// session and worker. Session-level observations have no exact turn proof.
 pub(super) fn turn_review_rows(
     snapshot: &Snapshot,
     turn: &agenturm_ui::RecordedTurn,
     task: Option<&str>,
+    older_page: bool,
 ) -> (
     Vec<MetricRow>,
     EvidenceTable,
@@ -344,7 +350,8 @@ pub(super) fn turn_review_rows(
                 && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
         })
         .collect();
-    let review = turn_review::project(&evidence, snapshot.observations_truncated);
+    let partial = snapshot.observations_truncated || older_page;
+    let review = turn_review::project(&evidence, partial);
     let mut context = Vec::new();
     if let Some(task) = task {
         context.push(metric("Task", task));
@@ -358,8 +365,8 @@ pub(super) fn turn_review_rows(
         metric("Checks and edits", review.summary),
         metric(
             "Coverage",
-            if snapshot.observations_truncated {
-                "Partial turn history · earlier evidence may be missing"
+            if partial {
+                "Partial turn history · other records may be outside this page"
             } else {
                 "Recorded turn only · unrecorded work is unknown"
             },
@@ -1209,12 +1216,16 @@ fn recorded_turn_endings<'a>(evidence: &[&'a Observation]) -> TurnEndings<'a> {
         .collect()
 }
 
-fn review_rows(evidence: &[&Observation], turn_endings: &TurnEndings<'_>) -> Vec<MetricRow> {
-    let mut work_results = Vec::new();
-    let mut edits = Vec::new();
-    let mut checks = Vec::new();
-    let mut errors = Vec::new();
-    let mut tools = Vec::new();
+fn review_rows(
+    evidence: &[&Observation],
+    session: &RecordedSession,
+    partial: bool,
+) -> Vec<MetricRow> {
+    let mut evidence = turn_review::chronological(evidence);
+    if let Some(worker) = session.worker_id.as_deref() {
+        evidence.retain(|row| row.identity.worker_id.as_deref() == Some(worker));
+    }
+    let turn_endings = recorded_turn_endings(&evidence);
     let recorded_edits: BTreeSet<_> = evidence
         .iter()
         .filter(|row| {
@@ -1225,16 +1236,21 @@ fn review_rows(evidence: &[&Observation], turn_endings: &TurnEndings<'_>) -> Vec
         })
         .filter_map(|row| operation_occurrence(row, "succeeded"))
         .collect();
+    let mut timeline = Vec::new();
+    let (mut latest_check, mut latest_edit) = (None, None);
     for row in evidence {
-        let (group, label) = match &row.kind {
-            ObservationKind::PullRequestRaised { .. } => (&mut work_results, "Work result"),
-            ObservationKind::FileEdit(_) => (&mut edits, "File edit"),
-            ObservationKind::FileChange(_) => (&mut edits, "File change"),
-            ObservationKind::Check { .. } => (&mut checks, "Check"),
-            ObservationKind::Diagnostic { severity, .. } if severity == "error" => {
-                (&mut errors, "Error")
+        let label = match &row.kind {
+            ObservationKind::PullRequestRaised { .. } => Some("Work result"),
+            ObservationKind::FileEdit(_) | ObservationKind::FileChange(_) => {
+                latest_edit = Some(row.observed_at_unix_ns);
+                None
             }
-            ObservationKind::Lifecycle { state, .. } if state == "failed" => (&mut errors, "Error"),
+            ObservationKind::Check { .. } => {
+                latest_check = Some(row.observed_at_unix_ns);
+                None
+            }
+            ObservationKind::Diagnostic { severity, .. } if severity == "error" => Some("Error"),
+            ObservationKind::Lifecycle { state, .. } if state == "failed" => Some("Error"),
             ObservationKind::Tool { category, result }
                 if category == "file"
                     && operation_occurrence(row, result)
@@ -1242,10 +1258,10 @@ fn review_rows(evidence: &[&Observation], turn_endings: &TurnEndings<'_>) -> Vec
             {
                 continue;
             }
-            ObservationKind::Tool { .. } => (&mut tools, "Tool"),
+            ObservationKind::Tool { .. } => None,
             _ => continue,
         };
-        let (_, mut value) = describe_observation(row);
+        let (kind, mut value) = turn_review::describe_review_observation(row);
         if matches!(row.kind, ObservationKind::PullRequestRaised { .. }) {
             let outcome = turn_identity(row)
                 .and_then(|turn| turn_endings.get(&turn))
@@ -1255,16 +1271,26 @@ fn review_rows(evidence: &[&Observation], turn_endings: &TurnEndings<'_>) -> Vec
             value.push_str(" · ");
             value.push_str(&outcome);
         }
-        group.push(metric(label, value));
+        let time = agenturm_ui::work_log::clock_label(row.observed_at_unix_ns);
+        timeline.push(metric(label.unwrap_or(kind), format!("{value} · {time}")));
     }
-    work_results.append(&mut edits);
-    work_results.append(&mut checks);
-    work_results.append(&mut errors);
-    work_results.append(&mut tools);
-    rows_or_empty(
-        work_results,
+    let mut rows = Vec::new();
+    if let Some(note) = latest_edit
+        .and_then(|edit| turn_review::CheckTiming::after_change(latest_check, edit).note(partial))
+    {
+        rows.push(metric("Check timing", note));
+    }
+    if partial {
+        rows.push(metric(
+            "Coverage",
+            "Partial history · other records may be outside this page",
+        ));
+    }
+    rows.extend(rows_or_empty(
+        timeline,
         "No checks, tools, errors, or work results on this page",
-    )
+    ));
+    rows
 }
 
 fn mcp_rows(evidence: &[&Observation], scope: ViewScope) -> (Vec<MetricRow>, Vec<OperationRow>) {
@@ -2349,8 +2375,12 @@ mod tests {
         );
         sibling_request.identity.worker_id = Some("worker-b".into());
         snapshot.observations.push(sibling_request);
-        let panes =
-            add_session_panes_for_view(&mut snapshot, &selected, Some(SessionView::Permissions));
+        let panes = add_session_panes_for_view(
+            &mut snapshot,
+            &selected,
+            Some(SessionView::Permissions),
+            false,
+        );
         let rows = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
         assert_eq!(
             rows[0],
@@ -2372,8 +2402,12 @@ mod tests {
         assert!(!rows.iter().any(|row| row.value.contains("./other-source/")));
 
         selected.worker_id = None;
-        let panes =
-            add_session_panes_for_view(&mut snapshot, &selected, Some(SessionView::Permissions));
+        let panes = add_session_panes_for_view(
+            &mut snapshot,
+            &selected,
+            Some(SessionView::Permissions),
+            false,
+        );
         let main = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
         assert!(!main.iter().any(|row| row.label == "Observed requests"));
         assert!(!main.iter().any(|row| row.value.contains("./worker-a/")));
@@ -2677,17 +2711,27 @@ mod tests {
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Work result", "File edit", "Check", "Error", "Tool"]
+            [
+                "Check timing",
+                "Coverage",
+                "Tool",
+                "Work result",
+                "Check",
+                "Error",
+                "Reported edit"
+            ]
         );
+        assert_eq!(review[0].value, "No later check recorded on this page.");
+        assert!(review[1].value.starts_with("Partial history"));
         for expected in [
             "https://github.com/owner/repo/pull/42",
             "interrupted",
             "codex_task_aborted",
         ] {
-            assert!(review[0].value.contains(expected));
+            assert!(review[3].value.contains(expected));
         }
         for expected in ["1 added", "2 updated"] {
-            assert!(review[1].value.contains(expected));
+            assert!(review[6].value.contains(expected));
         }
         for row in activity.iter().chain(review) {
             for key in ["turn-1", "turn-2", "edit-call", "pr-call"] {
@@ -2697,6 +2741,112 @@ mod tests {
         assert!(pane(&snapshot, "overview").rows.iter().any(
             |row| row.label == "Coverage" && row.value.contains("earlier observations omitted")
         ));
+    }
+
+    #[test]
+    fn review_chronology_keeps_selected_owners_and_exact_turn_reveal_targets() {
+        let check = |time, category: &str, result: &str, turn| {
+            let mut row = observation(
+                time,
+                ObservationKind::Check {
+                    category: category.into(),
+                    result: result.into(),
+                },
+                turn,
+            );
+            row.identity.worker_id = Some("selected".into());
+            row
+        };
+        let mut session = recorded_session("harness.codex", "session-a");
+        session.worker_id = Some("selected".into());
+        let turn = agenturm_ui::RecordedTurn {
+            harness_id: session.harness_id.clone(),
+            session_id: session.session_id.clone(),
+            worker_id: session.worker_id.clone(),
+            turn_id: "turn-1".into(),
+            snapshot_id: session.snapshot_id,
+            lifecycle: None,
+        };
+        let fail = check(1, "test", "failed", Some("turn-1"));
+        let mut pass = check(2, "test", "passed", Some("turn-1"));
+        pass.revision = 1;
+        let mut change = observation(
+            3,
+            ObservationKind::FileChange(agenturm_kernel::FileChange {
+                files: 1,
+                digest: "a".repeat(64),
+            }),
+            Some("turn-1"),
+        );
+        change.identity.worker_id = session.worker_id.clone();
+        let mut old_revision = check(8, "obsolete", "failed", Some("turn-1"));
+        old_revision.event_id.clone_from(&pass.event_id);
+        let mut sibling = check(7, "sibling", "unknown", Some("turn-1"));
+        sibling.identity.worker_id = Some("other-worker".into());
+        let mut other_source = check(8, "foreign", "failed", Some("turn-1"));
+        other_source.harness_id = ExtensionId::parse("harness.pi").unwrap();
+        other_source.event_id.clone_from(&change.event_id);
+        let session_only = check(5, "session-only", "passed", None);
+        let other_turn = check(6, "other-turn", "passed", Some("turn-2"));
+        let mut snapshot = Snapshot {
+            observations: vec![
+                sibling,
+                other_source,
+                change.clone(),
+                fail.clone(),
+                old_revision,
+                pass.clone(),
+            ],
+            ..Snapshot::default()
+        };
+        let session_pane =
+            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Review), false)
+                .review
+                .unwrap();
+        let rows = &snapshot.panes[&session_pane].rows;
+        assert_eq!(rows[0].value, "No later check recorded in this scope.");
+        assert_eq!(rows.len(), 4);
+        for (row, value) in rows[1..].iter().zip([
+            "test · failed",
+            "test · passed",
+            "1 reported target · write unverified",
+        ]) {
+            assert!(row.value.starts_with(value), "{row:?}");
+        }
+        let older_pane =
+            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Review), true)
+                .review
+                .unwrap();
+        assert_eq!(
+            snapshot.panes[&older_pane].rows[0].value,
+            "No later check recorded on this page."
+        );
+
+        snapshot.observations.extend([session_only, other_turn]);
+        let (rows, table, targets) = turn_review_rows(&snapshot, &turn, None, false);
+        assert!(
+            rows[1]
+                .value
+                .contains("No later check recorded in this scope.")
+        );
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[0].cells, ["Check", "test · failed"]);
+        assert_eq!(table.rows[1].cells, ["Check", "test · passed"]);
+        assert_eq!(
+            table.rows[2].cells,
+            ["File change", "1 reported target · write unverified"]
+        );
+        assert_eq!(targets.selected, Some(2));
+        assert_eq!(
+            targets.events,
+            [(fail.event_id, 0), (pass.event_id, 1), (change.event_id, 0)]
+        );
+        let (older_rows, _, _) = turn_review_rows(&snapshot, &turn, None, true);
+        assert!(
+            older_rows[1]
+                .value
+                .contains("No later check recorded on this page.")
+        );
     }
 
     #[test]
@@ -2809,7 +2959,7 @@ mod tests {
         let session = recorded_session("harness.codex", "session-a");
         let mut snapshot = Snapshot::default();
         let panes =
-            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Overview));
+            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Overview), false);
         assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
         assert!(panes.permissions.is_none());
         for id in [
@@ -2821,7 +2971,8 @@ mod tests {
             assert!(snapshot.panes.contains_key(id));
         }
         let mut snapshot = Snapshot::default();
-        let panes = add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Mcp));
+        let panes =
+            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Mcp), false);
         assert!(panes.mcp.is_some());
         assert!(panes.usage.is_none() && panes.review.is_none());
     }

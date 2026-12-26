@@ -847,7 +847,7 @@ mod observability_demo {
                 "Input requested",
                 "Changelog",
                 "For review",
-                "edit recorded after the test passed",
+                "Reported change after the test passed",
                 "Route cleanup",
                 "Working",
                 "Install guide",

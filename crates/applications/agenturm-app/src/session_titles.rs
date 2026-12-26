@@ -750,9 +750,10 @@ mod tests {
             },
             &review.turn,
             Some("Route cleanup"),
+            false,
         );
         let wording = review.summary.as_deref().unwrap();
-        assert!(wording.contains("file edit recorded after"), "{wording}");
+        assert!(wording.contains("Reported change after"), "{wording}");
         assert!(wording.contains("passed"), "{wording}");
         assert!(
             rows.iter()
