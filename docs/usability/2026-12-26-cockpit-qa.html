@@ -13,6 +13,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 </style></head><body><main><h1>Agenturm cockpit usability QA — 26 December 2026</h1>
 <p><strong>Verdict: failure triage is not reliable from the default Agents screen.</strong> The reported symptom is reproducible with a synthetic session: <strong>P</strong> opens the recorded prompt; <strong>E Errors</strong> says “No matching failures on this page”; <strong>7 Findings</strong> shows that session's failed check and failed shell execution. The check was collected. The screens answer different questions, and the cockpit does not make that difference clear enough to act on it.</p>
 <p><strong>Recommended order:</strong> make a selected run's recorded failures discoverable, retrieve matching evidence before paging, and make the result identify the correct run. Keep run outcome, individual operation outcome, collector health, and private text separate. No product changes were made in this review.</p>
+<p><a href="2026-12-26-cockpit-implementation-plan.md">Implementation plan: delivery order, dependencies, and test gates</a> · <a href="2026-12-26-cockpit-implementation-plan.html">Offline plan</a></p>
 <h2 id="what-errors-are-not-shown-can-mean">What “errors are not shown” can mean</h2>
 <div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>

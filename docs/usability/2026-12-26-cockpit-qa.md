@@ -4,6 +4,8 @@
 
 **Recommended order:** make a selected run's recorded failures discoverable, retrieve matching evidence before paging, and make the result identify the correct run. Keep run outcome, individual operation outcome, collector health, and private text separate. No product changes were made in this review.
 
+[Implementation plan: delivery order, dependencies, and test gates](2026-12-26-cockpit-implementation-plan.md) · [Offline plan](2026-12-26-cockpit-implementation-plan.html)
+
 ## What “errors are not shown” can mean
 
 | What the user saw | What QA established | How to check today |

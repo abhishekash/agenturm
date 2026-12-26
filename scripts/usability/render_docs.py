@@ -14,6 +14,7 @@ SOURCES = (
     "docs/usability/session-names.md",
     "docs/usability/filters.md",
     "docs/usability/2026-12-26-cockpit-qa.md",
+    "docs/usability/2026-12-26-cockpit-implementation-plan.md",
     ".agents/skills/agenturm-inspect/SKILL.md",
 )
 CSS = """
