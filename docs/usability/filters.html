@@ -31,7 +31,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <tr>
 <td><strong>O History</strong></td>
 <td>Removes the time limit only. Includes older sessions and sessions without a known update time.</td>
-<td>Does not clear state, search, errors or agent scope, and does not load every page.</td>
+<td>Does not clear state, search, the failed/interrupted filter or agent scope, and does not load every page.</td>
 </tr>
 <tr>
 <td><strong>All</strong></td>
@@ -64,9 +64,9 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <td>Independent of success and request coverage. This overlaps other states; don’t add the chip counts.</td>
 </tr>
 <tr>
-<td><strong>E Errors</strong></td>
-<td>Last lifecycle failed or interrupted; can be combined with any state. The count is the number that would pass with Errors <strong>on</strong>.</td>
-<td>A failed tool or check in a session is not by itself a failed session. A zero chip may be hidden when off; E still toggles it.</td>
+<td><strong>E Failed/interrupted runs</strong></td>
+<td>Last lifecycle failed or interrupted, or a recorded worker failure; can be combined with any state. The count is the number that would pass with this filter <strong>on</strong>.</td>
+<td>A failed tool or check is not by itself a failed run. A zero chip may be hidden when off; E still toggles it.</td>
 </tr>
 <tr>
 <td><strong>/ Search</strong></td>
@@ -80,7 +80,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 </tr>
 <tr>
 <td><strong>a Reset roster filters</strong></td>
-<td>Returns to History + All; clears errors, search and agent/subtree scope.</td>
+<td>Returns to History + All; clears the failed/interrupted filter, search and agent/subtree scope.</td>
 <td>Does not change page, grouping, tree presentation, pause state or any review decision.</td>
 </tr>
 </tbody>
@@ -140,6 +140,11 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <td>Existing real-terminal request/permission and turn stories; exact-scope, stale-read and content-grant tests.</td>
 </tr>
 <tr>
+<td><strong>N Recorded failures</strong></td>
+<td>Starts reading retained failure metadata for the selected Agents run. Even a completed run can have recorded failures. An empty results page can still have more history to scan. The Work log’s <strong>f → Errors</strong> filters only its loaded actions.</td>
+<td>The synthetic Pi story includes a failed check, a passing retry and recorded completion.</td>
+</tr>
+<tr>
 <td><strong>Investigate retained history</strong></td>
 <td><strong>Tab</strong> changes failures/instruction/path/command/failed-command mode and resets the query/pages. <strong>s</strong> widens a failures inquiry to authorized sources. Private phrase/path searches stay owner-scoped and require the applicable grant. A mode change never grants access.</td>
 <td>Real terminal: exact failures scope → all sources → owner-scoped instruction mode. Request/cursor tests cover private queries; no operator content was opened.</td>
@@ -164,7 +169,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <h2 id="what-the-review-found">What the review found</h2>
 <ul>
 <li><strong>The click worked; the predicate was wrong for its label.</strong> In the first read-only local archive comparison, click and <strong>O → T</strong> both showed <strong>14 Today / 200 History</strong>, including <strong>11</strong> visible rows with day-old timestamps. With the date rule, both routes showed <strong>3 / 200</strong>, none days old. A later paired check found <strong>16 → 4</strong>, again <strong>11 → 0</strong> days-old rows. The archive was not frozen between runs. These are aggregate viewport observations, not a count of every session in history.</li>
-<li><strong>Counts and rows used different constraints.</strong> Time and state chips now use the same search, exact owner/subtree and other active filters as the roster. Folded matches are identified. To review participates in the state cycle; Reset clears all roster filters rather than silently leaving Errors or an agent scope on.</li>
+<li><strong>Counts and rows used different constraints.</strong> Time and state chips now use the same search, exact owner/subtree and other active filters as the roster. Folded matches are identified. To review participates in the state cycle; Reset clears all roster filters rather than silently leaving a failed/interrupted filter or an agent scope on.</li>
 <li><strong>A blank evidence list could still preview row zero.</strong> Activity and Traces no longer present a filtered-out row as selected. Esc now clears evidence search before leaving the view. Activity’s request toggle is labeled for what it shows and uses admitted request type, not a string in a display column.</li>
 </ul>
 <h2 id="reproduce-without-personal-history">Reproduce without personal history</h2>
