@@ -204,11 +204,57 @@ fn over_budget_guidance_keeps_the_explicit_database() {
     assert!(!wrong_target.status.success());
     let error = String::from_utf8(wrong_target.stderr).unwrap();
     assert!(error.contains("cleanup preview expired or changed"));
-    for text in [guidance, compact, confirmation, error] {
+    assert_eq!(directory_snapshot(&scratch.root), before);
+
+    let default_before = directory_snapshot(&default_directory);
+    let applied = follow(&confirmation, "cleanup --apply --use-saved", &archive);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied = String::from_utf8(applied.stdout).unwrap();
+    assert!(applied.contains("removed 2 ·"), "{applied}");
+    assert!(event_ids(&archive).is_empty());
+    assert_eq!(directory_snapshot(&default_directory), default_before);
+    for text in [guidance, compact, confirmation, error, applied] {
         assert!(!text.contains(path(&scratch.root)));
         assert!(!text.contains("private archive.sqlite"));
     }
-    assert_eq!(directory_snapshot(&scratch.root), before);
+}
+
+#[test]
+fn over_budget_guidance_for_default_history_omits_db_flag() {
+    let scratch = Scratch::new("default-preview-target");
+    let default_directory = scratch.state.join("agenturm-rust");
+    fs::create_dir_all(&default_directory).unwrap();
+    let default_db = default_directory.join("history.sqlite");
+    create_fixture(&default_db, "default-session", "work");
+    run_storage_ok(
+        &scratch,
+        &[
+            "configure",
+            "--max-size-mib",
+            "1",
+            "--db",
+            path(&default_db),
+        ],
+    );
+
+    let status = run_storage_ok(&scratch, &["status"]);
+    let guidance = String::from_utf8(status.stdout).unwrap();
+    assert!(guidance.contains("Over budget:"));
+    let suggestions: Vec<_> = guidance
+        .lines()
+        .filter_map(|line| line.strip_prefix("  agenturm storage "))
+        .collect();
+    assert_eq!(
+        suggestions,
+        [
+            "compact --if-over-budget --dry-run",
+            "cleanup --dry-run --use-saved",
+        ]
+    );
 }
 
 #[test]
