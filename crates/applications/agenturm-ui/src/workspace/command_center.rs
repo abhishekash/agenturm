@@ -196,12 +196,19 @@ fn owner_key(row: &RecordedSession) -> OwnerKey {
 #[derive(Default)]
 pub(crate) struct CatalogLabels {
     projects: HashMap<String, String>,
+    owner_projects: BTreeMap<OwnerKey, String>,
     names: BTreeMap<OwnerKey, String>,
     providers: HashMap<String, String>,
     // Keep assigned numbers even if a row is temporarily outside the catalog page.
     numbers: BTreeMap<String, BTreeMap<OwnerKey, usize>>,
     history: Option<(Option<String>, Option<agenturm_kernel::ReadIncarnation>)>,
     mixed_providers: bool,
+}
+
+pub(crate) struct CatalogOwner<'a> {
+    pub name: &'a str,
+    pub project: Option<&'a str>,
+    pub runtime: &'a str,
 }
 
 impl CatalogLabels {
@@ -262,6 +269,10 @@ impl CatalogLabels {
             .collect();
 
         let rows: BTreeMap<_, _> = sessions.iter().map(|row| (owner_key(row), row)).collect();
+        self.owner_projects = rows
+            .iter()
+            .filter_map(|(key, row)| Some((key.clone(), self.project_name(row)?.to_owned())))
+            .collect();
         self.names = rows
             .iter()
             .map(|(key, row)| {
@@ -339,6 +350,63 @@ impl CatalogLabels {
             || fallback_name(provider, owner.worker.is_some()),
             |name| format!("{provider} · {name}"),
         )
+    }
+
+    pub(crate) fn exact_owner(
+        &self,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+    ) -> Option<CatalogOwner<'_>> {
+        let key = (
+            source.to_owned(),
+            session.to_owned(),
+            worker.map(str::to_owned),
+        );
+        Some(CatalogOwner {
+            name: self.names.get(&key)?,
+            project: self.owner_projects.get(&key).map(String::as_str),
+            runtime: self.evidence_runtime(source),
+        })
+    }
+
+    pub(crate) fn evidence_owner(
+        &self,
+        source: &str,
+        session: Option<&str>,
+        worker: Option<&str>,
+    ) -> (&str, std::borrow::Cow<'_, str>) {
+        let provider = self.evidence_runtime(source);
+        let Some(session) = session else {
+            return ("Source-scoped evidence", provider.into());
+        };
+        if let Some(owner) = self.exact_owner(source, session, worker) {
+            let context = match owner.project {
+                Some(project) if !owner.name.split(" · ").any(|part| part == project) => {
+                    format!("{} · {project}", owner.runtime).into()
+                }
+                _ => owner.runtime.into(),
+            };
+            return (owner.name, context);
+        }
+        let fallback = if worker.is_some() {
+            "Worker outside catalog"
+        } else {
+            "Session outside catalog"
+        };
+        (fallback, provider.into())
+    }
+
+    pub(crate) fn evidence_runtime(&self, source: &str) -> &str {
+        match self.providers.get(source).map(String::as_str) {
+            Some(label) if label != "Agent" => label,
+            _ if source.starts_with("otlp.") => "OTLP",
+            Some(label) => label,
+            None => match legacy_provider_label(source) {
+                "Agent" => "Source outside catalog",
+                provider => provider,
+            },
+        }
     }
 }
 

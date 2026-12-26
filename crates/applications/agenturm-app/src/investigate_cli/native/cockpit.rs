@@ -49,13 +49,16 @@ fn match_row(
     position: ObservationPosition,
     label: &'static str,
     source_reference: Option<String>,
+    action: Option<String>,
 ) -> InvestigationMatch {
     InvestigationMatch {
         position,
         session: row.identity.session_id.clone(),
         turn: row.identity.turn_id.clone(),
         worker: row.identity.worker_id.clone(),
+        operation: row.identity.operation_id.clone(),
         label,
+        action,
         source_reference,
     }
 }
@@ -85,6 +88,20 @@ pub(crate) fn failures(
             position(candidate.row, candidate.snapshot_id),
             candidate.label(),
             reference,
+            match &candidate.row.kind {
+                ObservationKind::Tool { category, .. }
+                | ObservationKind::Check { category, .. } => Some(category.clone()),
+                ObservationKind::McpCall {
+                    server,
+                    tool,
+                    method,
+                    ..
+                } => Some(match (server, tool) {
+                    (Some(server), Some(tool)) => format!("{server} / {tool}"),
+                    _ => method.as_str().to_owned(),
+                }),
+                _ => None,
+            },
         ));
         Ok(())
     })?;
@@ -167,6 +184,7 @@ fn search(
             exact.position.clone(),
             label,
             Some(encoded(&exact)?),
+            None,
         ));
         Ok(())
     })?;

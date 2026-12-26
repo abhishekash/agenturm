@@ -509,8 +509,13 @@ impl OperationList {
                 format!(" · f {}", visible_text(server))
             };
             let block = panel(format!(
-                " {title} · {} on page{}{} ",
+                " {title} · {}{} on page{}{} ",
                 self.visible.len(),
+                if self.inventory.is_some() {
+                    " records"
+                } else {
+                    ""
+                },
                 if self.inventory.is_some() {
                     " · i servers"
                 } else {
@@ -793,9 +798,9 @@ impl ServerInventory {
             })
             .unwrap_or_default();
         let coverage = if self.partial {
-            "Configuration coverage is partial · counts cover loaded calls"
+            "Partial configuration · counts are loaded records"
         } else {
-            "Counts cover loaded calls · configuration has no health data"
+            "Counts are records · one invocation can have several"
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -807,7 +812,7 @@ impl ServerInventory {
     }
 
     fn draw_table(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        let title = panel(" MCP servers · i calls / inventory ");
+        let title = panel(" MCP servers · i records / inventory ");
         if self.rows.is_empty() {
             frame.render_widget(
                 Paragraph::new("No server declarations or recorded calls on this page")
@@ -816,15 +821,15 @@ impl ServerInventory {
             );
             return;
         }
-        let wide = area.width >= 80;
+        let wide = area.width >= 96;
         let mut widths = vec![Constraint::Fill(1), Constraint::Length(18)];
         let mut headings = vec!["Server", "Evidence"];
         if wide {
             widths.push(Constraint::Length(24));
             headings.push("Origin");
         }
-        widths.extend([Constraint::Length(10), Constraint::Length(7)]);
-        headings.extend(["Page calls", "Errors"]);
+        widths.extend([Constraint::Length(7), Constraint::Length(13)]);
+        headings.extend(["Records", "Error records"]);
         let rows = self.rows.iter().enumerate().map(|(index, row)| {
             let mut cells = vec![Cell::from(visible_text(&row.name)), Cell::from(row.state())];
             if wide {
@@ -1257,10 +1262,12 @@ mod tests {
                 "Configured · idle",
                 "Disabled config",
                 "Observed & config",
-                "Configuration coverage is partial",
+                "Partial configuration",
+                "Records",
+                "Error records",
             ];
             // At compact widths the selected server keeps its origin in the footer.
-            expected.push(if width >= 80 {
+            expected.push(if width >= 96 {
                 "Codex · User"
             } else {
                 "Claude Code · Project"

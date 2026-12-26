@@ -3219,7 +3219,7 @@ impl Workspace {
         if let Some(browser) = view.page.active_findings()
             && (key == KeyCode::Char('/') || browser.editing_filter())
         {
-            return browser.key(key);
+            return browser.key(key, &self.agents.catalog_labels);
         }
         if let Some(table) = view.page.operation_table.active(&view.page.ui)
             && (key == KeyCode::Char('/') || table.editing_filter())
@@ -4049,7 +4049,7 @@ impl Workspace {
             && view
                 .page
                 .active_findings()
-                .is_some_and(|browser| browser.key(code))
+                .is_some_and(|browser| browser.key(code, &self.agents.catalog_labels))
         {
             return false;
         }
@@ -6527,6 +6527,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             frame,
             workspace.pending.is_some(),
             workspace.message.as_deref(),
+            &workspace.agents.catalog_labels,
         );
         return;
     }
@@ -6884,7 +6885,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 .page
                 .active_findings()
                 .expect("selected findings browser exists");
-            browser.draw(frame, body);
+            browser.draw(frame, body, &workspace.agents.catalog_labels);
             frame.render_widget(
                 Paragraph::new(crate::components::legend(browser.hints(), keys)),
                 keys,
@@ -8482,6 +8483,7 @@ mod tests {
             evaluation: None,
             source: protected,
             details: Vec::new(),
+            related_signals: Vec::new(),
         };
         page.features.findings = Some((
             pane,
@@ -8577,7 +8579,8 @@ mod tests {
         let redacted = terminal.backend().to_string();
         assert!(!redacted.contains(body));
         assert!(!redacted.contains(reference));
-        assert!(redacted.contains("selected-check"));
+        assert!(redacted.contains("Exact retained occurrence"));
+        assert!(!redacted.contains("selected-check"));
         workspace.acknowledge_redaction();
         assert!(send.join().unwrap().is_ok());
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Status(
@@ -8592,6 +8595,14 @@ mod tests {
             .and_then(|browser| browser.inspected_occurrence())
             .unwrap();
         assert_eq!(selected.position.event_id, "selected-check");
+        key(&mut workspace, KeyCode::Char('#'));
+        terminal
+            .draw(|frame| draw_workspace(frame, &mut workspace))
+            .unwrap();
+        let receipt = terminal.backend().to_string();
+        assert!(receipt.contains("selected-check"));
+        assert!(!receipt.contains(body));
+        assert!(!receipt.contains(reference));
         assert!(
             !workspace
                 .loaded_view()
@@ -8632,6 +8643,7 @@ mod tests {
             evaluation: None,
             details: Vec::new(),
             source: Some(crate::FindingSource::Log(Box::new(selected))),
+            related_signals: Vec::new(),
         };
         let mut wrong_history = log.clone();
         wrong_history.history_identity = "other-history".into();
@@ -8797,7 +8809,9 @@ mod tests {
                     session: Some(turn.session_id.clone()),
                     turn: Some(turn.turn_id.clone()),
                     worker: turn.worker_id.clone(),
+                    operation: None,
                     label: "Verified instruction match",
+                    action: None,
                     source_reference: Some("opaque-reference".into()),
                 }],
                 snapshot_id: turn.snapshot_id,
@@ -8821,8 +8835,8 @@ mod tests {
                 .collect::<String>();
             for label in [
                 "Investigate retained history",
-                "qx1",
-                "exact-event",
+                "Exact turn",
+                "Verified instruction match",
                 "2 verified / 1 unavailable",
                 "PgDn more",
                 "Enter open source",

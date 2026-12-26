@@ -1,6 +1,7 @@
 //! Findings from one bounded page of typed retained evidence.
 
 use agenturm_kernel::native_review::{InternalReviewState, NativeRequestKind, NativeRequestState};
+use agenturm_kernel::operation_lifecycle::OperationKey;
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationPosition, ObservationScope,
     ReadSnapshot, Snapshot, TraceStatus,
@@ -59,8 +60,51 @@ pub(super) fn project(
     let companions = latest
         .values()
         .copied()
-        .filter_map(|row| companion(row, false))
-        .collect::<BTreeSet<_>>();
+        .filter_map(|row| Some((companion(row, false)?, row)))
+        .collect::<BTreeMap<_, _>>();
+    // Checks do not have a start record. Pair a result-only check with a
+    // unique shell result at the same recorded revision and instant, using
+    // the reducer's complete operation key. Nothing is joined by time alone.
+    let mut shells = BTreeMap::<_, Vec<_>>::new();
+    let mut checks = BTreeMap::<_, Vec<_>>::new();
+    for row in latest.values().copied() {
+        let index = match &row.kind {
+            ObservationKind::Tool { category, result }
+                if category == "shell" && result == "failed" =>
+            {
+                &mut shells
+            }
+            ObservationKind::Check { result, .. } if result == "failed" => &mut checks,
+            _ => continue,
+        };
+        if row.observed_at_unix_ns != 0
+            && let Some(key) = OperationKey::from_observation(row)
+        {
+            index
+                .entry((key, row.revision, row.observed_at_unix_ns))
+                .or_default()
+                .push(row);
+        }
+    }
+    let mut paired = BTreeMap::<_, Vec<_>>::new();
+    let mut grouped = BTreeSet::new();
+    for row in latest.values().copied() {
+        if let Some(primary) = companion(row, true).and_then(|key| companions.get(&key)) {
+            grouped.insert((anchor(row), row.event_id.as_str()));
+            paired
+                .entry((anchor(primary), primary.event_id.as_str()))
+                .or_default()
+                .push(row);
+        }
+    }
+    for (key, tools) in shells {
+        if let ([tool], Some([check])) = (tools.as_slice(), checks.get(&key).map(Vec::as_slice))
+            && !paired.contains_key(&(anchor(check), check.event_id.as_str()))
+            && grouped.insert((anchor(tool), tool.event_id.as_str()))
+        {
+            paired.insert((anchor(check), check.event_id.as_str()), vec![*tool]);
+        }
+    }
     let commands = latest
         .values()
         .copied()
@@ -69,7 +113,8 @@ pub(super) fn project(
         .collect::<BTreeMap<_, _>>();
     let mut groups = BTreeMap::new();
     for row in latest.into_values() {
-        if companion(row, true).is_some_and(|key| companions.contains(&key)) {
+        let event_key = (anchor(row), row.event_id.as_str());
+        if grouped.contains(&event_key) {
             continue;
         }
         let Some((kind, severity, signal, details)) = signal(row) else {
@@ -87,16 +132,22 @@ pub(super) fn project(
             None
         };
         let occurrence = FindingOccurrence {
-            position: ObservationPosition {
-                observed_at_unix_ns: row.observed_at_unix_ns,
-                harness_id: row.harness_id.as_str().into(),
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                snapshot_id: snapshot.history_snapshot_id,
-            },
+            position: position(row, snapshot.history_snapshot_id),
             identity: row.identity.clone(),
             evaluation: None,
             details,
+            related_signals: paired
+                .remove(&event_key)
+                .into_iter()
+                .flatten()
+                .filter_map(|related| {
+                    let (kind, _, label, _) = self::signal(related)?;
+                    Some((
+                        format!("{kind} · {label}"),
+                        position(related, snapshot.history_snapshot_id),
+                    ))
+                })
+                .collect(),
             source: protected_source
                 .and_then(|candidate| source(candidate, snapshot.history_snapshot_id)),
         };
@@ -130,6 +181,16 @@ pub(super) fn project(
         scanned: snapshot.observations.len(),
         has_older: snapshot.observations_truncated,
         evaluation_partial: false,
+    }
+}
+
+fn position(row: &Observation, snapshot_id: ReadSnapshot) -> ObservationPosition {
+    ObservationPosition {
+        observed_at_unix_ns: row.observed_at_unix_ns,
+        harness_id: row.harness_id.as_str().into(),
+        event_id: row.event_id.clone(),
+        revision: row.revision,
+        snapshot_id,
     }
 }
 
@@ -229,19 +290,14 @@ pub(super) fn include_failed_evaluations(
                 }))
             });
         let occurrence = FindingOccurrence {
-            position: ObservationPosition {
-                observed_at_unix_ns: row.observed_at_unix_ns,
-                harness_id: row.harness_id.as_str().into(),
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                snapshot_id: page.snapshot_id,
-            },
+            position: position(row, page.snapshot_id),
             identity: agenturm_kernel::ObservationIdentity::source(),
             evaluation: Some(FindingEvaluation {
                 trace_id: span.trace_id.clone(),
                 revision: result.revision,
             }),
             details: vec![metric("Verdict", "Failed")],
+            related_signals: Vec::new(),
             source,
         };
         groups
@@ -842,6 +898,60 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_result_only_check_groups_only_with_its_unique_exact_shell_result() {
+        let failure = |source, id, worker| row(source, id, worker, 0, tool("shell", "failed"));
+        let check = |source, id, worker| {
+            row(
+                source,
+                id,
+                worker,
+                0,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+            )
+        };
+        let mut unrelated_turn = failure("harness.left", "different-turn", "checked");
+        unrelated_turn.identity.turn_id = Some("different-turn".into());
+        let mut unrelated_operation = failure("harness.left", "different-operation", "checked");
+        unrelated_operation.identity.operation_id = Some("different-operation".into());
+        let page = project(&Snapshot {
+            observations: vec![
+                failure("harness.left", "same-run", "checked"),
+                check("harness.left", "checked-result", "checked"),
+                unrelated_turn,
+                unrelated_operation,
+                failure("harness.right", "same-run", "checked"),
+                failure("harness.left", "reused-id-a", "ambiguous"),
+                failure("harness.left", "reused-id-b", "ambiguous"),
+                check("harness.left", "ambiguous-check", "ambiguous"),
+            ],
+            ..Snapshot::default()
+        });
+        let occurrences: Vec<_> = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .collect();
+        assert_eq!(occurrences.len(), 7);
+        let grouped: Vec<_> = occurrences
+            .iter()
+            .filter(|row| !row.related_signals.is_empty())
+            .collect();
+        let [checked] = grouped.as_slice() else {
+            panic!("only the proven pair should group")
+        };
+        assert_eq!(checked.position.event_id, "checked-result");
+        let [(label, position)] = checked.related_signals.as_slice() else {
+            panic!("expected exactly one companion")
+        };
+        assert_eq!(label, "Tool · shell · failed");
+        assert_eq!(position.event_id, "same-run");
+        assert_eq!(position.harness_id, "harness.left");
     }
 
     #[test]
