@@ -2902,6 +2902,17 @@ fn enrich_session_catalog(
 }
 
 trait HistoryReader: ObservationStore {
+    /// Optional bounded current-revision read. Older readers still expose
+    /// review records as history, without asserting a current verdict.
+    fn query_review_history(
+        &self,
+        _query: &ObservationQuery,
+        _turn: Option<&str>,
+        _worker: Option<Option<&str>>,
+    ) -> Result<Option<agenturm_kernel::ObservationPage>, String> {
+        Ok(None)
+    }
+
     fn query_pending_requests(
         &self,
         _query: &agenturm_store::request_index_page::RequestQuery,
@@ -3005,6 +3016,17 @@ trait HistoryReader: ObservationStore {
 }
 
 impl HistoryReader for Store {
+    fn query_review_history(
+        &self,
+        query: &ObservationQuery,
+        turn: Option<&str>,
+        worker: Option<Option<&str>>,
+    ) -> Result<Option<agenturm_kernel::ObservationPage>, String> {
+        Store::query_review_history(self, query, turn, worker)
+            .map(Some)
+            .map_err(|error| format!("History unavailable · {error}"))
+    }
+
     fn query_pending_requests(
         &self,
         query: &agenturm_store::request_index_page::RequestQuery,
@@ -3421,19 +3443,33 @@ fn load_workspace_history(
         }
         HistorySelection::TurnReview(turn) => {
             let older_page = query.before.is_some();
-            let snapshot = workspace_history_snapshot(app.kernel.refresh_worker_turn_with_store(
-                store,
-                query,
-                &turn.turn_id,
-                turn.worker_id.as_deref(),
-            ))?;
+            let current = store.query_review_history(
+                &query,
+                Some(&turn.turn_id),
+                Some(turn.worker_id.as_deref()),
+            )?;
+            let current_revisions = current.is_some();
+            let snapshot = if let Some(page) = current {
+                review_snapshot(page)
+            } else {
+                workspace_history_snapshot(app.kernel.refresh_worker_turn_with_store(
+                    store,
+                    query,
+                    &turn.turn_id,
+                    turn.worker_id.as_deref(),
+                ))?
+            };
+            let coverage = session_evidence::turn_review::Coverage::for_page(
+                current_revisions,
+                snapshot.observations_truncated || older_page,
+            );
             let task = session_titles::review_title(store, db, &turn);
             Ok(inspector_activity::turn_review_page(
                 snapshot,
                 &turn,
                 task.as_deref(),
                 store.allows_private_capture(),
-                older_page,
+                coverage,
             ))
         }
         HistorySelection::Session(session, view) => {
@@ -3467,7 +3503,15 @@ fn load_workspace_history(
             let work_query = (view == SessionView::Activity && session.worker_id.is_none())
                 .then(|| query.clone());
             let older_page = query.before.is_some();
-            let history = if view == SessionView::Mcp {
+            let current_review = if view == SessionView::Review {
+                store.query_review_history(&query, None, session.worker_id.as_deref().map(Some))?
+            } else {
+                None
+            };
+            let current_revisions = current_review.is_some();
+            let history = if let Some(page) = current_review {
+                review_snapshot(page)
+            } else if view == SessionView::Mcp {
                 // Apply the call projection before the page limit, otherwise a
                 // busy session can hide every MCP call behind newer events.
                 let retained = store.query_projected_history(
@@ -3492,11 +3536,15 @@ fn load_workspace_history(
                 }
             };
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
+            let coverage = session_evidence::turn_review::Coverage::for_page(
+                current_revisions,
+                snapshot.observations_truncated || older_page,
+            );
             let mut panes = session_evidence::add_session_panes_for_view(
                 &mut snapshot,
                 &session,
                 Some(view),
-                older_page,
+                coverage,
             );
             session_display::add_context(&mut snapshot, &panes.overview, &session);
             let mut page = inspector_activity::overview_page(snapshot);
@@ -3717,6 +3765,15 @@ fn workspace_history_snapshot(snapshot: Snapshot) -> Result<Snapshot, String> {
         return Err(format!("History unavailable · {}", failure.message));
     }
     Ok(snapshot)
+}
+
+fn review_snapshot(page: agenturm_kernel::ObservationPage) -> Snapshot {
+    Snapshot {
+        observations: page.observations,
+        observations_truncated: page.has_more,
+        history_snapshot_id: page.snapshot_id,
+        ..Snapshot::default()
+    }
 }
 
 /// Executes one bounded read-only history query and returns a stable cursor

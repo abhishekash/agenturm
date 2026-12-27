@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 
 use agenturm_kernel::{MetricRow, Observation, ObservationKind};
 
-use super::{describe_observation, metric, observation_order, timestamp, turn_end};
+use super::{describe_observation, lifecycle, metric, observation_order, timestamp, turn_end};
 
 pub(crate) struct Review {
     pub summary: String,
     pub entries: Vec<ReviewEntry>,
     pub selected: Option<usize>,
+    pub reported_state: Option<String>,
 }
 
 pub(crate) struct ReviewEntry {
@@ -16,6 +17,37 @@ pub(crate) struct ReviewEntry {
     pub kind: &'static str,
     pub label: String,
     pub metadata: Vec<MetricRow>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Coverage {
+    Complete,
+    Partial,
+    Historical,
+}
+
+impl Coverage {
+    pub(crate) fn for_page(current_revisions: bool, partial: bool) -> Self {
+        match (current_revisions, partial) {
+            (false, _) => Self::Historical,
+            (true, true) => Self::Partial,
+            (true, false) => Self::Complete,
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    pub(super) fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::Partial => Some("Partial history · other records are outside this page"),
+            Self::Historical => {
+                Some("Historical records · revisions on this page may be superseded")
+            }
+        }
+    }
 }
 
 /// Resolve revisions visible on this page before sorting. On a partial raw
@@ -36,7 +68,8 @@ pub(super) fn chronological<'a>(evidence: &[&'a Observation]) -> Vec<&'a Observa
 }
 
 /// The caller supplies admitted observations for one exact turn and its owner.
-pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
+pub(crate) fn project(evidence: &[&Observation], coverage: Coverage) -> Review {
+    let partial = !coverage.is_complete();
     let mut entries = Vec::new();
     let mut failures = BTreeMap::<_, Vec<&Observation>>::new();
     let mut chronology = CheckChronology::default();
@@ -107,7 +140,9 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         }
         summary.push_str(note);
     }
-    if let Some((_, state, reason)) = terminal {
+    if let Some((_, state, reason)) = terminal
+        && !matches!(coverage, Coverage::Historical)
+    {
         let prefix = match state {
             "failed" => Some("Turn failed"),
             "interrupted" => Some("Turn interrupted"),
@@ -133,8 +168,10 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         };
         summary.push_str(&format!(" · {remaining_failures} failed {noun}"));
     }
-    if partial {
-        summary.push_str(" · partial evidence");
+    match coverage {
+        Coverage::Complete => {}
+        Coverage::Partial => summary.push_str(" · partial evidence"),
+        Coverage::Historical => summary.push_str(" · historical evidence"),
     }
     let selected = latest_edit
         .max(latest_check.map(|(index, ..)| index))
@@ -145,6 +182,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         summary,
         entries,
         selected,
+        reported_state: terminal.map(|(_, state, reason)| lifecycle(state, reason)),
     }
 }
 
@@ -187,8 +225,9 @@ impl CheckChronology {
         })
     }
 
-    pub(super) fn note(&self, partial: bool) -> Option<&'static str> {
-        self.timing().and_then(|timing| timing.note(partial))
+    pub(super) fn note(&self, coverage: Coverage) -> Option<&'static str> {
+        self.timing()
+            .and_then(|timing| timing.note(!coverage.is_complete()))
     }
 }
 

@@ -12,6 +12,7 @@ pub(super) enum TraceLink<'a> {
     Session,
     McpOperation(&'a str),
     Projected(&'a HistoryProjection),
+    Review,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

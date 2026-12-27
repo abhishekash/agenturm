@@ -153,7 +153,8 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
 
 #[cfg(test)]
 fn add_session_panes(snapshot: &mut Snapshot, session: &RecordedSession) -> SessionPaneIds {
-    add_session_panes_for_view(snapshot, session, None, false)
+    let coverage = turn_review::Coverage::for_page(true, snapshot.observations_truncated);
+    add_session_panes_for_view(snapshot, session, None, coverage)
 }
 
 /// Shared inspector tabs use the same retained page. The dedicated secondary
@@ -162,7 +163,7 @@ pub(super) fn add_session_panes_for_view(
     snapshot: &mut Snapshot,
     session: &RecordedSession,
     view: Option<SessionView>,
-    older_page: bool,
+    review_coverage: turn_review::Coverage,
 ) -> SessionPaneIds {
     let needs = |mode| view.is_none_or(|view| view == mode);
     let source_id = session.harness_id.as_str();
@@ -207,13 +208,8 @@ pub(super) fn add_session_panes_for_view(
             table::usage(&evidence),
         )
     });
-    let review = needs(SessionView::Review).then(|| {
-        review_rows(
-            &evidence,
-            session,
-            snapshot.observations_truncated || older_page,
-        )
-    });
+    let review =
+        needs(SessionView::Review).then(|| review_rows(&evidence, session, review_coverage));
     let permissions = needs(SessionView::Permissions).then(|| permission_rows(&evidence, session));
     let traces = view
         .is_none()
@@ -332,7 +328,7 @@ pub(super) fn turn_review_rows(
     snapshot: &Snapshot,
     turn: &agenturm_ui::RecordedTurn,
     task: Option<&str>,
-    older_page: bool,
+    coverage: turn_review::Coverage,
 ) -> (
     Vec<MetricRow>,
     EvidenceTable,
@@ -350,26 +346,26 @@ pub(super) fn turn_review_rows(
                 && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
         })
         .collect();
-    let partial = snapshot.observations_truncated || older_page;
-    let review = turn_review::project(&evidence, partial);
+    let review = turn_review::project(&evidence, coverage);
     let mut context = Vec::new();
     if let Some(task) = task {
         context.push(metric("Task", task));
     }
-    let outcome = turn.lifecycle.as_ref().map_or_else(
-        || "No terminal outcome recorded".into(),
-        |(state, reason)| lifecycle(state, reason.as_deref()),
-    );
+    let outcome = if matches!(coverage, turn_review::Coverage::Historical) {
+        "Current outcome unavailable from this reader".into()
+    } else {
+        review
+            .reported_state
+            .unwrap_or_else(|| "No terminal outcome on this page".into())
+    };
     context.extend([
         metric("Reported state", outcome),
         metric("Checks and edits", review.summary),
         metric(
             "Coverage",
-            if partial {
-                "Partial turn history · revisions on this page may be superseded"
-            } else {
-                "Recorded turn only · unrecorded work is unknown"
-            },
+            coverage
+                .note()
+                .unwrap_or("Recorded turn only · unrecorded work is unknown"),
         ),
     ]);
     let spec = EvidenceSpec {
@@ -1219,7 +1215,7 @@ fn recorded_turn_endings<'a>(evidence: &[&'a Observation]) -> TurnEndings<'a> {
 fn review_rows(
     evidence: &[&Observation],
     session: &RecordedSession,
-    partial: bool,
+    coverage: turn_review::Coverage,
 ) -> Vec<MetricRow> {
     let mut evidence = turn_review::chronological(evidence);
     if let Some(worker) = session.worker_id.as_deref() {
@@ -1275,14 +1271,11 @@ fn review_rows(
         timeline.push(metric(label.unwrap_or(kind), format!("{value} · {time}")));
     }
     let mut rows = Vec::new();
-    if let Some(note) = chronology.note(partial) {
+    if let Some(note) = chronology.note(coverage) {
         rows.push(metric("Check timing", note));
     }
-    if partial {
-        rows.push(metric(
-            "Coverage",
-            "Partial history · revisions on this page may be superseded",
-        ));
+    if let Some(note) = coverage.note() {
+        rows.push(metric("Coverage", note));
     }
     rows.extend(rows_or_empty(
         timeline,
@@ -1959,6 +1952,7 @@ pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) 
 mod tests {
     use super::*;
     use agenturm_kernel::{McpMethod, ObservationIdentity};
+    use turn_review::Coverage;
 
     #[test]
     fn mcp_view_prefers_exact_details_and_retains_other_call_evidence() {
@@ -2377,7 +2371,7 @@ mod tests {
             &mut snapshot,
             &selected,
             Some(SessionView::Permissions),
-            false,
+            Coverage::Complete,
         );
         let rows = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
         assert_eq!(
@@ -2404,7 +2398,7 @@ mod tests {
             &mut snapshot,
             &selected,
             Some(SessionView::Permissions),
-            false,
+            Coverage::Complete,
         );
         let main = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
         assert!(!main.iter().any(|row| row.label == "Observed requests"));
@@ -2563,8 +2557,14 @@ mod tests {
         }
         assert_eq!(
             snapshot.panes[review].rows[0],
-            metric("File change", "2 files")
+            metric("Check timing", "No check recorded in this scope.")
         );
+        assert!(snapshot.panes[review].rows.iter().any(|row| {
+            row.label == "File change"
+                && row
+                    .value
+                    .starts_with("2 reported targets · write unverified")
+        }));
         assert!(snapshot.panes[permissions].rows.iter().any(|row| {
             row.label == "Allowed" && row.value.contains("./invoices/ · once · User")
         }));
@@ -2797,10 +2797,14 @@ mod tests {
             ],
             ..Snapshot::default()
         };
-        let session_pane =
-            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Review), false)
-                .review
-                .unwrap();
+        let session_pane = add_session_panes_for_view(
+            &mut snapshot,
+            &session,
+            Some(SessionView::Review),
+            Coverage::Complete,
+        )
+        .review
+        .unwrap();
         let rows = &snapshot.panes[&session_pane].rows;
         assert_eq!(rows[0].value, "No later check recorded in this scope.");
         assert_eq!(rows.len(), 4);
@@ -2811,17 +2815,33 @@ mod tests {
         ]) {
             assert!(row.value.starts_with(value), "{row:?}");
         }
-        let older_pane =
-            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Review), true)
-                .review
-                .unwrap();
+        let older_pane = add_session_panes_for_view(
+            &mut snapshot,
+            &session,
+            Some(SessionView::Review),
+            Coverage::Partial,
+        )
+        .review
+        .unwrap();
         assert_eq!(
             snapshot.panes[&older_pane].rows[0].value,
             "No later check recorded on this page."
         );
+        assert!(!snapshot.observations_truncated);
+        let historical = add_session_panes_for_view(
+            &mut snapshot,
+            &session,
+            Some(SessionView::Review),
+            Coverage::Historical,
+        )
+        .review
+        .unwrap();
+        let rows = &snapshot.panes[&historical].rows;
+        assert_eq!(rows[0].value, "No later check recorded on this page.");
+        assert!(rows[1].value.contains("may be superseded"));
 
         snapshot.observations.extend([session_only, other_turn]);
-        let (rows, table, targets) = turn_review_rows(&snapshot, &turn, None, false);
+        let (rows, table, targets) = turn_review_rows(&snapshot, &turn, None, Coverage::Complete);
         assert!(
             rows[1]
                 .value
@@ -2839,16 +2859,20 @@ mod tests {
             targets.events,
             [(fail.event_id, 0), (pass.event_id, 1), (change.event_id, 0)]
         );
-        let (older_rows, _, _) = turn_review_rows(&snapshot, &turn, None, true);
+        let (older_rows, _, _) = turn_review_rows(&snapshot, &turn, None, Coverage::Partial);
         assert!(
             older_rows[1]
                 .value
                 .contains("No later check recorded on this page.")
         );
+        let (history_rows, _, _) = turn_review_rows(&snapshot, &turn, None, Coverage::Historical);
+        assert!(history_rows[1].value.contains("historical evidence"));
+        assert!(!history_rows[1].value.contains("test passed"));
+        assert!(history_rows[2].value.contains("may be superseded"));
     }
 
     #[test]
-    fn raw_review_continuation_does_not_treat_a_superseded_check_as_current() {
+    fn review_continuation_excludes_a_superseded_check_before_paging() {
         use crate::{
             AgenturmApp, HistorySelection, INSPECT_PAGE_SIZE, Store, load_workspace_history,
         };
@@ -2931,18 +2955,12 @@ mod tests {
         .unwrap();
         assert!(!older.snapshot.observations_truncated);
         let rows = &older.snapshot.panes[older.initial_pane.as_ref().unwrap()].rows;
+        assert!(rows.iter().all(|row| row.label != "Check"));
         assert!(
             rows.iter()
-                .any(|row| row.label == "Check" && row.value.starts_with("test · passed"))
+                .any(|row| row.value == "No check recorded on this page.")
         );
-        assert!(
-            rows.iter()
-                .any(|row| row.value == "No later check recorded on this page.")
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.value.contains("may be superseded"))
-        );
+        assert!(rows.iter().any(|row| row.value.contains("Partial history")));
 
         let exact = load_workspace_history(
             &mut app,
@@ -2965,19 +2983,17 @@ mod tests {
             table
                 .rows
                 .iter()
-                .any(|row| row.cells == ["Check", "test · passed"])
+                .all(|row| row.cells.first().is_none_or(|kind| kind != "Check"))
         );
         assert!(table.context.iter().any(|row| {
             row.label == "Checks and edits"
-                && row.value.starts_with("Check records on this page")
-                && row.value.contains("No later check recorded on this page.")
-                && !row.value.contains("test passed")
+                && row.value.starts_with("No check recorded on this page.")
         }));
         assert!(
             table
                 .context
                 .iter()
-                .any(|row| row.value.contains("may be superseded"))
+                .any(|row| row.value.contains("Partial history"))
         );
     }
 
@@ -3115,8 +3131,12 @@ mod tests {
     fn overview_only_prepares_shared_inspector_sections() {
         let session = recorded_session("harness.codex", "session-a");
         let mut snapshot = Snapshot::default();
-        let panes =
-            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Overview), false);
+        let panes = add_session_panes_for_view(
+            &mut snapshot,
+            &session,
+            Some(SessionView::Overview),
+            Coverage::Complete,
+        );
         assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
         assert!(panes.permissions.is_none());
         for id in [
@@ -3128,8 +3148,12 @@ mod tests {
             assert!(snapshot.panes.contains_key(id));
         }
         let mut snapshot = Snapshot::default();
-        let panes =
-            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Mcp), false);
+        let panes = add_session_panes_for_view(
+            &mut snapshot,
+            &session,
+            Some(SessionView::Mcp),
+            Coverage::Complete,
+        );
         assert!(panes.mcp.is_some());
         assert!(panes.usage.is_none() && panes.review.is_none());
     }

@@ -1,6 +1,10 @@
 use super::*;
 use agenturm_kernel::{ExtensionId, FileChange, FileEdit, ObservationIdentity};
 
+fn project(evidence: &[&Observation], partial: bool) -> Review {
+    super::project(evidence, Coverage::for_page(true, partial))
+}
+
 fn event(at: u64, kind: ObservationKind) -> Observation {
     let mut identity = ObservationIdentity::session("session");
     identity.turn_id = Some("turn".into());

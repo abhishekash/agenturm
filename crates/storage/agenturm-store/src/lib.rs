@@ -2665,6 +2665,7 @@ impl Store {
         };
         let (projection, filter) = match trace_link {
             TraceLink::Projected(projection) => history_projection::selection(projection),
+            TraceLink::Review => (Some("review"), None),
             _ => (None, None),
         };
         if query.limit == 0 || query.limit > MAX_DURABLE_SNAPSHOT_OBSERVATIONS {
@@ -2718,11 +2719,23 @@ impl Store {
                 receipt_watermark,
             )?;
         }
+        if matches!(trace_link, TraceLink::Review) {
+            history_projection::projected_cursor_kind(
+                connection,
+                query,
+                turn_id,
+                worker_filter,
+                allowed_sources,
+                receipt_watermark,
+                history_projection::REVIEW_FILTER,
+            )?;
+        }
         let exact_projection_filter = match projection {
             Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
             Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
             Some("permissions") => history_projection::PERMISSIONS_FILTER,
             Some("work_log") => history_projection::WORK_LOG_FILTER,
+            Some("review") => history_projection::REVIEW_FILTER,
             _ => "1",
         };
         // Trace and MCP pages are sparse in most stores. Bind their kind set as
@@ -2827,8 +2840,9 @@ impl Store {
                    WHEN 'relationships' THEN json_extract(observation.kind_json,'$.kind') IN ('relationship','worker_spawn','worker_launch')
                    WHEN 'workflow_alerts' THEN ({exact_projection_filter})
                    WHEN 'request_transitions' THEN ({exact_projection_filter})
-                   WHEN 'permissions' THEN ({exact_projection_filter})
-                    WHEN 'work_log' THEN ({exact_projection_filter})
+                    WHEN 'permissions' THEN ({exact_projection_filter})
+                     WHEN 'work_log' THEN ({exact_projection_filter})
+                    WHEN 'review' THEN ({exact_projection_filter})
                    ELSE ?16 IS NULL
                END
                AND {cursor_filter}
@@ -6621,6 +6635,82 @@ mod tests {
             .unwrap();
         assert!(old.lifecycle.is_none());
         assert_eq!(new.lifecycle.as_ref().unwrap().state, "completed");
+    }
+
+    #[test]
+    fn review_resolves_corrections_before_filtering_the_session_worker_and_turn() {
+        let mut writer = Store::open(":memory:").unwrap();
+        let cases = [
+            ("moved-session", "new-session", "old-worker", "old-turn"),
+            ("moved-worker", "old-session", "new-worker", "old-turn"),
+            ("moved-turn", "old-session", "old-worker", "new-turn"),
+        ];
+        let originals = cases
+            .iter()
+            .map(|(id, ..)| {
+                let mut row = event(id, "old-session", 200);
+                row.identity.worker_id = Some("old-worker".into());
+                row.identity.turn_id = Some("old-turn".into());
+                row.kind = ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                };
+                row
+            })
+            .collect::<Vec<_>>();
+        let first = batch("review-originals", originals.clone());
+        writer.commit_batch(&first).unwrap();
+        let pin = writer
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let corrections = originals
+            .into_iter()
+            .zip(cases)
+            .map(|(mut row, (_, session, worker, turn))| {
+                row.revision = 1;
+                row.observed_at_unix_ns = 100;
+                row.identity.session_id = Some(session.into());
+                row.identity.worker_id = Some(worker.into());
+                row.identity.turn_id = Some(turn.into());
+                row.kind = ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                };
+                row
+            })
+            .collect();
+        writer
+            .commit_batch(&batch_after(
+                "review-corrections",
+                "cursor-1",
+                "cursor-2",
+                corrections,
+            ))
+            .unwrap();
+        let mut query = ObservationQuery {
+            harness_id: Some(first.source_id),
+            session_id: Some("old-session".into()),
+            ..ObservationQuery::latest(10)
+        };
+        let exact = |query: &ObservationQuery| {
+            writer
+                .query_review_history(query, Some("old-turn"), Some(Some("old-worker")))
+                .unwrap()
+        };
+        assert!(exact(&query).observations.is_empty());
+        let session = writer.query_review_history(&query, None, None).unwrap();
+        assert_eq!(session.observations.len(), 2);
+        assert!(session.observations.iter().all(|row| row.revision == 1));
+        let worker = writer
+            .query_review_history(&query, None, Some(Some("old-worker")))
+            .unwrap();
+        assert_eq!(worker.observations.len(), 1);
+        assert_eq!(worker.observations[0].event_id, "moved-turn");
+        query.snapshot_id = Some(pin);
+        let old = exact(&query);
+        assert_eq!(old.observations.len(), 3);
+        assert!(old.observations.iter().all(|row| row.revision == 0));
     }
 
     #[test]

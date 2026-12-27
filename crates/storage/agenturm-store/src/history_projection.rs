@@ -4,6 +4,26 @@ use super::*;
 use agenturm_kernel::retained_history::HistoryProjection;
 
 impl Store {
+    /// Read current review evidence at the pinned watermark. Corrections can
+    /// move an event to a different owner, turn, or part of the timeline.
+    pub fn query_review_history(
+        &self,
+        query: &ObservationQuery,
+        turn_id: Option<&str>,
+        worker_filter: Option<Option<&str>>,
+    ) -> Result<ObservationPage> {
+        let transaction = self.connection.unchecked_transaction()?;
+        Self::query_history_in(
+            &transaction,
+            query,
+            turn_id,
+            worker_filter,
+            TraceLink::Review,
+            None,
+            false,
+        )
+    }
+
     pub fn query_projected_history(
         &self,
         query: &ObservationQuery,
@@ -115,6 +135,8 @@ pub(super) const PERMISSIONS_FILTER: &str = retained_session_facts!(
          AND json_extract(observation.kind_json,'$.request_kind')='approval')"
 );
 
+pub(super) const REVIEW_FILTER: &str = retained_session_facts!("1");
+
 /// Work-log kinds only. Mirrors the app work-log projection exclusions:
 /// usage/cost/metrics/host/trace-internal records never become actions,
 /// so they must not consume the bounded page either.
@@ -136,10 +158,42 @@ pub(super) fn require_cursor(
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
     receipt_watermark: i64,
 ) -> Result<()> {
-    const INVALID: StoreError =
-        StoreError::Invalid("history cursor does not match the projected scope");
+    let workflow_filter = match projection {
+        HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
+        HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
+        HistoryProjection::Permissions => PERMISSIONS_FILTER,
+        HistoryProjection::WorkLog => WORK_LOG_FILTER,
+        _ => "1",
+    };
+    if let Some(kind) = projected_cursor_kind(
+        connection,
+        query,
+        turn_id,
+        worker_filter,
+        allowed_sources,
+        receipt_watermark,
+        workflow_filter,
+    )? && !matches_projection(&kind, projection)
+    {
+        return Err(INVALID_PROJECTED_CURSOR);
+    }
+    Ok(())
+}
+
+const INVALID_PROJECTED_CURSOR: StoreError =
+    StoreError::Invalid("history cursor does not match the projected scope");
+
+pub(super) fn projected_cursor_kind(
+    connection: &Connection,
+    query: &ObservationQuery,
+    turn_id: Option<&str>,
+    worker_filter: Option<Option<&str>>,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    receipt_watermark: i64,
+    filter: &str,
+) -> Result<Option<ObservationKind>> {
     let Some(position) = query.before.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     if agenturm_kernel::is_host_source(&position.harness_id)
         || query
@@ -149,15 +203,8 @@ pub(super) fn require_cursor(
         || allowed_sources
             .is_some_and(|sources| !sources.iter().any(|id| id.as_str() == position.harness_id))
     {
-        return Err(INVALID);
+        return Err(INVALID_PROJECTED_CURSOR);
     }
-    let workflow_filter = match projection {
-        HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
-        HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
-        HistoryProjection::Permissions => PERMISSIONS_FILTER,
-        HistoryProjection::WorkLog => WORK_LOG_FILTER,
-        _ => "1",
-    };
     let sql = format!(
         "SELECT observation.kind_json
            FROM agenturm_observations AS observation
@@ -168,7 +215,7 @@ pub(super) fn require_cursor(
             AND (?6 IS NULL OR observation.session_id=?6)
             AND (?7 IS NULL OR observation.turn_id=?7)
             AND (?8=0 OR observation.worker_id IS ?9)
-            AND ({workflow_filter})",
+            AND ({filter})",
     );
     let kind_json = connection
         .query_row(
@@ -187,12 +234,8 @@ pub(super) fn require_cursor(
             |row| row.get::<_, String>(0),
         )
         .optional()?
-        .ok_or(INVALID)?;
-    let kind = serde_json::from_str::<ObservationKind>(&kind_json)?;
-    if !matches_projection(&kind, projection) {
-        return Err(INVALID);
-    }
-    Ok(())
+        .ok_or(INVALID_PROJECTED_CURSOR)?;
+    Ok(Some(serde_json::from_str(&kind_json)?))
 }
 
 fn matches_projection(kind: &ObservationKind, projection: &HistoryProjection) -> bool {
