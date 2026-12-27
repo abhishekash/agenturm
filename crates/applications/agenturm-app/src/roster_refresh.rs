@@ -16,6 +16,8 @@ pub(super) struct DatabaseStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    created: Option<SystemTime>,
     length: u64,
     modified: Option<SystemTime>,
 }
@@ -25,6 +27,30 @@ pub(super) fn database_stamp(path: &Path) -> Option<DatabaseStamp> {
 }
 
 impl DatabaseStamp {
+    /// An in-process roster proof. The file's path and metadata stay out of
+    /// the commands and screens that carry the opaque binding.
+    pub(super) fn history_file_binding(self) -> Option<[u8; 32]> {
+        #[cfg(unix)]
+        {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(b"agenturm-cockpit-history-file/1");
+            digest.update(self.device.to_be_bytes());
+            digest.update(self.inode.to_be_bytes());
+            if let Some(created) = self
+                .created
+                .and_then(|created| created.duration_since(SystemTime::UNIX_EPOCH).ok())
+            {
+                digest.update(created.as_nanos().to_be_bytes());
+            }
+            Some(digest.finalize().into())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn read(path: &Path) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         if !metadata.is_file() {
@@ -41,6 +67,8 @@ impl DatabaseStamp {
                 use std::os::unix::fs::MetadataExt;
                 metadata.ino()
             },
+            #[cfg(unix)]
+            created: metadata.created().ok(),
             length: metadata.len(),
             modified: metadata.modified().ok(),
         })

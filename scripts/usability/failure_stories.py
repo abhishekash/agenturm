@@ -56,7 +56,7 @@ def cockpit(fixture, size, *, monochrome=False, verify_exit=False):
             send("wait-exit")
 
 
-def recovered_fixture(root, binaries, *, newer=0):
+def recovered_fixture(root, binaries, *, newer=0, replacement=False):
     f = Fixture(root, binaries)
     start = datetime.now(UTC) - timedelta(minutes=1)
 
@@ -70,11 +70,12 @@ def recovered_fixture(root, binaries, *, newer=0):
     rows = [
         {"type": "session", "id": RECOVERED_SESSION, "timestamp": stamp(0)},
         message(1, "request", "user", content=PROMPT),
-        message(2, "failed-test", "bashExecution", command="cargo test -p checkout", exitCode=1,
+        message(2, "failed-test", "bashExecution", command="cargo test -p checkout", exitCode=0 if replacement else 1,
                 cancelled=False, output=CANARY),
         message(3, "passing-retry", "bashExecution", command="cargo test -p checkout", exitCode=0,
                 cancelled=False),
-        message(4, "completed", "assistant", stopReason="stop", content=[{"type": "text", "text": "Recovered"}]),
+        message(4, "completed", "assistant", stopReason="error" if replacement else "stop",
+                content=[{"type": "text", "text": "Synthetic provider outcome"}]),
     ]
     for i in range(newer):
         rows.append(message(5 + i, f"routine-{i}", "assistant", stopReason="stop",
@@ -233,6 +234,36 @@ def recovered(root, binaries, baseline):
             wait("›   Pi session", "Ready", "Esc clear search")
             key("q")
     print("recovered: recorded-failure key/palette, pinned scope, Esc, resize, monochrome and PTY exit")
+    check_replaced_archive(f, binaries, coverage["snapshot_id"])
+
+
+def check_replaced_archive(original, binaries, snapshot):
+    with tempfile.TemporaryDirectory(prefix="agenturm-failure-replacement-") as root:
+        replacement = recovered_fixture(root, binaries, replacement=True)
+        candidates, coverage = failure_page(replacement, RECOVERED_SOURCE, RECOVERED_SESSION)
+        require(coverage["snapshot_id"] == snapshot, "replacement must reuse the numeric snapshot")
+        require([row["kind"] for row in candidates] == ["lifecycle"],
+                "replacement must carry a different failure for the same scope")
+        with cockpit(original, (80, 24), verify_exit=True) as (key, wait, _):
+            wait("›   Pi session", "Ready", "Recorded failures")
+            key("p")
+            wait("Paused")
+            key("N")
+            wait("Check failed", "Tool failed")
+            key("\x1b")
+            wait("Paused", "Ready")
+            replacement.db.replace(original.db)
+            key("N")
+            wait("Selected history changed", absent=("Check failed", "Lifecycle failed"))
+            key("\x1b")
+            key("p")
+            key("R")
+            wait("Pi session", "Failed", absent=("Ready", "Paused"))
+            key("N")
+            wait("Lifecycle failed", absent=("Check failed", "Selected history changed"))
+            key("\x1b")
+            key("q")
+    print("recovered: same-snapshot archive replacement rejected until roster refresh")
 
 
 def older_page(root, binaries, baseline):

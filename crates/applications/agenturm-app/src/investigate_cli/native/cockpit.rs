@@ -8,6 +8,8 @@ use agenturm_ui::{
 
 const HISTORY_CHANGED: &str =
     "Investigation history changed. Reopen the cockpit and select fresh evidence.";
+const SELECTED_HISTORY_CHANGED: &str =
+    "Selected history changed. Return to Agents and refresh before searching again.";
 
 fn bind_history(workspace: &Path, identity: Option<&str>) -> Result<String, String> {
     hash((
@@ -67,9 +69,7 @@ pub(crate) fn failures(
     workspace: &Path,
 ) -> Result<WorkResult, String> {
     let identity = store.workspace_history_identity();
-    if request.history_identity.is_some() && request.history_identity != identity {
-        return Err(HISTORY_CHANGED.into());
-    }
+    validate_failure_history(request, identity.as_deref(), workspace)?;
     let history = bind_history(workspace, identity.as_deref())?;
     let private = identity.is_some() && store.allows_private_capture();
     let search = failures::FailureSearch::for_cockpit(request)?;
@@ -88,6 +88,16 @@ pub(crate) fn failures(
         ));
         Ok(())
     })?;
+    if request.selected_history.is_some() {
+        validate_failure_history(
+            request,
+            store.workspace_history_identity().as_deref(),
+            workspace,
+        )?;
+        if request.snapshot_id != Some(coverage.snapshot_id) {
+            return Err(SELECTED_HISTORY_CHANGED.into());
+        }
+    }
     Ok(WorkResult::Investigation(Box::new(InvestigationPage {
         rows,
         history_identity: identity,
@@ -97,6 +107,41 @@ pub(crate) fn failures(
         unavailable: 0,
         next_cursor: coverage.next_cursor,
     })))
+}
+
+fn validate_failure_history(
+    request: &InvestigationRead,
+    identity: Option<&str>,
+    workspace: &Path,
+) -> Result<(), String> {
+    let history_matches =
+        request.history_identity.is_none() || request.history_identity.as_deref() == identity;
+    let Some(selection) = &request.selected_history else {
+        return history_matches
+            .then_some(())
+            .ok_or_else(|| HISTORY_CHANGED.into());
+    };
+    if !history_matches {
+        return Err(SELECTED_HISTORY_CHANGED.into());
+    }
+    if let Some(file) = selection.local_file {
+        if crate::roster_refresh::database_stamp(workspace)
+            .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
+            != Some(file)
+        {
+            return Err(SELECTED_HISTORY_CHANGED.into());
+        }
+    } else if request.history_identity.is_none()
+        && request
+            .snapshot_id
+            .and_then(|snapshot| snapshot.incarnation())
+            .is_none()
+    {
+        return Err(
+            "The reader cannot verify the selected history. Refresh Agents and try again.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn search(
@@ -281,7 +326,7 @@ fn private_command(
 mod tests {
     use super::*;
     use agenturm_kernel::ObservationIdentity;
-    use agenturm_ui::{WorkAnchor, WorkCommand};
+    use agenturm_ui::{SelectedHistory, WorkAnchor, WorkCommand};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -342,6 +387,7 @@ mod tests {
             history_identity: Some(original_identity.clone()),
             snapshot_id: Some(selected),
             cursor: None,
+            selected_history: None,
         };
 
         let open = |store: &Store| {
@@ -357,8 +403,23 @@ mod tests {
             Ok(WorkResult::Investigation(_))
         ));
         assert!(matches!(open(&replacement_writer), Err(error) if error == HISTORY_CHANGED));
+        let mut strict = request(InvestigationKind::Failures);
+        strict.history_identity = None;
+        strict.selected_history = Some(SelectedHistory { local_file: None });
+        assert!(matches!(failures(&strict, &original_writer, &original),
+            Err(error) if error.contains("cannot verify the selected history")));
+        strict.selected_history = Some(SelectedHistory {
+            local_file: crate::roster_refresh::database_stamp(&original)
+                .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding),
+        });
+        assert!(matches!(
+            failures(&strict, &original_writer, &original),
+            Ok(WorkResult::Investigation(_))
+        ));
         drop(replacement_writer);
         std::fs::rename(&replacement, &original).unwrap();
+        assert!(matches!(failures(&strict, &original_writer, &original),
+            Err(error) if error == SELECTED_HISTORY_CHANGED));
         assert!(matches!(open(&original_writer), Err(error) if error == HISTORY_CHANGED));
         let WorkResult::Investigation(page) = failures(
             &request(InvestigationKind::Failures),

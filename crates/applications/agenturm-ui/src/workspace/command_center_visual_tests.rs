@@ -160,6 +160,7 @@ fn fixture() -> AgentList {
     agents.update(SessionCatalog {
         sessions,
         request_continuation: None,
+        local_history_file: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "fixture-cursor-opaque".into(),
@@ -195,6 +196,7 @@ fn long_catalog(len: usize) -> SessionCatalog {
     SessionCatalog {
         sessions,
         request_continuation: None,
+        local_history_file: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "long-catalog-cursor".into(),
@@ -392,6 +394,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         sessions: vec![row],
         older: None,
         request_continuation: None,
+        local_history_file: None,
         notice: None,
         local_day: 1..u64::MAX,
     });
@@ -624,6 +627,7 @@ fn mixed_provider_roster_shows_each_agent_name_in_full() {
     agents.update(SessionCatalog {
         sessions: vec![codex, claude],
         request_continuation: None,
+        local_history_file: None,
         older: None,
         notice: None,
         local_day: 1..u64::MAX,
@@ -1087,6 +1091,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             sessions,
             older: None,
             request_continuation: None,
+            local_history_file: None,
             notice: None,
             local_day: 1..u64::MAX,
         },
@@ -1768,6 +1773,7 @@ fn command_center_pinned_frames_distinguish_loading_empty_and_failure() {
                     sessions: vec![],
                     older: None,
                     request_continuation: None,
+                    local_history_file: None,
                     notice: None,
                     local_day: 1..u64::MAX,
                 });

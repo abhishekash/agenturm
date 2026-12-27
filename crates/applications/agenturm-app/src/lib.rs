@@ -2017,6 +2017,7 @@ pub fn execute_cockpit_with_extensions(
     install_process_extensions(&mut app, &extensions)?;
     // Report an invalid explicit archive before entering the terminal, and
     // let the refresh worker reuse that read-only connection.
+    let archive_database = db.and_then(roster_refresh::database_stamp);
     let archive = db
         .map(Store::open_read_only)
         .transpose()
@@ -2038,7 +2039,9 @@ pub fn execute_cockpit_with_extensions(
         });
         Ok::<_, String>(startup)
     };
-    let lane = |mut app: AgenturmApp, mut store: Option<Store>| {
+    let lane = |mut app: AgenturmApp| {
+        let mut store: Option<Store> = None;
+        let mut database = None;
         move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
             let startup = open()?;
             if cancel.load(Ordering::Acquire) {
@@ -2064,11 +2067,13 @@ pub fn execute_cockpit_with_extensions(
                 }
                 request => request,
             };
-            if store.is_none() {
+            let current_database = roster_refresh::database_stamp(&startup.db);
+            if store.is_none() || database != current_database {
                 store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open history failed: {error}"))?,
                 );
+                database = current_database;
             }
             let native_sources = matches!(
                 request,
@@ -2104,13 +2109,14 @@ pub fn execute_cockpit_with_extensions(
                         &cancel,
                     )
                 })
+                .map(|response| bind_roster_file(response, &startup.db, database))
         }
     };
     let ui_stop = Arc::new(AtomicBool::new(false));
-    let mut commands = lane(AgenturmApp::default_composition(), None);
-    let foreground = lane(app, None);
+    let mut commands = lane(AgenturmApp::default_composition());
+    let foreground = lane(app);
     let mut roster_store = archive;
-    let mut roster_database = None;
+    let mut roster_database = archive_database;
     let mut roster_revision = None;
     let mut first_roster = true;
     let exit = agenturm_ui::run_workspace_with_tracing(
@@ -2127,12 +2133,7 @@ pub fn execute_cockpit_with_extensions(
                 return Err("Roster read cancelled".into());
             }
             let current_database = roster_refresh::database_stamp(&startup.db);
-            if roster_store.is_some() && roster_database.is_none() {
-                roster_database = current_database;
-            }
-            if roster_store.is_none()
-                || (roster_database.is_some() && roster_database != current_database)
-            {
+            if roster_store.is_none() || roster_database != current_database {
                 roster_store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open roster history failed: {error}"))?,
@@ -2168,8 +2169,11 @@ pub fn execute_cockpit_with_extensions(
                                 &mut catalog,
                                 "Loading run states and task details…".into(),
                             );
-                            if !publish(WorkspaceResponse::Sessions(catalog))
-                                || cancel.load(Ordering::Acquire)
+                            if !publish(bind_roster_file(
+                                WorkspaceResponse::Sessions(catalog),
+                                &startup.db,
+                                roster_database,
+                            )) || cancel.load(Ordering::Acquire)
                             {
                                 return Err("Roster read cancelled".into());
                             }
@@ -2202,13 +2206,15 @@ pub fn execute_cockpit_with_extensions(
                                 .or_else(|| native_session_context::configured_sources(&startup.db))
                         },
                         &cancel,
-                        publish,
+                        &mut |response| {
+                            publish(bind_roster_file(response, &startup.db, roster_database))
+                        },
                     );
                     // The recent subset still needs a full page even on an idle database.
                     if !loading_older && result.is_ok() && !cancel.load(Ordering::Acquire) {
                         roster_revision = revision.map(|revision| (revision, Instant::now()));
                     }
-                    result
+                    result.map(|response| bind_roster_file(response, &startup.db, roster_database))
                 })
         },
         Arc::clone(&ui_stop),
@@ -2487,6 +2493,21 @@ fn append_roster_notice(catalog: &mut SessionCatalog, status: String) {
     });
 }
 
+fn bind_roster_file(
+    mut response: WorkspaceResponse,
+    db: &std::path::Path,
+    database: Option<roster_refresh::DatabaseStamp>,
+) -> WorkspaceResponse {
+    if let WorkspaceResponse::Sessions(catalog) = &mut response {
+        let current = roster_refresh::database_stamp(db)
+            .and_then(roster_refresh::DatabaseStamp::history_file_binding);
+        catalog.local_history_file = database
+            .and_then(roster_refresh::DatabaseStamp::history_file_binding)
+            .filter(|opened| current == Some(*opened));
+    }
+    response
+}
+
 fn query_roster_page(
     store: &impl HistoryReader,
     before: Option<SessionCursor>,
@@ -2593,6 +2614,7 @@ fn basic_session_catalog(
     });
     SessionCatalog {
         sessions,
+        local_history_file: None,
         older,
         request_continuation: None,
         notice: page

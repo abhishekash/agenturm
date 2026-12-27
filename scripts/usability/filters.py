@@ -77,7 +77,7 @@ def replay_roster(fixture, size):
             ready = frame("[Ready 1]", "Ship fix", absent=["New worker", "Retry bill"])
             click(ready, "All 3")
         else:
-            click(today, "Tab change")
+            click(today, "Tab filter")
             frame("[Attention 1]", "Retry bill", absent=["New worker", "Ship fix"])
             key("\x1b[Z")
         frame("[All 3]", "3 shown")

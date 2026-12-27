@@ -777,6 +777,13 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         &group,
         Target::Key(KeyCode::Char('G')),
     );
+    let tab = Span::styled("Tab filter", theme::muted());
+    pointer.span(
+        area,
+        history_x + history.width() as u16 + 4 + group.width() as u16,
+        &tab,
+        Target::Key(KeyCode::Tab),
+    );
     let time = Line::from(vec![
         Span::raw(" "),
         today,
@@ -784,6 +791,8 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         history,
         Span::raw("  "),
         group,
+        Span::raw("  "),
+        tab,
     ]);
 
     let states = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -852,10 +861,6 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
             count(counts.filters[agents.filter as usize])
         );
         add(control(&label, true), Target::Key(KeyCode::Tab));
-        add(
-            Span::styled("Tab change", theme::muted()),
-            Target::Key(KeyCode::Tab),
-        );
     }
     if let Some(span) = failed_runs {
         add(span, Target::Key(KeyCode::Char('E')));
@@ -1535,7 +1540,6 @@ fn draw_with_window(
             ("↑↓", "select"),
             ("Enter", "inspect"),
             ("/", "search"),
-            ("Tab", "filter"),
             ("M", "permissions"),
             (":", "commands"),
             ("?", "help"),

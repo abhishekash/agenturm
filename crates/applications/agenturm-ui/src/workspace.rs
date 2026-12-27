@@ -178,6 +178,9 @@ pub struct RequestContinuation {
 #[derive(Clone)]
 pub struct SessionCatalog {
     pub sessions: Vec<RecordedSession>,
+    /// Opaque proof of the local file that supplied the page. Other readers
+    /// bind the selection with their history identity or read incarnation.
+    pub local_history_file: Option<[u8; 32]>,
     pub older: Option<SessionCursor>,
     pub request_continuation: Option<RequestContinuation>,
     pub notice: Option<String>,
@@ -505,7 +508,8 @@ impl AgentList {
         let Some(snapshot) = current.sessions.first().map(|row| row.snapshot_id) else {
             return false;
         };
-        current.older == incoming.older
+        current.local_history_file == incoming.local_history_file
+            && current.older == incoming.older
             && current.sessions.len() >= len
             && incoming.sessions.len() >= len
             && current
@@ -524,6 +528,8 @@ impl AgentList {
                 .all(|(a, b)| {
                     a.harness_id == b.harness_id
                         && a.session_id == b.session_id
+                        && a.worker_id == b.worker_id
+                        && a.history_identity == b.history_identity
                         && a.review_version == b.review_version
                 })
     }
@@ -4486,6 +4492,10 @@ impl Workspace {
             WorkAnchor::from(row),
             row.history_identity.clone(),
             row.snapshot_id,
+            self.agents
+                .catalog
+                .as_ref()
+                .and_then(|page| page.local_history_file),
         );
         let read = investigation.initial_failure_read();
         self.cancel_foreground_read();
@@ -7556,6 +7566,7 @@ mod tests {
     pub(super) fn catalog(sessions: Vec<RecordedSession>) -> SessionCatalog {
         SessionCatalog {
             sessions,
+            local_history_file: None,
             older: None,
             request_continuation: None,
             notice: None,
@@ -7566,6 +7577,7 @@ mod tests {
     fn catalog_at(sessions: Vec<RecordedSession>, day_start_unix_ns: u64) -> SessionCatalog {
         SessionCatalog {
             sessions,
+            local_history_file: None,
             older: None,
             request_continuation: None,
             notice: None,

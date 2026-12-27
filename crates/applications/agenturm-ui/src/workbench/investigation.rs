@@ -64,6 +64,13 @@ pub struct InvestigationRead {
     pub history_identity: Option<String>,
     pub snapshot_id: Option<ReadSnapshot>,
     pub cursor: Option<String>,
+    pub selected_history: Option<SelectedHistory>,
+}
+
+/// A shortcut must prove its selected history even when an older archive has
+/// no persisted history identity.
+pub struct SelectedHistory {
+    pub local_file: Option<[u8; 32]>,
 }
 
 pub struct InvestigationMatch {
@@ -102,6 +109,7 @@ pub(crate) struct Investigation {
     snapshot_id: Option<ReadSnapshot>,
     all_sources: bool,
     recorded_failures: bool,
+    local_history_file: Option<[u8; 32]>,
     kind: usize,
     query: String,
     page: Option<InvestigationPage>,
@@ -122,6 +130,7 @@ impl Investigation {
         Self {
             all_sources: owner.is_none(),
             recorded_failures: false,
+            local_history_file: None,
             owner,
             history_identity,
             snapshot_id,
@@ -139,9 +148,11 @@ impl Investigation {
         owner: WorkAnchor,
         history_identity: Option<String>,
         snapshot_id: ReadSnapshot,
+        local_history_file: Option<[u8; 32]>,
     ) -> Self {
         let mut investigation = Self::new(Some(owner), history_identity, Some(snapshot_id));
         investigation.recorded_failures = true;
+        investigation.local_history_file = local_history_file;
         investigation
     }
 
@@ -199,6 +210,9 @@ impl Investigation {
             history_identity: self.history_identity.clone(),
             snapshot_id: self.snapshot_id,
             cursor,
+            selected_history: self.recorded_failures.then_some(SelectedHistory {
+                local_file: self.local_history_file,
+            }),
         })
     }
 
@@ -414,16 +428,19 @@ impl Investigation {
             .or(coverage)
             .unwrap_or_else(|| "Bounded retained evidence · page-local results".into());
         let snapshot = self.page.as_ref().map_or_else(String::new, |page| {
-            format!(
-                "Page {} · Snapshot {}{}",
-                self.page_number,
-                page.snapshot_id,
-                if page.next_cursor.is_none() {
-                    " · end of scope"
-                } else {
-                    " · page-local"
-                }
-            )
+            let coverage = if page.next_cursor.is_none() {
+                "end of scope"
+            } else {
+                "page-local"
+            };
+            let page_number = self.page_number;
+            let snapshot = page.snapshot_id;
+            let full = format!("Page {page_number} · Snapshot {snapshot} · {coverage}");
+            if self.recorded_failures && full.chars().count() > usize::from(footer.width) {
+                format!("Page {page_number} · {coverage} · Snapshot {snapshot}")
+            } else {
+                full
+            }
         });
         let scope_hint = if !self.recorded_failures && !kind.is_private() && self.owner.is_some() {
             " · s scope"
