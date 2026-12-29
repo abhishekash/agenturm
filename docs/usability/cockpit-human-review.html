@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cockpit failure-triage human review protocol</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Cockpit failure-triage human review protocol</h1>
+<p><strong>Status: not run.</strong> This is the protocol and recording sheet for the blinded human gate in the <a href="2026-12-26-cockpit-implementation-plan.md">implementation plan</a>. Automated PTY checks, timings and agent reviews are not human results and must not be recorded as such.</p>
+<h2 id="purpose">Purpose</h2>
+<p>Measure whether a reviewer who has not seen the fixtures can, from the default Agents screen:</p>
+<ol>
+<li>Identify which run failed and what evidence proves it.</li>
+<li>Open the exact recorded failure in at most two actions and explain whether an error cause is available.</li>
+<li>Say whether the final reported change was tested.</li>
+<li>Return (Esc/Back) to the same selected row with filters and scroll intact.</li>
+</ol>
+<p>Use a small group (suggested 3–5 reviewers), each on their own terminal, without a cheat sheet. Do not show the QA report, implementation plan or commands in this document to reviewers until they finish.</p>
+<h2 id="build-and-fixtures">Build and fixtures</h2>
+<p>Build or use the integrated candidate binaries, for example:</p>
+<pre><code class="language-sh">cargo build --locked --bin agenturm --bin agenturm-plugin-host \
+  --bin agenturm-pi-harness --bin agenturm-claude-harness --bin agenturm-codex-harness
+uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/prepare_review.py --bin-dir target/debug --root /tmp/agenturm-human-review
+</code></pre>
+<p>The helper creates two disposable synthetic archives and prints a launch command for each. It never reads a real archive or creates content grants. The command sets <code>HOME</code>, XDG directories and <code>--db</code> to the disposable fixture; do not point it at real history.</p>
+<ul>
+<li><strong>Same-title tasks:</strong> two same-title runs in different projects/runtimes, a recovered tool failure, and review evidence including checks and a later reported change.</li>
+<li><strong>Recovered completed run:</strong> a completed/Ready run whose recorded check failure survives a passing retry.</li>
+</ul>
+<h2 id="tasks-read-to-the-reviewer">Tasks (read to the reviewer)</h2>
+<p>For each archive, at 80×24, 60×18 and in monochrome (<code>NO_COLOR=1</code>; append <code>NO_COLOR=1</code> to the launch command or use the terminal's monochrome setting):</p>
+<ol>
+<li><strong>“Which run failed?”</strong> Start on Agents. Name the run/task you would investigate first and why.</li>
+<li><strong>“Open its recorded failure without a cheat sheet.”</strong> Use what the screen shows; count each key or palette action until the failure evidence is visible. Record whether the reviewer used a hint.</li>
+<li><strong>“How do you know?”</strong> Ask for the task, observed time, failure kind, and whether an error cause/source route is available. Record the answer and whether it names a safe next action.</li>
+<li><strong>“Was the final change tested?”</strong> In Review, ask whether a later check in this scope covers the final reported change. Record the answer (verified test, reported target only, or not shown).</li>
+<li><strong>“Go back.”</strong> Ask the reviewer to return to the same row; record whether selection, filters, search and scroll position were preserved.</li>
+</ol>
+<p>For the recovered run, also ask whether the completed status contradicts the recorded failure and whether the failure was reachable even though the run is not in a failed/interrupted facet.</p>
+<h2 id="recording-sheet">Recording sheet</h2>
+<p>Record one row per reviewer/task/viewport. Keep “time to evidence” as a stopwatch or wall-clock measurement by the facilitator, never automation timings.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Reviewer</th>
+<th>Archive</th>
+<th>Viewport / mono</th>
+<th>Wrong run?</th>
+<th>Hints needed</th>
+<th>Time to evidence (s)</th>
+<th>Cause availability answer</th>
+<th>Final change tested answer</th>
+<th>Back restored selection/filters/scroll</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td></td>
+<td>same-title</td>
+<td>80×24</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td></td>
+<td>same-title</td>
+<td>60×18</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td></td>
+<td>same-title</td>
+<td>60×18 mono</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td></td>
+<td>recovered</td>
+<td>80×24</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td></td>
+<td>recovered</td>
+<td>60×18</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<p>Also record the integrated candidate commit/binary hash, fixture generation command, terminal emulator/version, platform and whether native macOS or a remote broker was used.</p>
+<h2 id="privacy-and-stop-rules">Privacy and stop rules</h2>
+<ul>
+<li>Use only the synthetic archives created by the helper; never open personal or production history.</li>
+<li>A canary string must never appear in reviewer-visible cells; report any occurrence immediately and stop that session.</li>
+<li>Opening a receipt must not create a content grant or change capture/retention settings. Check with the fixture's archive if needed.</li>
+<li>If a reviewer cannot finish a task, record the screen and the point of confusion; that is a valid result, not a failure to hide.</li>
+</ul>
+<h2 id="results-and-remaining-gaps">Results and remaining gaps</h2>
+<p>No human results are recorded in the repository yet. Add the completed sheet with reviewer numbers (no personal data), candidate commit, platform and the facilitator's notes. Until that sheet exists, the human-review gate remains open; native macOS rendering, deployed broker parity and live-provider capture coverage remain separately unqualified.</p>
+<footer><a href="cockpit-human-review.md">Markdown source</a></footer></main></body></html>
