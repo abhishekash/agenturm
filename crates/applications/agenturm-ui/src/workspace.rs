@@ -3254,6 +3254,15 @@ impl Workspace {
                 _ => {}
             }
         }
+        if key == KeyCode::Char('#')
+            && let Some(shown) = view.page.ui.toggle_references()
+        {
+            self.message = Some(format!(
+                "References {}",
+                if shown { "shown" } else { "hidden" }
+            ));
+            return true;
+        }
         if let Some(analytics::HistoryAnalytics::Metrics(browser)) = view.active_analytics_mut()
             && (key == KeyCode::Char('/') || browser.editing_filter())
         {
@@ -5111,7 +5120,7 @@ impl Workspace {
                 .into(),
         );
         collection.push(
-            "Coverage · recent backfill covers the latest 10 sessions per runtime within 48 hours; older data readable if retained; no older-backfill override."
+            "Coverage · recent backfill covers the latest 10 sessions per runtime updated within 48 hours; older or out-of-cap sessions remain readable only where already retained; there is no older-backfill override."
                 .into(),
         );
         collection.push(
@@ -5164,7 +5173,7 @@ impl Workspace {
             "Recorded findings are separate from collection health: press 7 for grouped recorded failure metadata; press s on an exact occurrence for its source route and availability."
                 .into(),
         );
-        let actions = self.help_actions(keymap::Context::CommandCenter);
+        let actions = self.help_actions(self.context());
         if !actions.is_empty() {
             collection.insert(0, format!("KEY ACTIONS  {}", actions.join(" · ")));
         }
@@ -5180,7 +5189,7 @@ impl Workspace {
     fn empty_decisions(&self) -> bool {
         self.work
             .as_ref()
-            .is_some_and(|work| work.decisions_visible() && !work.can_supersede_decision())
+            .is_some_and(Workbench::decisions_without_version)
     }
 
     fn help_actions(&mut self, context: keymap::Context) -> Vec<String> {
@@ -5225,6 +5234,9 @@ impl Workspace {
     }
 
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
+        if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
+            return Some("No decision version is selected");
+        }
         if self.work.as_ref().is_some_and(Workbench::editing)
             && !matches!(
                 id,
@@ -5371,9 +5383,6 @@ impl Workspace {
             | keymap::id::WORKFLOW_SETTINGS => {
                 (!self.work.as_ref().is_some_and(Workbench::workflow_visible))
                     .then_some("Open the Workflow inbox first")
-            }
-            keymap::id::TASK_DECISION_SUPERSEDE if self.empty_decisions() => {
-                Some("No decision version is selected")
             }
             keymap::id::TASK_DECISION_ADD | keymap::id::TASK_DECISION_SUPERSEDE => {
                 (!self.work.as_ref().is_some_and(Workbench::decisions_visible))
@@ -11110,11 +11119,8 @@ mod tests {
                 }
                 assert!(!text.contains("Unknown"), "{text}");
             }
-            if width >= 120 {
-                assert!(text.contains("Tab filter"), "{text}");
-            } else {
-                assert!(text.contains("Recorded failures"), "{text}");
-            }
+            assert!(text.contains("Tab filter"), "{text}");
+            assert!(text.contains("Recorded failures"), "{text}");
             assert!(!text.contains("Session inspector"));
             assert_eq!(agents.current().unwrap().session_id, "a-session");
         }
@@ -13963,6 +13969,147 @@ mod tests {
                 .lines()
                 .iter()
                 .any(|line| line.text.contains("Supersede"))
+        );
+        workspace.help.close();
+        let (sender, _) = mpsc::channel();
+        press(&mut workspace, &sender, KeyCode::Char('n'));
+        assert!(workspace.work.as_ref().is_some_and(Workbench::editing));
+        assert!(workspace.empty_decisions());
+        assert!(
+            !workspace
+                .palette_entries()
+                .iter()
+                .any(|entry| entry.key == keymap::id::TASK_DECISION_SUPERSEDE)
+        );
+        assert_eq!(
+            workspace.action_unavailable(keymap::id::TASK_DECISION_SUPERSEDE),
+            Some("No decision version is selected")
+        );
+        workspace.open_help();
+        let help = workspace_text(&mut workspace, 80, 24);
+        assert!(
+            !workspace
+                .help
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("Supersede")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn collection_diagnostics_actions_follow_the_opening_context() {
+        let (sender, _) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let row = session("harness.pi.fixture", "selected", "completed", None);
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('d'));
+        let command = workspace_text(&mut workspace, 80, 24);
+        assert!(command.contains("KEY ACTIONS"), "{command}");
+        assert!(command.contains("N Recorded failures"), "{command}");
+        assert!(command.contains("P Prompt history"), "{command}");
+        assert!(!command.contains("Selected session traces"), "{command}");
+        assert!(!command.contains("All-source Metrics"), "{command}");
+        press(&mut workspace, &sender, KeyCode::Esc);
+
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row.clone(), SessionView::Overview),
+            session_history_page(&["Session overview"]),
+        ));
+        press(&mut workspace, &sender, KeyCode::Char('d'));
+        let history_help = workspace_text(&mut workspace, 80, 24);
+        assert!(history_help.contains("KEY ACTIONS"), "{history_help}");
+        assert!(
+            history_help.contains("Selected session traces"),
+            "{history_help}"
+        );
+        assert!(
+            history_help.contains("All-source Metrics"),
+            "{history_help}"
+        );
+        assert!(history_help.contains("Esc Back"), "{history_help}");
+        assert!(
+            !history_help.contains("N Recorded failures"),
+            "{history_help}"
+        );
+        press(&mut workspace, &sender, KeyCode::Esc);
+
+        workspace.history.clear();
+        workspace.work = Some(Workbench::new(
+            WorkResult::Tasks {
+                items: vec![],
+                older: None,
+            },
+            None,
+        ));
+        workspace.run_action(&sender, keymap::id::DIAGNOSTICS);
+        let workbench_help = workspace_text(&mut workspace, 80, 24);
+        assert!(workbench_help.contains("KEY ACTIONS"), "{workbench_help}");
+        assert!(
+            workbench_help.contains("Search saved tasks"),
+            "{workbench_help}"
+        );
+        assert!(
+            workbench_help.contains("Task decisions"),
+            "{workbench_help}"
+        );
+        assert!(workbench_help.contains("Esc Back"), "{workbench_help}");
+        assert!(
+            !workbench_help.contains("N Recorded failures"),
+            "{workbench_help}"
+        );
+    }
+
+    #[test]
+    fn contextual_help_screen_keeps_words_intact_at_80x24() {
+        let (sender, _) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let row = session("harness.pi.fixture", "selected", "completed", None);
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('?'));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        let flat: String = screen
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch.is_whitespace() || "→—·:?/.,()-".contains(ch) {
+                    ch
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("Older open requests remain in History → Attention and Home"),
+            "{screen}"
+        );
+        assert!(flat.contains("N Recorded failures"), "{screen}");
+        assert!(flat.contains("P Prompt history"), "{screen}");
+        press(&mut workspace, &sender, KeyCode::Esc);
+
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row, SessionView::Overview),
+            session_history_page(&["Session overview"]),
+        ));
+        press(&mut workspace, &sender, KeyCode::Char('?'));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        let flat: String = screen
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch.is_whitespace() || "→—·:?/.,()-".contains(ch) {
+                    ch
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Selected session traces"), "{screen}");
+        assert!(flat.contains("All-source Metrics"), "{screen}");
+        assert!(flat.contains("Esc Back one layer"), "{screen}");
+        assert!(
+            flat.contains("Recorded lifecycle describes stored evidence, not live process state."),
+            "{screen}"
         );
     }
 

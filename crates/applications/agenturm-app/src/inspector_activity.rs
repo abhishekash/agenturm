@@ -1,5 +1,6 @@
 use agenturm_kernel::{
-    MetricRow, Observation, ObservationKind, ObservationQuery, ReadSnapshot, Snapshot,
+    MetricRow, Observation, ObservationKind, ObservationQuery, ObservationScope, ReadSnapshot,
+    Snapshot,
 };
 use agenturm_ui::{
     HistoryPage, OperationDetailEntry, OperationDetailKind, RecordedSession, RecordedTurn,
@@ -218,15 +219,61 @@ fn is_turn_end(state: &str) -> bool {
     matches!(state, "completed" | "interrupted" | "failed")
 }
 
-pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
+#[cfg(test)]
+pub(super) fn turn_page(snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
+    let runtime = crate::session_evidence::safe_runtime(&turn.harness_id);
+    let owner = format!(
+        "{runtime} {}",
+        if turn.worker_id.is_some() {
+            "worker"
+        } else {
+            "session"
+        }
+    );
+    turn_page_with_owner(snapshot, turn, None, &owner, &runtime)
+}
+
+pub(super) fn turn_page_with_owner(
+    mut snapshot: Snapshot,
+    turn: &RecordedTurn,
+    task: Option<&str>,
+    owner: &str,
+    runtime: &str,
+) -> HistoryPage {
     let latest = snapshot
         .observations
         .iter()
+        .filter(|row| {
+            row.harness_id.as_str() == turn.harness_id
+                && row.identity.scope == ObservationScope::Session
+                && row.identity.session_id.as_deref() == Some(turn.session_id.as_str())
+                && row.identity.worker_id == turn.worker_id
+                && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
+        })
         .map(|row| row.observed_at_unix_ns)
         .max()
         .unwrap_or(0)
         .max(turn.observed_at_unix_ns);
-    let mut rows = vec![
+    let mut rows = Vec::new();
+    if let Some(task) = task.map(str::trim).filter(|task| !task.is_empty()) {
+        rows.push(MetricRow {
+            label: "Task".into(),
+            value: task.to_owned(),
+        });
+    }
+    rows.extend([
+        MetricRow {
+            label: "Owner".into(),
+            value: owner.to_owned(),
+        },
+        MetricRow {
+            label: "Runtime".into(),
+            value: runtime.to_owned(),
+        },
+        MetricRow {
+            label: "Turn observed".into(),
+            value: agenturm_ui::time_format::timestamp(latest),
+        },
         MetricRow {
             label: "Turn owner".into(),
             value: if turn.worker_id.is_some() {
@@ -236,11 +283,7 @@ pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryP
             }
             .into(),
         },
-        MetricRow {
-            label: "Turn observed".into(),
-            value: agenturm_ui::time_format::timestamp(latest),
-        },
-    ];
+    ]);
     rows.extend(snapshot.observations.iter().rev().map(|row| {
         let (label, value) = crate::session_evidence::describe_observation(row);
         let value = if row.observed_at_unix_ns == 0 {
@@ -284,7 +327,18 @@ pub(super) fn turn_review_page(
     preview: bool,
     coverage: crate::session_evidence::turn_review::Coverage,
 ) -> HistoryPage {
-    let mut page = turn_page(snapshot, turn);
+    let runtime = crate::session_evidence::safe_runtime(&turn.harness_id);
+    let owner = task.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "{runtime} {}",
+            if turn.worker_id.is_some() {
+                "worker"
+            } else {
+                "session"
+            }
+        )
+    });
+    let mut page = turn_page_with_owner(snapshot, turn, task, &owner, &runtime);
     let (rows, table, targets) =
         crate::session_evidence::turn_review_rows(&page.snapshot, turn, task, coverage);
     let pane = crate::session_evidence::insert_pane(
@@ -354,19 +408,18 @@ mod tests {
             &turn,
         );
         let pane = &page.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()];
+        let row = |label: &str| {
+            pane.rows
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert_eq!(row("Owner").value, "Codex worker");
+        assert_eq!(row("Runtime").value, "Codex");
+        assert_eq!(row("Turn owner").value, "Worker");
         assert_eq!(
-            pane.rows[0],
-            MetricRow {
-                label: "Turn owner".into(),
-                value: "Worker".into(),
-            }
-        );
-        assert_eq!(
-            pane.rows[1],
-            MetricRow {
-                label: "Turn observed".into(),
-                value: agenturm_ui::time_format::timestamp(2_000_000_000),
-            }
+            row("Turn observed").value,
+            agenturm_ui::time_format::timestamp(1_000_000_000)
         );
         let rows: Vec<_> = pane
             .rows
@@ -390,6 +443,65 @@ mod tests {
                 .value
                 .contains(SECRET)
         );
+    }
+
+    #[test]
+    fn turn_observed_uses_exact_turn_worker_scope_and_leads_with_safe_owner() {
+        let event = |event: &str, session: &str, worker: &str, turn: &str, at: u64| Observation {
+            harness_id: ExtensionId::parse("harness.pi.fixture").unwrap(),
+            event_id: event.into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                worker_id: Some(worker.into()),
+                turn_id: Some(turn.into()),
+                ..ObservationIdentity::session(session)
+            },
+            observed_at_unix_ns: at * 1_000_000_000,
+            kind: ObservationKind::SessionStarted,
+        };
+        let turn = RecordedTurn {
+            harness_id: "harness.pi.fixture".into(),
+            session_id: "target-session".into(),
+            turn_id: "turn-a".into(),
+            worker_id: Some("worker-a".into()),
+            snapshot_id: Default::default(),
+            observed_at_unix_ns: 0,
+            lifecycle: None,
+        };
+        let page = turn_page_with_owner(
+            Snapshot {
+                observations: vec![
+                    event("exact-earlier", "target-session", "worker-a", "turn-a", 2),
+                    event("exact-latest", "target-session", "worker-a", "turn-a", 5),
+                    event("other-worker", "target-session", "worker-b", "turn-a", 100),
+                    event("other-turn", "target-session", "worker-a", "turn-b", 200),
+                    event("other-session", "other-session", "worker-a", "turn-a", 300),
+                ],
+                ..Default::default()
+            },
+            &turn,
+            Some("Checkout review"),
+            "Checkout review · Pi",
+            "Pi",
+        );
+        let rows = &page.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()].rows;
+        let index = |label: &str| {
+            rows.iter()
+                .position(|row| row.label == label)
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(index("Task") < index("Owner"));
+        assert!(index("Owner") < index("Runtime"));
+        assert!(index("Runtime") < index("Turn observed"));
+        assert!(index("Turn observed") < index("Turn owner"));
+        assert_eq!(rows[index("Task")].value, "Checkout review");
+        assert_eq!(rows[index("Owner")].value, "Checkout review · Pi");
+        assert_eq!(rows[index("Runtime")].value, "Pi");
+        assert_eq!(
+            rows[index("Turn observed")].value,
+            agenturm_ui::time_format::timestamp(5_000_000_000)
+        );
+        assert_eq!(rows[index("Turn owner")].value, "Worker");
     }
 
     #[test]

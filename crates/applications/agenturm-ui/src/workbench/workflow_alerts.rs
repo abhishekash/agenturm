@@ -406,6 +406,13 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_alert_amount_uses_readable_durations() {
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 250_000_000), "250ms");
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 1_500_000_000), "1.5s");
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 2_000_000_000), "2s");
+    }
+
+    #[test]
     fn incidents_preserve_exact_scope_and_only_the_current_failed_delivery_can_retry() {
         let alert = |id: &str, worker: &str| WorkflowAlert {
             id: id.into(),

@@ -687,16 +687,19 @@ impl MetricBrowser {
             Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(area);
         let hint = self.hint();
         let status = status.map(visible_text);
+        let scope_status = if self.source_id.is_some() {
+            "Selected metric source · pinned history"
+        } else {
+            "All authorized metric sources · pinned history"
+        };
         frame.render_widget(
             Paragraph::new(vec![
                 crate::components::legend(&hint, footer),
                 Line::from(status.unwrap_or_else(|| {
                     if pending || self.pending.is_some() {
                         "Reading pinned metric history…"
-                    } else if self.history.is_some() {
-                        "Selected series · pinned history"
                     } else {
-                        "Pinned metric history"
+                        scope_status
                     }
                     .into()
                 })),
@@ -1194,6 +1197,80 @@ mod tests {
                     assert!(text.contains(notice));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn metric_subviews_keep_the_scoped_footer_status() {
+        let source = ExtensionId::parse("otlp.fixture").unwrap();
+        for (scope, expected) in [
+            (None, "All authorized metric sources · pinned history"),
+            (
+                Some(source.clone()),
+                "Selected metric source · pinned history",
+            ),
+        ] {
+            let series = MetricSeries {
+                id: "1".repeat(64),
+                name: "agent.latency".into(),
+                unit: "ms".into(),
+                service: None,
+                scope: None,
+                kind: MetricKind::Gauge,
+                temporality: MetricTemporality::Unspecified,
+                monotonic: None,
+            };
+            let key = MetricSeriesKey {
+                source_id: source.clone(),
+                series_id: series.id.clone(),
+            };
+            let entry = MetricSeriesEntry {
+                key: key.clone(),
+                series: series.clone(),
+                latest_unix_ns: 16,
+                description: None,
+            };
+            let mut browser = MetricBrowser::scoped(
+                MetricHistoryPage::Series {
+                    snapshot_id: 4.into(),
+                    rows: vec![entry],
+                    next: None,
+                },
+                scope,
+            )
+            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            browser.series_detail = Some(Scroll::default());
+            assert!(render(&mut terminal, &mut browser).contains(expected));
+            browser.series_detail = None;
+
+            let point = MetricPoint {
+                series,
+                start_unix_ns: None,
+                flags: 0,
+                data: MetricData::Gauge {
+                    value: Some(MetricNumber::Int(1)),
+                },
+                exemplars: Vec::new(),
+            };
+            let position = MetricPointPosition {
+                series: key,
+                snapshot_id: 4.into(),
+                observed_at_unix_ns: 16,
+                event_id: point.event_id(16),
+            };
+            browser.history = Some(PointHistory {
+                series: position.series.clone(),
+                pages: Pages::new(vec![MetricPointEntry { position, point }], None),
+            });
+            assert!(render(&mut terminal, &mut browser).contains(expected));
+            browser.detail = Some(PointDetail::default());
+            assert!(render(&mut terminal, &mut browser).contains(expected));
+            browser.trace = Some(TraceDetail {
+                evidence: None,
+                scroll: Scroll::default(),
+            });
+            assert!(render(&mut terminal, &mut browser).contains(expected));
         }
     }
 

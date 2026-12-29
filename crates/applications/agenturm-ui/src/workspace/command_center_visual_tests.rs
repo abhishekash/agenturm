@@ -1909,7 +1909,7 @@ fn duplicate_saved_tasks_show_project_runtime_and_confirm_same_owner_in_from_to(
                     id: 1,
                     revision: 1,
                     anchor: Some(WorkAnchor::from(&pi)),
-                    title: "Checkout review".into(),
+                    title: "Checkout review with a deliberately long title that must not hide the owner".into(),
                     note: String::new(),
                     completed: false,
                     workspace_directory: Some("/work/payments-web".into()),
@@ -1918,7 +1918,7 @@ fn duplicate_saved_tasks_show_project_runtime_and_confirm_same_owner_in_from_to(
                     id: 2,
                     revision: 1,
                     anchor: Some(WorkAnchor::from(&claude)),
-                    title: "Checkout review".into(),
+                    title: "Checkout review with a deliberately long title that must not hide the owner".into(),
                     note: String::new(),
                     completed: false,
                     workspace_directory: Some("/work/payments-api".into()),
@@ -1928,27 +1928,32 @@ fn duplicate_saved_tasks_show_project_runtime_and_confirm_same_owner_in_from_to(
         },
         Some(WorkAnchor::from(&claude)),
     );
-    let render = |work: &mut Workbench| {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| work.draw(frame, frame.area(), false, None, &labels))
-            .unwrap();
-        terminal.backend().to_string()
-    };
-    let list = render(&mut work);
-    assert!(list.contains("Checkout review"), "{list}");
-    assert!(list.contains("payments-web"), "{list}");
-    assert!(list.contains("payments-api"), "{list}");
-    assert!(
-        list.lines()
-            .any(|line| line.contains("payments-web") && line.contains("Pi")),
-        "{list}"
-    );
-    assert!(
-        list.lines()
-            .any(|line| line.contains("payments-api") && line.contains("Claude Code")),
-        "{list}"
-    );
+    let render_with =
+        |work: &mut Workbench, width: u16, height: u16, labels: &command_center::CatalogLabels| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| work.draw(frame, frame.area(), false, None, labels))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+    let render = |work: &mut Workbench| render_with(work, 80, 24, &labels);
+    for (width, height, current_labels) in [
+        (80, 24, &labels),
+        (60, 18, &labels),
+        (60, 18, &command_center::CatalogLabels::default()),
+    ] {
+        let list = render_with(&mut work, width, height, current_labels);
+        assert!(list.contains("Checkout review"), "{width}×{height}: {list}");
+        assert!(
+            list.lines().any(|line| line.contains("payments-web · Pi")),
+            "{width}×{height}: {list}"
+        );
+        assert!(
+            list.lines()
+                .any(|line| line.contains("payments-api · Claude Code")),
+            "{width}×{height}: {list}"
+        );
+    }
     work.key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('h'),
         crossterm::event::KeyModifiers::NONE,
@@ -1963,4 +1968,57 @@ fn duplicate_saved_tasks_show_project_runtime_and_confirm_same_owner_in_from_to(
         draft.contains("To    Claude Code · Checkout review · payments-api"),
         "{draft}"
     );
+}
+
+#[test]
+fn saved_handoff_rows_details_and_edit_keep_project_fallback_without_catalog() {
+    use crate::workbench::{WorkResult, Workbench};
+    use crate::{HandoffEntry, WorkAnchor};
+
+    let mut work = Workbench::new(
+        WorkResult::Handoffs {
+            items: vec![HandoffEntry {
+                id: 1,
+                from: WorkAnchor {
+                    source: "harness.pi.fixture".into(),
+                    session: "from-session".into(),
+                    worker: None,
+                    turn: None,
+                },
+                to: WorkAnchor {
+                    source: "harness.pi.fixture".into(),
+                    session: "to-session".into(),
+                    worker: None,
+                    turn: None,
+                },
+                from_project: Some("payments-web".into()),
+                to_project: Some("payments-api".into()),
+                note: "Handoff note".into(),
+            }],
+            older: None,
+        },
+        None,
+    );
+    let labels = command_center::CatalogLabels::default();
+    let render = |work: &mut Workbench| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| work.draw(frame, frame.area(), false, None, &labels))
+            .unwrap();
+        terminal.backend().to_string()
+    };
+    let list = render(&mut work);
+    assert!(
+        list.contains("payments-web") && list.contains("payments-api"),
+        "{list}"
+    );
+    assert!(list.contains("From  Pi session · payments-web"), "{list}");
+    assert!(list.contains("To    Pi session · payments-api"), "{list}");
+    work.key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('e'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let draft = render(&mut work);
+    assert!(draft.contains("From  Pi session · payments-web"), "{draft}");
+    assert!(draft.contains("To    Pi session · payments-api"), "{draft}");
 }

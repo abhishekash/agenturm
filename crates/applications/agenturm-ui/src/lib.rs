@@ -504,6 +504,19 @@ impl UiModel {
         Some(table.show_references)
     }
 
+    /// `#`: toggle exact references for any selected evidence row that has
+    /// them, including trace spans.
+    pub(crate) fn toggle_references(&mut self) -> Option<bool> {
+        let id = self.selected_evidence_id()?;
+        let actual = self.evidence_actual_row()?;
+        let table = self.evidence.get_mut(&id)?;
+        if !table.has_references(actual) {
+            return None;
+        }
+        table.show_references = !table.show_references;
+        Some(table.show_references)
+    }
+
     /// Worker options derived from the loaded entries, in first-seen
     /// order: main agent (`None`) first, then each admitted worker.
     fn work_log_worker_options(&self, id: &ExtensionId) -> Vec<Option<String>> {
@@ -730,7 +743,7 @@ impl UiModel {
             if !self.evidence_filter_editing() {
                 match key {
                     KeyCode::Char('f') if self.cycle_work_log_filter().is_some() => return true,
-                    KeyCode::Char('#') if self.toggle_work_log_references().is_some() => {
+                    KeyCode::Char('#') if self.toggle_references().is_some() => {
                         return true;
                     }
                     KeyCode::Char('W') if self.cycle_work_log_worker().is_some() => return true,
@@ -2119,5 +2132,13 @@ mod tests {
                 .map(<[TraceOperationTarget]>::len),
             Some(1)
         );
+        let id = model.selected_evidence_id().unwrap();
+        model.evidence.get_mut(&id).unwrap().references = vec![vec![MetricRow {
+            label: "Trace".into(),
+            value: "trace-id".into(),
+        }]];
+        assert_eq!(model.toggle_references(), Some(true));
+        assert!(model.selected_evidence().unwrap().show_references);
+        assert_eq!(model.toggle_references(), Some(false));
     }
 }

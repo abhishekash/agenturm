@@ -924,19 +924,83 @@ fn handoffs(ledger: &WorkspaceLedger, before: Option<u64>) -> Result<WorkResult,
     let page = ledger
         .list_handoffs(WORK_PAGE_SIZE, before)
         .map_err(string)?;
+    let projects = handoff_project_fallbacks(ledger);
     Ok(WorkResult::Handoffs {
         items: page
             .items
             .into_iter()
-            .map(|handoff| HandoffEntry {
-                id: handoff.id,
-                from: from_store(handoff.from),
-                to: from_store(handoff.to),
-                note: handoff.note,
+            .map(|handoff| {
+                let from = from_store(handoff.from);
+                let to = from_store(handoff.to);
+                let from_project = projects
+                    .get(&(
+                        from.source.clone(),
+                        from.session.clone(),
+                        from.worker.clone(),
+                    ))
+                    .cloned();
+                let to_project = projects
+                    .get(&(to.source.clone(), to.session.clone(), to.worker.clone()))
+                    .cloned();
+                HandoffEntry {
+                    id: handoff.id,
+                    from,
+                    to,
+                    from_project,
+                    to_project,
+                    note: handoff.note,
+                }
             })
             .collect(),
         older: page.next_before,
     })
+}
+
+fn handoff_project_fallbacks(
+    ledger: &WorkspaceLedger,
+) -> std::collections::BTreeMap<(String, String, Option<String>), String> {
+    let Ok(page) =
+        ledger.list_tasks_including_archived(agenturm_store::MAX_WORKSPACE_PAGE_SIZE, None, true)
+    else {
+        return Default::default();
+    };
+    if page.next_before.is_some() {
+        return Default::default();
+    }
+    let mut projects = std::collections::BTreeMap::new();
+    let mut conflicts = std::collections::BTreeSet::new();
+    for task in page.items {
+        let (Some(anchor), Some(directory)) = (task.anchor, task.workspace_directory) else {
+            continue;
+        };
+        let path = directory.trim().trim_end_matches(['/', '\\']);
+        let Some(project) = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let key = (
+            anchor.harness_id.as_str().to_owned(),
+            anchor.session_id,
+            anchor.worker_id,
+        );
+        match projects.get(&key) {
+            Some(existing) if existing != &project => {
+                conflicts.insert(key);
+            }
+            Some(_) => {}
+            None => {
+                projects.insert(key, project);
+            }
+        }
+    }
+    for key in conflicts {
+        projects.remove(&key);
+    }
+    projects
 }
 
 fn to_store(anchor: WorkAnchor) -> Result<WorkspaceAnchor, String> {
@@ -1592,6 +1656,73 @@ mod tests {
         assert!(!root.join("sources.json").exists());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_handoffs_resolve_task_workspace_project_fallbacks() {
+        use agenturm_kernel::ObservationStore;
+        let directory = scratch("handoff-projects");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let observation = |session: &str| Observation {
+            harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+            event_id: session.into(),
+            revision: 0,
+            identity: ObservationIdentity::session(session),
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Message {
+                role: "user".into(),
+            },
+        };
+        store
+            .commit(
+                "harness.fixture",
+                None,
+                "seed",
+                &[observation("from-session"), observation("to-session")],
+            )
+            .unwrap();
+        let ledger = store.workspace_ledger(&db).unwrap();
+        let from = WorkspaceAnchor {
+            harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+            session_id: "from-session".into(),
+            worker_id: None,
+            turn_id: None,
+        };
+        let to = WorkspaceAnchor {
+            session_id: "to-session".into(),
+            ..from.clone()
+        };
+        let from_dir = directory.join("payments-web");
+        let to_dir = directory.join("payments-api");
+        std::fs::create_dir_all(&from_dir).unwrap();
+        std::fs::create_dir_all(&to_dir).unwrap();
+        ledger
+            .create_task_in_workspace(
+                Some(&from),
+                "Checkout review",
+                "",
+                Some(from_dir.to_str().unwrap()),
+            )
+            .unwrap();
+        ledger
+            .create_task_in_workspace(
+                Some(&to),
+                "Checkout review",
+                "",
+                Some(to_dir.to_str().unwrap()),
+            )
+            .unwrap();
+        ledger.create_handoff(&from, &to, "note").unwrap();
+        let WorkResult::Handoffs { items, .. } = handoffs(&ledger, None).unwrap() else {
+            panic!("handoffs");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].from_project.as_deref(), Some("payments-web"));
+        assert_eq!(items[0].to_project.as_deref(), Some("payments-api"));
+        drop(ledger);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

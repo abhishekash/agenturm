@@ -1,9 +1,10 @@
 use super::{
-    describe_observation, duration_millis, metric, progress_description, timestamp, timestamp_at,
+    TraceOwnerContext, describe_observation, duration_millis, metric, progress_description,
+    safe_runtime, timestamp, timestamp_at,
 };
 use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub(super) const FINDINGS: EvidenceSpec = EvidenceSpec {
     title: "Findings",
@@ -29,7 +30,7 @@ pub(super) const TRACES: EvidenceSpec = EvidenceSpec {
     inspector: "Execution tree",
     columns: &[
         ("Root result", 3),
-        ("Trace", 5),
+        ("Started", 5),
         ("Spans", 2),
         ("Root tok in/out", 4),
     ],
@@ -141,7 +142,8 @@ pub(super) fn trace(
     session: &str,
     trace: &str,
     evidence: &super::TraceEvidence<'_>,
-) -> (EvidenceRow, Vec<TraceOperationTarget>) {
+    owner: Option<&TraceOwnerContext>,
+) -> (EvidenceRow, Vec<TraceOperationTarget>, Vec<MetricRow>) {
     let mut root_spans = evidence
         .spans
         .iter()
@@ -170,23 +172,128 @@ pub(super) fn trace(
             |(input, output)| format!("{} / {}", token_count(input), token_count(output)),
         );
     let count = evidence.spans.len().to_string();
-    let mut details = vec![
-        metric("Trace", trace),
-        metric("On this page", format!("root {status} · {count} span rows")),
-        metric("Root tokens in / out", &tokens),
-    ];
+    let runtime = owner
+        .and_then(|owner| owner.runtime.as_deref())
+        .map(str::trim)
+        .filter(|runtime| !runtime.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| safe_runtime(source));
+    let worker = evidence
+        .spans
+        .iter()
+        .any(|(row, _)| row.identity.worker_id.is_some())
+        || evidence
+            .progress
+            .values()
+            .any(|(row, _)| row.identity.worker_id.is_some())
+        || evidence
+            .usage
+            .iter()
+            .any(|(row, _)| row.identity.worker_id.is_some());
+    let owner_label = owner
+        .and_then(|owner| owner.owner.as_deref())
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{runtime} {}", if worker { "worker" } else { "session" }));
+    let started_ns = root
+        .map(|(_, span)| span.started_at_unix_ns)
+        .or_else(|| {
+            evidence
+                .progress
+                .values()
+                .map(|(row, _)| row.observed_at_unix_ns)
+                .min()
+        })
+        .unwrap_or(0);
+    let mut details = Vec::new();
+    if let Some(task) = owner
+        .and_then(|owner| owner.task.as_deref())
+        .map(str::trim)
+        .filter(|task| !task.is_empty())
+    {
+        details.push(metric("Task", task));
+    }
+    details.push(metric("Owner", owner_label));
+    details.push(metric("Runtime", runtime));
+    if let Some((row, span)) = root {
+        let duration = row
+            .observed_at_unix_ns
+            .saturating_sub(span.started_at_unix_ns);
+        details.push(metric(
+            "Root span",
+            format!(
+                "Started {} · {status} · {}",
+                timestamp_at(span.started_at_unix_ns),
+                duration_millis(duration)
+            ),
+        ));
+    }
+    details.push(metric(
+        "On this page",
+        format!("root {status} · {count} span rows"),
+    ));
+    details.push(metric("Root tokens in / out", &tokens));
     details.extend(evidence.progress.values().map(|(row, progress)| {
-        let mut progress = format!("{} · {}", timestamp(row), progress_description(progress));
+        metric(
+            "Latest progress on page",
+            format!("{} · {}", timestamp(row), progress_description(progress)),
+        )
+    }));
+    details.extend(trace_span_tree(&evidence.spans));
+    let mut references = vec![
+        metric("Trace", trace),
+        metric("Source", source),
+        metric("Session", session),
+    ];
+    let mut turns = BTreeSet::new();
+    let mut workers = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    for row in evidence
+        .spans
+        .iter()
+        .map(|(row, _)| *row)
+        .chain(evidence.progress.values().map(|(row, _)| *row))
+        .chain(evidence.usage.iter().map(|(row, _)| *row))
+    {
         if let Some(turn) = row.identity.turn_id.as_deref() {
-            progress.push_str(&format!(" · turn {turn}"));
+            turns.insert(turn);
         }
         if let Some(worker) = row.identity.worker_id.as_deref() {
-            progress.push_str(&format!(" · worker {worker}"));
+            workers.insert(worker);
         }
-        metric("Latest progress on page", progress)
-    }));
-    details.extend([metric("Source", source), metric("Session", session)]);
-    details.extend(trace_span_tree(&evidence.spans));
+    }
+    for (_, span) in &evidence.spans {
+        if let Some(operation) = span.target_operation_id.as_deref() {
+            operations.insert(operation);
+        }
+    }
+    references.extend(turns.into_iter().map(|turn| metric("Turn", turn)));
+    references.extend(workers.into_iter().map(|worker| metric("Worker", worker)));
+    references.extend(
+        operations
+            .into_iter()
+            .map(|operation| metric("Operation", operation)),
+    );
+    if let Some((row, _)) = root {
+        references.push(metric(
+            "Observed Unix ns",
+            row.observed_at_unix_ns.to_string(),
+        ));
+    }
+    for (_, span) in &evidence.spans {
+        let mut parts = vec![span.span_id.clone()];
+        if let Some(parent) = span.parent_span_id.as_deref() {
+            parts.push(format!("parent {parent}"));
+        }
+        if let Some(target) = span.target_source_id.as_deref() {
+            parts.push(format!("target {target}"));
+        }
+        if let Some(operation) = span.target_operation_id.as_deref() {
+            parts.push(format!("linked operation {operation}"));
+        }
+        references.push(metric("Span", parts.join(" · ")));
+    }
     let mut targets = Vec::new();
     for (row, span) in &evidence.spans {
         if let (Some(source_id), Some(session_id), Some(operation_id)) = (
@@ -210,10 +317,11 @@ pub(super) fn trace(
     }
     (
         EvidenceRow {
-            cells: vec![status.into(), trace.into(), count, tokens],
+            cells: vec![status.into(), clock_at(started_ns), count, tokens],
             details,
         },
         targets,
+        references,
     )
 }
 
@@ -305,18 +413,21 @@ fn span_detail(row: &Observation, span: &TraceSpan, label: &str) -> MetricRow {
         row.observed_at_unix_ns
             .saturating_sub(span.started_at_unix_ns),
     );
-    let mut value = format!(
-        "Started {started} · {status} · {duration} · span {}",
-        span.span_id
-    );
-    if let Some(parent) = span.parent_span_id.as_deref() {
-        value.push_str(&format!(" · parent {parent}"));
+    metric(label, format!("Started {started} · {status} · {duration}"))
+}
+
+fn clock_at(nanos: u64) -> String {
+    if nanos == 0 {
+        return "Unknown".into();
     }
-    if let Some(target) = span.target_source_id.as_deref() {
-        value.push_str(&format!(" · target {target}"));
+    #[cfg(target_os = "linux")]
+    if let Ok(time) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)) {
+        return format!(
+            "{:02}:{:02}:{:02}Z",
+            time.hour(),
+            time.minute(),
+            time.second()
+        );
     }
-    if let Some(operation) = span.target_operation_id.as_deref() {
-        value.push_str(&format!(" · linked operation {operation}"));
-    }
-    metric(label, value)
+    timestamp_at(nanos)
 }

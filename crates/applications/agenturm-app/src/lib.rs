@@ -3471,7 +3471,25 @@ fn load_workspace_history(
                 &turn.turn_id,
                 turn.worker_id.as_deref(),
             );
-            Ok(inspector_activity::turn_page(snapshot, &turn))
+            let task = session_titles::review_title(store, db, &turn);
+            let runtime = session_evidence::safe_runtime(&turn.harness_id);
+            let owner = task.clone().unwrap_or_else(|| {
+                format!(
+                    "{runtime} {}",
+                    if turn.worker_id.is_some() {
+                        "worker"
+                    } else {
+                        "session"
+                    }
+                )
+            });
+            Ok(inspector_activity::turn_page_with_owner(
+                snapshot,
+                &turn,
+                task.as_deref(),
+                &owner,
+                &runtime,
+            ))
         }
         HistorySelection::TurnReview(turn) => {
             let older_page = query.before.is_some();
@@ -3518,11 +3536,8 @@ fn load_workspace_history(
                     history_snapshot_id: page.snapshot_id,
                     ..Snapshot::default()
                 };
-                let (pane, evidence) = session_evidence::add_session_trace_pane(
-                    &mut snapshot,
-                    &session.harness_id,
-                    &session.session_id,
-                );
+                let (pane, evidence) =
+                    session_evidence::add_session_trace_pane_for_session(&mut snapshot, &session);
                 let mut page = inspector_activity::overview_page(snapshot);
                 page.evidence_tables.insert(pane.clone(), evidence);
                 page.initial_pane = Some(pane);

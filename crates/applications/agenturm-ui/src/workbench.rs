@@ -50,6 +50,8 @@ pub struct HandoffEntry {
     pub id: u64,
     pub from: WorkAnchor,
     pub to: WorkAnchor,
+    pub from_project: Option<String>,
+    pub to_project: Option<String>,
     pub note: String,
 }
 
@@ -1306,12 +1308,13 @@ impl Workbench {
         self.task_decisions.is_some() && self.decision_draft.is_none()
     }
 
-    pub(super) fn can_supersede_decision(&self) -> bool {
-        self.decisions_visible()
-            && self
-                .task_decisions
-                .as_ref()
-                .is_some_and(|decisions| decisions.items.get(decisions.selected).is_some())
+    /// Whether the task Decisions view has no selectable decision version.
+    /// Independent of an open draft so adding the first version cannot
+    /// re-advertise superseding.
+    pub(super) fn decisions_without_version(&self) -> bool {
+        self.task_decisions
+            .as_ref()
+            .is_some_and(|decisions| decisions.items.get(decisions.selected).is_none())
     }
 
     pub(super) fn handoff_preview_visible(&self) -> bool {
@@ -2212,8 +2215,8 @@ impl Workbench {
                     id: Some(item.id),
                     from: item.from.clone(),
                     to: item.to.clone(),
-                    from_project: None,
-                    to_project: None,
+                    from_project: item.from_project.clone(),
+                    to_project: item.to_project.clone(),
                     note: item.note.clone(),
                 });
             }
@@ -2939,10 +2942,10 @@ impl Workbench {
                     })
                     .map(|item| {
                         format!(
-                            "{}  {}  ·  {}",
+                            "{} · {} · {}",
                             if item.completed { "Done" } else { "Open" },
-                            crate::human_task_title(&item.title),
-                            task_owner_summary(item, labels)
+                            task_owner_summary(item, labels),
+                            crate::human_task_title(&item.title)
                         )
                     })
                     .collect(),
@@ -2964,8 +2967,12 @@ impl Workbench {
                         format!(
                             "#{}  {} → {}",
                             item.id,
-                            labels.owner_context(&item.from),
-                            labels.owner_context(&item.to),
+                            owner_label_with_project(
+                                &item.from,
+                                labels,
+                                item.from_project.as_deref()
+                            ),
+                            owner_label_with_project(&item.to, labels, item.to_project.as_deref()),
                         )
                     })
                     .collect(),
@@ -3269,8 +3276,14 @@ fn handoff_details(
     labels: &command_center::CatalogLabels,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!("From  {}", labels.owner_context(&handoff.from))),
-        Line::from(format!("To    {}", labels.owner_context(&handoff.to))),
+        Line::from(format!(
+            "From  {}",
+            owner_label_with_project(&handoff.from, labels, handoff.from_project.as_deref())
+        )),
+        Line::from(format!(
+            "To    {}",
+            owner_label_with_project(&handoff.to, labels, handoff.to_project.as_deref())
+        )),
     ];
     lines.extend(
         handoff
@@ -3589,8 +3602,16 @@ mod tests {
             assert!(frame.contains("No decisions recorded"));
             assert!(frame.contains("n Add"));
             assert!(frame.contains("Esc Back"));
-            assert!(!frame.contains("supersede"));
-            assert!(!frame.contains("↑↓ select"));
+            for forbidden in [
+                "supersede",
+                "Supersede",
+                "↑↓ versions",
+                "↑↓ select",
+                "· s ",
+                "s supersede",
+            ] {
+                assert!(!frame.contains(forbidden), "{forbidden} in {frame}");
+            }
         }
         let _ = work.key(key(KeyCode::Char('s')));
         assert!(work.decision_draft.is_none());
@@ -3599,6 +3620,38 @@ mod tests {
         let _ = work.key(key(KeyCode::Esc));
         let _ = work.key(key(KeyCode::Esc));
         assert_eq!(work.task_at(0).unwrap().id, 1);
+    }
+
+    #[test]
+    fn task_search_matches_workspace_directory_not_only_title() {
+        let task = |id: u64, workspace: &str| TaskEntry {
+            id,
+            revision: 1,
+            anchor: Some(WorkAnchor {
+                source: "harness.pi.fixture".into(),
+                session: "shared".into(),
+                worker: None,
+                turn: None,
+            }),
+            title: "Checkout review".into(),
+            note: String::new(),
+            completed: false,
+            workspace_directory: Some(workspace.into()),
+        };
+        let mut work = Workbench::new(
+            WorkResult::Tasks {
+                items: vec![task(1, "/work/payments-web"), task(2, "/work/payments-api")],
+                older: None,
+            },
+            None,
+        );
+        let _ = work.key(key(KeyCode::Char('/')));
+        for ch in "payments-api".chars() {
+            let _ = work.key(key(KeyCode::Char(ch)));
+        }
+        let _ = work.key(key(KeyCode::Enter));
+        assert_eq!(work.task_indices(), vec![1]);
+        assert_eq!(work.task_at(0).unwrap().id, 2);
     }
 
     #[test]

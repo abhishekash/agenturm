@@ -29,6 +29,9 @@ pub struct EvidenceTable {
     /// Typed work-log entries aligned with `rows` for the developer work
     /// log. Empty for every other evidence table.
     pub work_log: Vec<WorkLogEntry>,
+    /// Exact machine references aligned with `rows`, shown only when the
+    /// References toggle is enabled. Ordinary rows stay human-readable.
+    pub references: Vec<Vec<MetricRow>>,
     /// Technical references (`#` toggle) are appended to the selected
     /// detail only when true; ordinary rows never show source ids.
     pub show_references: bool,
@@ -57,6 +60,7 @@ impl EvidenceSpec {
             context: Vec::new(),
             native_request_rows: Default::default(),
             work_log: Vec::new(),
+            references: Vec::new(),
             show_references: false,
         }
     }
@@ -153,6 +157,13 @@ impl EvidenceTable {
         self.spec.title == "Traces" || self.spec.title.starts_with("Traces · ")
     }
 
+    pub(crate) fn has_references(&self, selected: usize) -> bool {
+        self.references
+            .get(selected)
+            .is_some_and(|references| !references.is_empty())
+            || self.work_log.get(selected).is_some()
+    }
+
     fn details(&self, selected: usize) -> impl Iterator<Item = &MetricRow> {
         self.context.iter().chain(
             self.rows
@@ -198,6 +209,11 @@ impl EvidenceTable {
                     }
                 })
                 .collect();
+            lines.extend(detail_lines(references.iter(), width));
+        }
+        if self.show_references
+            && let Some(references) = self.references.get(selected)
+        {
             lines.extend(detail_lines(references.iter(), width));
         }
         lines
