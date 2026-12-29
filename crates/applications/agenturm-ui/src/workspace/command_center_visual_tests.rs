@@ -1339,11 +1339,32 @@ fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() 
     catalog.sessions.push(different_row);
     labels.update(&catalog.sessions);
     assert_eq!(labels.request_context(&owner), "Codex · Invoice rounding");
+    let exact = labels
+        .exact_owner(&owner.source, &owner.session, owner.worker.as_deref())
+        .unwrap();
+    assert_eq!(exact.name, "Invoice rounding");
+    assert_eq!(exact.project, Some("billing"));
+    assert_eq!(exact.runtime, "Codex");
+    assert_eq!(
+        labels
+            .evidence_owner(&owner.source, Some(&owner.session), owner.worker.as_deref())
+            .1,
+        "Codex · billing"
+    );
     assert_eq!(
         labels.request_context(&different_owner),
         "Independent Reader · Another task"
     );
     different_owner.worker = Some("x-ca23".into());
+    assert!(
+        labels
+            .exact_owner(
+                &different_owner.source,
+                &different_owner.session,
+                different_owner.worker.as_deref(),
+            )
+            .is_none()
+    );
     assert_eq!(
         labels.request_context(&different_owner),
         "Independent Reader worker"

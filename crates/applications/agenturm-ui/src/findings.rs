@@ -5,6 +5,8 @@ use super::{
     MIN_HEIGHT, MIN_WIDTH, heading_style, label_style, panel, selection_style, theme, visible_text,
     wrap_display_width,
 };
+use crate::time_format;
+use crate::workspace::command_center::CatalogLabels;
 use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{
     ExtensionId, MetricRow, ObservationIdentity, ObservationPosition, ObservationScope,
@@ -17,6 +19,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Cell, Paragraph, Row, Table, TableState, Wrap},
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FindingsPage {
@@ -45,6 +48,8 @@ pub struct FindingOccurrence {
     /// Its position identifies the retained trace support used to select it.
     pub evaluation: Option<FindingEvaluation>,
     pub details: Vec<MetricRow>,
+    /// Other recorded signals for this exact operation, never a reveal selector.
+    pub related_signals: Vec<(String, ObservationPosition)>,
     /// A body-free selector for the existing protected source viewer.
     pub source: Option<FindingSource>,
 }
@@ -58,6 +63,10 @@ pub struct FindingEvaluation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FindingSource {
     Command(String),
+    CompanionCommand {
+        reference: String,
+        position: ObservationPosition,
+    },
     Telemetry(Box<crate::TelemetrySpanEntry>),
     Log(Box<crate::TelemetryLogEntry>),
     Evaluation(Box<crate::EvaluationDetailEntry>),
@@ -66,6 +75,16 @@ pub enum FindingSource {
 impl FindingOccurrence {
     pub(super) fn inspected_source(&self) -> Option<FindingSource> {
         if self.evaluation.is_some() && !matches!(self.source, Some(FindingSource::Evaluation(_))) {
+            return None;
+        }
+        if let Some(FindingSource::CompanionCommand { position, .. }) = &self.source
+            && (position.harness_id != self.position.harness_id
+                || position.snapshot_id != self.position.snapshot_id
+                || !self
+                    .related_signals
+                    .iter()
+                    .any(|(_, related)| related == position))
+        {
             return None;
         }
         if let Some(FindingSource::Telemetry(span)) = &self.source
@@ -117,7 +136,13 @@ pub(super) struct Browser {
     group: TableState,
     visible: Vec<usize>,
     filter: Filter,
+    filter_dirty: bool,
+    exact_owner_terms: Vec<String>,
+    fuzzy_terms: Option<pane_filter::Matcher>,
+    visible_occurrences: Vec<usize>,
+    show_other_occurrences: bool,
     occurrence: TableState,
+    references: bool,
     scroll: usize,
     scroll_limit: usize,
     page_height: usize,
@@ -129,10 +154,16 @@ impl Browser {
         Self {
             visible: (0..page.groups.len()).collect(),
             filter: Filter::default(),
+            filter_dirty: false,
+            exact_owner_terms: Vec::new(),
+            fuzzy_terms: None,
+            visible_occurrences: Vec::new(),
+            show_other_occurrences: false,
             page,
             level: Level::Groups,
             group: TableState::default().with_selected(selection),
             occurrence: TableState::default(),
+            references: false,
             scroll: 0,
             scroll_limit: 0,
             page_height: 1,
@@ -149,7 +180,12 @@ impl Browser {
         if !matches!(self.level, Level::Detail) {
             return None;
         }
-        self.group()?.occurrences.get(self.occurrence.selected()?)
+        self.selected_occurrence()
+    }
+
+    fn selected_occurrence(&self) -> Option<&FindingOccurrence> {
+        let index = *self.visible_occurrences.get(self.occurrence.selected()?)?;
+        self.group()?.occurrences.get(index)
     }
 
     pub(super) fn editing_filter(&self) -> bool {
@@ -162,10 +198,36 @@ impl Browser {
 
     pub(super) fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
-        self.apply_filter();
+        self.filter_dirty = true;
     }
 
-    fn apply_filter(&mut self) {
+    fn apply_filter(&mut self, labels: &CatalogLabels) {
+        if !self.filter_dirty {
+            return;
+        }
+        self.filter_dirty = false;
+        // A whole token naming an owner on this page is an exact, case-insensitive
+        // constraint. Other terms retain the pane's case-insensitive substring search.
+        let owner_ids: BTreeSet<String> = self
+            .page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .flat_map(owner_ids)
+            .map(str::to_lowercase)
+            .collect();
+        let mut exact_owner_terms = Vec::new();
+        let mut fuzzy_terms = Vec::new();
+        for term in self.filter.query().split_whitespace() {
+            let lower = term.to_lowercase();
+            if owner_ids.contains(&lower) {
+                exact_owner_terms.push(lower);
+            } else {
+                fuzzy_terms.push(term);
+            }
+        }
+        self.exact_owner_terms = exact_owner_terms;
+        self.fuzzy_terms = Filter::with_query(fuzzy_terms.join(" ")).matcher();
         let previous = self
             .group
             .selected()
@@ -176,45 +238,99 @@ impl Browser {
             .iter()
             .enumerate()
             .filter_map(|(index, group)| {
-                let fields = [
-                    group.kind,
-                    group.signal.as_str(),
-                    group.severity.as_str(),
-                    group.source_id.as_str(),
-                ];
-                let matches = self.filter.matches(fields)
-                    || group.occurrences.iter().any(|row| {
-                        self.filter.matches(
-                            fields
-                                .into_iter()
-                                .chain(row.identity.session_id.as_deref())
-                                .chain(row.identity.turn_id.as_deref())
-                                .chain(row.identity.worker_id.as_deref())
-                                .chain(
-                                    row.evaluation
-                                        .as_ref()
-                                        .map(|outcome| outcome.trace_id.as_str()),
-                                ),
-                        )
-                    });
-                matches.then_some(index)
+                group
+                    .occurrences
+                    .iter()
+                    .any(|row| self.matches_occurrence(group, row, labels))
+                    .then_some(index)
             })
             .collect();
         self.group =
             TableState::default().with_selected(pane_filter::selection(&self.visible, previous));
     }
 
-    pub(super) fn key(&mut self, code: KeyCode) -> bool {
+    fn matches_occurrence(
+        &self,
+        group: &FindingGroup,
+        row: &FindingOccurrence,
+        labels: &CatalogLabels,
+    ) -> bool {
+        if !self
+            .exact_owner_terms
+            .iter()
+            .all(|term| owner_ids(row).any(|id| id.to_lowercase() == *term))
+        {
+            return false;
+        }
+        let Some(matcher) = &self.fuzzy_terms else {
+            return true;
+        };
+        let (task, runtime) = owner(labels, row);
+        matcher.matches(
+            [
+                group.kind,
+                &group.signal,
+                &group.severity,
+                group.source_id.as_str(),
+                task,
+                runtime.as_ref(),
+            ]
+            .into_iter()
+            .chain(owner_ids(row))
+            .chain(
+                row.evaluation
+                    .as_ref()
+                    .map(|outcome| outcome.trace_id.as_str()),
+            )
+            .chain(
+                row.related_signals
+                    .iter()
+                    .map(|(signal, _)| signal.as_str()),
+            ),
+        )
+    }
+
+    fn map_occurrences(&mut self, labels: &CatalogLabels) {
+        let previous = self
+            .occurrence
+            .selected()
+            .and_then(|index| self.visible_occurrences.get(index).copied());
+        self.visible_occurrences = self
+            .group()
+            .into_iter()
+            .flat_map(|group| {
+                group
+                    .occurrences
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| {
+                        (self.show_other_occurrences || self.matches_occurrence(group, row, labels))
+                            .then_some(index)
+                    })
+            })
+            .collect();
+        self.occurrence = TableState::default()
+            .with_selected(pane_filter::selection(&self.visible_occurrences, previous));
+    }
+
+    fn has_hidden_occurrences(&self) -> bool {
+        self.group()
+            .is_some_and(|group| self.visible_occurrences.len() < group.occurrences.len())
+    }
+
+    pub(super) fn key(&mut self, code: KeyCode, labels: &CatalogLabels) -> bool {
         if matches!(self.level, Level::Groups) {
             match self.filter.key(code) {
                 FilterKey::Changed => {
-                    self.apply_filter();
+                    self.filter_dirty = true;
+                    self.apply_filter(labels);
                     return true;
                 }
                 FilterKey::Handled => return true,
                 FilterKey::Ignored => {}
             }
         }
+        self.apply_filter(labels);
         if code == KeyCode::Enter {
             match self.level {
                 Level::Groups
@@ -222,11 +338,14 @@ impl Browser {
                         .group()
                         .is_some_and(|group| !group.occurrences.is_empty()) =>
                 {
-                    self.occurrence = TableState::default().with_selected(Some(0));
+                    self.show_other_occurrences = false;
+                    self.visible_occurrences.clear();
+                    self.map_occurrences(labels);
                     self.level = Level::Occurrences;
                 }
-                Level::Occurrences if self.occurrence.selected().is_some() => {
+                Level::Occurrences if self.selected_occurrence().is_some() => {
                     self.scroll = 0;
+                    self.references = false;
                     self.level = Level::Detail;
                 }
                 _ => {}
@@ -234,6 +353,11 @@ impl Browser {
             return true;
         }
         if code == KeyCode::Esc {
+            if matches!(self.level, Level::Detail) && self.references {
+                self.references = false;
+                self.scroll = 0;
+                return true;
+            }
             self.level = match self.level {
                 Level::Groups => return false,
                 Level::Occurrences => Level::Groups,
@@ -245,10 +369,26 @@ impl Browser {
         match self.level {
             Level::Groups => move_cursor(&mut self.group, code, self.visible.len(), page),
             Level::Occurrences => {
-                let count = self.group().map_or(0, |group| group.occurrences.len());
-                move_cursor(&mut self.occurrence, code, count, page)
+                if code == KeyCode::Char('o')
+                    && (self.show_other_occurrences || self.has_hidden_occurrences())
+                {
+                    self.show_other_occurrences = !self.show_other_occurrences;
+                    self.map_occurrences(labels);
+                    return true;
+                }
+                move_cursor(
+                    &mut self.occurrence,
+                    code,
+                    self.visible_occurrences.len(),
+                    page,
+                )
             }
             Level::Detail => {
+                if code == KeyCode::Char('#') {
+                    self.references = !self.references;
+                    self.scroll = 0;
+                    return true;
+                }
                 let Some(scroll) = moved(code, self.scroll, self.scroll_limit, page) else {
                     return false;
                 };
@@ -263,20 +403,28 @@ impl Browser {
             return keys;
         }
         match self.level {
-            Level::Groups => "/ search · ↑↓ select · Enter occurrences",
-            Level::Occurrences => "↑↓ select · Enter exact evidence · Esc findings",
+            Level::Groups => "/ search · ↑↓ select · Enter occurrences · [ ] pages",
+            Level::Occurrences if self.show_other_occurrences => {
+                "Enter evidence · o matches only · Esc findings"
+            }
+            Level::Occurrences if self.has_hidden_occurrences() => {
+                "Enter evidence · o show others · Esc findings"
+            }
+            Level::Occurrences => "↑↓ select · Enter evidence · Esc findings",
             Level::Detail
                 if self
                     .inspected_occurrence()
-                    .is_some_and(|occurrence| occurrence.source.is_some()) =>
+                    .and_then(FindingOccurrence::inspected_source)
+                    .is_some() =>
             {
-                "s source · ↑↓ scroll · PgUp/PgDn · Esc occurrences"
+                "s source · # references · ↑↓ scroll · Esc back"
             }
-            Level::Detail => "↑↓ scroll · PgUp/PgDn · Esc occurrences",
+            Level::Detail => "# references · ↑↓ scroll · Esc back",
         }
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, labels: &CatalogLabels) {
+        self.apply_filter(labels);
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT.saturating_sub(4) {
             frame.render_widget(
                 Paragraph::new("Terminal too small · resize · Esc back"),
@@ -284,8 +432,6 @@ impl Browser {
             );
             return;
         }
-        let [summary, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
         let older = if self.page.has_older {
             " · ] Older page"
         } else {
@@ -293,12 +439,14 @@ impl Browser {
         };
         let count = self.page.groups.len();
         let label = if count == 1 { "group" } else { "groups" };
-        let occurrences = self
+        let (occurrences, signals) = self
             .page
             .groups
             .iter()
-            .map(|group| group.occurrences.len())
-            .sum::<usize>();
+            .flat_map(|group| &group.occurrences)
+            .fold((0, 0), |(occurrences, signals), row| {
+                (occurrences + 1, signals + 1 + row.related_signals.len())
+            });
         let occurrence_label = if occurrences == 1 {
             "occurrence"
         } else {
@@ -313,14 +461,27 @@ impl Browser {
             RetainedFindingMode::Projected => "eligible records",
             RetainedFindingMode::BoundedScan => "scanned records",
         };
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{count} {label} · {occurrences} {occurrence_label}{older}{coverage} · {} {mode}",
-                self.page.scanned
-            ))
-            .style(label_style()),
-            summary,
-        );
+        let signal_count = if signals == occurrences {
+            String::new()
+        } else {
+            format!(" · {signals} signals")
+        };
+        let head =
+            format!("{count} {label} · {occurrences} {occurrence_label}{signal_count}{coverage}");
+        let tail = format!("{} {mode}{older}", self.page.scanned);
+        let full = format!("{head} · {tail}");
+        let split = full.chars().count() > usize::from(area.width);
+        let [summary, body] = Layout::vertical([
+            Constraint::Length(if split { 2 } else { 1 }),
+            Constraint::Min(3),
+        ])
+        .areas(area);
+        let summary_line = if split {
+            format!("{head}\n{tail}")
+        } else {
+            full
+        };
+        frame.render_widget(Paragraph::new(summary_line).style(label_style()), summary);
         let body = if matches!(self.level, Level::Groups)
             && let Some(field) = self.filter.field("Filter page:", body.width)
         {
@@ -333,13 +494,13 @@ impl Browser {
         };
         self.page_height = usize::from(body.height.saturating_sub(3)).max(1);
         match self.level {
-            Level::Groups => self.draw_groups(frame, body),
-            Level::Occurrences => self.draw_occurrences(frame, body),
-            Level::Detail => self.draw_detail(frame, body),
+            Level::Groups => self.draw_groups(frame, body, labels),
+            Level::Occurrences => self.draw_occurrences(frame, body, labels),
+            Level::Detail => self.draw_detail(frame, body, labels),
         }
     }
 
-    fn draw_groups(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_groups(&mut self, frame: &mut Frame, area: Rect, labels: &CatalogLabels) {
         if self.visible.is_empty() {
             let empty = match (
                 self.page.groups.is_empty(),
@@ -386,7 +547,7 @@ impl Browser {
                 Constraint::Length(5),
             ],
         )
-        .header(Row::new(["Severity", "Kind", "Signal", "Count"]).style(heading_style()))
+        .header(Row::new(["Severity", "Kind", "Signal", "Items"]).style(heading_style()))
         .block(panel(" Findings "))
         .row_highlight_style(selection_style())
         .highlight_symbol("› ");
@@ -395,7 +556,7 @@ impl Browser {
             let count = group.occurrences.len();
             let caption = format!(
                 "{} · {} · {count} {} · Enter shows exact evidence",
-                visible_text(group.source_id.as_str()),
+                visible_text(labels.evidence_runtime(group.source_id.as_str())),
                 visible_text(&group.signal),
                 if count == 1 {
                     "occurrence"
@@ -412,154 +573,104 @@ impl Browser {
         }
     }
 
-    fn draw_occurrences(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(group) = self
-            .group
-            .selected()
-            .and_then(|index| self.visible.get(index))
-            .and_then(|index| self.page.groups.get(*index))
-        else {
-            return;
-        };
-        let [list, identity] =
-            Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).areas(area);
-        let rows = group.occurrences.iter().enumerate().map(|(index, row)| {
-            if let Some(outcome) = &row.evaluation {
-                return Row::new(vec![
-                    visible_text(&outcome.trace_id),
-                    outcome.revision.to_string(),
+    fn draw_occurrences(&mut self, frame: &mut Frame, area: Rect, labels: &CatalogLabels) {
+        let Some(group) = self.group() else { return };
+        let rows: Vec<_> = self
+            .visible_occurrences
+            .iter()
+            .enumerate()
+            .map(|(index, &original)| {
+                let row = &group.occurrences[original];
+                let (task, runtime) = owner(labels, row);
+                let mut context = if row.related_signals.is_empty() {
+                    visible_text(&runtime)
+                } else {
+                    format!(
+                        "{} · {} signals",
+                        visible_text(&runtime),
+                        1 + row.related_signals.len()
+                    )
+                };
+                if self.show_other_occurrences && !self.matches_occurrence(group, row, labels) {
+                    context = format!("outside filter · {context}");
+                }
+                Row::new([
+                    Cell::from(vec![
+                        Line::from(visible_text(task)),
+                        Line::styled(context, label_style()),
+                    ]),
+                    Cell::from(time_format::timestamp(row.position.observed_at_unix_ns)),
                 ])
-                .style(theme::row(index));
-            }
-            let scope = row.identity.session_id.as_deref().unwrap_or("Source scope");
-            let turn = row.identity.turn_id.as_deref().unwrap_or("—");
-            let worker = row.identity.worker_id.as_deref().unwrap_or("—");
-            Row::new(vec![
-                visible_text(scope),
-                visible_text(turn),
-                visible_text(worker),
-                row.position.revision.to_string(),
-            ])
-            .style(theme::row(index))
-        });
-        let title = format!(
-            " {} occurrences · {} ",
-            group.occurrences.len(),
-            visible_text(&group.signal)
-        );
-        let evaluation = group.occurrences.iter().any(|row| row.evaluation.is_some());
-        let (widths, headings): (&[_], &[_]) = if evaluation {
-            (
-                &[Constraint::Fill(1), Constraint::Length(12)],
-                &["Trace", "Revision"],
-            )
+                .height(2)
+                .style(theme::row(index))
+            })
+            .collect();
+        let count = self.visible_occurrences.len();
+        let scope = if self.show_other_occurrences {
+            format!("All {count} occurrences")
+        } else if self.has_hidden_occurrences() {
+            format!("{count} matching / {}", group.occurrences.len())
+        } else if count == 1 {
+            "1 occurrence".into()
         } else {
-            (
-                &[
-                    Constraint::Fill(2),
-                    Constraint::Fill(1),
-                    Constraint::Fill(1),
-                    Constraint::Length(8),
-                ],
-                &["Session", "Turn", "Worker", "Revision"],
-            )
+            format!("{count} occurrences")
         };
-        let table = Table::new(rows, widths.to_vec())
-            .header(Row::new(headings.iter().copied()).style(heading_style()))
+        let title = format!(" {scope} · {} ", visible_text(&group.signal));
+        let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(20)])
+            .header(Row::new(["Task / runtime", "Observed"]).style(heading_style()))
             .block(panel(title))
             .row_highlight_style(selection_style())
             .highlight_symbol("› ");
-        frame.render_stateful_widget(table, list, &mut self.occurrence);
-        if let Some(row) = self
-            .occurrence
-            .selected()
-            .and_then(|index| group.occurrences.get(index))
-        {
-            let (id, caption) = row.evaluation.as_ref().map_or(
-                (row.position.event_id.as_str(), " Selected event "),
-                |outcome| (outcome.trace_id.as_str(), " Selected trace "),
-            );
-            frame.render_widget(
-                Paragraph::new(visible_text(id)).block(panel(caption)),
-                identity,
-            );
-        }
+        self.page_height = self.page_height.div_ceil(2);
+        frame.render_stateful_widget(table, area, &mut self.occurrence);
     }
 
-    fn draw_detail(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_detail(&mut self, frame: &mut Frame, area: Rect, labels: &CatalogLabels) {
         let Some(group) = self.group() else { return };
-        let Some(row) = self
-            .occurrence
-            .selected()
-            .and_then(|index| group.occurrences.get(index))
-        else {
+        let Some(row) = self.selected_occurrence() else {
             return;
         };
-        let time = if row.position.observed_at_unix_ns == 0 {
-            "Unavailable".into()
+        let (fields, title) = if self.references {
+            (reference_fields(row), " References ")
         } else {
-            row.position.observed_at_unix_ns.to_string()
-        };
-        let revision = row.evaluation.as_ref().map_or_else(
-            || row.position.revision.to_string(),
-            |outcome| outcome.revision.to_string(),
-        );
-        let snapshot = row.position.snapshot_id.to_string();
-        let scope = match row.identity.scope {
-            ObservationScope::Source => "Source",
-            ObservationScope::Session => "Session",
-        };
-        let total = group.occurrences.len();
-        let index = self.occurrence.selected().unwrap_or(0) + 1;
-        let mut fields: Vec<(String, String)> = vec![
-            (
-                "Occurrence".into(),
-                format!("{index} of {total} on this loaded page"),
-            ),
-            ("Kind".into(), group.kind.to_owned()),
-            ("Severity".into(), group.severity.clone()),
-            ("Signal".into(), group.signal.clone()),
-            ("Source".into(), row.position.harness_id.clone()),
-        ];
-        if let Some(outcome) = &row.evaluation {
-            fields.extend([
-                ("Trace".into(), outcome.trace_id.clone()),
-                ("Evaluation revision".into(), revision.clone()),
-                ("Trace evidence snapshot".into(), snapshot.clone()),
-                ("Coverage".into(), "Current evaluation at read time".into()),
-            ]);
-        } else {
-            fields.extend([
-                ("Scope".into(), scope.to_owned()),
-                ("Event".into(), row.position.event_id.clone()),
-                ("Revision".into(), revision.clone()),
-                ("Snapshot".into(), snapshot.clone()),
-                ("Observed Unix ns".into(), time.clone()),
-            ]);
-        }
-        for (label, value) in [
-            ("Session", row.identity.session_id.as_deref()),
-            ("Turn", row.identity.turn_id.as_deref()),
-            ("Worker", row.identity.worker_id.as_deref()),
-            ("Operation", row.identity.operation_id.as_deref()),
-        ] {
-            if let Some(value) = value {
-                fields.push((label.to_owned(), value.to_owned()));
+            let (task, runtime) = owner(labels, row);
+            let mut fields = vec![
+                field("Task", task),
+                field("Runtime", runtime),
+                field(
+                    "Observed",
+                    time_format::timestamp(row.position.observed_at_unix_ns),
+                ),
+                field("Signal", format!("{} · {}", group.kind, group.signal)),
+                field("Severity", &group.severity),
+            ];
+            if matches!(group.kind, "Trace" | "Error log" | "Activity") {
+                fields.push(field("Action / target", "Not reported"));
             }
-        }
-        fields.extend(
-            row.details
-                .iter()
-                .map(|field| (field.label.clone(), field.value.clone())),
-        );
-        fields.push(("Source route".into(), source_route(row.source.as_ref())));
+            if !row.related_signals.is_empty() {
+                fields.push(field(
+                    "Signals",
+                    format!("{} for this operation", 1 + row.related_signals.len()),
+                ));
+                fields.extend(
+                    row.related_signals
+                        .iter()
+                        .map(|(label, _)| field("Also recorded", label)),
+                );
+            }
+            fields.push(field(
+                "Source route",
+                source_route(row.inspected_source().as_ref()),
+            ));
+            (fields, " Exact retained occurrence ")
+        };
         let width = area.width.saturating_sub(2).max(1);
         let height = usize::from(area.height.saturating_sub(2)).max(1);
         let lines = fields
             .into_iter()
             .flat_map(|(label, value)| {
                 let value = format!("{label}  {}", visible_text(&value));
-                let label = label.clone();
+                let label = label.to_owned();
                 wrap_display_width(&value, usize::from(width))
                     .into_iter()
                     .map(move |text| {
@@ -585,29 +696,116 @@ impl Browser {
                     .take(height)
                     .collect::<Vec<_>>(),
             )
-            .block(panel(" Exact retained occurrence ")),
+            .block(panel(title)),
             area,
         );
     }
 }
 
+fn owner<'a>(
+    labels: &'a CatalogLabels,
+    row: &FindingOccurrence,
+) -> (&'a str, std::borrow::Cow<'a, str>) {
+    labels.evidence_owner(
+        &row.position.harness_id,
+        row.identity.session_id.as_deref(),
+        row.identity.worker_id.as_deref(),
+    )
+}
+
+fn owner_ids(row: &FindingOccurrence) -> impl Iterator<Item = &str> {
+    [
+        row.identity.session_id.as_deref(),
+        row.identity.turn_id.as_deref(),
+        row.identity.worker_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn field(label: &str, value: impl Into<String>) -> (&str, String) {
+    (label, value.into())
+}
+
+fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
+    let mut fields = vec![
+        field("Source", &row.position.harness_id),
+        field("Event", &row.position.event_id),
+        field("Revision", row.position.revision.to_string()),
+        field("Snapshot", row.position.snapshot_id.to_string()),
+        field(
+            "Observed Unix ns",
+            row.position.observed_at_unix_ns.to_string(),
+        ),
+        field(
+            "Scope",
+            match row.identity.scope {
+                ObservationScope::Source => "Source",
+                ObservationScope::Session => "Session",
+            },
+        ),
+    ];
+    if let Some(outcome) = &row.evaluation {
+        fields.extend([
+            field("Trace", &outcome.trace_id),
+            field("Evaluation revision", outcome.revision.to_string()),
+            field("Coverage", "Current evaluation at read time"),
+        ]);
+    }
+    for (label, value) in [
+        ("Session", row.identity.session_id.as_deref()),
+        ("Turn", row.identity.turn_id.as_deref()),
+        ("Worker", row.identity.worker_id.as_deref()),
+        ("Operation", row.identity.operation_id.as_deref()),
+    ] {
+        fields.extend(value.map(|value| field(label, value)));
+    }
+    fields.extend(
+        row.details
+            .iter()
+            .map(|detail| field(&detail.label, &detail.value)),
+    );
+    let source = row.inspected_source();
+    for (signal, position) in &row.related_signals {
+        let reveal_target = matches!(
+            &source,
+            Some(FindingSource::CompanionCommand { position: target, .. }) if target == position
+        );
+        fields.extend([
+            field("Related signal", signal),
+            field(
+                if reveal_target {
+                    "Reveal event"
+                } else {
+                    "Related event"
+                },
+                &position.event_id,
+            ),
+            field(
+                if reveal_target {
+                    "Reveal revision"
+                } else {
+                    "Related revision"
+                },
+                position.revision.to_string(),
+            ),
+        ]);
+    }
+    fields
+}
+
 fn source_route(source: Option<&FindingSource>) -> String {
     match source {
-        Some(FindingSource::Command(_)) => {
-            "s · grant-checked captured command on the exact occurrence".into()
+        Some(FindingSource::Command(_)) => "s · command source (capture unverified)".into(),
+        Some(FindingSource::CompanionCommand { .. }) => {
+            "s · companion command (capture unverified)".into()
         }
-        Some(FindingSource::Telemetry(_)) => {
-            "s · grant-checked span detail from the exact source and snapshot".into()
-        }
-        Some(FindingSource::Log(_)) => {
-            "s · grant-checked captured log text for the exact revision".into()
-        }
+        Some(FindingSource::Telemetry(_)) => "s · request grant-checked span detail".into(),
+        Some(FindingSource::Log(_)) => "s · request log text; capture unverified".into(),
         Some(FindingSource::Evaluation(_)) => {
             "s · grant-checked evaluation detail for the current revision".into()
         }
-        None => {
-            "Unavailable for this occurrence · no private source is retained or permitted".into()
-        }
+        None => "Unavailable for this occurrence".into(),
     }
 }
 
@@ -670,6 +868,7 @@ mod tests {
             evaluation: None,
             source: Some(FindingSource::Telemetry(Box::new(entry.clone()))),
             details: Vec::new(),
+            related_signals: Vec::new(),
         };
         assert_eq!(
             row.inspected_source(),
@@ -689,8 +888,9 @@ mod tests {
     fn finding_drilldown_keeps_group_occurrence_and_exact_scope_at_three_widths() {
         let source = ExtensionId::parse("harness.codex.fixture").unwrap();
         let one = |event: &str, worker: &str, revision| {
-            let mut identity = ObservationIdentity::session("fixture-session");
-            identity.turn_id = Some("fixture-turn".into());
+            let suffix = if worker == "worker-b" { "" } else { "-suffix" };
+            let mut identity = ObservationIdentity::session(format!("fixture-session{suffix}"));
+            identity.turn_id = Some(format!("fixture-turn{suffix}"));
             identity.worker_id = Some(worker.into());
             FindingOccurrence {
                 position: ObservationPosition {
@@ -706,7 +906,8 @@ mod tests {
                     label: "Reason".into(),
                     value: "confirmed-fixture".into(),
                 }],
-                source: None,
+                source: Some(FindingSource::Command(event.into())),
+                related_signals: Vec::new(),
             }
         };
         let page = FindingsPage {
@@ -716,7 +917,7 @@ mod tests {
                 severity: "error".into(),
                 signal: "Recorded fixture failure".into(),
                 occurrences: vec![
-                    one("fixture-event-a", "worker-a", 1),
+                    one("fixture-event-a", "worker-b-suffix", 1),
                     one("fixture-event-b", "worker-b", 3),
                 ],
             }],
@@ -728,10 +929,12 @@ mod tests {
         };
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut browser = Browser::new(page.clone());
+            let labels = CatalogLabels::default();
+            let press = |browser: &mut Browser, key| browser.key(key, &labels);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut render = |browser: &mut Browser| {
                 terminal
-                    .draw(|frame| browser.draw(frame, frame.area()))
+                    .draw(|frame| browser.draw(frame, frame.area(), &labels))
                     .unwrap();
                 terminal
                     .backend()
@@ -747,9 +950,9 @@ mod tests {
                 "1 group · 2 occurrences",
                 "] Older page",
                 "7 eligible records",
-                "Count",
+                "Items",
                 "Recorded fixture",
-                source.as_str(),
+                "Codex",
             ] {
                 assert!(
                     grouped.contains(marker),
@@ -766,56 +969,209 @@ mod tests {
                 "{grouped}"
             );
             assert!(browser.hints().contains("Enter occurrences"));
-            assert!(browser.key(KeyCode::Enter));
-            assert!(browser.key(KeyCode::Down));
+            assert!(press(&mut browser, KeyCode::Enter));
+            assert!(press(&mut browser, KeyCode::Down));
             let listing = render(&mut browser);
             assert!(
-                listing.contains("2 occurrences") && listing.contains("worker-b"),
+                listing.contains("2 occurrences") && listing.contains("Worker outside catalog"),
                 "{listing}"
             );
-            assert!(listing.contains("fixture-event-b"));
-            assert!(browser.key(KeyCode::Enter));
+            assert!(!listing.contains("fixture-event-b"));
+            assert!(press(&mut browser, KeyCode::Enter));
             let details = render(&mut browser);
             for marker in [
                 "Exact retained occurrence",
-                "Occurrence  2 of 2 on this loaded page",
-                "Kind  Lifecycle",
+                "Task  Worker outside catalog",
+                "Runtime  Codex",
                 "Severity  error",
-                "Event  fixture-event-b",
-                "Revision  3",
-                "Snapshot  88",
-                "fixture-session",
-                "fixture-turn",
-                "worker-b",
-                "Source route  Unavailable",
+                "Signal  Lifecycle · Recorded fixture failure",
             ] {
                 assert!(
                     details.contains(marker),
                     "{width}×{height}: {marker}\n{details}"
                 );
             }
-            assert!(!details.contains("fixture-event-a"));
-            assert!(browser.key(KeyCode::Esc));
-            assert!(render(&mut browser).contains("fixture-event-b"));
-            assert!(browser.key(KeyCode::Esc));
+            assert!(!details.contains("fixture-event-b"));
+            assert!(press(&mut browser, KeyCode::Char('#')));
+            let refs = render(&mut browser);
+            for marker in [
+                "References",
+                "Event  fixture-event-b",
+                "Revision  3",
+                "Snapshot  88",
+                "fixture-session",
+                "fixture-turn",
+                "worker-b",
+            ] {
+                assert!(refs.contains(marker), "{width}×{height}: {marker}\n{refs}");
+            }
+            assert!(!refs.contains("fixture-event-a"));
+            assert!(press(&mut browser, KeyCode::Esc));
+            assert!(press(&mut browser, KeyCode::Esc));
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "fixture-event-b"
+            );
+            assert!(press(&mut browser, KeyCode::Esc));
             assert_eq!(browser.group.selected(), Some(0));
             for key in std::iter::once(KeyCode::Char('/'))
-                .chain("worker-a worker-b".chars().map(KeyCode::Char))
+                .chain("worker-b-suffix worker-b".chars().map(KeyCode::Char))
                 .chain([KeyCode::Enter])
             {
-                assert!(browser.key(key));
+                assert!(press(&mut browser, key));
             }
             assert!(render(&mut browser).contains("No matching findings on this page."));
             for key in [KeyCode::Esc, KeyCode::Char('/')]
                 .into_iter()
-                .chain("ERROR worker-b".chars().map(KeyCode::Char))
+                .chain("ERROR WORKER-B".chars().map(KeyCode::Char))
                 .chain([KeyCode::Enter])
             {
-                assert!(browser.key(key));
+                assert!(press(&mut browser, key));
             }
             assert!(render(&mut browser).contains("Recorded fixture"));
-            assert!(browser.key(KeyCode::Esc));
-            assert!(!browser.key(KeyCode::Esc));
+            assert!(press(&mut browser, KeyCode::Enter));
+            assert!(render(&mut browser).contains("1 matching / 2"));
+            assert!(press(&mut browser, KeyCode::Up));
+            assert!(press(&mut browser, KeyCode::Enter));
+            assert_eq!(
+                browser.inspected_occurrence().unwrap().inspected_source(),
+                Some(FindingSource::Command("fixture-event-b".into()))
+            );
+            assert!(press(&mut browser, KeyCode::Esc));
+            assert!(press(&mut browser, KeyCode::Char('o')));
+            assert!(render(&mut browser).contains("All 2 occurrences"));
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "fixture-event-b"
+            );
+            assert!(press(&mut browser, KeyCode::Up));
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "fixture-event-a"
+            );
+            assert!(press(&mut browser, KeyCode::Char('o')));
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "fixture-event-b"
+            );
+            assert!(press(&mut browser, KeyCode::Esc));
+            for term in ["FIXTURE-SESSION", "FIXTURE-TURN"] {
+                browser.set_filter(Filter::with_query(format!("recORdeD {term}")));
+                assert!(press(&mut browser, KeyCode::Enter));
+                assert!(render(&mut browser).contains("1 matching / 2"));
+                assert_eq!(
+                    browser.selected_occurrence().unwrap().position.event_id,
+                    "fixture-event-b"
+                );
+                assert!(press(&mut browser, KeyCode::Esc));
+            }
+            browser.set_filter(Filter::with_query("reco worker".into()));
+            assert!(press(&mut browser, KeyCode::Enter));
+            assert!(render(&mut browser).contains("2 occurrences"));
+            assert!(press(&mut browser, KeyCode::Esc));
+            assert!(press(&mut browser, KeyCode::Esc));
+            assert!(!press(&mut browser, KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn outside_filter_marker_stays_visible_at_compact_widths() {
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let mut labels = CatalogLabels::default();
+        for (session, worker, name) in [
+            ("session-exact", "worker-exact", "Checkout reconciliation"),
+            (
+                "session-exact-sibling",
+                "worker-exact-sibling",
+                "Checkout reconciliation sibling",
+            ),
+        ] {
+            labels.insert_test_owner(
+                source.as_str(),
+                session,
+                Some(worker),
+                name,
+                "checkout-payment-reconciliation-long-project",
+                "Codex",
+            );
+        }
+        let one = |event: &str, session: &str, worker: &str, revision| FindingOccurrence {
+            position: ObservationPosition {
+                observed_at_unix_ns: 12,
+                harness_id: source.as_str().to_owned(),
+                event_id: event.into(),
+                revision,
+                snapshot_id: 88.into(),
+            },
+            identity: {
+                let mut identity = ObservationIdentity::session(session);
+                identity.worker_id = Some(worker.into());
+                identity
+            },
+            evaluation: None,
+            details: Vec::new(),
+            source: None,
+            related_signals: Vec::new(),
+        };
+        let page = FindingsPage {
+            groups: vec![FindingGroup {
+                source_id: source.clone(),
+                kind: "Lifecycle",
+                severity: "error".into(),
+                signal: "Recorded fixture failure".into(),
+                occurrences: vec![
+                    one("exact-event", "session-exact", "worker-exact", 1),
+                    one(
+                        "sibling-event",
+                        "session-exact-sibling",
+                        "worker-exact-sibling",
+                        2,
+                    ),
+                ],
+            }],
+            snapshot_id: 88.into(),
+            scanned: 2,
+            has_older: false,
+            evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
+        };
+        for (width, height) in [(80, 24), (60, 18)] {
+            let mut browser = Browser::new(page.clone());
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut render = |browser: &mut Browser| {
+                terminal
+                    .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                    .unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .chunks(usize::from(width))
+                    .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            browser.set_filter(Filter::with_query("SESSION-EXACT".into()));
+            assert!(browser.key(KeyCode::Enter, &labels));
+            let listing = render(&mut browser);
+            assert!(
+                listing.contains("1 matching / 2"),
+                "{width}×{height}: {listing}"
+            );
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "exact-event"
+            );
+            assert!(browser.key(KeyCode::Char('o'), &labels));
+            let screen = render(&mut browser);
+            assert!(
+                screen.contains("All 2 occurrences"),
+                "{width}×{height}: {screen}"
+            );
+            assert!(
+                screen.lines().any(|line| line.contains("outside filter")),
+                "{width}×{height}: marker clipped\n{screen}"
+            );
         }
     }
 
@@ -829,11 +1185,12 @@ mod tests {
             evaluation_partial: false,
             retained_mode: RetainedFindingMode::Projected,
         });
-        assert!(browser.key(KeyCode::Enter));
-        assert!(!browser.key(KeyCode::Esc));
+        let labels = CatalogLabels::default();
+        assert!(browser.key(KeyCode::Enter, &labels));
+        assert!(!browser.key(KeyCode::Esc, &labels));
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
         terminal
-            .draw(|frame| browser.draw(frame, frame.area()))
+            .draw(|frame| browser.draw(frame, frame.area(), &labels))
             .unwrap();
         let screen = terminal
             .backend()

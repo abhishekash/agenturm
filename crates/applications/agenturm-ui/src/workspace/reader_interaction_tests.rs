@@ -25,7 +25,9 @@ fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
                     session: Some(owner.session.clone()),
                     turn: None,
                     worker: None,
+                    operation: None,
                     label,
+                    action: None,
                     source_reference: None,
                 }],
                 history_identity: read.history_identity.clone(),
@@ -34,6 +36,7 @@ fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
                 verified: None,
                 unavailable: 0,
                 next_cursor: None,
+                failure_mode: None,
             })))
         };
         let mut workspace = with_readers(
@@ -114,7 +117,11 @@ fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
         assert!(!workspace.accept_read(late));
         assert!(workspace.pending.is_some());
         let loading = workspace_text(&mut workspace, 60, 18);
-        assert!(loading.contains("harness.pi.second / same-session"));
+        assert!(
+            loading.contains("Same task title") && loading.contains("Selected session"),
+            "{loading}"
+        );
+        assert!(!loading.contains("harness.pi.second"));
         assert!(!loading.contains("STALE FAILURE"));
         finish_read(&mut workspace, &sender);
         let results = workspace_text(&mut workspace, 60, 18);

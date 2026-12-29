@@ -59,46 +59,68 @@ pub(super) fn project(
     let companions = latest
         .values()
         .copied()
-        .filter_map(|row| companion(row, false))
-        .collect::<BTreeSet<_>>();
-    let commands = latest
-        .values()
-        .copied()
-        .filter(|row| codex_failed_command(row))
-        .filter_map(|row| Some((companion(row, true)?, row)))
+        .filter_map(|row| Some((companion(row, false)?, row)))
         .collect::<BTreeMap<_, _>>();
+    let mut paired = BTreeMap::<_, Vec<_>>::new();
+    let mut grouped = BTreeSet::new();
+    for row in latest.values().copied() {
+        if let Some(primary) = companion(row, true).and_then(|key| companions.get(&key)) {
+            grouped.insert((anchor(row), row.event_id.as_str()));
+            paired
+                .entry((anchor(primary), primary.event_id.as_str()))
+                .or_default()
+                .push(row);
+        }
+    }
     let mut groups = BTreeMap::new();
     for row in latest.into_values() {
-        if companion(row, true).is_some_and(|key| companions.contains(&key)) {
+        let event_key = (anchor(row), row.event_id.as_str());
+        if grouped.contains(&event_key) {
             continue;
         }
         let Some((kind, severity, signal, details)) = signal(row) else {
             continue;
         };
         let key = (row.harness_id.clone(), kind, severity.to_owned(), signal);
+        let related = paired.remove(&event_key).unwrap_or_default();
         let protected_source = if codex_failed_command(row)
             || failed_span(row)
             || matches!(row.kind, ObservationKind::OtlpErrorLog(_))
         {
             Some(row)
-        } else if matches!(row.kind, ObservationKind::Check { .. }) {
-            companion(row, false).and_then(|key| commands.get(&key).copied())
         } else {
-            None
+            related
+                .iter()
+                .copied()
+                .find(|row| codex_failed_command(row))
         };
         let occurrence = FindingOccurrence {
-            position: ObservationPosition {
-                observed_at_unix_ns: row.observed_at_unix_ns,
-                harness_id: row.harness_id.as_str().into(),
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                snapshot_id: snapshot.history_snapshot_id,
-            },
+            position: position(row, snapshot.history_snapshot_id),
             identity: row.identity.clone(),
             evaluation: None,
             details,
-            source: protected_source
-                .and_then(|candidate| source(candidate, snapshot.history_snapshot_id)),
+            related_signals: related
+                .into_iter()
+                .filter_map(|related| {
+                    let (kind, _, label, _) = self::signal(related)?;
+                    Some((
+                        format!("{kind} · {label}"),
+                        position(related, snapshot.history_snapshot_id),
+                    ))
+                })
+                .collect(),
+            source: protected_source.and_then(|candidate| {
+                let selector = source(candidate, snapshot.history_snapshot_id)?;
+                match selector {
+                    FindingSource::Command(reference) if candidate.event_id != row.event_id => {
+                        Some(FindingSource::CompanionCommand {
+                            reference,
+                            position: position(candidate, snapshot.history_snapshot_id),
+                        })
+                    }
+                    selector => Some(selector),
+                }
+            }),
         };
         groups.entry(key).or_insert_with(Vec::new).push(occurrence);
     }
@@ -131,6 +153,16 @@ pub(super) fn project(
         has_older: snapshot.observations_truncated,
         evaluation_partial: false,
         retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::BoundedScan,
+    }
+}
+
+fn position(row: &Observation, snapshot_id: ReadSnapshot) -> ObservationPosition {
+    ObservationPosition {
+        observed_at_unix_ns: row.observed_at_unix_ns,
+        harness_id: row.harness_id.as_str().into(),
+        event_id: row.event_id.clone(),
+        revision: row.revision,
+        snapshot_id,
     }
 }
 
@@ -230,19 +262,14 @@ pub(super) fn include_failed_evaluations(
                 }))
             });
         let occurrence = FindingOccurrence {
-            position: ObservationPosition {
-                observed_at_unix_ns: row.observed_at_unix_ns,
-                harness_id: row.harness_id.as_str().into(),
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                snapshot_id: page.snapshot_id,
-            },
+            position: position(row, page.snapshot_id),
             identity: agenturm_kernel::ObservationIdentity::source(),
             evaluation: Some(FindingEvaluation {
                 trace_id: span.trace_id.clone(),
                 revision: result.revision,
             }),
             details: vec![metric("Verdict", "Failed")],
+            related_signals: Vec::new(),
             source,
         };
         groups
@@ -382,6 +409,16 @@ fn companion(row: &Observation, generic: bool) -> Option<Companion<'_>> {
             return None;
         }
         (origin, index)
+    } else if occurrence.starts_with("pi:")
+        && category == "shell"
+        && operation
+            .strip_prefix("pi-shell/")
+            .is_some_and(native_digest)
+    {
+        // Pi's bashExecution emits both facts from the same native row.
+        // Require that origin as well as the exact typed operation anchor.
+        let suffix = if generic { ":shell" } else { ":check" };
+        (occurrence.strip_suffix(suffix)?, category)
     } else if occurrence.strip_prefix("oc:").is_some_and(native_digest)
         && native_digest(operation)
         && matches!(category, "mcp" | "shell")
@@ -846,6 +883,53 @@ mod tests {
     }
 
     #[test]
+    fn pi_shell_and_check_require_the_same_native_origin_and_exact_scope() {
+        let pi_row = |source, id, worker, kind| {
+            let mut row = row(source, id, worker, 0, kind);
+            row.identity.operation_id = Some(format!("pi-shell/{}", "a".repeat(64)));
+            row
+        };
+        let shell = tool("shell", "failed");
+        let check = ObservationKind::Check {
+            category: "test".into(),
+            result: "failed".into(),
+        };
+        let src = "harness.pi.fixture";
+        let tool_event = "pi:origin:record-9:shell";
+        let check_event = "pi:origin:record-9:check";
+        let page = project(&Snapshot {
+            observations: vec![
+                pi_row(src, tool_event, "worker-a", shell.clone()),
+                pi_row(src, check_event, "worker-a", check.clone()),
+                pi_row(src, "pi:origin:record-10:check", "worker-a", check.clone()),
+                pi_row(src, check_event, "worker-b", check.clone()),
+                pi_row("harness.pi.sibling", tool_event, "worker-a", shell),
+            ],
+            ..Snapshot::default()
+        });
+        let occurrences: Vec<_> = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .collect();
+        assert_eq!(occurrences.len(), 4);
+        let grouped: Vec<_> = occurrences
+            .iter()
+            .filter(|row| !row.related_signals.is_empty())
+            .collect();
+        let [checked] = grouped.as_slice() else {
+            panic!("only the proven pair should group")
+        };
+        assert_eq!(checked.position.event_id, check_event);
+        let [(label, position)] = checked.related_signals.as_slice() else {
+            panic!("expected exactly one companion")
+        };
+        assert_eq!(label, "Tool · shell · failed");
+        assert_eq!(position.event_id, tool_event);
+        assert_eq!(position.harness_id, src);
+    }
+
+    #[test]
     fn pi_failure_and_abort_remain_distinct_findings_on_the_exact_worker_turn() {
         let failed = row(
             "harness.pi",
@@ -1080,8 +1164,62 @@ mod tests {
         assert_eq!(selected[0].position.event_id, check_id);
         assert_eq!(
             selected[0].source.as_ref(),
-            Some(&FindingSource::Command("opaque-main-command".into()))
+            Some(&FindingSource::CompanionCommand {
+                reference: "opaque-main-command".into(),
+                position: selected[0].related_signals[0].1.clone(),
+            })
         );
+    }
+
+    #[test]
+    fn reused_codex_operation_key_never_hides_a_different_record_or_its_command_route() {
+        let source = "harness.codex.fixture";
+        let mut command = row(
+            source,
+            "codex:record:9:tool",
+            "main",
+            3,
+            tool("shell", "failed"),
+        );
+        command.identity.worker_id = None;
+        let check = Observation {
+            event_id: "codex:record:10:check".into(),
+            kind: ObservationKind::Check {
+                category: "test".into(),
+                result: "failed".into(),
+            },
+            ..command.clone()
+        };
+        let page = super::project(
+            &Snapshot {
+                observations: vec![command.clone(), check.clone()],
+                ..Snapshot::default()
+            },
+            |selected, _| {
+                assert_eq!(selected, &command);
+                Some(FindingSource::Command("exact-command".into()))
+            },
+        );
+        let rows: Vec<_> = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.related_signals.is_empty()));
+        for (observation, selector) in [
+            (
+                command,
+                Some(FindingSource::Command("exact-command".into())),
+            ),
+            (check, None),
+        ] {
+            let selected = rows
+                .iter()
+                .find(|row| row.position.event_id == observation.event_id)
+                .unwrap();
+            assert_eq!(selected.source, selector);
+        }
     }
 
     #[test]

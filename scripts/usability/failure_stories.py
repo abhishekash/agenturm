@@ -123,12 +123,15 @@ def failed_test(candidates):
     )
     check = next(row for row in candidates if row["kind"] == "check")
     tool = next(row for row in candidates if row["kind"] == "tool")
+    check_origin, check_suffix = check["position"]["event_id"].rsplit(":", 1)
+    tool_origin, tool_suffix = tool["position"]["event_id"].rsplit(":", 1)
     require(
         check["identity"] == tool["identity"]
-        and check["identity"]["operation_id"]
+        and (check["identity"]["operation_id"] or "").startswith("pi-shell/")
         and check["position"]["observed_at_unix_ns"] == tool["position"]["observed_at_unix_ns"]
-        and check["position"]["event_id"] != tool["position"]["event_id"],
-        "two failure signals must prove one operation with distinct event identities",
+        and check_origin == tool_origin and check_origin.startswith("pi:")
+        and (check_suffix, tool_suffix) == ("check", "shell"),
+        "two failure signals must prove the same Pi shell record",
     )
     return check
 
@@ -192,7 +195,7 @@ def recovered(root, binaries, baseline):
                 check_receipt(key, wait, size, check)
         return
 
-    scope = f"{RECOVERED_SOURCE} / {RECOVERED_SESSION}"
+    scope = "Pi session · Pi · Selected session"
     for size, monochrome in [(size, False) for size in SIZES] + [((80, 24), True)]:
         with cockpit(f, size, monochrome=monochrome, verify_exit=True) as (key, wait, resize):
             agent = wait("Pi session", "Ready", "saved history", "Prompt history", "Recorded failures")
@@ -352,8 +355,9 @@ def is_scoped_pi_result(screen, width, coverage):
 
 
 def owner_match(root, binaries, baseline):
-    """QA-03/06: an older matching owner opens the newer sibling in a source group."""
-    f = seed(root, binaries, newer_log_owner=NEWER_OWNER)
+    """QA-03/06: an exact older owner wins over a newer prefix collision."""
+    foreign_owner = NEWER_OWNER if baseline else f"{SESSION}-suffix"
+    f = seed(root, binaries, newer_log_owner=foreign_owner)
     anchors = f.data("task", "list", "--search", TITLE, "--all", "--limit", "10")["items"]
     require(
         {(t["anchor"]["source_id"], t["anchor"]["session_id"], Path(t["workspace_directory"]).name)
@@ -369,7 +373,7 @@ def owner_match(root, binaries, baseline):
         return error_logs[0]["position"]
 
     intended = log_for(SESSION)
-    other = log_for(NEWER_OWNER)
+    other = log_for(foreign_owner)
     require(
         intended["observed_at_unix_ns"] < other["observed_at_unix_ns"]
         and intended["event_id"] != other["event_id"],
@@ -442,6 +446,81 @@ def owner_match(root, binaries, baseline):
                         f"the widened result lost its pinned scope:\n{wide}")
                 key("\x1b")
                 wait("1 shown", "Checkout review")
+        return
+
+    for size in SIZES[:2]:
+        with cockpit(f, size) as (key, wait, _):
+            wait(TITLE)
+            key("7")
+            wait("Recorded error log")
+            key(f"/{SESSION} error log\r")
+            wait("Filter page:", "Recorded error log", absent=("Reported span error",))
+            key("\r")
+            wait("1 matching / 2", "Observed", "o show others", absent=(SESSION, foreign_owner))
+            key("\r")
+            top = wait("Exact retained occurrence", "Runtime  OTLP", "Observed",
+                       "Signal  Error log · Recorded error log", "Action / target  Not reported",
+                       absent=(TITLE, intended["event_id"], other["event_id"]))
+            require(re.search(r"Observed\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", top),
+                    f"error log lacks readable observed time:\n{top}")
+            key("#")
+            screen = wait("References", f"Source  {OTLP}", "Revision  0")
+            assert_reference(screen, "Event", intended["event_id"])
+            assert_reference(screen, "Snapshot", intended["snapshot_id"])
+            wait(f"Session  {SESSION}", absent=(foreign_owner,))
+            key("\x1b")
+            wait("Exact retained occurrence")
+            key("\x1b")
+            wait("1 matching / 2", "o show others")
+            key("o")
+            wait("All 2 occurrences", "outside filter", "o matches only")
+            key("k")
+            key("\r")
+            wait("Exact retained occurrence")
+            key("#")
+            screen = wait("References", f"Session  {foreign_owner}")
+            assert_reference(screen, "Event", other["event_id"])
+            for _ in range(3):
+                key("\x1b")
+            wait("Filter page:", "Recorded error log")
+
+            key("1")
+            wait(TITLE)
+            key(f"/{PI}\r")
+            wait("1 shown", TITLE, "Pi", "Ready")
+            key(":")
+            wait("Command palette")
+            key("Investigate failures\r")
+            wait("Investigate retained history", f"{TITLE} · Pi", "Selected session",
+                 "Press Enter to search", absent=("payments-web", "payments-api"))
+            key("\r")
+            screen = wait(TITLE, "Check failed · test", "Tool failed · shell",
+                          absent=("Claude Code", "All authorized sources", SESSION, PI))
+            require("2 matches /" in screen or "2 recorded matches" in screen,
+                    f"expected two results in the exact Pi scope:\n{screen}")
+            require(re.search(r"Pi · \d{4}-\d\d-\d\d \d\d:\d\d:\d\d", screen),
+                    f"Pi result lacks readable observed time:\n{screen}")
+            key("#")
+            screen = wait("References", f"Source  {PI}", f"Session  {SESSION}")
+            assert_reference(screen, "Event", pi_candidates[0]["position"]["event_id"])
+            assert_reference(screen, "Snapshot", coverage["snapshot_id"])
+            key("\x1b")
+            wait("Check failed · test", f"{TITLE} · Pi")
+            key("s")
+            wait("All authorized sources", "Press Enter to search")
+            key("\r")
+            wait("All authorized sources", f"{TITLE} · Pi", f"{TITLE} · Claude Code",
+                 absent=(SESSION, CLAUDE))
+            key("\x1b[B" * 3)
+            wait("MCP failed · github / search_code", absent=(SESSION, CLAUDE))
+            claude_calls, _ = failure_page(f, CLAUDE, SESSION, "--kind", "mcp")
+            key("#")
+            receipt = wait("References", f"Source  {CLAUDE}", f"Session  {SESSION}")
+            assert_reference(receipt, "Event", claude_calls[0]["position"]["event_id"])
+            key("\x1b")
+            wait("MCP failed · github / search_code")
+            key("\x1b")
+            wait("1 shown", TITLE, "Pi", "Ready")
 
 
 def workers(root, binaries, baseline):
@@ -584,6 +663,25 @@ def mcp_count(root, binaries, baseline):
             screen = wait("MCP servers", "Page calls", "Errors", "Counts cover loaded calls")
             require(re.search(r"github\s+Observed\b.*\s2\s+1$", screen, re.MULTILINE),
                     "expected two page calls and one error for the single invocation")
+        return
+    for size in SIZES[:2]:
+        with cockpit(f, size) as (key, wait, _):
+            wait(TITLE)
+            key("3")
+            wait("MCP · 2 records on page", "search_code", "started", "failed")
+            key("i")
+            screen = wait("MCP servers", "Records", "Error records", "one invocation can have several",
+                          absent=("Page calls",))
+            require(re.search(r"github\s+Observed\b.*\s2\s+1$", screen, re.MULTILINE),
+                    f"expected two page records and one error record for the single invocation:\n{screen}")
+            key("7")
+            wait("test · failed", "signals", absent=("shell · failed",))
+            key("/test\r")
+            wait("Filter page:", "test · failed")
+            key("\r")
+            wait("1 occurrence · test · failed", "2 signals", TITLE, "Pi")
+            key("\r")
+            wait("Exact retained occurrence", "Signals  2 for this operation", "Also recorded  Tool · shell · failed")
 
 
 STORIES = {

@@ -2,6 +2,8 @@
 
 use super::WorkAnchor;
 use crate::theme;
+use crate::time_format;
+use crate::workspace::command_center::CatalogLabels;
 use crate::{heading_style, label_style, panel, surface, visible_text};
 use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{ObservationPosition, ReadSnapshot};
@@ -85,7 +87,10 @@ pub struct InvestigationMatch {
     pub session: Option<String>,
     pub turn: Option<String>,
     pub worker: Option<String>,
+    pub operation: Option<String>,
     pub label: &'static str,
+    /// Recorded category or named tool, without captured arguments or output.
+    pub action: Option<String>,
     pub source_reference: Option<String>,
 }
 
@@ -125,6 +130,7 @@ pub(crate) struct Investigation {
     page_number: usize,
     advancing: bool,
     selection: ListState,
+    references: Option<u16>,
 }
 
 const MAX_PREVIOUS_PAGES: usize = 4;
@@ -149,6 +155,7 @@ impl Investigation {
             page_number: 0,
             advancing: false,
             selection: ListState::default(),
+            references: None,
         }
     }
 
@@ -193,6 +200,7 @@ impl Investigation {
             self.page_number = 1;
         }
         self.advancing = false;
+        self.references = None;
         self.selection = ListState::default().with_selected((!page.rows.is_empty()).then_some(0));
         self.page = Some(page);
     }
@@ -202,6 +210,11 @@ impl Investigation {
         self.previous.clear();
         self.page_number = 0;
         self.advancing = false;
+        self.references = None;
+    }
+
+    fn selected_row(&self) -> Option<&InvestigationMatch> {
+        self.page.as_ref()?.rows.get(self.selection.selected()?)
     }
 
     fn request(&self, cursor: Option<String>) -> Box<InvestigationRead> {
@@ -226,6 +239,15 @@ impl Investigation {
 
     pub fn key(&mut self, event: KeyEvent, loading: bool) -> InvestigationInput {
         let key = crate::keymap::plain(event).unwrap_or(KeyCode::Null);
+        if let Some(scroll) = &mut self.references {
+            match key {
+                KeyCode::Esc | KeyCode::F(3) | KeyCode::Char('#') => self.references = None,
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                _ => {}
+            }
+            return InvestigationInput::Handled;
+        }
         if key == KeyCode::Esc {
             return InvestigationInput::Close;
         }
@@ -267,6 +289,12 @@ impl Investigation {
                 }
                 self.reset_pages();
                 return InvestigationInput::Read(self.request(None));
+            }
+            KeyCode::Char('#') | KeyCode::F(3)
+                if (!private || key == KeyCode::F(3)) && self.selected_row().is_some() =>
+            {
+                self.references = Some(0);
+                return InvestigationInput::Handled;
             }
             KeyCode::PageDown
                 if let Some(next) =
@@ -310,13 +338,26 @@ impl Investigation {
         InvestigationInput::Handled
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, loading: bool, status: Option<&str>) {
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        loading: bool,
+        status: Option<&str>,
+        labels: &CatalogLabels,
+    ) {
         let area = frame.area();
         if area.width < crate::MIN_WIDTH || area.height < crate::MIN_HEIGHT {
             frame.render_widget(
                 Paragraph::new("Terminal too small · resize · Esc back"),
                 area,
             );
+            return;
+        }
+        if let Some(scroll) = self.references
+            && let Some(row) = self.selected_row()
+        {
+            let max_scroll = draw_references(frame, row, labels, scroll);
+            self.references = Some(scroll.min(max_scroll));
             return;
         }
         let [header, body, footer] = Layout::vertical([
@@ -329,18 +370,24 @@ impl Investigation {
         let scope = if !kind.is_private() && self.all_sources {
             "All authorized sources".to_owned()
         } else if let Some(owner) = &self.owner {
-            let mut text = format!(
-                "{} / {}",
-                visible_text(&owner.source),
-                visible_text(&owner.session)
-            );
-            if let Some(turn) = &owner.turn {
-                text.push_str(&format!(" / {}", visible_text(turn)));
+            let (task, runtime) =
+                labels.evidence_owner(&owner.source, Some(&owner.session), owner.worker.as_deref());
+            let scope = if owner.turn.is_some() {
+                "Exact turn"
+            } else if owner.worker.is_some() {
+                "Selected worker"
+            } else {
+                "Selected session"
+            };
+            if task.split(" · ").any(|part| part == runtime.as_ref()) {
+                format!("{} · {scope}", visible_text(task))
+            } else {
+                format!(
+                    "{} · {} · {scope}",
+                    visible_text(task),
+                    visible_text(&runtime)
+                )
             }
-            if let Some(worker) = &owner.worker {
-                text.push_str(&format!(" / {}", visible_text(worker)));
-            }
-            text
         } else {
             "Select a session or turn for private searches".into()
         };
@@ -372,30 +419,18 @@ impl Investigation {
             .iter()
             .flat_map(|page| page.rows.iter())
             .map(|row| {
-                let owner = row.session.as_deref().map_or_else(
-                    || visible_text(&row.position.harness_id),
-                    |session| {
-                        format!(
-                            "{} / {}",
-                            visible_text(&row.position.harness_id),
-                            visible_text(session)
-                        )
-                    },
-                );
-                let mut occurrence = format!(
-                    "{} · rev {}",
-                    visible_text(&row.position.event_id),
-                    row.position.revision
-                );
-                if let Some(turn) = &row.turn {
-                    occurrence.push_str(&format!(" · turn {}", visible_text(turn)));
-                }
-                if let Some(worker) = &row.worker {
-                    occurrence.push_str(&format!(" · worker {}", visible_text(worker)));
-                }
+                let (task, runtime) = row.owner(labels);
                 ListItem::new(vec![
-                    Line::from(format!("{} · {owner}", row.label)),
-                    Line::styled(occurrence, label_style()),
+                    Line::from(visible_text(task)),
+                    Line::styled(
+                        format!(
+                            "{} · {}",
+                            visible_text(&runtime),
+                            time_format::timestamp(row.position.observed_at_unix_ns)
+                        ),
+                        label_style(),
+                    ),
+                    Line::from(format!("{} · {}", row.label, row.action_text())),
                 ])
             });
         let block = panel(" Evidence metadata ");
@@ -459,20 +494,16 @@ impl Investigation {
             })
             .or(coverage)
             .unwrap_or_else(|| "Bounded retained evidence · page-local results".into());
-        let snapshot = self.page.as_ref().map_or_else(String::new, |page| {
-            let coverage = if page.next_cursor.is_none() {
-                "end of scope"
-            } else {
-                "page-local"
-            };
-            let page_number = self.page_number;
-            let snapshot = page.snapshot_id;
-            let full = format!("Page {page_number} · Snapshot {snapshot} · {coverage}");
-            if self.recorded_failures && full.chars().count() > usize::from(footer.width) {
-                format!("Page {page_number} · {coverage} · Snapshot {snapshot}")
-            } else {
-                full
-            }
+        let page_status = self.page.as_ref().map_or_else(String::new, |page| {
+            format!(
+                "Page {}{}",
+                self.page_number,
+                if page.next_cursor.is_none() {
+                    " · end of scope"
+                } else {
+                    " · page-local"
+                }
+            )
         });
         let scope_hint = if !self.recorded_failures && !kind.is_private() && self.owner.is_some() {
             " · s scope"
@@ -491,30 +522,103 @@ impl Investigation {
             paging.push_str(" · PgDn more");
         }
         let enter = if self
-            .page
-            .as_ref()
-            .and_then(|page| page.rows.get(self.selection.selected()?))
+            .selected_row()
             .is_some_and(|row| row.source_reference.is_some())
         {
             "Enter open source"
         } else {
             "Enter search"
         };
+        let references = match (self.selected_row().is_some(), kind.is_private()) {
+            (true, true) => " · F3 refs",
+            (true, false) => " · # refs",
+            (false, _) => "",
+        };
         let keys = if self.needs_worker_turn() {
             "Esc back".to_owned()
         } else {
-            format!("{enter}{scope_hint}{paging} · Esc back")
+            format!("{enter}{references}{scope_hint}{paging} · Esc back")
         };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(status, crate::theme::muted()),
                 crate::components::legend(&keys, footer),
-                Line::styled(snapshot, crate::theme::muted()),
+                Line::styled(page_status, crate::theme::muted()),
             ])
             .wrap(Wrap { trim: true }),
             footer,
         );
     }
+}
+
+impl InvestigationMatch {
+    fn owner<'a>(&self, labels: &'a CatalogLabels) -> (&'a str, std::borrow::Cow<'a, str>) {
+        labels.evidence_owner(
+            &self.position.harness_id,
+            self.session.as_deref(),
+            self.worker.as_deref(),
+        )
+    }
+
+    fn action_text(&self) -> String {
+        self.action
+            .as_deref()
+            .map_or_else(|| "Action not reported".into(), visible_text)
+    }
+}
+
+fn draw_references(
+    frame: &mut Frame,
+    row: &InvestigationMatch,
+    labels: &CatalogLabels,
+    scroll: u16,
+) -> u16 {
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    let block = panel(" References ");
+    let inner = block.inner(body);
+    let (task, runtime) = row.owner(labels);
+    let position = &row.position;
+    let mut fields = vec![
+        ("Task", visible_text(task)),
+        ("Runtime", visible_text(&runtime)),
+        (
+            "Observed",
+            time_format::timestamp(position.observed_at_unix_ns),
+        ),
+        ("Result", format!("{} · {}", row.label, row.action_text())),
+        ("Source", visible_text(&position.harness_id)),
+        ("Event", visible_text(&position.event_id)),
+        ("Revision", position.revision.to_string()),
+        ("Snapshot", position.snapshot_id.to_string()),
+        ("Observed Unix ns", position.observed_at_unix_ns.to_string()),
+    ];
+    for (label, value) in [
+        ("Session", row.session.as_deref()),
+        ("Turn", row.turn.as_deref()),
+        ("Worker", row.worker.as_deref()),
+        ("Operation", row.operation.as_deref()),
+    ] {
+        fields.extend(value.map(|value| (label, visible_text(value))));
+    }
+    let lines: Vec<_> = fields
+        .into_iter()
+        .flat_map(|(label, value)| {
+            crate::wrap_display_width(&format!("{label}  {value}"), usize::from(inner.width))
+        })
+        .collect();
+    let max_scroll = lines.len().saturating_sub(usize::from(inner.height)) as u16;
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+            .scroll((scroll.min(max_scroll), 0))
+            .block(block),
+        body,
+    );
+    frame.render_widget(
+        Paragraph::new(crate::components::legend("↑↓ scroll · Esc results", footer)),
+        footer,
+    );
+    max_scroll
 }
 
 #[cfg(test)]
@@ -539,7 +643,9 @@ mod tests {
             session: Some("session".into()),
             turn: None,
             worker: None,
+            operation: None,
             label: "Recorded failure",
+            action: None,
             source_reference: None,
         }
     }
@@ -560,7 +666,7 @@ mod tests {
     fn screen(investigation: &mut Investigation, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| investigation.draw(frame, false, None))
+            .draw(|frame| investigation.draw(frame, false, None, &CatalogLabels::default()))
             .unwrap();
         terminal
             .backend()
@@ -623,9 +729,21 @@ mod tests {
         assert_eq!(request.cursor.as_deref(), Some("cursor-1"));
         investigation.apply(page(&["failure-b"], None));
         let text = screen(&mut investigation, 80, 24);
-        for marker in ["Page 2", "failure-b", "PgUp previous", "end of scope"] {
+        for marker in [
+            "Page 2",
+            "Recorded failure",
+            "PgUp previous",
+            "end of scope",
+        ] {
             assert!(text.contains(marker), "{marker}\n{text}");
         }
+        investigation.key(key(KeyCode::Char('#')), false);
+        assert!(screen(&mut investigation, 60, 18).contains("Event  failure-b"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Esc), false),
+            InvestigationInput::Handled
+        ));
+        assert_eq!(investigation.selection.selected(), Some(0));
 
         assert!(matches!(
             investigation.key(key(KeyCode::PageUp), false),
@@ -633,7 +751,8 @@ mod tests {
         ));
         let text = screen(&mut investigation, 80, 24);
         assert!(
-            text.contains("Page 1") && text.contains("failure-a"),
+            text.contains("Page 1")
+                && investigation.selected_row().unwrap().position.event_id == "failure-a",
             "{text}"
         );
         assert!(text.contains("PgDn more") && !text.contains("PgUp previous"));
@@ -707,11 +826,23 @@ mod tests {
         investigation.apply(page(&["match-b"], None));
         assert!(screen(&mut investigation, 60, 18).contains("PgUp previous"));
         investigation.key(key(KeyCode::PageUp), false);
+        investigation.key(key(KeyCode::F(3)), false);
         let text = screen(&mut investigation, 60, 18);
         assert!(
             text.contains("match-a") && !text.contains("match-b"),
             "{text}"
         );
+        investigation.key(key(KeyCode::Esc), false);
+        assert!(screen(&mut investigation, 60, 18).contains("F3 refs"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Char('#')), false),
+            InvestigationInput::Edited
+        ));
+        let InvestigationInput::Read(request) = investigation.key(key(KeyCode::Enter), false)
+        else {
+            panic!("Enter should submit the edited query rather than reveal the old result");
+        };
+        assert_eq!(request.query, "needle#");
         assert!(matches!(
             investigation.key(key(KeyCode::Esc), false),
             InvestigationInput::Close
