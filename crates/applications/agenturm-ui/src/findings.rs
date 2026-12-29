@@ -5,6 +5,7 @@ use super::{
     MIN_HEIGHT, MIN_WIDTH, heading_style, label_style, panel, selection_style, theme, visible_text,
     wrap_display_width,
 };
+use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{
     ExtensionId, MetricRow, ObservationIdentity, ObservationPosition, ObservationScope,
     ReadSnapshot,
@@ -24,6 +25,7 @@ pub struct FindingsPage {
     pub scanned: usize,
     pub has_older: bool,
     pub evaluation_partial: bool,
+    pub retained_mode: RetainedFindingMode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -261,7 +263,7 @@ impl Browser {
             return keys;
         }
         match self.level {
-            Level::Groups => "/ search · ↑↓ select · Enter occurrences · [ ] pages",
+            Level::Groups => "/ search · ↑↓ select · Enter occurrences",
             Level::Occurrences => "↑↓ select · Enter exact evidence · Esc findings",
             Level::Detail
                 if self
@@ -285,9 +287,9 @@ impl Browser {
         let [summary, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
         let older = if self.page.has_older {
-            " · older history available"
+            " · ] Older page"
         } else {
-            ""
+            " · end of scope"
         };
         let count = self.page.groups.len();
         let label = if count == 1 { "group" } else { "groups" };
@@ -307,9 +309,13 @@ impl Browser {
         } else {
             ""
         };
+        let mode = match self.page.retained_mode {
+            RetainedFindingMode::Projected => "eligible records",
+            RetainedFindingMode::BoundedScan => "scanned records",
+        };
         frame.render_widget(
             Paragraph::new(format!(
-                "{count} {label} · {occurrences} {occurrence_label} · {} examined on this page{coverage}{older}",
+                "{count} {label} · {occurrences} {occurrence_label}{older}{coverage} · {} {mode}",
                 self.page.scanned
             ))
             .style(label_style()),
@@ -335,10 +341,23 @@ impl Browser {
 
     fn draw_groups(&mut self, frame: &mut Frame, area: Rect) {
         if self.visible.is_empty() {
-            let empty = if self.page.groups.is_empty() {
-                "No findings on this page."
-            } else {
-                "No matching findings on this page."
+            let empty = match (
+                self.page.groups.is_empty(),
+                self.page.has_older,
+                self.page.evaluation_partial,
+                self.page.retained_mode,
+            ) {
+                (false, ..) => "No matching findings on this page.",
+                (true, true, ..) => "No findings on this page. Press ] for older history.",
+                (true, false, true, _) => {
+                    "No findings on this page. Evaluation coverage is partial."
+                }
+                (true, false, false, RetainedFindingMode::BoundedScan) => {
+                    "No findings on this page. Observation scan exhausted."
+                }
+                (true, false, false, RetainedFindingMode::Projected) => {
+                    "No findings on this page. Retained scope exhausted."
+                }
             };
             frame.render_widget(Paragraph::new(empty).block(panel(" Findings ")), area);
             return;
@@ -705,6 +724,7 @@ mod tests {
             scanned: 7,
             has_older: true,
             evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
         };
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut browser = Browser::new(page.clone());
@@ -724,7 +744,9 @@ mod tests {
             };
             let grouped = render(&mut browser);
             for marker in [
-                "1 group · 2 occurrences · 7 examined on this page",
+                "1 group · 2 occurrences",
+                "] Older page",
+                "7 eligible records",
                 "Count",
                 "Recorded fixture",
                 source.as_str(),
@@ -805,6 +827,7 @@ mod tests {
             scanned: 0,
             has_older: false,
             evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
         });
         assert!(browser.key(KeyCode::Enter));
         assert!(!browser.key(KeyCode::Esc));

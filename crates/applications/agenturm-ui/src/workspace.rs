@@ -7114,7 +7114,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else if workspace.pending.is_some() {
                 "Loading history…".to_owned()
             } else if draw_findings {
-                back_pages.clone()
+                let mut actions = vec![keymap::id::BACK];
+                if !view.newer.is_empty() {
+                    actions.push(keymap::id::NEWER_PAGE);
+                }
+                if view.page.ui.older_cursor().is_some() {
+                    actions.push(keymap::id::OLDER_PAGE);
+                }
+                keymap::hint(&actions)
             } else if view.page.ui.evidence_inspection.is_some() {
                 "↑↓ scroll · PgUp/PgDn page · Esc back".to_owned()
             } else if evaluation_details(view) && telemetry_details(view) {
@@ -8592,6 +8599,7 @@ mod tests {
                 scanned: 2,
                 has_older: false,
                 evaluation_partial: false,
+                retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::Projected,
             },
         ));
         workspace.history.push(HistoryView::new(
@@ -8755,6 +8763,7 @@ mod tests {
                 scanned: 3,
                 has_older: false,
                 evaluation_partial: false,
+                retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::Projected,
             },
         ));
         let mut workspace = Workspace::new();
@@ -8894,6 +8903,7 @@ mod tests {
                 verified: Some(2),
                 unavailable: 1,
                 next_cursor: Some("older-page".into()),
+                failure_mode: None,
             }),
         ))));
         for (width, height) in [(120, 32), (60, 18)] {

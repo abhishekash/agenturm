@@ -299,6 +299,151 @@ fn attach_identity_roster_paging_and_pinned_snapshot_round_trip() {
 }
 
 #[test]
+fn older_history_reader_scans_failures_through_unchanged_exact_turn_requests() {
+    use agenturm_kernel::retained_history::RetainedFindingMode;
+    use agenturm_ui::{InvestigationKind, InvestigationRead, WorkAnchor, WorkResult};
+
+    let token = "1".repeat(64);
+    let tokens = TokenFile::new(&token);
+    let marker = tokens.root.join("workspace");
+    fs::write(&marker, "synthetic history marker").unwrap();
+    let identity = "a".repeat(32);
+    let binding = format!("{identity}:{}", "b".repeat(32));
+    let snapshot: ReadSnapshot = format!("r1:{}:9", "b".repeat(32)).parse().unwrap();
+    let newer: ReadSnapshot = format!("r1:{}:10", "b".repeat(32)).parse().unwrap();
+    let seen = std::sync::Arc::new(AtomicU64::new(0));
+    let handler_seen = std::sync::Arc::clone(&seen);
+    let reply_identity = identity.clone();
+    let server = FixtureServer::start(&token, move |request, _| {
+        let frame = request_of(request);
+        assert_eq!(frame.version, VERSION);
+        let index = handler_seen.fetch_add(1, Ordering::Relaxed);
+        if index == 0 {
+            assert!(matches!(frame.request, ReaderHistoryRequest::Identity));
+            return Action::json(
+                "200 OK",
+                reply(
+                    &binding,
+                    Ok(ReaderHistoryReply::Identity(reply_identity.clone())),
+                ),
+            );
+        }
+        assert_eq!(frame.history_identity.as_deref(), Some(binding.as_str()));
+        let ReaderHistoryRequest::History { query, selection } = frame.request else {
+            panic!("older reader only supports ordinary history requests here");
+        };
+        assert!(
+            matches!(selection, NativeSelection::Worker { turn_id, worker_id }
+            if turn_id == "shared-turn" && worker_id.as_deref() == Some("worker-a"))
+        );
+        assert_eq!(query.harness_id.as_deref(), Some("harness.fixture"));
+        assert_eq!(query.session_id.as_deref(), Some("shared-session"));
+        assert_eq!(query.snapshot_id, Some(snapshot));
+        if index == 1 {
+            assert!(query.before.is_none());
+        } else {
+            let before = query.before.unwrap();
+            assert_eq!(before.event_id, "oldest-examined");
+            assert_eq!(before.observed_at_unix_ns, 20);
+            assert_eq!(before.snapshot_id, snapshot);
+        }
+        let row = |event: &str, time, result: &str| {
+            let mut identity = ObservationIdentity::session("shared-session");
+            identity.turn_id = Some("shared-turn".into());
+            identity.worker_id = Some("worker-a".into());
+            Observation {
+                harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+                event_id: event.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: time,
+                kind: ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: result.into(),
+                },
+            }
+        };
+        let result = match index {
+            1 => Ok(ReaderHistoryReply::History(ObservationPage {
+                observations: vec![
+                    row("oldest-examined", 20, "succeeded"),
+                    row("latest", 30, "succeeded"),
+                ],
+                has_more: true,
+                snapshot_id: snapshot,
+            })),
+            2 => Ok(ReaderHistoryReply::History(ObservationPage {
+                observations: vec![row("older-failure", 10, "failed")],
+                has_more: false,
+                snapshot_id: snapshot,
+            })),
+            3 => Err(ReadFailure::ExpiredSnapshot {
+                minimum_snapshot_id: newer,
+            }),
+            _ => panic!("unexpected extra client request"),
+        };
+        Action::json("200 OK", reply(&binding, result))
+    });
+    let options = attach_options(server.address(), &tokens.path).unwrap();
+    let store = RemoteStore::open(&options).unwrap();
+    let mut request = InvestigationRead {
+        kind: InvestigationKind::Failures,
+        query: String::new(),
+        owner: Some(WorkAnchor {
+            source: "harness.fixture".into(),
+            session: "shared-session".into(),
+            worker: Some("worker-a".into()),
+            turn: Some("shared-turn".into()),
+        }),
+        history_identity: Some(identity.clone()),
+        snapshot_id: Some(snapshot),
+        cursor: None,
+        selected_history: None,
+    };
+    let search = |request: &InvestigationRead| {
+        crate::investigate_cli::cockpit::failures(request, &store, &marker)
+    };
+    let WorkResult::Investigation(first) = search(&request).unwrap() else {
+        panic!("expected first failure page");
+    };
+    assert_eq!(first.failure_mode, Some(RetainedFindingMode::BoundedScan));
+    assert_eq!(first.inspected, 2);
+    assert!(first.rows.is_empty());
+    request.cursor = first.next_cursor;
+    assert!(request.cursor.is_some());
+    request.owner.as_mut().unwrap().worker = Some("worker-b".into());
+    assert!(search(&request).err().unwrap().contains("another query"));
+    request.owner.as_mut().unwrap().worker = Some("worker-a".into());
+    request.snapshot_id = Some(newer);
+    assert!(
+        search(&request)
+            .err()
+            .unwrap()
+            .contains("selected history snapshot")
+    );
+    request.snapshot_id = Some(snapshot);
+    request.history_identity = Some("f".repeat(32));
+    assert!(search(&request).err().unwrap().contains("history changed"));
+    request.history_identity = Some(identity);
+    assert_eq!(seen.load(Ordering::Relaxed), 2);
+
+    let WorkResult::Investigation(second) = search(&request).unwrap() else {
+        panic!("expected continued failure page");
+    };
+    assert_eq!(second.snapshot_id, snapshot);
+    assert_eq!(second.rows[0].position.event_id, "older-failure");
+    assert!(second.next_cursor.is_none());
+    assert!(
+        search(&request)
+            .err()
+            .unwrap()
+            .to_lowercase()
+            .contains("expired")
+    );
+    assert_eq!(seen.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 fn stale_history_identity_invalidates_existing_read_and_open_rejects_changed_identity() {
     let token = "1".repeat(64);
     let tokens = TokenFile::new(&token);

@@ -106,6 +106,7 @@ pub(crate) fn failures(
         verified: None,
         unavailable: 0,
         next_cursor: coverage.next_cursor,
+        failure_mode: Some(coverage.mode),
     })))
 }
 
@@ -234,6 +235,7 @@ fn search(
         verified: Some(coverage.verified),
         unavailable: coverage.unavailable,
         next_cursor: coverage.next,
+        failure_mode: None,
     })))
 }
 
