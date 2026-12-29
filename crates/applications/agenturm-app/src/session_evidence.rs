@@ -3091,6 +3091,49 @@ mod tests {
                 .any(|row| row.label == "Check" && row.value.contains("test · passed"))
         );
 
+        let pinned = agenturm_ui::PinnedReviewQuery {
+            anchor: agenturm_ui::WorkAnchor {
+                source: "harness.codex".into(),
+                session: "session-a".into(),
+                worker: None,
+                turn: None,
+            },
+            snapshot_id,
+            history_identity: store.history_identity().unwrap(),
+            version: None,
+            before: None,
+            include_reviews: false,
+            all_workers: true,
+            events: session_page
+                .snapshot
+                .observations
+                .iter()
+                .map(|row| agenturm_kernel::ObservationPosition {
+                    observed_at_unix_ns: row.observed_at_unix_ns,
+                    harness_id: row.harness_id.as_str().into(),
+                    event_id: row.event_id.clone(),
+                    revision: row.revision,
+                    snapshot_id,
+                })
+                .collect(),
+        };
+        let receipt =
+            crate::review_receipt_for_scope(&store, db_path, &pinned, "json", None).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["coverage"]["historical"], true);
+        assert_eq!(receipt["coverage"]["current_revisions"], false);
+        assert!(
+            receipt["coverage"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("may be superseded")
+        );
+        let markdown =
+            crate::review_receipt_for_scope(&store, db_path, &pinned, "markdown", None).unwrap();
+        assert!(
+            markdown.contains("Historical records · revisions on this page may be superseded.")
+        );
+
         let turn_page = load_workspace_history(
             &mut app,
             &store,

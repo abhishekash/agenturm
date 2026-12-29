@@ -1756,6 +1756,222 @@ mod tests {
     }
 
     #[test]
+    fn review_receipt_resolves_corrected_and_moved_events_for_loaded_reviews() {
+        use crate::{AgenturmApp, HistorySelection, load_workspace_history};
+        use agenturm_kernel::{
+            ObservationIdentity, ObservationKind, ObservationPosition, ObservationStore,
+        };
+        use agenturm_ui::{PinnedReviewQuery, SessionView};
+
+        let directory = scratch("review-corrected-receipt");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = "harness.fixture";
+        let session_id = "review-session";
+        let turn_id = "turn-1";
+        let check = |id: &str, revision, at, result: &str, session: &str, turn: &str| {
+            let mut identity = ObservationIdentity::session(session);
+            identity.turn_id = Some(turn.into());
+            Observation {
+                harness_id: ExtensionId::parse(source).unwrap(),
+                event_id: id.into(),
+                revision,
+                identity,
+                observed_at_unix_ns: at,
+                kind: ObservationKind::Check {
+                    category: "test".into(),
+                    result: result.into(),
+                },
+            }
+        };
+        store
+            .commit(
+                source,
+                None,
+                "cursor-1",
+                &[
+                    check("check-corrected", 0, 10, "failed", session_id, turn_id),
+                    check("check-moved-turn", 0, 11, "failed", session_id, turn_id),
+                    check("check-moved-session", 0, 12, "failed", session_id, turn_id),
+                ],
+            )
+            .unwrap();
+        store
+            .commit(
+                source,
+                Some("cursor-1"),
+                "cursor-2",
+                &[
+                    check("check-corrected", 1, 20, "passed", session_id, turn_id),
+                    check("check-moved-turn", 1, 21, "passed", session_id, "turn-2"),
+                    check(
+                        "check-moved-session",
+                        1,
+                        22,
+                        "passed",
+                        "other-session",
+                        turn_id,
+                    ),
+                ],
+            )
+            .unwrap();
+        let identity = store.workspace_history_identity().unwrap();
+        let sessions = store
+            .query_sessions(&agenturm_store::SessionQuery::latest(10))
+            .unwrap();
+        let summary = sessions
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .expect("review session summary");
+        let mut session =
+            crate::basic_recorded_session(summary, sessions.snapshot_id, Some(&identity));
+        session.worker_id = None;
+        let mut app = AgenturmApp::empty_composition();
+        let session_page = load_workspace_history(
+            &mut app,
+            &store,
+            &db,
+            HistorySelection::Session(session.clone(), SessionView::Review),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(session_page.snapshot.observations.len(), 2);
+        assert!(
+            session_page
+                .snapshot
+                .observations
+                .iter()
+                .all(|row| row.revision == 1)
+        );
+        let pin = |page: &agenturm_ui::HistoryPage, anchor: WorkAnchor, all_workers: bool| {
+            PinnedReviewQuery {
+                anchor,
+                snapshot_id: page.snapshot.history_snapshot_id,
+                history_identity: identity.clone(),
+                version: None,
+                before: None,
+                include_reviews: false,
+                all_workers,
+                events: page
+                    .snapshot
+                    .observations
+                    .iter()
+                    .map(|row| ObservationPosition {
+                        observed_at_unix_ns: row.observed_at_unix_ns,
+                        harness_id: row.harness_id.as_str().into(),
+                        event_id: row.event_id.clone(),
+                        revision: row.revision,
+                        snapshot_id: page.snapshot.history_snapshot_id,
+                    })
+                    .collect(),
+            }
+        };
+        let session_pinned = pin(
+            &session_page,
+            WorkAnchor {
+                source: source.into(),
+                session: session_id.into(),
+                worker: None,
+                turn: None,
+            },
+            true,
+        );
+        let text =
+            crate::review_receipt_for_scope(&store, &db, &session_pinned, "json", None).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let observations = receipt["observations"].as_array().unwrap();
+        assert_eq!(observations.len(), 2);
+        assert!(observations.iter().all(|row| row["revision"] == 1));
+        assert!(
+            observations
+                .iter()
+                .all(|row| row["observation"]["result"] == "passed")
+        );
+        assert!(
+            observations
+                .iter()
+                .all(|row| row["event_id"] != "check-moved-session")
+        );
+        assert_eq!(receipt["coverage"]["historical"], false);
+
+        let WorkResult::ReviewExcerpts { items, .. } = execute(
+            &store,
+            &db,
+            WorkCommand::ReviewExcerpts(session_pinned.clone()),
+        )
+        .unwrap() else {
+            panic!("expected review excerpts");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.kind == "check" && item.label.starts_with("PASSED"))
+        );
+        assert!(items.iter().all(|item| item.source.contains("revision 1")));
+
+        let export = directory.join("receipt");
+        let exported = crate::review_receipt_for_scope(
+            &store,
+            &db,
+            &session_pinned,
+            "markdown",
+            Some(export.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(exported.contains("PASSED · test"));
+        assert!(!exported.contains("FAILED · test"));
+        let markdown = std::fs::read_to_string(export.join("review.md")).unwrap();
+        assert!(markdown.contains("PASSED · test"));
+        assert!(!markdown.contains("FAILED · test"));
+
+        let turn_page = load_workspace_history(
+            &mut app,
+            &store,
+            &db,
+            HistorySelection::TurnReview(Box::new(agenturm_ui::RecordedTurn {
+                harness_id: source.into(),
+                session_id: session_id.into(),
+                worker_id: None,
+                turn_id: turn_id.into(),
+                snapshot_id: sessions.snapshot_id,
+                lifecycle: None,
+            })),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(turn_page.snapshot.observations.len(), 1);
+        assert_eq!(
+            turn_page.snapshot.observations[0].event_id,
+            "check-corrected"
+        );
+        assert_eq!(turn_page.snapshot.observations[0].revision, 1);
+        let turn_pinned = pin(
+            &turn_page,
+            WorkAnchor {
+                source: source.into(),
+                session: session_id.into(),
+                worker: None,
+                turn: Some(turn_id.into()),
+            },
+            false,
+        );
+        let text =
+            crate::review_receipt_for_scope(&store, &db, &turn_pinned, "json", None).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let observations = receipt["observations"].as_array().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0]["event_id"], "check-corrected");
+        assert_eq!(observations[0]["revision"], 1);
+        assert_eq!(observations[0]["observation"]["result"], "passed");
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn worker_prompt_scope_reaches_the_exact_scoped_reader() {
         let anchor = WorkAnchor {
             source: "harness.fixture".into(),

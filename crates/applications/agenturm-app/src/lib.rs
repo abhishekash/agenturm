@@ -3861,12 +3861,24 @@ pub(crate) fn review_receipt_for_scope(
         return Err("Exact worker session Review is unavailable; choose an exact turn".into());
     }
     let query = options.observation_query();
-    let mut page = if let Some(turn) = turn_id {
-        store.query_worker_turn_observations(&query, turn, worker_id)
+    let current = if let Some(turn) = turn_id {
+        store.query_review_history(&query, Some(turn), Some(worker_id))
     } else {
-        store.query_observations(&query)
+        store.query_review_history(&query, None, worker_id.map(Some))
     }
     .map_err(|error| format!("Read review evidence failed: {error}"))?;
+    let current_revisions = current.is_some();
+    let mut page = match current {
+        Some(page) => page,
+        None => {
+            let fallback = if let Some(turn) = turn_id {
+                store.query_worker_turn_observations(&query, turn, worker_id)
+            } else {
+                store.query_observations(&query)
+            };
+            fallback.map_err(|error| format!("Read review evidence failed: {error}"))?
+        }
+    };
     if page.snapshot_id != pinned.snapshot_id
         || store.workspace_history_identity().as_deref() != Some(&pinned.history_identity)
     {
@@ -3919,6 +3931,7 @@ pub(crate) fn review_receipt_for_scope(
             turn_id,
             trace_id: None,
             worker_id,
+            historical: !current_revisions,
         },
         snapshot,
         &output,
@@ -3951,7 +3964,7 @@ fn review_from_store(
         .as_deref()
         .ok_or("Review requires a session ID")?;
     let query = options.observation_query();
-    let (turn_id, worker_id, trace_id, page) = match &selection.anchor {
+    let (turn_id, worker_id, trace_id, page, historical) = match &selection.anchor {
         ReviewAnchor::StandaloneTrace {
             trace_id,
             worker_id,
@@ -3965,17 +3978,36 @@ fn review_from_store(
                 before: query.before.clone(),
                 limit: query.limit,
             })?;
-            (None, worker_id.clone(), Some(trace_id.clone()), page)
+            (None, worker_id.clone(), Some(trace_id.clone()), page, true)
         }
 
         ReviewAnchor::Turn { turn_id, worker_id } => {
-            let page = if selection.linked_traces {
-                store.query_linked_turn_traces(&query, turn_id, worker_id.as_deref())
+            let current = if selection.linked_traces {
+                None
             } else {
-                store.query_worker_turn_observations(&query, turn_id, worker_id.as_deref())
-            }
-            .map_err(|error| format!("query store failed: {error}"))?;
-            (Some(turn_id.clone()), worker_id.clone(), None, page)
+                store
+                    .query_review_history(&query, Some(turn_id), Some(worker_id.as_deref()))
+                    .map_err(|error| format!("query review history failed: {error}"))?
+            };
+            let historical = current.is_none();
+            let page = match current {
+                Some(page) => page,
+                None => {
+                    let fallback = if selection.linked_traces {
+                        store.query_linked_turn_traces(&query, turn_id, worker_id.as_deref())
+                    } else {
+                        store.query_worker_turn_observations(&query, turn_id, worker_id.as_deref())
+                    };
+                    fallback.map_err(|error| format!("query store failed: {error}"))?
+                }
+            };
+            (
+                Some(turn_id.clone()),
+                worker_id.clone(),
+                None,
+                page,
+                historical,
+            )
         }
         ReviewAnchor::Trace {
             trace_id,
@@ -3996,6 +4028,7 @@ fn review_from_store(
                 resolved.worker_id,
                 None,
                 resolved.page,
+                true,
             )
         }
     };
@@ -4005,6 +4038,7 @@ fn review_from_store(
         turn_id: turn_id.as_deref(),
         trace_id: trace_id.as_deref(),
         worker_id: worker_id.as_deref(),
+        historical,
     };
     let snapshot = page.snapshot_id;
     let mut data = history_page_data(page);

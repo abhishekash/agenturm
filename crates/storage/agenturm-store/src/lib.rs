@@ -6719,6 +6719,95 @@ mod tests {
     }
 
     #[test]
+    fn review_resolves_corrections_moved_into_session_worker_and_turn_scope() {
+        let mut writer = Store::open(":memory:").unwrap();
+        let originals = ["into-session", "into-worker", "into-turn"]
+            .iter()
+            .map(|id| {
+                let mut row = event(id, "other-session", 200);
+                row.identity.worker_id = Some("other-worker".into());
+                row.identity.turn_id = Some("other-turn".into());
+                row.kind = ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                };
+                row
+            })
+            .collect::<Vec<_>>();
+        let first = batch("review-moved-in-originals", originals.clone());
+        writer.commit_batch(&first).unwrap();
+        let corrections = originals
+            .into_iter()
+            .map(|mut row| {
+                row.revision = 1;
+                row.observed_at_unix_ns = 100;
+                row.identity.session_id = Some("target-session".into());
+                row.identity.worker_id = Some("target-worker".into());
+                row.identity.turn_id = Some("target-turn".into());
+                row.kind = ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                };
+                row
+            })
+            .collect::<Vec<_>>();
+        writer
+            .commit_batch(&batch_after(
+                "review-moved-in-corrections",
+                "cursor-1",
+                "cursor-2",
+                corrections,
+            ))
+            .unwrap();
+        let query = ObservationQuery {
+            harness_id: Some(first.source_id.clone()),
+            session_id: Some("target-session".into()),
+            ..ObservationQuery::latest(10)
+        };
+        let session = writer
+            .query_review_history(&query, None, None)
+            .unwrap()
+            .expect("current schema resolves review revisions");
+        assert_eq!(session.observations.len(), 3);
+        assert!(
+            session.observations.iter().all(|row| row.revision == 1
+                && row.identity.session_id.as_deref() == Some("target-session"))
+        );
+        let worker = writer
+            .query_review_history(&query, None, Some(Some("target-worker")))
+            .unwrap()
+            .expect("current schema resolves review revisions");
+        assert_eq!(worker.observations.len(), 3);
+        assert!(
+            worker
+                .observations
+                .iter()
+                .all(|row| row.identity.worker_id.as_deref() == Some("target-worker"))
+        );
+        let exact = writer
+            .query_review_history(&query, Some("target-turn"), Some(Some("target-worker")))
+            .unwrap()
+            .expect("current schema resolves review revisions");
+        assert_eq!(exact.observations.len(), 3);
+        assert!(
+            exact
+                .observations
+                .iter()
+                .all(|row| row.identity.turn_id.as_deref() == Some("target-turn"))
+        );
+        let mut old_query = query;
+        old_query.session_id = Some("other-session".into());
+        assert!(
+            writer
+                .query_review_history(&old_query, None, None)
+                .unwrap()
+                .expect("current schema resolves review revisions")
+                .observations
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn review_projection_falls_back_on_schemas_before_the_retirement_ledger() {
         for version in [8, 9] {
             let db = TempDb::new();
