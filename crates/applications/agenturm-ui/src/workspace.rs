@@ -1851,6 +1851,19 @@ impl Workspace {
                     nav.fail(error);
                 }
             }
+            (Change::FindingSource { cancelled: false }, Err(error))
+                if error == crate::FINDING_PERMISSION_REQUIRED =>
+            {
+                self.prompt_receiver = None;
+                if let Some(browser) = self
+                    .history
+                    .last_mut()
+                    .and_then(|view| view.page.active_findings())
+                {
+                    browser.mark_selected_permission_required();
+                }
+                self.message = Some(error);
+            }
             (_, Err(error)) => {
                 let error = public_diagnostic(
                     error,
@@ -4183,7 +4196,7 @@ impl Workspace {
             return false;
         }
         if matches!(code, KeyCode::Char('d' | 'D')) {
-            self.navigate(sender, Destination::Findings);
+            self.open_collection_diagnostics();
             return false;
         }
         let mcp_pane = view.page.ui.selected_title() == Some("MCP");
@@ -5004,7 +5017,7 @@ impl Workspace {
             keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
         ) {
             current.push(
-                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics and Findings in one picker; numeric 1–7 mappings stay available.".into(),
+                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics and Findings in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
             );
         }
         if self.inspect_picker.is_open() {
@@ -5037,6 +5050,120 @@ impl Workspace {
             sections.insert(0, status);
         }
         self.help.open(title, sections);
+    }
+
+    fn open_collection_diagnostics(&mut self) {
+        let catalog_notice = self
+            .agents
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.notice.as_deref())
+            .map(str::to_owned);
+        let transient = self
+            .message
+            .as_deref()
+            .filter(|message| catalog_notice.as_deref() != Some(*message))
+            .map(str::to_owned);
+        let mut collection = Vec::new();
+        match catalog_notice {
+            Some(notice) => collection.extend(notice.lines().map(str::to_owned)),
+            None => collection.push(
+                "No collection status was reported by this reader; saved history remains readable."
+                    .into(),
+            ),
+        }
+        if let Some(message) = transient {
+            collection.push(format!("Current notice · {message}"));
+        }
+        let backfill = match self.backfill {
+            Some(progress) => format!(
+                "Recent backfill · {} · phase {} · {} selected session(s)",
+                match progress.state {
+                    BackfillState::Idle => "Idle",
+                    BackfillState::Running => "Running",
+                    BackfillState::Paused => "Paused",
+                    BackfillState::Failed => "Failed",
+                    BackfillState::Cancelling => "Cancelling",
+                    BackfillState::Cancelled => "Cancelled",
+                    BackfillState::Completed => "Completed",
+                },
+                match progress.phase {
+                    Some(BackfillPhase::Sessions) => "Sessions",
+                    Some(BackfillPhase::Messages) => "Messages",
+                    Some(BackfillPhase::Parts) => "Parts",
+                    Some(BackfillPhase::Transcript) => "Transcript",
+                    None => "unknown",
+                },
+                progress.selected_sessions
+            ),
+            None => "Recent backfill · no running backfill reported on this view".into(),
+        };
+        collection.push(backfill);
+        collection.push(
+            "Freshness · collection status is from the latest poll; saved history may be older than live sources."
+                .into(),
+        );
+        collection.push(
+            "Coverage · recent backfill covers the latest 10 sessions per runtime updated within 48 hours; older or out-of-cap sessions remain readable only where already retained; there is no older-backfill override."
+                .into(),
+        );
+        collection.push(
+            "Opening saved history does not start collection or change collection scope.".into(),
+        );
+        let mut recorded = Vec::new();
+        let failed: Vec<&RecordedSession> = self
+            .agents
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .sessions
+                    .iter()
+                    .filter(|row| {
+                        !row.worker_failures.is_empty()
+                            || matches!(row.state.as_deref(), Some("failed" | "interrupted"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if failed.is_empty() {
+            recorded.push("No failed or interrupted agent runs on the loaded roster page.".into());
+        } else {
+            for row in failed.iter().take(8) {
+                let name = self.agents.catalog_labels.session_name(row);
+                let provider = command_center::provider(row);
+                let state = row.state.as_deref().unwrap_or("Unknown");
+                let worker_failures = if row.worker_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} worker failure(s)", row.worker_failures.len())
+                };
+                recorded.push(format!(
+                    "{} · {} · {}{}",
+                    visible_text(&name),
+                    provider,
+                    state,
+                    worker_failures
+                ));
+            }
+            if failed.len() > 8 {
+                recorded.push(format!(
+                    "… {} more failed or interrupted run(s) on this loaded page",
+                    failed.len() - 8
+                ));
+            }
+        }
+        recorded.push(
+            "Recorded findings are separate from collection health: press 7 for grouped recorded failure metadata; press s on an exact occurrence for its source route and availability."
+                .into(),
+        );
+        self.help.open(
+            "Collection diagnostics",
+            vec![
+                ("COLLECTION STATUS", collection),
+                ("RECORDED AGENT FAILURES", recorded),
+            ],
+        );
     }
 
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
@@ -5529,7 +5656,7 @@ impl Workspace {
             keymap::id::SCOPE_ALL => self.navigate(sender, Destination::Activity),
             keymap::id::LIVE_PAUSE => self.toggle_pause(),
             keymap::id::LIVE_REFRESH | keymap::id::RETRY_CONNECTION => self.refresh_current(sender),
-            keymap::id::DIAGNOSTICS => self.navigate(sender, Destination::Findings),
+            keymap::id::DIAGNOSTICS => self.open_collection_diagnostics(),
             keymap::id::HISTORY_FAILURES => {
                 self.open_investigation(sender, InvestigationKind::Failures)
             }
@@ -5750,7 +5877,7 @@ impl Workspace {
             KeyCode::Up | KeyCode::Char('k') => self.agents.move_selection(false),
             KeyCode::Char('/') => self.agents.editing = true,
             KeyCode::Char('f' | 'h') => self.agents.toggle_tree(),
-            KeyCode::Char('d' | 'D') => self.navigate(sender, Destination::Findings),
+            KeyCode::Char('d' | 'D') => self.open_collection_diagnostics(),
             KeyCode::Char('G') => {
                 let identity = self.agents.current().map(session_key);
                 self.agents.grouping = self.agents.grouping.next();
@@ -8615,19 +8742,27 @@ mod tests {
                 rows: Vec::new(),
             },
         );
-        let occurrence = |id: &str, protected| crate::FindingOccurrence {
-            position: ObservationPosition {
-                observed_at_unix_ns: 12,
-                harness_id: source.as_str().into(),
-                event_id: id.into(),
-                revision: 1,
-                snapshot_id: pinned,
-            },
-            identity: agenturm_kernel::ObservationIdentity::session("fixture-session"),
-            evaluation: None,
-            source: protected,
-            details: Vec::new(),
-            related_signals: Vec::new(),
+        let occurrence = |id: &str, protected: Option<crate::FindingSource>| {
+            let availability = if protected.is_some() {
+                crate::FindingAvailability::Available
+            } else {
+                crate::FindingAvailability::RecordedMetadataOnly
+            };
+            crate::FindingOccurrence {
+                position: ObservationPosition {
+                    observed_at_unix_ns: 12,
+                    harness_id: source.as_str().into(),
+                    event_id: id.into(),
+                    revision: 1,
+                    snapshot_id: pinned,
+                },
+                identity: agenturm_kernel::ObservationIdentity::session("fixture-session"),
+                evaluation: None,
+                source: protected,
+                details: Vec::new(),
+                related_signals: Vec::new(),
+                availability,
+            }
         };
         let mut selected = occurrence("selected-check", None);
         let command = occurrence("companion-tool", None).position;
@@ -8793,6 +8928,7 @@ mod tests {
             details: Vec::new(),
             source: Some(crate::FindingSource::Log(Box::new(selected))),
             related_signals: Vec::new(),
+            availability: crate::FindingAvailability::Available,
         };
         let mut wrong_history = log.clone();
         wrong_history.history_identity = "other-history".into();
@@ -13742,5 +13878,163 @@ mod tests {
         );
         assert_eq!(prompt_body_wait(Some(drawn), drawn, false), None);
         assert_eq!(prompt_body_wait(None, drawn, true), None);
+    }
+    #[test]
+    fn collection_diagnostics_separates_source_errors_from_recorded_agent_failures() {
+        let (sender, requests) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut failed = session("harness.pi", "failed-run", "failed", None);
+        failed.task_title = Some("Provider failure fixture".into());
+        let ready = session("harness.pi", "ready-run", "completed", None);
+        let mut page = catalog(vec![failed, ready]);
+        page.notice = Some(
+            "1 source failure(s) · showing saved history\n2 sources checked; 1 source failure\nharness.pi.broken: AdmissionPoll: source header invalid\nSource errors are separate from recorded agent failures."
+                .into(),
+        );
+        workspace.agents.update(page);
+        workspace.backfill = Some(BackfillProgress {
+            state: BackfillState::Completed,
+            phase: Some(BackfillPhase::Messages),
+            selected_sessions: 2,
+        });
+        let before = workspace_text(&mut workspace, 80, 24);
+        assert!(before.contains("1 source failure(s)"), "{before}");
+        assert!(before.contains("Provider failure fixture"), "{before}");
+        workspace.message = Some("Auto-refresh paused · p resume".into());
+        let paused = workspace_text(&mut workspace, 80, 24);
+        assert!(paused.contains("Auto-refresh paused"), "{paused}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('d')));
+        assert_eq!(workspace.help.title(), "Collection diagnostics");
+        let diagnostics = workspace_text(&mut workspace, 80, 24);
+        for marker in [
+            "Collection diagnostics",
+            "COLLECTION STATUS",
+            "1 source failure(s) · showing saved history",
+            "harness.pi.broken: AdmissionPoll: source header invalid",
+            "2 sources checked; 1 source failure",
+            "Current notice · Auto-refresh paused",
+            "RECORDED AGENT FAILURES",
+            "Provider failure fixture · Pi · failed",
+            "Recorded findings are separate from collection health",
+            "latest 10 sessions per runtime",
+            "48 hours",
+            "Opening saved history does not start collection",
+            "Freshness",
+            "Coverage",
+        ] {
+            assert!(diagnostics.contains(marker), "{marker}\n{diagnostics}");
+        }
+        assert!(
+            diagnostics
+                .find("1 source failure(s) · showing saved history")
+                .unwrap()
+                < diagnostics.find("Auto-refresh paused").unwrap(),
+            "transient notice displaced collection status:\n{diagnostics}"
+        );
+        assert!(!diagnostics.contains("ready-run"), "{diagnostics}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert_eq!(workspace_text(&mut workspace, 80, 24), paused);
+        // The separate Recorded findings command still opens workspace Findings.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('7')));
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            WorkspaceRequest::History {
+                selection: HistorySelection::All(WorkspaceView::Findings),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn palette_names_collection_diagnostics_and_recorded_findings_separately() {
+        let actions: Vec<_> = keymap::ACTIONS
+            .iter()
+            .filter(|action| {
+                action.id == keymap::id::DIAGNOSTICS || action.id == keymap::id::GO_FINDINGS
+            })
+            .collect();
+        assert_eq!(actions.len(), 2);
+        let diagnostics = actions
+            .iter()
+            .find(|action| action.id == keymap::id::DIAGNOSTICS)
+            .unwrap();
+        assert_eq!(diagnostics.label, "Collection diagnostics");
+        assert!(diagnostics.detail.contains("Source read errors"));
+        assert!(!diagnostics.detail.contains("Recorded findings"));
+        let findings = actions
+            .iter()
+            .find(|action| action.id == keymap::id::GO_FINDINGS)
+            .unwrap();
+        assert_eq!(findings.label, "Recorded findings");
+        assert!(findings.detail.contains("not collection health"));
+    }
+
+    #[test]
+    fn finding_source_permission_denial_updates_the_inspected_occurrence() {
+        let pane = ExtensionId::parse("app.workspace-findings").unwrap();
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let pinned = 72.into();
+        let mut page = empty_history_page();
+        page.history_identity = Some("finding-history".into());
+        page.snapshot.history_snapshot_id = pinned;
+        page.initial_pane = Some(pane.clone());
+        page.snapshot.panes.insert(
+            pane.clone(),
+            agenturm_kernel::PaneModel {
+                title: "Findings".into(),
+                rows: Vec::new(),
+            },
+        );
+        page.features.findings = Some((
+            pane,
+            crate::FindingsPage {
+                groups: vec![crate::FindingGroup {
+                    source_id: source.clone(),
+                    kind: "Tool",
+                    severity: "error".into(),
+                    signal: "shell · failed".into(),
+                    occurrences: vec![crate::FindingOccurrence {
+                        position: ObservationPosition {
+                            observed_at_unix_ns: 12,
+                            harness_id: source.as_str().into(),
+                            event_id: "selected-command".into(),
+                            revision: 1,
+                            snapshot_id: pinned,
+                        },
+                        identity: agenturm_kernel::ObservationIdentity::session("fixture-session"),
+                        evaluation: None,
+                        source: Some(crate::FindingSource::Command("opaque".into())),
+                        details: Vec::new(),
+                        related_signals: Vec::new(),
+                        availability: crate::FindingAvailability::Available,
+                    }],
+                }],
+                snapshot_id: pinned,
+                scanned: 1,
+                has_older: false,
+                evaluation_partial: false,
+                retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::Projected,
+            },
+        ));
+        let mut workspace = Workspace::new();
+        workspace.history.push(HistoryView::new(
+            HistorySelection::All(WorkspaceView::Findings),
+            page,
+        ));
+        let (sender, _) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        workspace.pending = Some(Change::FindingSource { cancelled: false });
+        workspace.finish(Err(crate::FINDING_PERMISSION_REQUIRED.into()));
+        assert_eq!(
+            workspace.message.as_deref(),
+            Some(crate::FINDING_PERMISSION_REQUIRED)
+        );
+        let screen = workspace_text(&mut workspace, 120, 24);
+        assert!(
+            screen.contains("Source route  Permission required"),
+            "{screen}"
+        );
+        assert!(!screen.contains("s · command source"), "{screen}");
     }
 }

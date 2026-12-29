@@ -21,7 +21,7 @@ const INSPECT_DETAILS: [(&str, &str); 5] = [
     ("Traces", "Recorded execution traces"),
     ("Host", "Current or recorded host evidence"),
     ("Metrics", "Retained metric instruments"),
-    ("Findings", "Grouped findings and recorded diagnostics"),
+    ("Findings", "Recorded findings across authorized sources"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

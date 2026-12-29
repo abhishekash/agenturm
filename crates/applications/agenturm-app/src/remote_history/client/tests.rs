@@ -829,6 +829,10 @@ fn remote_store_exposes_no_local_host_metrics_or_private_operations() {
     let store = RemoteStore::open(&options).unwrap();
     assert!(!store.local_host_data());
     assert!(!store.allows_private_capture());
+    assert_eq!(
+        store.finding_capture_access(),
+        crate::findings::FindingCaptureAccess::RecordedMetadataOnly
+    );
     assert!(store.private_telemetry_history().is_none());
     assert!(store.session_title_store().is_none());
     assert_eq!(
