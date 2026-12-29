@@ -118,12 +118,15 @@ def failed_test(candidates):
     )
     check = next(row for row in candidates if row["kind"] == "check")
     tool = next(row for row in candidates if row["kind"] == "tool")
+    check_origin, check_suffix = check["position"]["event_id"].rsplit(":", 1)
+    tool_origin, tool_suffix = tool["position"]["event_id"].rsplit(":", 1)
     require(
         check["identity"] == tool["identity"]
-        and check["identity"]["operation_id"]
+        and (check["identity"]["operation_id"] or "").startswith("pi-shell/")
         and check["position"]["observed_at_unix_ns"] == tool["position"]["observed_at_unix_ns"]
-        and check["position"]["event_id"] != tool["position"]["event_id"],
-        "two failure signals must prove one operation with distinct event identities",
+        and check_origin == tool_origin and check_origin.startswith("pi:")
+        and (check_suffix, tool_suffix) == ("check", "shell"),
+        "two failure signals must prove the same Pi shell record",
     )
     return check
 
@@ -234,8 +237,9 @@ def is_scoped_pi_result(screen, width, coverage):
 
 
 def owner_match(root, binaries, baseline):
-    """QA-03/06: an older matching owner opens the newer sibling in a source group."""
-    f = seed(root, binaries, newer_log_owner=NEWER_OWNER)
+    """QA-03/06: an exact older owner wins over a newer prefix collision."""
+    foreign_owner = NEWER_OWNER if baseline else f"{SESSION}-suffix"
+    f = seed(root, binaries, newer_log_owner=foreign_owner)
     anchors = f.data("task", "list", "--search", TITLE, "--all", "--limit", "10")["items"]
     require(
         {(t["anchor"]["source_id"], t["anchor"]["session_id"], Path(t["workspace_directory"]).name)
@@ -251,7 +255,7 @@ def owner_match(root, binaries, baseline):
         return error_logs[0]["position"]
 
     intended = log_for(SESSION)
-    other = log_for(NEWER_OWNER)
+    other = log_for(foreign_owner)
     require(
         intended["observed_at_unix_ns"] < other["observed_at_unix_ns"]
         and intended["event_id"] != other["event_id"],
@@ -334,7 +338,7 @@ def owner_match(root, binaries, baseline):
             key(f"/{SESSION} error log\r")
             wait("Filter page:", "Recorded error log", absent=("Reported span error",))
             key("\r")
-            wait("1 matching / 2", "Observed", "o show others", absent=(SESSION, NEWER_OWNER))
+            wait("1 matching / 2", "Observed", "o show others", absent=(SESSION, foreign_owner))
             key("\r")
             top = wait("Exact retained occurrence", "Runtime  OTLP", "Observed",
                        "Signal  Error log · Recorded error log", "Action / target  Not reported",
@@ -345,7 +349,7 @@ def owner_match(root, binaries, baseline):
             screen = wait("References", f"Source  {OTLP}", "Revision  0")
             assert_reference(screen, "Event", intended["event_id"])
             assert_reference(screen, "Snapshot", intended["snapshot_id"])
-            wait(f"Session  {SESSION}", absent=(NEWER_OWNER,))
+            wait(f"Session  {SESSION}", absent=(foreign_owner,))
             key("\x1b")
             wait("Exact retained occurrence")
             key("\x1b")
@@ -356,7 +360,7 @@ def owner_match(root, binaries, baseline):
             key("\r")
             wait("Exact retained occurrence")
             key("#")
-            screen = wait("References", f"Session  {NEWER_OWNER}")
+            screen = wait("References", f"Session  {foreign_owner}")
             assert_reference(screen, "Event", other["event_id"])
             for _ in range(3):
                 key("\x1b")

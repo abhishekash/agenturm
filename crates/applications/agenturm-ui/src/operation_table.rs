@@ -670,15 +670,22 @@ impl OperationList {
 }
 
 struct InventoryRow {
-    name: String,
+    name: Option<String>,
     declarations: Vec<ConfiguredMcpServer>,
     counts: Option<(usize, usize)>,
 }
 
 impl InventoryRow {
+    fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("Unreported")
+    }
+
     fn provenance(&self) -> String {
+        if self.name.is_none() {
+            return "Server name not reported".into();
+        }
         if self.declarations.is_empty() {
-            return "Recorded calls on this page".to_owned();
+            return "Recorded on this page".into();
         }
         self.declarations
             .iter()
@@ -690,6 +697,9 @@ impl InventoryRow {
     }
 
     fn state(&self) -> &'static str {
+        if self.name.is_none() {
+            return "Name unreported";
+        }
         let disabled = self
             .declarations
             .iter()
@@ -735,26 +745,27 @@ impl ServerInventory {
         let names = declared
             .keys()
             .copied()
-            .chain(
-                observed
-                    .keys()
-                    .map(|name| name.unwrap_or("Server unreported")),
-            )
+            .map(Some)
+            .chain(observed.keys().copied())
             .collect::<BTreeSet<_>>();
         // One row per server, as in the reference: configuration and the calls
         // loaded on this page are joined by the exact recorded server name.
         let mut rows: Vec<_> = names
             .into_iter()
             .map(|name| InventoryRow {
-                name: name.to_owned(),
-                declarations: declared.get(name).cloned().unwrap_or_default(),
-                counts: observed.get(&Some(name)).copied(),
+                name: name.map(str::to_owned),
+                declarations: name
+                    .and_then(|name| declared.get(name))
+                    .cloned()
+                    .unwrap_or_default(),
+                counts: observed.get(&name).copied(),
             })
             .collect();
         rows.sort_by(|left, right| {
-            left.name
+            left.name()
                 .to_lowercase()
-                .cmp(&right.name.to_lowercase())
+                .cmp(&right.name().to_lowercase())
+                .then_with(|| left.name().cmp(right.name()))
                 .then_with(|| left.name.cmp(&right.name))
                 .then_with(|| left.declarations.cmp(&right.declarations))
         });
@@ -792,7 +803,7 @@ impl ServerInventory {
             .map(|row| {
                 format!(
                     "{} · {}",
-                    visible_text(&row.name),
+                    visible_text(row.name()),
                     visible_text(&row.provenance())
                 )
             })
@@ -831,7 +842,10 @@ impl ServerInventory {
         widths.extend([Constraint::Length(7), Constraint::Length(13)]);
         headings.extend(["Records", "Error records"]);
         let rows = self.rows.iter().enumerate().map(|(index, row)| {
-            let mut cells = vec![Cell::from(visible_text(&row.name)), Cell::from(row.state())];
+            let mut cells = vec![
+                Cell::from(visible_text(row.name())),
+                Cell::from(row.state()),
+            ];
             if wide {
                 cells.push(Cell::from(visible_text(&row.provenance())));
             }
@@ -1196,6 +1210,50 @@ mod tests {
     }
 
     #[test]
+    fn inventory_counts_unreported_server_records_without_joining_a_named_server() {
+        let row = |server: Option<&str>, result: &str| OperationRow {
+            time: "12:00:00".into(),
+            server: server.map(str::to_owned),
+            tool: "lookup".into(),
+            result: Some(result.into()),
+            latency: None,
+            activity: vec![],
+            evidence: vec![],
+            mcp_event: None,
+            identity: None,
+        };
+        let calls = [
+            row(None, "started"),
+            row(None, "failed"),
+            row(Some("Unreported"), "succeeded"),
+        ];
+        let mut inventory = ServerInventory::new(&calls, None);
+        assert_eq!(inventory.rows.len(), 2);
+        assert_eq!(inventory.rows[0].name, None);
+        assert_eq!(inventory.rows[0].counts, Some((2, 1)));
+        assert_eq!(inventory.rows[1].name.as_deref(), Some("Unreported"));
+        assert_eq!(inventory.rows[1].counts, Some((1, 0)));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|frame| inventory.draw(frame, frame.area()))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(
+            screen.lines().any(|line| {
+                line.contains("Name unreported")
+                    && line
+                        .trim_matches('"')
+                        .split_whitespace()
+                        .rev()
+                        .take(2)
+                        .eq(["1", "2"])
+            }),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn inventory_shows_idle_declarations_at_all_widths_without_changing_call_selection() {
         let pane = ExtensionId::parse("app.workspace-mcp").unwrap();
         let calls = vec![OperationRow {
@@ -1240,13 +1298,13 @@ mod tests {
         let rows = &list.inventory.as_ref().unwrap().rows;
         assert_eq!(rows.len(), 3);
         // Configured and observed evidence for the same server is one row.
-        assert_eq!(rows.iter().filter(|row| row.name == "shared").count(), 1);
-        assert_eq!(rows[0].name, "disabled-server");
+        assert_eq!(rows.iter().filter(|row| row.name() == "shared").count(), 1);
+        assert_eq!(rows[0].name(), "disabled-server");
         assert_eq!(rows[0].state(), "Disabled config");
-        let idle = rows.iter().find(|row| row.name == "idle-server").unwrap();
+        let idle = rows.iter().find(|row| row.name() == "idle-server").unwrap();
         assert_eq!(idle.state(), "Configured · idle");
         assert_eq!(idle.counts, None);
-        let observed = rows.iter().find(|row| row.name == "shared").unwrap();
+        let observed = rows.iter().find(|row| row.name() == "shared").unwrap();
         assert_eq!(observed.state(), "Observed & config");
         assert_eq!(observed.counts, Some((1, 1)));
 

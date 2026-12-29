@@ -18,6 +18,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Cell, Paragraph, Row, Table, TableState, Wrap},
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FindingsPage {
@@ -60,6 +61,10 @@ pub struct FindingEvaluation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FindingSource {
     Command(String),
+    CompanionCommand {
+        reference: String,
+        position: ObservationPosition,
+    },
     Telemetry(Box<crate::TelemetrySpanEntry>),
     Log(Box<crate::TelemetryLogEntry>),
     Evaluation(Box<crate::EvaluationDetailEntry>),
@@ -68,6 +73,16 @@ pub enum FindingSource {
 impl FindingOccurrence {
     pub(super) fn inspected_source(&self) -> Option<FindingSource> {
         if self.evaluation.is_some() && !matches!(self.source, Some(FindingSource::Evaluation(_))) {
+            return None;
+        }
+        if let Some(FindingSource::CompanionCommand { position, .. }) = &self.source
+            && (position.harness_id != self.position.harness_id
+                || position.snapshot_id != self.position.snapshot_id
+                || !self
+                    .related_signals
+                    .iter()
+                    .any(|(_, related)| related == position))
+        {
             return None;
         }
         if let Some(FindingSource::Telemetry(span)) = &self.source
@@ -120,6 +135,8 @@ pub(super) struct Browser {
     visible: Vec<usize>,
     filter: Filter,
     filter_dirty: bool,
+    exact_owner_terms: Vec<String>,
+    fuzzy_terms: Option<pane_filter::Matcher>,
     visible_occurrences: Vec<usize>,
     show_other_occurrences: bool,
     occurrence: TableState,
@@ -136,6 +153,8 @@ impl Browser {
             visible: (0..page.groups.len()).collect(),
             filter: Filter::default(),
             filter_dirty: false,
+            exact_owner_terms: Vec::new(),
+            fuzzy_terms: None,
             visible_occurrences: Vec::new(),
             show_other_occurrences: false,
             page,
@@ -185,6 +204,22 @@ impl Browser {
             return;
         }
         self.filter_dirty = false;
+        // A whole token naming an owner on this page is an exact constraint.
+        // Other terms retain the pane's case-insensitive substring search.
+        let owner_ids: BTreeSet<_> = self
+            .page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .flat_map(owner_ids)
+            .collect();
+        let (exact, fuzzy): (Vec<_>, Vec<_>) = self
+            .filter
+            .query()
+            .split_whitespace()
+            .partition(|term| owner_ids.contains(term));
+        self.exact_owner_terms = exact.into_iter().map(str::to_owned).collect();
+        self.fuzzy_terms = Filter::with_query(fuzzy.join(" ")).matcher();
         let previous = self
             .group
             .selected()
@@ -212,8 +247,18 @@ impl Browser {
         row: &FindingOccurrence,
         labels: &CatalogLabels,
     ) -> bool {
+        if !self
+            .exact_owner_terms
+            .iter()
+            .all(|term| owner_ids(row).any(|id| id == term))
+        {
+            return false;
+        }
+        let Some(matcher) = &self.fuzzy_terms else {
+            return true;
+        };
         let (task, runtime) = owner(labels, row);
-        self.filter.matches(
+        matcher.matches(
             [
                 group.kind,
                 &group.signal,
@@ -223,9 +268,7 @@ impl Browser {
                 runtime.as_ref(),
             ]
             .into_iter()
-            .chain(row.identity.session_id.as_deref())
-            .chain(row.identity.turn_id.as_deref())
-            .chain(row.identity.worker_id.as_deref())
+            .chain(owner_ids(row))
             .chain(
                 row.evaluation
                     .as_ref()
@@ -639,6 +682,16 @@ fn owner<'a>(
     )
 }
 
+fn owner_ids(row: &FindingOccurrence) -> impl Iterator<Item = &str> {
+    [
+        row.identity.session_id.as_deref(),
+        row.identity.turn_id.as_deref(),
+        row.identity.worker_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn field<'a>(label: &'a str, value: impl Into<String>) -> (&'a str, String) {
     (label, value.into())
 }
@@ -681,11 +734,30 @@ fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
             .iter()
             .map(|detail| field(&detail.label, &detail.value)),
     );
+    let source = row.inspected_source();
     for (signal, position) in &row.related_signals {
+        let reveal_target = matches!(
+            &source,
+            Some(FindingSource::CompanionCommand { position: target, .. }) if target == position
+        );
         fields.extend([
             field("Related signal", signal),
-            field("Event", &position.event_id),
-            field("Revision", position.revision.to_string()),
+            field(
+                if reveal_target {
+                    "Reveal event"
+                } else {
+                    "Related event"
+                },
+                &position.event_id,
+            ),
+            field(
+                if reveal_target {
+                    "Reveal revision"
+                } else {
+                    "Related revision"
+                },
+                position.revision.to_string(),
+            ),
         ]);
     }
     fields
@@ -693,15 +765,12 @@ fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
 
 fn source_route(source: Option<&FindingSource>) -> String {
     match source {
-        Some(FindingSource::Command(_)) => {
-            "s · grant-checked captured command on the exact occurrence".into()
+        Some(FindingSource::Command(_)) => "s · command source (capture unverified)".into(),
+        Some(FindingSource::CompanionCommand { .. }) => {
+            "s · companion command (capture unverified)".into()
         }
-        Some(FindingSource::Telemetry(_)) => {
-            "s · grant-checked span detail from the exact source and snapshot".into()
-        }
-        Some(FindingSource::Log(_)) => {
-            "s · grant-checked captured log text for the exact revision".into()
-        }
+        Some(FindingSource::Telemetry(_)) => "s · request grant-checked span detail".into(),
+        Some(FindingSource::Log(_)) => "s · request log text; capture unverified".into(),
         Some(FindingSource::Evaluation(_)) => {
             "s · grant-checked evaluation detail for the current revision".into()
         }
@@ -788,8 +857,9 @@ mod tests {
     fn finding_drilldown_keeps_group_occurrence_and_exact_scope_at_three_widths() {
         let source = ExtensionId::parse("harness.codex.fixture").unwrap();
         let one = |event: &str, worker: &str, revision| {
-            let mut identity = ObservationIdentity::session("fixture-session");
-            identity.turn_id = Some("fixture-turn".into());
+            let suffix = if worker == "worker-b" { "" } else { "-suffix" };
+            let mut identity = ObservationIdentity::session(format!("fixture-session{suffix}"));
+            identity.turn_id = Some(format!("fixture-turn{suffix}"));
             identity.worker_id = Some(worker.into());
             FindingOccurrence {
                 position: ObservationPosition {
@@ -816,7 +886,7 @@ mod tests {
                 severity: "error".into(),
                 signal: "Recorded fixture failure".into(),
                 occurrences: vec![
-                    one("fixture-event-a", "worker-a", 1),
+                    one("fixture-event-a", "worker-b-suffix", 1),
                     one("fixture-event-b", "worker-b", 3),
                 ],
             }],
@@ -911,7 +981,7 @@ mod tests {
             assert!(press(&mut browser, KeyCode::Esc));
             assert_eq!(browser.group.selected(), Some(0));
             for key in std::iter::once(KeyCode::Char('/'))
-                .chain("worker-a worker-b".chars().map(KeyCode::Char))
+                .chain("worker-b-suffix worker-b".chars().map(KeyCode::Char))
                 .chain([KeyCode::Enter])
             {
                 assert!(press(&mut browser, key));
@@ -950,6 +1020,20 @@ mod tests {
                 browser.selected_occurrence().unwrap().position.event_id,
                 "fixture-event-b"
             );
+            assert!(press(&mut browser, KeyCode::Esc));
+            for term in ["fixture-session", "fixture-turn"] {
+                browser.set_filter(Filter::with_query(format!("recORdeD {term}")));
+                assert!(press(&mut browser, KeyCode::Enter));
+                assert!(render(&mut browser).contains("1 matching / 2"));
+                assert_eq!(
+                    browser.selected_occurrence().unwrap().position.event_id,
+                    "fixture-event-b"
+                );
+                assert!(press(&mut browser, KeyCode::Esc));
+            }
+            browser.set_filter(Filter::with_query("reco worker".into()));
+            assert!(press(&mut browser, KeyCode::Enter));
+            assert!(render(&mut browser).contains("2 occurrences"));
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(!press(&mut browser, KeyCode::Esc));

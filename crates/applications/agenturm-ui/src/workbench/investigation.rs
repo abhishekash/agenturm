@@ -195,7 +195,7 @@ impl Investigation {
         let key = crate::keymap::plain(event).unwrap_or(KeyCode::Null);
         if let Some(scroll) = &mut self.references {
             match key {
-                KeyCode::Esc | KeyCode::Char('#') => self.references = None,
+                KeyCode::Esc | KeyCode::F(3) | KeyCode::Char('#') => self.references = None,
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 _ => {}
@@ -244,7 +244,9 @@ impl Investigation {
                 self.reset_pages();
                 return self.request(None);
             }
-            KeyCode::Char('#') if self.selected_row().is_some() => {
+            KeyCode::Char('#') | KeyCode::F(3)
+                if (!private || key == KeyCode::F(3)) && self.selected_row().is_some() =>
+            {
                 self.references = Some(0);
                 return InvestigationInput::Handled;
             }
@@ -451,10 +453,10 @@ impl Investigation {
         } else {
             "Enter search"
         };
-        let references = if self.selected_row().is_some() {
-            " · # refs"
-        } else {
-            ""
+        let references = match (self.selected_row().is_some(), kind.is_private()) {
+            (true, true) => " · F3 refs",
+            (true, false) => " · # refs",
+            (false, _) => "",
         };
         let keys = format!("{enter}{references}{scope_hint}{paging} · Esc back");
         frame.render_widget(
@@ -690,13 +692,23 @@ mod tests {
         investigation.apply(page(&["match-b"], None));
         assert!(screen(&mut investigation, 60, 18).contains("PgUp previous"));
         investigation.key(key(KeyCode::PageUp), false);
-        investigation.key(key(KeyCode::Char('#')), false);
+        investigation.key(key(KeyCode::F(3)), false);
         let text = screen(&mut investigation, 60, 18);
         assert!(
             text.contains("match-a") && !text.contains("match-b"),
             "{text}"
         );
         investigation.key(key(KeyCode::Esc), false);
+        assert!(screen(&mut investigation, 60, 18).contains("F3 refs"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Char('#')), false),
+            InvestigationInput::Edited
+        ));
+        let InvestigationInput::Read(request) = investigation.key(key(KeyCode::Enter), false)
+        else {
+            panic!("Enter should submit the edited query rather than reveal the old result");
+        };
+        assert_eq!(request.query, "needle#");
         assert!(matches!(
             investigation.key(key(KeyCode::Esc), false),
             InvestigationInput::Close

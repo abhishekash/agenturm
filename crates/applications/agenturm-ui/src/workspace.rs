@@ -3992,7 +3992,13 @@ impl Workspace {
                 let evidence_snapshot = occurrence.position.snapshot_id;
                 let source = occurrence.inspected_source();
                 let request = match (source, view.page.history_identity.clone()) {
-                    (Some(crate::FindingSource::Command(reference)), Some(history_identity)) => {
+                    (
+                        Some(
+                            crate::FindingSource::Command(reference)
+                            | crate::FindingSource::CompanionCommand { reference, .. },
+                        ),
+                        Some(history_identity),
+                    ) => {
                         let (delivery, receiver) = prompt_channel(PromptKind::Investigation);
                         Some((
                             WorkCommand::RevealInvestigation {
@@ -8485,6 +8491,13 @@ mod tests {
             details: Vec::new(),
             related_signals: Vec::new(),
         };
+        let mut selected = occurrence("selected-check", None);
+        let command = occurrence("companion-tool", None).position;
+        selected.related_signals = vec![("Tool · shell · failed".into(), command.clone())];
+        selected.source = Some(crate::FindingSource::CompanionCommand {
+            reference: reference.into(),
+            position: command,
+        });
         page.features.findings = Some((
             pane,
             crate::FindingsPage {
@@ -8493,13 +8506,7 @@ mod tests {
                     kind: "Check",
                     severity: "error".into(),
                     signal: "Failed check".into(),
-                    occurrences: vec![
-                        occurrence("unsupported-sibling", None),
-                        occurrence(
-                            "selected-check",
-                            Some(crate::FindingSource::Command(reference.into())),
-                        ),
-                    ],
+                    occurrences: vec![occurrence("unsupported-sibling", None), selected],
                 }],
                 snapshot_id: pinned,
                 scanned: 2,
@@ -8580,6 +8587,8 @@ mod tests {
         assert!(!redacted.contains(body));
         assert!(!redacted.contains(reference));
         assert!(redacted.contains("Exact retained occurrence"));
+        assert!(redacted.contains("companion command"));
+        assert!(redacted.contains("capture unverified"));
         assert!(!redacted.contains("selected-check"));
         workspace.acknowledge_redaction();
         assert!(send.join().unwrap().is_ok());
@@ -8601,6 +8610,7 @@ mod tests {
             .unwrap();
         let receipt = terminal.backend().to_string();
         assert!(receipt.contains("selected-check"));
+        assert!(receipt.contains("Reveal event  companion-tool"));
         assert!(!receipt.contains(body));
         assert!(!receipt.contains(reference));
         assert!(

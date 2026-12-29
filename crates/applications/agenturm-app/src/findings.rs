@@ -1,7 +1,6 @@
 //! Findings from one bounded page of typed retained evidence.
 
 use agenturm_kernel::native_review::{InternalReviewState, NativeRequestKind, NativeRequestState};
-use agenturm_kernel::operation_lifecycle::OperationKey;
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationPosition, ObservationScope,
     ReadSnapshot, Snapshot, TraceStatus,
@@ -62,30 +61,6 @@ pub(super) fn project(
         .copied()
         .filter_map(|row| Some((companion(row, false)?, row)))
         .collect::<BTreeMap<_, _>>();
-    // Checks do not have a start record. Pair a result-only check with a
-    // unique shell result at the same recorded revision and instant, using
-    // the reducer's complete operation key. Nothing is joined by time alone.
-    let mut shells = BTreeMap::<_, Vec<_>>::new();
-    let mut checks = BTreeMap::<_, Vec<_>>::new();
-    for row in latest.values().copied() {
-        let index = match &row.kind {
-            ObservationKind::Tool { category, result }
-                if category == "shell" && result == "failed" =>
-            {
-                &mut shells
-            }
-            ObservationKind::Check { result, .. } if result == "failed" => &mut checks,
-            _ => continue,
-        };
-        if row.observed_at_unix_ns != 0
-            && let Some(key) = OperationKey::from_observation(row)
-        {
-            index
-                .entry((key, row.revision, row.observed_at_unix_ns))
-                .or_default()
-                .push(row);
-        }
-    }
     let mut paired = BTreeMap::<_, Vec<_>>::new();
     let mut grouped = BTreeSet::new();
     for row in latest.values().copied() {
@@ -97,20 +72,6 @@ pub(super) fn project(
                 .push(row);
         }
     }
-    for (key, tools) in shells {
-        if let ([tool], Some([check])) = (tools.as_slice(), checks.get(&key).map(Vec::as_slice))
-            && !paired.contains_key(&(anchor(check), check.event_id.as_str()))
-            && grouped.insert((anchor(tool), tool.event_id.as_str()))
-        {
-            paired.insert((anchor(check), check.event_id.as_str()), vec![*tool]);
-        }
-    }
-    let commands = latest
-        .values()
-        .copied()
-        .filter(|row| codex_failed_command(row))
-        .filter_map(|row| Some((companion(row, true)?, row)))
-        .collect::<BTreeMap<_, _>>();
     let mut groups = BTreeMap::new();
     for row in latest.into_values() {
         let event_key = (anchor(row), row.event_id.as_str());
@@ -121,25 +82,25 @@ pub(super) fn project(
             continue;
         };
         let key = (row.harness_id.clone(), kind, severity.to_owned(), signal);
+        let related = paired.remove(&event_key).unwrap_or_default();
         let protected_source = if codex_failed_command(row)
             || failed_span(row)
             || matches!(row.kind, ObservationKind::OtlpErrorLog(_))
         {
             Some(row)
-        } else if matches!(row.kind, ObservationKind::Check { .. }) {
-            companion(row, false).and_then(|key| commands.get(&key).copied())
         } else {
-            None
+            related
+                .iter()
+                .copied()
+                .find(|row| codex_failed_command(row))
         };
         let occurrence = FindingOccurrence {
             position: position(row, snapshot.history_snapshot_id),
             identity: row.identity.clone(),
             evaluation: None,
             details,
-            related_signals: paired
-                .remove(&event_key)
+            related_signals: related
                 .into_iter()
-                .flatten()
                 .filter_map(|related| {
                     let (kind, _, label, _) = self::signal(related)?;
                     Some((
@@ -148,8 +109,18 @@ pub(super) fn project(
                     ))
                 })
                 .collect(),
-            source: protected_source
-                .and_then(|candidate| source(candidate, snapshot.history_snapshot_id)),
+            source: protected_source.and_then(|candidate| {
+                let selector = source(candidate, snapshot.history_snapshot_id)?;
+                match selector {
+                    FindingSource::Command(reference) if candidate.event_id != row.event_id => {
+                        Some(FindingSource::CompanionCommand {
+                            reference,
+                            position: position(candidate, snapshot.history_snapshot_id),
+                        })
+                    }
+                    selector => Some(selector),
+                }
+            }),
         };
         groups.entry(key).or_insert_with(Vec::new).push(occurrence);
     }
@@ -437,6 +408,16 @@ fn companion(row: &Observation, generic: bool) -> Option<Companion<'_>> {
             return None;
         }
         (origin, index)
+    } else if occurrence.starts_with("pi:")
+        && category == "shell"
+        && operation
+            .strip_prefix("pi-shell/")
+            .is_some_and(native_digest)
+    {
+        // Pi's bashExecution emits both facts from the same native row.
+        // Require that origin as well as the exact typed operation anchor.
+        let suffix = if generic { ":shell" } else { ":check" };
+        (occurrence.strip_suffix(suffix)?, category)
     } else if occurrence.strip_prefix("oc:").is_some_and(native_digest)
         && native_digest(operation)
         && matches!(category, "mcp" | "shell")
@@ -901,34 +882,27 @@ mod tests {
     }
 
     #[test]
-    fn a_result_only_check_groups_only_with_its_unique_exact_shell_result() {
-        let failure = |source, id, worker| row(source, id, worker, 0, tool("shell", "failed"));
-        let check = |source, id, worker| {
-            row(
-                source,
-                id,
-                worker,
-                0,
-                ObservationKind::Check {
-                    category: "test".into(),
-                    result: "failed".into(),
-                },
-            )
+    fn pi_shell_and_check_require_the_same_native_origin_and_exact_scope() {
+        let pi_row = |source, id, worker, kind| {
+            let mut row = row(source, id, worker, 0, kind);
+            row.identity.operation_id = Some(format!("pi-shell/{}", "a".repeat(64)));
+            row
         };
-        let mut unrelated_turn = failure("harness.left", "different-turn", "checked");
-        unrelated_turn.identity.turn_id = Some("different-turn".into());
-        let mut unrelated_operation = failure("harness.left", "different-operation", "checked");
-        unrelated_operation.identity.operation_id = Some("different-operation".into());
+        let shell = tool("shell", "failed");
+        let check = ObservationKind::Check {
+            category: "test".into(),
+            result: "failed".into(),
+        };
+        let src = "harness.pi.fixture";
+        let tool_event = "pi:origin:record-9:shell";
+        let check_event = "pi:origin:record-9:check";
         let page = project(&Snapshot {
             observations: vec![
-                failure("harness.left", "same-run", "checked"),
-                check("harness.left", "checked-result", "checked"),
-                unrelated_turn,
-                unrelated_operation,
-                failure("harness.right", "same-run", "checked"),
-                failure("harness.left", "reused-id-a", "ambiguous"),
-                failure("harness.left", "reused-id-b", "ambiguous"),
-                check("harness.left", "ambiguous-check", "ambiguous"),
+                pi_row(src, tool_event, "worker-a", shell.clone()),
+                pi_row(src, check_event, "worker-a", check.clone()),
+                pi_row(src, "pi:origin:record-10:check", "worker-a", check.clone()),
+                pi_row(src, check_event, "worker-b", check.clone()),
+                pi_row("harness.pi.sibling", tool_event, "worker-a", shell),
             ],
             ..Snapshot::default()
         });
@@ -937,7 +911,7 @@ mod tests {
             .iter()
             .flat_map(|group| &group.occurrences)
             .collect();
-        assert_eq!(occurrences.len(), 7);
+        assert_eq!(occurrences.len(), 4);
         let grouped: Vec<_> = occurrences
             .iter()
             .filter(|row| !row.related_signals.is_empty())
@@ -945,13 +919,13 @@ mod tests {
         let [checked] = grouped.as_slice() else {
             panic!("only the proven pair should group")
         };
-        assert_eq!(checked.position.event_id, "checked-result");
+        assert_eq!(checked.position.event_id, check_event);
         let [(label, position)] = checked.related_signals.as_slice() else {
             panic!("expected exactly one companion")
         };
         assert_eq!(label, "Tool · shell · failed");
-        assert_eq!(position.event_id, "same-run");
-        assert_eq!(position.harness_id, "harness.left");
+        assert_eq!(position.event_id, tool_event);
+        assert_eq!(position.harness_id, src);
     }
 
     #[test]
@@ -1189,8 +1163,62 @@ mod tests {
         assert_eq!(selected[0].position.event_id, check_id);
         assert_eq!(
             selected[0].source.as_ref(),
-            Some(&FindingSource::Command("opaque-main-command".into()))
+            Some(&FindingSource::CompanionCommand {
+                reference: "opaque-main-command".into(),
+                position: selected[0].related_signals[0].1.clone(),
+            })
         );
+    }
+
+    #[test]
+    fn reused_codex_operation_key_never_hides_a_different_record_or_its_command_route() {
+        let source = "harness.codex.fixture";
+        let mut command = row(
+            source,
+            "codex:record:9:tool",
+            "main",
+            3,
+            tool("shell", "failed"),
+        );
+        command.identity.worker_id = None;
+        let check = Observation {
+            event_id: "codex:record:10:check".into(),
+            kind: ObservationKind::Check {
+                category: "test".into(),
+                result: "failed".into(),
+            },
+            ..command.clone()
+        };
+        let page = super::project(
+            &Snapshot {
+                observations: vec![command.clone(), check.clone()],
+                ..Snapshot::default()
+            },
+            |selected, _| {
+                assert_eq!(selected, &command);
+                Some(FindingSource::Command("exact-command".into()))
+            },
+        );
+        let rows: Vec<_> = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.related_signals.is_empty()));
+        for (observation, selector) in [
+            (
+                command,
+                Some(FindingSource::Command("exact-command".into())),
+            ),
+            (check, None),
+        ] {
+            let selected = rows
+                .iter()
+                .find(|row| row.position.event_id == observation.event_id)
+                .unwrap();
+            assert_eq!(selected.source, selector);
+        }
     }
 
     #[test]
