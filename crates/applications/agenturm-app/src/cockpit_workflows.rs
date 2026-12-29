@@ -724,7 +724,7 @@ pub(super) fn execute_prompt_with_config(
                 .with_telemetry_payload(&selection, |payload| {
                     super::telemetry_payload_cli::deliver_modal(payload, &mut delivery)
                 })
-                .map_err(string)?
+                .map_err(finding_source_error)?
                 .ok_or("Exact retained telemetry payload is unavailable")??;
             Ok(WorkResult::Status(String::new()))
         }
@@ -741,7 +741,7 @@ pub(super) fn execute_prompt_with_config(
                 .with_telemetry_log_text(&selection, |body| {
                     super::findings::deliver_log_text(body, &mut delivery)
                 })
-                .map_err(string)?
+                .map_err(finding_source_error)?
                 .ok_or("Captured log text is unavailable")??;
             Ok(WorkResult::Status(String::new()))
         }
@@ -758,7 +758,7 @@ pub(super) fn execute_prompt_with_config(
                 .with_eval_result_detail(&selection, |body| {
                     super::eval_detail_cli::deliver_modal(body, &mut delivery)
                 })
-                .map_err(string)?
+                .map_err(finding_source_error)?
                 .ok_or("Exact retained evaluation detail is unavailable")??;
             Ok(WorkResult::Status(String::new()))
         }
@@ -784,7 +784,7 @@ pub(super) fn execute_prompt_with_config(
                 .with_failed_eval_finding(&selection, |body| {
                     super::eval_detail_cli::deliver_modal(body, &mut delivery)
                 })
-                .map_err(string)?
+                .map_err(finding_source_error)?
                 .ok_or("Failed evaluation changed or detail is unavailable")??;
             Ok(WorkResult::Status(String::new()))
         }
@@ -802,6 +802,14 @@ fn prompt_config(db: &Path) -> Result<PathBuf, String> {
             "Set AGENTURM_CONTENT_CONFIG to the collection config used to verify the prompt source."
                 .into(),
         )
+    }
+}
+
+fn finding_source_error(error: agenturm_store::StoreError) -> String {
+    if matches!(error, agenturm_store::StoreError::StaleContentGrant) {
+        agenturm_ui::FINDING_PERMISSION_REQUIRED.to_owned()
+    } else {
+        error.to_string()
     }
 }
 
@@ -2660,5 +2668,17 @@ mod tests {
             request.event_id
         );
         assert!(project_requests(&[resumed, earlier, request], &proof).is_empty());
+    }
+
+    #[test]
+    fn finding_source_grant_denial_maps_to_permission_required_notice() {
+        assert_eq!(
+            finding_source_error(agenturm_store::StoreError::StaleContentGrant),
+            agenturm_ui::FINDING_PERMISSION_REQUIRED
+        );
+        assert_ne!(
+            finding_source_error(agenturm_store::StoreError::SnapshotReplaced),
+            agenturm_ui::FINDING_PERMISSION_REQUIRED
+        );
     }
 }

@@ -2923,6 +2923,14 @@ fn enrich_session_catalog(
     }
 }
 
+fn default_finding_capture_access(allows_private_capture: bool) -> findings::FindingCaptureAccess {
+    if allows_private_capture {
+        findings::FindingCaptureAccess::Allowed
+    } else {
+        findings::FindingCaptureAccess::Unavailable
+    }
+}
+
 trait HistoryReader: ObservationStore {
     /// Optional bounded current-revision read. Older readers still expose
     /// review records as history, without asserting a current verdict.
@@ -2957,11 +2965,7 @@ trait HistoryReader: ObservationStore {
         cfg!(any(target_os = "linux", target_os = "macos"))
     }
     fn finding_capture_access(&self) -> findings::FindingCaptureAccess {
-        if self.allows_private_capture() {
-            findings::FindingCaptureAccess::Allowed
-        } else {
-            findings::FindingCaptureAccess::PermissionRequired
-        }
+        default_finding_capture_access(self.allows_private_capture())
     }
     fn private_telemetry_history(&self) -> Option<String> {
         None
@@ -8676,6 +8680,18 @@ mod tests {
         assert_eq!(
             snapshot.panes[&ExtensionId::parse("pane.activity").unwrap()].rows[0].value,
             "1"
+        );
+    }
+
+    #[test]
+    fn default_finding_capture_access_reports_unavailable_not_permission_denied() {
+        assert_eq!(
+            default_finding_capture_access(true),
+            findings::FindingCaptureAccess::Allowed
+        );
+        assert_eq!(
+            default_finding_capture_access(false),
+            findings::FindingCaptureAccess::Unavailable
         );
     }
 

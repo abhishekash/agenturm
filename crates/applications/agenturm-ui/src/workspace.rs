@@ -1851,6 +1851,19 @@ impl Workspace {
                     nav.fail(error);
                 }
             }
+            (Change::FindingSource { cancelled: false }, Err(error))
+                if error == crate::FINDING_PERMISSION_REQUIRED =>
+            {
+                self.prompt_receiver = None;
+                if let Some(browser) = self
+                    .history
+                    .last_mut()
+                    .and_then(|view| view.page.active_findings())
+                {
+                    browser.mark_selected_permission_required();
+                }
+                self.message = Some(error);
+            }
             (_, Err(error)) => {
                 let error = public_diagnostic(
                     error,
@@ -5006,23 +5019,27 @@ impl Workspace {
     }
 
     fn open_collection_diagnostics(&mut self) {
-        let notice = self
+        let catalog_notice = self
+            .agents
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.notice.as_deref())
+            .map(str::to_owned);
+        let transient = self
             .message
             .as_deref()
-            .or_else(|| {
-                self.agents
-                    .catalog
-                    .as_ref()
-                    .and_then(|catalog| catalog.notice.as_deref())
-            })
+            .filter(|message| catalog_notice.as_deref() != Some(*message))
             .map(str::to_owned);
         let mut collection = Vec::new();
-        match notice {
+        match catalog_notice {
             Some(notice) => collection.extend(notice.lines().map(str::to_owned)),
             None => collection.push(
                 "No collection status was reported by this reader; saved history remains readable."
                     .into(),
             ),
+        }
+        if let Some(message) = transient {
+            collection.push(format!("Current notice · {message}"));
         }
         let backfill = match self.backfill {
             Some(progress) => format!(
@@ -13419,6 +13436,9 @@ mod tests {
         let before = workspace_text(&mut workspace, 80, 24);
         assert!(before.contains("1 source failure(s)"), "{before}");
         assert!(before.contains("Provider failure fixture"), "{before}");
+        workspace.message = Some("Auto-refresh paused · p resume".into());
+        let paused = workspace_text(&mut workspace, 80, 24);
+        assert!(paused.contains("Auto-refresh paused"), "{paused}");
         assert!(!press(&mut workspace, &sender, KeyCode::Char('d')));
         assert_eq!(workspace.help.title(), "Collection diagnostics");
         let diagnostics = workspace_text(&mut workspace, 80, 24);
@@ -13428,6 +13448,7 @@ mod tests {
             "1 source failure(s) · showing saved history",
             "harness.pi.broken: AdmissionPoll: source header invalid",
             "2 sources checked; 1 source failure",
+            "Current notice · Auto-refresh paused",
             "RECORDED AGENT FAILURES",
             "Provider failure fixture · Pi · failed",
             "Recorded findings are separate from collection health",
@@ -13439,9 +13460,16 @@ mod tests {
         ] {
             assert!(diagnostics.contains(marker), "{marker}\n{diagnostics}");
         }
+        assert!(
+            diagnostics
+                .find("1 source failure(s) · showing saved history")
+                .unwrap()
+                < diagnostics.find("Auto-refresh paused").unwrap(),
+            "transient notice displaced collection status:\n{diagnostics}"
+        );
         assert!(!diagnostics.contains("ready-run"), "{diagnostics}");
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-        assert_eq!(workspace_text(&mut workspace, 80, 24), before);
+        assert_eq!(workspace_text(&mut workspace, 80, 24), paused);
         // The separate Recorded findings command still opens workspace Findings.
         assert!(!press(&mut workspace, &sender, KeyCode::Char('7')));
         assert!(matches!(
@@ -13475,5 +13503,74 @@ mod tests {
             .unwrap();
         assert_eq!(findings.label, "Recorded findings");
         assert!(findings.detail.contains("not collection health"));
+    }
+
+    #[test]
+    fn finding_source_permission_denial_updates_the_inspected_occurrence() {
+        let pane = ExtensionId::parse("app.workspace-findings").unwrap();
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let pinned = 72.into();
+        let mut page = empty_history_page();
+        page.history_identity = Some("finding-history".into());
+        page.snapshot.history_snapshot_id = pinned;
+        page.initial_pane = Some(pane.clone());
+        page.snapshot.panes.insert(
+            pane.clone(),
+            agenturm_kernel::PaneModel {
+                title: "Findings".into(),
+                rows: Vec::new(),
+            },
+        );
+        page.features.findings = Some((
+            pane,
+            crate::FindingsPage {
+                groups: vec![crate::FindingGroup {
+                    source_id: source.clone(),
+                    kind: "Tool",
+                    severity: "error".into(),
+                    signal: "shell · failed".into(),
+                    occurrences: vec![crate::FindingOccurrence {
+                        position: ObservationPosition {
+                            observed_at_unix_ns: 12,
+                            harness_id: source.as_str().into(),
+                            event_id: "selected-command".into(),
+                            revision: 1,
+                            snapshot_id: pinned,
+                        },
+                        identity: agenturm_kernel::ObservationIdentity::session("fixture-session"),
+                        evaluation: None,
+                        source: Some(crate::FindingSource::Command("opaque".into())),
+                        details: Vec::new(),
+                        related_signals: Vec::new(),
+                        availability: crate::FindingAvailability::Available,
+                    }],
+                }],
+                snapshot_id: pinned,
+                scanned: 1,
+                has_older: false,
+                evaluation_partial: false,
+                retained_mode: agenturm_kernel::retained_history::RetainedFindingMode::Projected,
+            },
+        ));
+        let mut workspace = Workspace::new();
+        workspace.history.push(HistoryView::new(
+            HistorySelection::All(WorkspaceView::Findings),
+            page,
+        ));
+        let (sender, _) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        workspace.pending = Some(Change::FindingSource { cancelled: false });
+        workspace.finish(Err(crate::FINDING_PERMISSION_REQUIRED.into()));
+        assert_eq!(
+            workspace.message.as_deref(),
+            Some(crate::FINDING_PERMISSION_REQUIRED)
+        );
+        let screen = workspace_text(&mut workspace, 120, 24);
+        assert!(
+            screen.contains("Source route  Permission required"),
+            "{screen}"
+        );
+        assert!(!screen.contains("s · command source"), "{screen}");
     }
 }

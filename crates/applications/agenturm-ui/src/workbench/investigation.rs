@@ -463,7 +463,14 @@ impl Investigation {
                     None => "Press Enter to search.",
                 }
             };
-            frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: true }), inner);
+            let text = if loading || self.needs_worker_turn() {
+                empty.to_owned()
+            } else {
+                format!(
+                    "{empty}\nCollection limit · latest 10 sessions per runtime updated within 48 hours; opening saved history does not start collection."
+                )
+            };
+            frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
         }
         let coverage = self.page.as_ref().map(|page| {
             let mut text = match page.failure_mode {
@@ -686,6 +693,15 @@ mod tests {
         let text = screen(&mut investigation, 60, 18);
         assert!(text.contains("PgDn searches older history"), "{text}");
         assert!(text.contains("0 matches / 5 scanned"), "{text}");
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("latest 10 sessions per runtime"),
+            "{text}"
+        );
+        assert!(
+            normalized.contains("opening saved history does not start collection"),
+            "{text}"
+        );
         assert!(matches!(
             investigation.key(key(KeyCode::PageDown), false),
             InvestigationInput::Read(request) if request.cursor.as_deref() == Some("older")

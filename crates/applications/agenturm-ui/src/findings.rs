@@ -112,6 +112,10 @@ impl FindingAvailability {
     }
 }
 
+/// Shared notice when a content grant or permission blocks an existing source route.
+pub const FINDING_PERMISSION_REQUIRED: &str =
+    "Permission required for this finding source; use the existing content grant controls";
+
 impl FindingOccurrence {
     pub(super) fn inspected_source(&self) -> Option<FindingSource> {
         if self.evaluation.is_some() && !matches!(self.source, Some(FindingSource::Evaluation(_))) {
@@ -214,6 +218,28 @@ impl Browser {
         self.page
             .groups
             .get(*self.visible.get(self.group.selected()?)?)
+    }
+
+    fn group_mut(&mut self) -> Option<&mut FindingGroup> {
+        let index = *self.visible.get(self.group.selected()?)?;
+        self.page.groups.get_mut(index)
+    }
+
+    /// Record an actual content-grant denial for the inspected occurrence.
+    pub(super) fn mark_selected_permission_required(&mut self) {
+        let Some(index) = self
+            .occurrence
+            .selected()
+            .and_then(|selected| self.visible_occurrences.get(selected).copied())
+        else {
+            return;
+        };
+        if let Some(row) = self
+            .group_mut()
+            .and_then(|group| group.occurrences.get_mut(index))
+        {
+            row.availability = FindingAvailability::PermissionRequired;
+        }
     }
 
     pub(super) fn inspected_occurrence(&self) -> Option<&FindingOccurrence> {
@@ -560,7 +586,15 @@ impl Browser {
                     "No findings on this page. Retained scope exhausted."
                 }
             };
-            frame.render_widget(Paragraph::new(empty).block(panel(" Findings ")), area);
+            let text = format!(
+                "{empty}\nCollection limit · latest 10 sessions per runtime updated within 48 hours.\nOpening saved history does not start collection and leaves scope unchanged."
+            );
+            frame.render_widget(
+                Paragraph::new(text)
+                    .wrap(Wrap { trim: true })
+                    .block(panel(" Findings ")),
+                area,
+            );
             return;
         }
         let [list, info] = if area.width >= 96 {
@@ -834,6 +868,9 @@ fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
 }
 
 fn source_route(row: &FindingOccurrence, source: Option<&FindingSource>) -> String {
+    if row.availability == FindingAvailability::PermissionRequired {
+        return FindingAvailability::PermissionRequired.label().into();
+    }
     match source {
         Some(FindingSource::Command(_)) => "s · command source (capture unverified)".into(),
         Some(FindingSource::CompanionCommand { .. }) => {
@@ -852,6 +889,9 @@ fn source_route(row: &FindingOccurrence, source: Option<&FindingSource>) -> Stri
 }
 
 fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'static str {
+    if row.availability == FindingAvailability::PermissionRequired {
+        return "Request access through the existing content grant controls; capture stays unchanged";
+    }
     match source {
         Some(FindingSource::Command(_) | FindingSource::CompanionCommand { .. }) => {
             "Press s; an existing content grant may be required"
@@ -1276,6 +1316,85 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(screen.contains("No findings on this page."));
+        let normalized = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("latest 10 sessions per runtime"),
+            "{screen}"
+        );
+        assert!(
+            normalized.contains("Opening saved history does not start collection"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn content_grant_denial_marks_the_inspected_finding_permission_required() {
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let row = FindingOccurrence {
+            position: ObservationPosition {
+                observed_at_unix_ns: 12,
+                harness_id: source.as_str().to_owned(),
+                event_id: "fixture-event".into(),
+                revision: 0,
+                snapshot_id: 88.into(),
+            },
+            identity: ObservationIdentity::session("fixture-session"),
+            evaluation: None,
+            details: Vec::new(),
+            source: Some(FindingSource::Command("opaque".into())),
+            related_signals: Vec::new(),
+            availability: FindingAvailability::Available,
+        };
+        let page = FindingsPage {
+            groups: vec![FindingGroup {
+                source_id: source,
+                kind: "Tool",
+                severity: "error".into(),
+                signal: "shell · failed".into(),
+                occurrences: vec![row],
+            }],
+            snapshot_id: 88.into(),
+            scanned: 1,
+            has_older: false,
+            evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
+        };
+        let labels = CatalogLabels::default();
+        let mut browser = Browser::new(page);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let render = |browser: &mut Browser, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        render(&mut browser, &mut terminal);
+        assert!(browser.key(KeyCode::Enter, &labels));
+        assert!(browser.key(KeyCode::Enter, &labels));
+        assert!(
+            browser
+                .inspected_occurrence()
+                .unwrap()
+                .inspected_source()
+                .is_some()
+        );
+        browser.mark_selected_permission_required();
+        let screen = render(&mut browser, &mut terminal);
+        assert!(
+            screen.contains("Source route  Permission required"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("existing content grant controls"),
+            "{screen}"
+        );
+        assert!(!screen.contains("s · command source"), "{screen}");
     }
     #[test]
     fn finding_availability_states_are_explicit_and_never_infer_a_source() {

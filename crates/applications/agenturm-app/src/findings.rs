@@ -22,7 +22,8 @@ use std::io::Write;
 pub(super) enum FindingCaptureAccess {
     Allowed,
     RecordedMetadataOnly,
-    PermissionRequired,
+    /// The reader has no private capture capability; this is not a permission denial.
+    Unavailable,
 }
 
 impl FindingCaptureAccess {
@@ -30,7 +31,7 @@ impl FindingCaptureAccess {
         match self {
             Self::Allowed => FindingAvailability::Unavailable,
             Self::RecordedMetadataOnly => FindingAvailability::RecordedMetadataOnly,
-            Self::PermissionRequired => FindingAvailability::PermissionRequired,
+            Self::Unavailable => FindingAvailability::Unavailable,
         }
     }
 }
@@ -40,7 +41,7 @@ impl FindingCaptureAccess {
 pub(super) enum CommandReferenceOutcome {
     Available(String),
     Unsupported,
-    NotCaptured,
+    Unavailable,
     SourceUnavailable,
 }
 
@@ -91,8 +92,8 @@ pub(super) fn resolve_evidence(
                 CommandReferenceOutcome::Unsupported => {
                     FindingEvidence::unavailable(FindingAvailability::Unsupported)
                 }
-                CommandReferenceOutcome::NotCaptured => {
-                    FindingEvidence::unavailable(FindingAvailability::NotCaptured)
+                CommandReferenceOutcome::Unavailable => {
+                    FindingEvidence::unavailable(FindingAvailability::Unavailable)
                 }
                 CommandReferenceOutcome::SourceUnavailable => {
                     FindingEvidence::unavailable(FindingAvailability::SourceUnavailable)
@@ -111,7 +112,7 @@ pub(super) fn resolve_evidence(
             };
             match telemetry_source(row, snapshot_id, identity) {
                 Some(source) => FindingEvidence::available(source),
-                None => FindingEvidence::unavailable(FindingAvailability::NotCaptured),
+                None => FindingEvidence::unavailable(FindingAvailability::Unavailable),
             }
         }
         Kind::OtlpErrorLog(_) => {
@@ -123,7 +124,7 @@ pub(super) fn resolve_evidence(
             };
             match log_source(row, snapshot_id, identity) {
                 Some(source) => FindingEvidence::available(source),
-                None => FindingEvidence::unavailable(FindingAvailability::NotCaptured),
+                None => FindingEvidence::unavailable(FindingAvailability::Unavailable),
             }
         }
         Kind::OtlpActivityLog(_) => {
@@ -408,35 +409,38 @@ pub(super) fn include_failed_evaluations(
         if result.outcome.passed {
             continue;
         }
-        let source = result
-            .detail_selection
-            .filter(|_| private)
-            .filter(|detail| {
-                detail.trace_source_id == row.harness_id
-                    && detail.trace_id == span.trace_id
-                    && detail.revision == result.revision
-                    && detail.snapshot_id.incarnation() == page.snapshot_id.incarnation()
-                    && detail.snapshot_id.watermark() >= page.snapshot_id.watermark()
-            })
-            .map(|detail| {
-                FindingSource::Evaluation(Box::new(EvaluationDetailEntry {
-                    source: detail.trace_source_id,
-                    trace_id: detail.trace_id,
-                    revision: detail.revision,
-                    receipt_id: detail.receipt_id,
-                    snapshot_id: detail.snapshot_id,
-                }))
-            });
-        let availability = if !private {
-            if access == FindingCaptureAccess::Allowed {
-                FindingAvailability::SourceUnavailable
-            } else {
-                access.denied()
-            }
-        } else if source.is_some() {
-            FindingAvailability::Available
+        let (source, availability) = if !private {
+            (
+                None,
+                if access == FindingCaptureAccess::Allowed {
+                    FindingAvailability::SourceUnavailable
+                } else {
+                    access.denied()
+                },
+            )
         } else {
-            FindingAvailability::NotCaptured
+            match result.detail_selection {
+                None => (None, FindingAvailability::NotCaptured),
+                Some(detail)
+                    if detail.trace_source_id == row.harness_id
+                        && detail.trace_id == span.trace_id
+                        && detail.revision == result.revision
+                        && detail.snapshot_id.incarnation() == page.snapshot_id.incarnation()
+                        && detail.snapshot_id.watermark() >= page.snapshot_id.watermark() =>
+                {
+                    (
+                        Some(FindingSource::Evaluation(Box::new(EvaluationDetailEntry {
+                            source: detail.trace_source_id,
+                            trace_id: detail.trace_id,
+                            revision: detail.revision,
+                            receipt_id: detail.receipt_id,
+                            snapshot_id: detail.snapshot_id,
+                        }))),
+                        FindingAvailability::Available,
+                    )
+                }
+                Some(_) => (None, FindingAvailability::Unavailable),
+            }
         };
         let occurrence = FindingOccurrence {
             position: position(row, page.snapshot_id),
@@ -1650,8 +1654,8 @@ mod tests {
                 FindingAvailability::Unsupported,
             ),
             (
-                CommandReferenceOutcome::NotCaptured,
-                FindingAvailability::NotCaptured,
+                CommandReferenceOutcome::Unavailable,
+                FindingAvailability::Unavailable,
             ),
             (
                 CommandReferenceOutcome::SourceUnavailable,
@@ -1683,12 +1687,12 @@ mod tests {
 
         for (access, expected) in [
             (
-                FindingCaptureAccess::PermissionRequired,
-                FindingAvailability::PermissionRequired,
-            ),
-            (
                 FindingCaptureAccess::RecordedMetadataOnly,
                 FindingAvailability::RecordedMetadataOnly,
+            ),
+            (
+                FindingCaptureAccess::Unavailable,
+                FindingAvailability::Unavailable,
             ),
         ] {
             let evidence = resolve_evidence(&shell, snapshot, access, Some("history"), |_, _| {
@@ -1736,7 +1740,33 @@ mod tests {
                 |_, _| unreachable!(),
             )
             .availability,
-            FindingAvailability::NotCaptured
+            FindingAvailability::Unavailable
+        );
+        let mut corrected_span = span.clone();
+        corrected_span.revision = 1;
+        assert_eq!(
+            resolve_evidence(
+                &corrected_span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        let mut operation_span = span.clone();
+        operation_span.identity.operation_id = Some("op".into());
+        assert_eq!(
+            resolve_evidence(
+                &operation_span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
         );
         assert_eq!(
             resolve_evidence(
@@ -1748,6 +1778,59 @@ mod tests {
             )
             .availability,
             FindingAvailability::Available
+        );
+
+        let mut log = row(
+            "otlp.fixture",
+            &format!("otlp-error-log:{}", "c".repeat(64)),
+            "worker-a",
+            0,
+            ObservationKind::OtlpErrorLog(agenturm_kernel::telemetry_summary::OtlpErrorLog {
+                severity_number: 17,
+                source_time_unix_ns: None,
+                observed_time_unix_ns: None,
+                trace_id: None,
+                span_id: None,
+                target_source_id: None,
+            }),
+        );
+        log.identity.operation_id = None;
+        log.observed_at_unix_ns = 0;
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Available
+        );
+        log.revision = 1;
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        log.revision = 0;
+        log.identity.operation_id = Some("op".into());
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
         );
 
         let activity = row(
@@ -1797,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_evaluation_findings_keep_the_reader_reason() {
+    fn evaluation_findings_separate_mismatched_detail_pins_from_missing_capture() {
         use agenturm_kernel::TraceStatus;
         use agenturm_store::{EvalOutcome, EvalPage, RetainedEvalOutcome};
         let trace_id = "a".repeat(32);
@@ -1877,6 +1960,84 @@ mod tests {
         assert_eq!(
             page.groups[0].occurrences[0].availability,
             FindingAvailability::SourceUnavailable
+        );
+        let check_detail = |detail: agenturm_store::EvalDetailSelection,
+                            expected: FindingAvailability| {
+            let expected_trace = trace_id.clone();
+            let read = |_source: &ExtensionId, _query: &SelectedEvalQuery| {
+                Ok(Some(SelectedEvalPage {
+                    current_revision: Some(1),
+                    page: EvalPage {
+                        outcomes: vec![RetainedEvalOutcome {
+                            trace_source_id: ExtensionId::parse("otlp.fixture").unwrap(),
+                            revision: 1,
+                            outcome: EvalOutcome {
+                                trace_id: expected_trace.clone(),
+                                passed: false,
+                                task_id: None,
+                                provider_model: None,
+                                scores: Vec::new(),
+                            },
+                            detail_selection: Some(detail.clone()),
+                        }],
+                        next_trace_id: None,
+                        next_before_revision: None,
+                    },
+                }))
+            };
+            let mut page = project(&snapshot);
+            include_failed_evaluations(
+                &mut page,
+                &snapshot,
+                FindingCaptureAccess::Allowed,
+                true,
+                read,
+            );
+            let occurrence = &page.groups[0].occurrences[0];
+            assert_eq!(
+                occurrence.source.is_some(),
+                expected == FindingAvailability::Available
+            );
+            assert_eq!(occurrence.availability, expected);
+        };
+        let detail = agenturm_store::EvalDetailSelection {
+            trace_source_id: ExtensionId::parse("otlp.fixture").unwrap(),
+            trace_id: trace_id.clone(),
+            revision: 1,
+            receipt_id: "d".repeat(32),
+            snapshot_id: 19.into(),
+        };
+        check_detail(detail.clone(), FindingAvailability::Available);
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                revision: 2,
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                snapshot_id: 18.into(),
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                snapshot_id: ReadSnapshot::new(
+                    19,
+                    Some("0123456789abcdef0123456789abcdef".parse().unwrap()),
+                ),
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                trace_source_id: ExtensionId::parse("otlp.other").unwrap(),
+                ..detail
+            },
+            FindingAvailability::Unavailable,
         );
     }
 }

@@ -36,6 +36,13 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+const APPROVAL_REQUIRED_SUFFIX: &str = " preview requires approval for the current source";
+
+/// Whether a content proof error reports the existing source content approval grant is missing.
+pub fn requires_content_approval(error: &str) -> bool {
+    error.ends_with(APPROVAL_REQUIRED_SUFFIX)
+}
+
 const PI_PLUGIN_ID: &str = "example.rust-pi-harness";
 const CODEX_PLUGIN_ID: &str = "example.rust-codex-harness";
 const CLAUDE_PLUGIN_ID: &str = "example.rust-claude-harness";
@@ -974,7 +981,7 @@ fn with_verified_operation_with_registry<T>(
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| {
                     format!(
-                        "{} {} preview requires approval for the current source",
+                        "{} {}{APPROVAL_REQUIRED_SUFFIX}",
                         operation.label, operation.description
                     )
                 })?;

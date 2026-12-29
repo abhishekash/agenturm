@@ -44,7 +44,7 @@ pub(crate) fn finding_reference(
         || row.identity.turn_id.is_none()
         || row.identity.operation_id.is_none()
     {
-        return Outcome::NotCaptured;
+        return Outcome::Unavailable;
     }
     let Some(identity) = identity else {
         return Outcome::SourceUnavailable;
@@ -54,7 +54,7 @@ pub(crate) fn finding_reference(
         Err(_) => return Outcome::SourceUnavailable,
     };
     let Some(mut reference) = candidate(row, EvidenceKind::Command, &history, snapshot_id) else {
-        return Outcome::NotCaptured;
+        return Outcome::Unavailable;
     };
     reference.version = 2;
     if !reference.valid() {
@@ -681,5 +681,34 @@ mod tests {
         ));
         drop(original_writer);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn command_reference_structural_rejections_are_unavailable_not_not_captured() {
+        use crate::findings::CommandReferenceOutcome;
+        let mut identity = ObservationIdentity::session("session");
+        identity.turn_id = Some("turn".into());
+        let row = Observation {
+            harness_id: ExtensionId::parse("harness.codex.fixture").unwrap(),
+            event_id: "codex:record:1:tool".into(),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            },
+        };
+        assert_eq!(
+            finding_reference(&row, 0.into(), Path::new("unused"), Some("history")),
+            CommandReferenceOutcome::Unavailable
+        );
+        let mut worker_row = row.clone();
+        worker_row.identity.operation_id = Some("operation".into());
+        worker_row.identity.worker_id = Some("worker".into());
+        assert_eq!(
+            finding_reference(&worker_row, 0.into(), Path::new("unused"), Some("history")),
+            CommandReferenceOutcome::Unsupported
+        );
     }
 }

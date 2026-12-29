@@ -371,7 +371,16 @@ mod native {
 
     enum ProofError {
         Unavailable,
+        PermissionRequired,
         Failed(String),
+    }
+
+    fn content_proof_error(error: String) -> ProofError {
+        if agenturm_content::requires_content_approval(&error) {
+            ProofError::PermissionRequired
+        } else {
+            ProofError::Unavailable
+        }
     }
 
     impl From<NativeClientError> for ProofError {
@@ -471,7 +480,7 @@ mod native {
                                 })
                             },
                         )
-                        .map_err(|_| ProofError::Unavailable)?
+                        .map_err(content_proof_error)?
                     }
                     Self::Broker(store) => store
                         .with_verified_prompt_at_snapshot(
@@ -519,7 +528,7 @@ mod native {
                                     })
                                 },
                             )
-                            .map_err(|_| ProofError::Unavailable)?
+                            .map_err(content_proof_error)?
                         }
                         (Self::Local(store, resolver, _), EvidenceKind::Command) => {
                             let verify = if failed {
@@ -538,7 +547,7 @@ mod native {
                                     })
                                 },
                             )
-                            .map_err(|_| ProofError::Unavailable)?
+                            .map_err(content_proof_error)?
                         }
                         (Self::Broker(store), EvidenceKind::Path) => {
                             let selection = private(PrivateEvidenceKind::CodexEditDetail {
@@ -762,7 +771,9 @@ mod native {
             }) {
                 Ok(Some(true)) => matched += 1,
                 Ok(Some(false)) => {}
-                Ok(None) | Err(ProofError::Unavailable) => unavailable += 1,
+                Ok(None) | Err(ProofError::Unavailable | ProofError::PermissionRequired) => {
+                    unavailable += 1
+                }
                 Err(ProofError::Failed(error)) => return Err(error),
             }
         }
@@ -863,6 +874,9 @@ mod native {
         match disclosed {
             Ok(true) => Ok(()),
             Ok(false) | Err(ProofError::Unavailable) => Err(WITHHELD.into()),
+            Err(ProofError::PermissionRequired) => {
+                Err(agenturm_ui::FINDING_PERMISSION_REQUIRED.into())
+            }
             Err(ProofError::Failed(error)) => Err(error),
         }
     }
