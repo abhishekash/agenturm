@@ -165,8 +165,22 @@ pub(super) fn draw(
                 "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · Esc back"
                     .to_owned(),
             )
+        } else if ui.evidence_inspection.is_some() {
+            let refs = if ui.selected_evidence_has_references() {
+                " · # refs"
+            } else {
+                ""
+            };
+            Some(format!("↑↓ scroll{refs} · Esc back"))
         } else {
-            Some("↑↓ select · Enter inspect · / filter · Esc back".to_owned())
+            let refs = if ui.selected_evidence_has_references() {
+                " · # refs"
+            } else {
+                ""
+            };
+            Some(format!(
+                "↑↓ select · Enter inspect · / filter{refs} · Esc back"
+            ))
         }
     } else {
         crate::render_selected_pane(frame, ui, body);

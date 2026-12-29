@@ -7447,6 +7447,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 status
             };
+            let status = if !draw_findings
+                && workspace.message.is_none()
+                && workspace.pending.is_none()
+                && view.page.ui.selected_evidence_has_references()
+            {
+                format!("# refs · {status}")
+            } else {
+                status
+            };
             let status = if let Some(index) = view.page.review_control {
                 format!(
                     "Review controls › {} · Tab/Shift+Tab · Enter · {status}",
@@ -13442,6 +13451,7 @@ mod tests {
         }
         let shown = workspace.loaded_view().unwrap().plain_text().unwrap();
         assert!(shown.contains(&format!("Trace: {trace_id}")), "{shown}");
+        workspace.message = None;
         let screen = workspace_text(&mut workspace, 120, 32);
         assert!(screen.contains("# refs"), "{screen}");
         let keymap_action =
@@ -13476,6 +13486,7 @@ mod tests {
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        workspace.message = None;
         let expanded = workspace_text(&mut workspace, 120, 32);
         assert!(expanded.contains("Execution tree"), "{expanded}");
         assert!(expanded.contains("# refs"), "{expanded}");
