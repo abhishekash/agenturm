@@ -1,0 +1,59 @@
+{
+  "contract_version": 1,
+  "legacy_work_summary": {
+    "scope": {
+      "source_session": {
+        "source_id": "harness.fixture.legacy",
+        "session_id": "legacy-session"
+      }
+    },
+    "source_session": {
+      "recorded_state": {
+        "state": "unknown"
+      },
+      "relationship": {
+        "state": "absent"
+      }
+    },
+    "evidence_coverage": {
+      "state": "complete",
+      "page_truncated": false,
+      "collection_truncated": false
+    }
+  },
+  "legacy_observation_batch": {
+    "type": "batch",
+    "protocol": 1,
+    "source_id": "harness.fixture.legacy",
+    "cursor": "legacy-cursor-1",
+    "records": [
+      {
+        "event_id": "legacy-usage-1",
+        "revision": 0,
+        "time_ns": "100",
+        "identity": {
+          "session_id": "legacy-session"
+        },
+        "kind": "usage",
+        "payload": {
+          "input_tokens": 2,
+          "output_tokens": 1
+        }
+      },
+      {
+        "event_id": "legacy-check-1",
+        "revision": 1,
+        "time_ns": "101",
+        "identity": {
+          "session_id": "legacy-session",
+          "turn_id": "legacy-turn"
+        },
+        "kind": "check",
+        "payload": {
+          "category": "test",
+          "result": "passed"
+        }
+      }
+    ]
+  }
+}

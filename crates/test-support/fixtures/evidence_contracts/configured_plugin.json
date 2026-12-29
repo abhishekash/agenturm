@@ -1,0 +1,6 @@
+{
+  "contract_version": 1,
+  "plugin_id": "fixture.evidence-contracts",
+  "capability_id": "capability.evidence-fixture",
+  "source_id": "harness.zeta-evidence-fixture"
+}
