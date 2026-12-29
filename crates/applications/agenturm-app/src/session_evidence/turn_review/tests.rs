@@ -1,6 +1,10 @@
 use super::*;
 use agenturm_kernel::{ExtensionId, FileChange, FileEdit, ObservationIdentity};
 
+fn project(evidence: &[&Observation], partial: bool) -> Review {
+    super::project(evidence, Coverage::for_page(true, partial))
+}
+
 fn event(at: u64, kind: ObservationKind) -> Observation {
     let mut identity = ObservationIdentity::session("session");
     identity.turn_id = Some("turn".into());
@@ -53,8 +57,15 @@ fn prioritizes_a_private_file_change_after_a_pass_without_exposing_the_commitmen
     );
     let end = completed(3);
     let review = project(&[&end, &edit, &pass], false);
-    assert_eq!(review.summary, "1 file edit recorded after the test passed");
+    assert_eq!(
+        review.summary,
+        "Reported change after the test passed · No later check recorded in this scope."
+    );
     assert_eq!(selected(&review).event_id, edit.event_id);
+    assert_eq!(
+        selected(&review).label,
+        "1 reported target · write unverified"
+    );
     assert_eq!(
         review
             .entries
@@ -152,7 +163,7 @@ fn terminal_outcome_is_not_a_check_and_partial_coverage_is_visible() {
     let review = project(&[&end], true);
     assert_eq!(
         review.summary,
-        "Turn completed · No check recorded · partial evidence"
+        "Turn completed · No check recorded on this page. · partial evidence"
     );
     assert_eq!(selected(&review).label, "completed");
     let review = project(&[], false);
@@ -175,6 +186,68 @@ fn an_edit_with_the_same_timestamp_does_not_prove_order() {
         )
     };
     let review = project(&[&edit, &pass], false);
-    assert_eq!(review.summary, "test passed");
+    assert_eq!(
+        review.summary,
+        "test passed · Check/change order unknown from recorded times."
+    );
     assert_eq!(selected(&review).event_id, edit.event_id);
+}
+
+#[test]
+fn any_later_check_counts_even_without_a_pass() {
+    let pass = check(1, "test", "passed", None);
+    let edit = event(
+        2,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+
+    for (result, summary) in [
+        ("failed", "lint failed"),
+        ("unknown", "lint result unknown"),
+    ] {
+        let later = check(3, "lint", result, None);
+        let review = project(&[&pass, &edit, &later], false);
+        assert_eq!(review.summary, summary);
+        assert_eq!(selected(&review).event_id, later.event_id);
+    }
+
+    let review = project(&[&pass, &edit], true);
+    assert!(
+        review
+            .summary
+            .contains("No later check recorded on this page.")
+    );
+    assert!(review.summary.contains("partial evidence"));
+    assert!(!review.summary.contains("in this scope"));
+    assert!(!review.summary.contains("test passed"));
+}
+
+#[test]
+fn retry_needs_strictly_ordered_recorded_times() {
+    let pass = check(2, "test", "passed", Some("call"));
+    for time in [0, 2] {
+        let failed = Observation {
+            event_id: "early-display-failure".into(),
+            ..check(time, "test", "failed", Some("call"))
+        };
+        let review = project(&[&pass, &failed], false);
+        assert_eq!(review.summary, "Check results recorded · 1 failed check");
+    }
+}
+
+#[test]
+fn a_dated_record_cannot_hide_undated_check_or_change_evidence() {
+    let pass = check(1, "test", "passed", None);
+    let edit = event(2, ObservationKind::FileEdit(FileEdit::default()));
+    for undated in [
+        check(0, "lint", "unknown", None),
+        event(0, ObservationKind::FileEdit(FileEdit::default())),
+    ] {
+        let review = project(&[&pass, &edit, &undated], false);
+        assert!(review.summary.contains("Check/change order unknown"));
+        assert!(!review.summary.contains("No later check"));
+    }
 }

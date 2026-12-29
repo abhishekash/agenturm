@@ -41,12 +41,14 @@ pub struct ReviewOutput {
     pub(super) directory: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ReviewScope<'a> {
     pub harness_id: &'a str,
     pub session_id: &'a str,
     pub turn_id: Option<&'a str>,
     pub trace_id: Option<&'a str>,
     pub worker_id: Option<&'a str>,
+    pub historical: bool,
 }
 
 #[derive(Default)]
@@ -115,6 +117,16 @@ pub(super) fn render(
     } else {
         "workerless"
     });
+    let coverage_note = if scope.historical {
+        "Historical records · revisions on this page may be superseded. Current revisions are unavailable from this reader."
+    } else {
+        "Current revisions resolved for this scope."
+    };
+    page["coverage"] = json!({
+        "current_revisions": !scope.historical,
+        "historical": scope.historical,
+        "note": coverage_note,
+    });
     let parts = classify(&page["observations"]);
     let has_more = page["has_more"].as_bool().unwrap_or(false);
     page["summary"] = json!({
@@ -166,6 +178,7 @@ pub(super) fn render(
     scope_summary.push_str(&format!("\nWorker   {worker}\nSnapshot {snapshot_id}"));
     let mut sections = vec![("Scope", scope_summary)];
     sections.push(("Summary", summary(&parts, has_more)));
+    sections.push(("Coverage", coverage_note.to_owned()));
     sections.push((
         "Latest captured request",
         parts.request.clone().unwrap_or_else(|| {
@@ -618,6 +631,14 @@ mod tests {
             turn_id: Some("turn"),
             trace_id: None,
             worker_id: None,
+            historical: false,
+        }
+    }
+
+    fn historical_scope() -> ReviewScope<'static> {
+        ReviewScope {
+            historical: true,
+            ..scope()
         }
     }
 
@@ -763,6 +784,86 @@ mod tests {
         assert_eq!(
             receipt["summary"]["next_step"],
             "Find the missing command results before relying on these checks."
+        );
+    }
+
+    #[test]
+    fn receipt_labels_historical_only_fallback_in_every_format() {
+        let page_value = page(
+            vec![row(
+                "check",
+                json!({"kind": "check", "category": "cargo test", "result": "passed"}),
+            )],
+            false,
+        );
+        let json = render(
+            page_value.clone(),
+            historical_scope(),
+            13.into(),
+            &ReviewOutput {
+                format: Some(ReviewFormat::Json),
+                directory: None,
+            },
+        )
+        .unwrap();
+        let receipt: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(receipt["coverage"]["current_revisions"], false);
+        assert_eq!(receipt["coverage"]["historical"], true);
+        assert!(
+            receipt["coverage"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("may be superseded")
+        );
+
+        let text = render(
+            page_value.clone(),
+            historical_scope(),
+            13.into(),
+            &ReviewOutput {
+                format: Some(ReviewFormat::Text),
+                directory: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            text.contains(
+                "Coverage\nHistorical records · revisions on this page may be superseded."
+            )
+        );
+        assert!(text.contains("Current revisions are unavailable from this reader."));
+
+        let markdown = render(
+            page_value.clone(),
+            historical_scope(),
+            13.into(),
+            &ReviewOutput {
+                format: Some(ReviewFormat::Markdown),
+                directory: None,
+            },
+        )
+        .unwrap();
+        assert!(markdown.contains("## Coverage"));
+        assert!(
+            markdown.contains("Historical records · revisions on this page may be superseded.")
+        );
+
+        let current = render(
+            page_value,
+            scope(),
+            13.into(),
+            &ReviewOutput {
+                format: Some(ReviewFormat::Json),
+                directory: None,
+            },
+        )
+        .unwrap();
+        let current: Value = serde_json::from_str(&current).unwrap();
+        assert_eq!(current["coverage"]["current_revisions"], true);
+        assert_eq!(current["coverage"]["historical"], false);
+        assert_eq!(
+            current["coverage"]["note"],
+            "Current revisions resolved for this scope."
         );
     }
 

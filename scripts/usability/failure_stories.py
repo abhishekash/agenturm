@@ -604,7 +604,7 @@ def metadata_only(root, binaries, baseline):
 
 
 def review(root, binaries, baseline):
-    """QA-07: the passing retry precedes the reported change; neither check belongs to the exact turn."""
+    """QA-07: replay chronological Session Review and confirm exact-turn isolation."""
     f = seed(root, binaries)
     rows = retained(f, PI, SESSION)
     material = [row for row in rows if row["observation"]["kind"] in {"check", "file_change"}]
@@ -641,6 +641,26 @@ def review(root, binaries, baseline):
             screen = wait(" Review ", "File change  1 files", "Check  test · failed", "Check  test · passed")
             require(screen.index("File change  1 files") < screen.index("Check  test · failed")
                     < screen.index("Check  test · passed"), "review no longer groups the change before the checks")
+    else:
+        for size in [(80, 24), (60, 18)]:
+            with cockpit(f, size) as (key, wait, _):
+                wait("Checkout review")
+                key(f"/{PI}\r")
+                wait("1 shown")
+                key("\x12")
+                expected = ("Check  test · failed", "Check  test · passed",
+                            "File change  1 reported target · write unverified")
+                screen = wait(" Review ", "No later check recorded in this scope.", *expected)
+                require([screen.index(label) for label in expected]
+                        == sorted(screen.index(label) for label in expected),
+                        f"review is not chronological at {size}:\n{screen}")
+                key("T")
+                wait("Turns on this page", f"› completed · {TURN}")
+                key("\r")
+                wait("Turn activity")
+                key("\x12")
+                wait("Review · exact turn", "No check recorded in this scope.", "1 reported target",
+                     absent=("test · failed", "test · passed"))
 
 
 def mcp_count(root, binaries, baseline):
