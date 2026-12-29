@@ -54,7 +54,9 @@ use crate::{
     MAX_EVENT_ID_BYTES, MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, Result, StoreError,
     validate_identifier,
 };
-use agenturm_kernel::retained_history::{HistoryProjection, MetricHistoryPage, UsageHistoryPage};
+use agenturm_kernel::retained_history::{
+    FindingProjection, HistoryProjection, MetricHistoryPage, UsageHistoryPage,
+};
 use agenturm_kernel::{
     ExtensionId, MAX_DURABLE_SNAPSHOT_OBSERVATIONS, Observation as KernelObservation,
     ObservationIdentity as KernelObservationIdentity, ObservationKind as KernelObservationKind,
@@ -303,6 +305,10 @@ pub(super) fn read_source_dictionary_page(
 
 enum HistoryMode<'a> {
     Projection(&'a HistoryProjection),
+    Findings {
+        projection: FindingProjection,
+        locator_ledger: bool,
+    },
     Linked {
         native_source_id: &'a str,
         operation: Option<&'a str>,
@@ -569,7 +575,7 @@ fn matches_projection(kind: &KernelObservationKind, projection: &HistoryProjecti
 fn require_projection_cursor(
     connection: &Connection,
     query: &ObservationQuery,
-    projection: &HistoryProjection,
+    mode: &HistoryMode<'_>,
     turn_id: Option<&str>,
     worker_filter: Option<Option<&str>>,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
@@ -580,9 +586,12 @@ fn require_projection_cursor(
     let Some(position) = query.before.as_ref() else {
         return Ok(());
     };
-    if agenturm_kernel::is_host_source(&position.harness_id)
-        || matches!(projection, HistoryProjection::WorkflowAlerts)
-            && position.harness_id.starts_with("otlp.")
+    if matches!(mode, HistoryMode::Projection(_))
+        && agenturm_kernel::is_host_source(&position.harness_id)
+        || matches!(
+            mode,
+            HistoryMode::Projection(HistoryProjection::WorkflowAlerts)
+        ) && position.harness_id.starts_with("otlp.")
         || query
             .harness_id
             .as_ref()
@@ -631,6 +640,33 @@ fn require_projection_cursor(
         Some(None) => clauses.push("o.worker_id IS NULL".into()),
         None => {}
     }
+    if let HistoryMode::Findings {
+        projection,
+        locator_ledger,
+    } = mode
+    {
+        let source = if *locator_ledger && matches!(projection, FindingProjection::Failures(_)) {
+            // Neither the failure predicate nor the locator join uses source text.
+            "NULL".to_owned()
+        } else {
+            bindings.push(Value::Text(position.harness_id.clone()));
+            format!("?{}", bindings.len())
+        };
+        clauses.push(finding_filter(*projection, &source, "?5", *locator_ledger));
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM agenturm_observations AS o WHERE {})",
+            clauses.join(" AND ")
+        );
+        if !connection.query_row(&sql, params_from_iter(bindings), |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err(INVALID);
+        }
+        return Ok(());
+    }
+    let HistoryMode::Projection(projection) = mode else {
+        return Err(INVALID);
+    };
     let correction_filter = match projection {
         HistoryProjection::WorkflowAlerts => Some(
             "o.scope = 'session' AND o.kind_code IN (9, 28, 20)
@@ -715,6 +751,36 @@ fn require_projection_cursor(
     Ok(())
 }
 
+fn finding_filter(
+    projection: FindingProjection,
+    source: &str,
+    watermark: &str,
+    locator_ledger: bool,
+) -> String {
+    let eligible = crate::history_projection::finding_predicate(projection, "o", source);
+    if locator_ledger {
+        // The locator's admission sequence survives retirement and archive
+        // moves. The retired digest table may retain only the latest revision.
+        return format!(
+            "({eligible}) AND NOT EXISTS (
+                SELECT 1 FROM agenturm_v4_observation_locators c
+                WHERE c.source_key=o.source_key AND c.event_id=o.event_id
+                  AND c.revision>o.revision AND c.history_sequence<={watermark}
+            )",
+        );
+    }
+    format!(
+        "({eligible}) AND NOT EXISTS (
+            SELECT 1 FROM agenturm_observations c
+            WHERE c.source_key=o.source_key AND c.event_id=o.event_id
+              AND c.revision>o.revision AND c.history_sequence<={watermark}
+        ) AND NOT EXISTS (
+            SELECT 1 FROM agenturm_retired_observations r
+            WHERE r.source_id={source} AND r.event_id=o.event_id AND r.revision>o.revision
+        )",
+    )
+}
+
 fn build_stream_query(
     stream: &SourceStream,
     query: &ObservationQuery,
@@ -757,6 +823,18 @@ fn build_stream_query(
         clauses.push("o.kind_code <> 7".into());
     }
     match mode {
+        HistoryMode::Findings {
+            projection,
+            locator_ledger,
+        } => {
+            let source = push_binding(&mut bindings, Value::Text(stream.source_id.clone()));
+            clauses.push(finding_filter(
+                *projection,
+                &source,
+                &watermark_placeholder,
+                *locator_ledger,
+            ));
+        }
         HistoryMode::Projection(projection) => {
             let mut kind_clause = None;
             match projection {
@@ -1518,11 +1596,14 @@ fn query_history_core(
     }
     with_read_fence(connection, |connection| {
         let (snapshot_id, watermark) = resolve_snapshot(connection, query.snapshot_id)?;
-        if let HistoryMode::Projection(projection) = &mode {
+        if matches!(
+            mode,
+            HistoryMode::Projection(_) | HistoryMode::Findings { .. }
+        ) {
             require_projection_cursor(
                 connection,
                 query,
-                projection,
+                &mode,
                 turn_id,
                 worker_filter,
                 allowed_sources,
@@ -1548,6 +1629,32 @@ fn query_history_core(
             },
             work,
         ))
+    })
+}
+
+pub(crate) fn query_retained_findings(
+    connection: &Connection,
+    query: &ObservationQuery,
+    projection: FindingProjection,
+    turn_id: Option<&str>,
+    worker_filter: Option<Option<&str>>,
+) -> Result<ObservationPage> {
+    with_read_fence(connection, |connection| {
+        let locator_ledger =
+            v2_admission::table_exists_in(connection, "agenturm_v4_observation_locators")
+                .map_err(map_admission_error)?;
+        query_history_core(
+            connection,
+            query,
+            turn_id,
+            worker_filter,
+            HistoryMode::Findings {
+                projection,
+                locator_ledger,
+            },
+            None,
+        )
+        .map(|(page, _)| page)
     })
 }
 

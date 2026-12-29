@@ -16,6 +16,10 @@ pub(super) struct DatabaseStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
     length: u64,
     modified: Option<SystemTime>,
 }
@@ -25,6 +29,43 @@ pub(super) fn database_stamp(path: &Path) -> Option<DatabaseStamp> {
 }
 
 impl DatabaseStamp {
+    /// An in-process roster proof. The file's path and metadata stay out of
+    /// the commands and screens that carry the opaque binding.
+    ///
+    /// Non-Unix platforms return `None`: legacy selections without a persisted
+    /// history identity cannot verify their file, so they fail closed and
+    /// require a persisted history identity or incarnation.
+    pub(super) fn history_file_binding(self) -> Option<agenturm_ui::LocalHistoryFile> {
+        #[cfg(unix)]
+        {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(b"agenturm-cockpit-history-file/1");
+            digest.update(self.device.to_be_bytes());
+            digest.update(self.inode.to_be_bytes());
+            if let Some(created) = self
+                .created
+                .and_then(|created| created.duration_since(SystemTime::UNIX_EPOCH).ok())
+            {
+                digest.update(created.as_nanos().to_be_bytes());
+            }
+            let identity = digest.finalize().into();
+            let mut version = Sha256::new();
+            version.update(b"agenturm-cockpit-history-file-version/1");
+            version.update(self.length.to_be_bytes());
+            version.update(self.changed.0.to_be_bytes());
+            version.update(self.changed.1.to_be_bytes());
+            Some(agenturm_ui::LocalHistoryFile {
+                identity,
+                version: version.finalize().into(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn read(path: &Path) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         if !metadata.is_file() {
@@ -40,6 +81,13 @@ impl DatabaseStamp {
             inode: {
                 use std::os::unix::fs::MetadataExt;
                 metadata.ino()
+            },
+            #[cfg(unix)]
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
             },
             length: metadata.len(),
             modified: metadata.modified().ok(),
@@ -154,6 +202,44 @@ mod tests {
         );
         drop(reader);
         drop(writer);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_binding_separates_in_place_writes_from_file_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "agenturm-history-binding-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&scratch).unwrap();
+        let path = scratch.join("history.sqlite");
+        fs::write(&path, b"original").unwrap();
+        let before_inode = fs::metadata(&path).unwrap().ino();
+        let before = database_stamp(&path)
+            .and_then(DatabaseStamp::history_file_binding)
+            .unwrap();
+        fs::write(&path, b"overwritten in place").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), before_inode);
+        let after = database_stamp(&path)
+            .and_then(DatabaseStamp::history_file_binding)
+            .unwrap();
+        assert_eq!(after.identity, before.identity);
+        assert_ne!(after.version, before.version);
+
+        let replacement = scratch.join("replacement.sqlite");
+        fs::write(&replacement, b"replacement").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let replaced = database_stamp(&path)
+            .and_then(DatabaseStamp::history_file_binding)
+            .unwrap();
+        assert_ne!(replaced.identity, before.identity);
         fs::remove_dir_all(scratch).unwrap();
     }
 }

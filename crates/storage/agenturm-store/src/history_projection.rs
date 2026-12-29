@@ -1,7 +1,7 @@
 //! Closed observation metadata filters sharing retained history's cursor and watermark.
 
 use super::*;
-use agenturm_kernel::retained_history::HistoryProjection;
+use agenturm_kernel::retained_history::{FailureKind, FindingProjection, HistoryProjection};
 
 impl Store {
     pub fn query_projected_history(
@@ -27,6 +27,135 @@ impl Store {
             false,
         )
     }
+
+    pub fn query_retained_findings(
+        &self,
+        query: &ObservationQuery,
+        projection: FindingProjection,
+        turn_id: Option<&str>,
+        worker_filter: Option<Option<&str>>,
+    ) -> Result<ObservationPage> {
+        if worker_filter.is_some() && turn_id.is_none() {
+            return Err(StoreError::Invalid("worker history requires a native turn"));
+        }
+        if self.format == StoreFormat::Compact {
+            return v2_projections::query_retained_findings(
+                &self.connection,
+                query,
+                projection,
+                turn_id,
+                worker_filter,
+            );
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        Self::query_history_in(
+            &transaction,
+            query,
+            turn_id,
+            worker_filter,
+            TraceLink::Findings(projection),
+            None,
+            false,
+        )
+    }
+}
+
+/// Both storage formats retain this closed kind JSON. The SQL predicate and
+/// the typed classifiers must agree; cursor verification uses the same SQL.
+pub(super) fn finding_predicate(
+    projection: FindingProjection,
+    alias: &str,
+    source: &str,
+) -> String {
+    let json = format!("{alias}.kind_json");
+    let kind = format!("json_extract({json},'$.kind')");
+    let result = format!("json_extract({json},'$.result')");
+    let predicates = [
+        (
+            FailureKind::Lifecycle,
+            format!(
+                "{kind}='lifecycle' AND json_extract({json},'$.state') IN ('failed','interrupted')"
+            ),
+        ),
+        (
+            FailureKind::Tool,
+            format!("{kind}='tool' AND {result} IN ('failed','denied')"),
+        ),
+        (
+            FailureKind::Mcp,
+            format!("{kind}='mcp_call' AND {result} IN ('failed','denied')"),
+        ),
+        (
+            FailureKind::Check,
+            format!("{kind}='check' AND {result}='failed'"),
+        ),
+        (
+            FailureKind::Trace,
+            format!("{kind}='trace_span' AND json_extract({json},'$.status')='error'"),
+        ),
+        (
+            FailureKind::Log,
+            format!(
+                "{kind}='otlp_error_log' OR ({kind}='otlp_activity_log' AND json_extract({json},'$.reported_error')=1)"
+            ),
+        ),
+    ];
+    let failures = predicates
+        .into_iter()
+        .filter(|(kind, _)| !matches!(projection, FindingProjection::Failures(Some(wanted)) if *kind != wanted))
+        .map(|(_, predicate)| format!("({predicate})"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let FindingProjection::Findings { include_reviews } = projection else {
+        return failures;
+    };
+    // Keep successful session spans from telemetry: they can support a
+    // failed evaluation even though the span itself is not a finding.
+    let review_visibility = if include_reviews {
+        "1".into()
+    } else {
+        format!(
+            "NOT (substr({source},1,13)='review.codex.'
+              AND length({source})=77 AND substr({source},14) NOT GLOB '*[^0-9a-f]*')"
+        )
+    };
+    format!(
+        "{review_visibility} AND (
+            {failures}
+            OR {kind}='diagnostic'
+            OR ({kind}='internal_review' AND json_extract({json},'$.state')='interrupted')
+            OR ({kind}='native_request' AND json_extract({json},'$.state')='requested')
+            OR ({kind}='trace_span' AND substr({source},1,5)='otlp.' AND {alias}.scope='session')
+        )",
+    )
+}
+
+pub(super) fn legacy_finding_filter(
+    connection: &Connection,
+    projection: FindingProjection,
+) -> Result<String> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let retired = if version >= 10 {
+        "AND NOT EXISTS (
+            SELECT 1 FROM agenturm_retired_observations retired
+            WHERE retired.source_id=observation.source_id AND retired.event_id=observation.event_id
+              AND retired.revision>observation.revision
+        )"
+    } else {
+        ""
+    };
+    let eligible = finding_predicate(projection, "observation", "observation.source_id");
+    // A correction may change the kind, outcome, timestamp or native scope.
+    // Resolve revisions by the admitted record key, without the page/scope filter.
+    Ok(format!(
+        "({eligible}) AND NOT EXISTS (
+            SELECT 1 FROM agenturm_observations correction
+            JOIN agenturm_history_batches correction_batch
+              ON correction_batch.request_id=correction.request_id
+            WHERE correction.source_id=observation.source_id AND correction.event_id=observation.event_id
+              AND correction.revision>observation.revision AND correction_batch.sequence<=?1
+        ) {retired}",
+    ))
 }
 
 fn validate_projection(query: &ObservationQuery, projection: &HistoryProjection) -> Result<()> {
@@ -127,10 +256,15 @@ pub(super) const WORK_LOG_FILTER: &str = "
         'internal_review','relationship'
     )";
 
+pub(super) enum CursorProjection<'a> {
+    History(&'a HistoryProjection),
+    FindingFilter(&'a str),
+}
+
 pub(super) fn require_cursor(
     connection: &Connection,
     query: &ObservationQuery,
-    projection: &HistoryProjection,
+    projection: CursorProjection<'_>,
     turn_id: Option<&str>,
     worker_filter: Option<Option<&str>>,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
@@ -141,7 +275,8 @@ pub(super) fn require_cursor(
     let Some(position) = query.before.as_ref() else {
         return Ok(());
     };
-    if agenturm_kernel::is_host_source(&position.harness_id)
+    if matches!(projection, CursorProjection::History(_))
+        && agenturm_kernel::is_host_source(&position.harness_id)
         || query
             .harness_id
             .as_ref()
@@ -151,11 +286,14 @@ pub(super) fn require_cursor(
     {
         return Err(INVALID);
     }
-    let workflow_filter = match projection {
-        HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
-        HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
-        HistoryProjection::Permissions => PERMISSIONS_FILTER,
-        HistoryProjection::WorkLog => WORK_LOG_FILTER,
+    let projection_filter = match projection {
+        CursorProjection::History(HistoryProjection::WorkflowAlerts) => WORKFLOW_ALERTS_FILTER,
+        CursorProjection::History(HistoryProjection::RequestTransitions) => {
+            REQUEST_TRANSITIONS_FILTER
+        }
+        CursorProjection::History(HistoryProjection::Permissions) => PERMISSIONS_FILTER,
+        CursorProjection::History(HistoryProjection::WorkLog) => WORK_LOG_FILTER,
+        CursorProjection::FindingFilter(filter) => filter,
         _ => "1",
     };
     let sql = format!(
@@ -168,7 +306,7 @@ pub(super) fn require_cursor(
             AND (?6 IS NULL OR observation.session_id=?6)
             AND (?7 IS NULL OR observation.turn_id=?7)
             AND (?8=0 OR observation.worker_id IS ?9)
-            AND ({workflow_filter})",
+            AND ({projection_filter})",
     );
     let kind_json = connection
         .query_row(
@@ -188,9 +326,11 @@ pub(super) fn require_cursor(
         )
         .optional()?
         .ok_or(INVALID)?;
-    let kind = serde_json::from_str::<ObservationKind>(&kind_json)?;
-    if !matches_projection(&kind, projection) {
-        return Err(INVALID);
+    if let CursorProjection::History(projection) = projection {
+        let kind = serde_json::from_str::<ObservationKind>(&kind_json)?;
+        if !matches_projection(&kind, projection) {
+            return Err(INVALID);
+        }
     }
     Ok(())
 }

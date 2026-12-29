@@ -2184,6 +2184,7 @@ impl Store {
         )?;
         let mut inserted = 0;
         let mut admitted_new_event = false;
+        let mut retired_correction = false;
         let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
         let mut request_events = Vec::new();
         #[cfg(test)]
@@ -2234,6 +2235,19 @@ impl Store {
                 payload.insert(&transaction, batch, &observation.event_id, retained)?;
             }
             if !retained {
+                if !retired_correction && observation.revision > 0 {
+                    retired_correction = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agenturm_observations
+                          WHERE source_id=?1 AND event_id=?2 AND revision<?3 AND request_id<>?4)",
+                        params![
+                            batch.source_id,
+                            observation.event_id,
+                            observation.revision,
+                            batch.request_id,
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                }
                 insert_retired.execute(params![
                     batch.source_id,
                     observation.event_id,
@@ -2308,6 +2322,11 @@ impl Store {
              VALUES (?1, ?2, ?3)",
             params![sequence, batch.request_id, admitted_at],
         )?;
+        if retired_correction {
+            // Legacy tombstones carry no receipt sequence. Expire prior
+            // snapshots atomically if a tombstone can mask an existing row.
+            retention::advance_retention_state(&transaction, None)?;
+        }
         session_catalog::backfill::add_deltas(
             &transaction,
             session_deltas
@@ -2707,17 +2726,32 @@ impl Store {
         // and result rows so a concurrent prune cannot shift an active page.
         let (snapshot_id, receipt_watermark) =
             retention::resolve_read_snapshot(connection, query.snapshot_id)?;
-        if let TraceLink::Projected(projection) = trace_link {
+        let finding_filter = match trace_link {
+            TraceLink::Findings(projection) => Some(history_projection::legacy_finding_filter(
+                connection, projection,
+            )?),
+            _ => None,
+        };
+        let cursor_projection = match trace_link {
+            TraceLink::Projected(projection) => {
+                Some(history_projection::CursorProjection::History(projection))
+            }
+            _ => finding_filter
+                .as_deref()
+                .map(history_projection::CursorProjection::FindingFilter),
+        };
+        if let Some(cursor_projection) = cursor_projection {
             history_projection::require_cursor(
                 connection,
                 query,
-                projection,
+                cursor_projection,
                 turn_id,
                 worker_filter,
                 allowed_sources,
                 receipt_watermark,
             )?;
         }
+        let finding_filter = finding_filter.as_deref().unwrap_or("1");
         let exact_projection_filter = match projection {
             Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
             Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
@@ -2783,6 +2817,7 @@ impl Store {
                AND ({source_filter})
                AND {session_filter}
                AND ({projection_kind_filter})
+               AND ({finding_filter})
                AND (?12 = 0 OR EXISTS (
                     SELECT 1
                     FROM agenturm_observations AS anchor
@@ -3132,6 +3167,18 @@ impl ObservationStore for Store {
         worker_id: Option<&str>,
     ) -> std::result::Result<ObservationPage, String> {
         Store::query_worker_observations(self, query, worker_id).map_err(|error| error.to_string())
+    }
+
+    fn query_retained_findings(
+        &self,
+        query: &ObservationQuery,
+        projection: agenturm_kernel::retained_history::FindingProjection,
+        turn_id: Option<&str>,
+        worker_filter: Option<Option<&str>>,
+    ) -> std::result::Result<Option<ObservationPage>, String> {
+        Store::query_retained_findings(self, query, projection, turn_id, worker_filter)
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     fn commit(

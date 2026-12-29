@@ -380,6 +380,13 @@ impl Store {
         source: &ExtensionId,
         query: &SelectedEvalQuery,
     ) -> Result<Option<SelectedEvalPage>> {
+        if self.format == crate::StoreFormat::Compact {
+            return crate::v2_projections::query_selected_eval_outcomes(
+                &self.connection,
+                source,
+                query,
+            );
+        }
         if !source.as_str().starts_with("otlp.")
             || !valid_trace_id(&query.trace_id)
             || matches!(&query.view, EvalQuery::History { trace_id, .. } if trace_id != &query.trace_id)

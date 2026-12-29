@@ -7,6 +7,7 @@ use super::{
 };
 use crate::time_format;
 use crate::workspace::command_center::CatalogLabels;
+use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{
     ExtensionId, MetricRow, ObservationIdentity, ObservationPosition, ObservationScope,
     ReadSnapshot,
@@ -27,6 +28,7 @@ pub struct FindingsPage {
     pub scanned: usize,
     pub has_older: bool,
     pub evaluation_partial: bool,
+    pub retained_mode: RetainedFindingMode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -430,12 +432,10 @@ impl Browser {
             );
             return;
         }
-        let [summary, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
         let older = if self.page.has_older {
-            " · older history available"
+            " · ] Older page"
         } else {
-            ""
+            " · end of scope"
         };
         let count = self.page.groups.len();
         let label = if count == 1 { "group" } else { "groups" };
@@ -457,19 +457,31 @@ impl Browser {
         } else {
             ""
         };
+        let mode = match self.page.retained_mode {
+            RetainedFindingMode::Projected => "eligible records",
+            RetainedFindingMode::BoundedScan => "scanned records",
+        };
         let signal_count = if signals == occurrences {
             String::new()
         } else {
             format!(" · {signals} signals")
         };
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{count} {label} · {occurrences} {occurrence_label}{signal_count} · {} examined on this page{coverage}{older}",
-                self.page.scanned
-            ))
-            .style(label_style()),
-            summary,
-        );
+        let head =
+            format!("{count} {label} · {occurrences} {occurrence_label}{signal_count}{coverage}");
+        let tail = format!("{} {mode}{older}", self.page.scanned);
+        let full = format!("{head} · {tail}");
+        let split = full.chars().count() > usize::from(area.width);
+        let [summary, body] = Layout::vertical([
+            Constraint::Length(if split { 2 } else { 1 }),
+            Constraint::Min(3),
+        ])
+        .areas(area);
+        let summary_line = if split {
+            format!("{head}\n{tail}")
+        } else {
+            full
+        };
+        frame.render_widget(Paragraph::new(summary_line).style(label_style()), summary);
         let body = if matches!(self.level, Level::Groups)
             && let Some(field) = self.filter.field("Filter page:", body.width)
         {
@@ -490,10 +502,23 @@ impl Browser {
 
     fn draw_groups(&mut self, frame: &mut Frame, area: Rect, labels: &CatalogLabels) {
         if self.visible.is_empty() {
-            let empty = if self.page.groups.is_empty() {
-                "No findings on this page."
-            } else {
-                "No matching findings on this page."
+            let empty = match (
+                self.page.groups.is_empty(),
+                self.page.has_older,
+                self.page.evaluation_partial,
+                self.page.retained_mode,
+            ) {
+                (false, ..) => "No matching findings on this page.",
+                (true, true, ..) => "No findings on this page. Press ] for older history.",
+                (true, false, true, _) => {
+                    "No findings on this page. Evaluation coverage is partial."
+                }
+                (true, false, false, RetainedFindingMode::BoundedScan) => {
+                    "No findings on this page. Observation scan exhausted."
+                }
+                (true, false, false, RetainedFindingMode::Projected) => {
+                    "No findings on this page. Retained scope exhausted."
+                }
             };
             frame.render_widget(Paragraph::new(empty).block(panel(" Findings ")), area);
             return;
@@ -900,6 +925,7 @@ mod tests {
             scanned: 7,
             has_older: true,
             evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
         };
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut browser = Browser::new(page.clone());
@@ -921,7 +947,9 @@ mod tests {
             };
             let grouped = render(&mut browser);
             for marker in [
-                "1 group · 2 occurrences · 7 examined on this page",
+                "1 group · 2 occurrences",
+                "] Older page",
+                "7 eligible records",
                 "Items",
                 "Recorded fixture",
                 "Codex",
@@ -1105,6 +1133,7 @@ mod tests {
             scanned: 2,
             has_older: false,
             evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
         };
         for (width, height) in [(80, 24), (60, 18)] {
             let mut browser = Browser::new(page.clone());
@@ -1154,6 +1183,7 @@ mod tests {
             scanned: 0,
             has_older: false,
             evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
         });
         let labels = CatalogLabels::default();
         assert!(browser.key(KeyCode::Enter, &labels));

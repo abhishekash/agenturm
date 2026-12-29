@@ -160,6 +160,7 @@ fn fixture() -> AgentList {
     agents.update(SessionCatalog {
         sessions,
         request_continuation: None,
+        local_history_file: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "fixture-cursor-opaque".into(),
@@ -195,6 +196,7 @@ fn long_catalog(len: usize) -> SessionCatalog {
     SessionCatalog {
         sessions,
         request_continuation: None,
+        local_history_file: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "long-catalog-cursor".into(),
@@ -371,7 +373,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("other/项目 · 1"),
         "{text}"
     );
-    assert!(text.contains("Errors 1"), "{text}");
+    assert!(text.contains("Failed/interrupted runs 1"), "{text}");
     assert!(
         text.matches("修复 retained task").count() >= 2,
         "both duplicate rows stay visible without a duplicate caption: {text}"
@@ -384,7 +386,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("[Ready 1]"),
         "{text}"
     );
-    assert!(!text.contains("Errors 1"), "{text}");
+    assert!(!text.contains("Failed/interrupted runs"), "{text}");
     let identity = agents.current().map(session_key).unwrap();
     let mut row = agents.current().unwrap().clone();
     row.task_title = Some("修复 enriched task".into());
@@ -392,13 +394,16 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         sessions: vec![row],
         older: None,
         request_continuation: None,
+        local_history_file: None,
         notice: None,
         local_day: 1..u64::MAX,
     });
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
     assert_eq!(agents.current().map(session_key), Some(identity));
     assert!(
-        text.contains("项目 · 1") && !text.contains("primary/项目") && !text.contains("Errors 1"),
+        text.contains("项目 · 1")
+            && !text.contains("primary/项目")
+            && !text.contains("Failed/interrupted runs"),
         "{text}"
     );
     assert!(text.contains("›   修复 enriched task"), "{text}");
@@ -622,6 +627,7 @@ fn mixed_provider_roster_shows_each_agent_name_in_full() {
     agents.update(SessionCatalog {
         sessions: vec![codex, claude],
         request_continuation: None,
+        local_history_file: None,
         older: None,
         notice: None,
         local_day: 1..u64::MAX,
@@ -763,9 +769,11 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             "Tasks",
             "Implement agent tool",
             "All 14",
-            "Errors 1",
+            "E Failed/interrupted runs 1",
             "Enter inspect",
             "? help",
+            "Prompt history",
+            "Recorded failures",
         ] {
             assert!(
                 text.contains(expected),
@@ -1079,6 +1087,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             sessions,
             older: None,
             request_continuation: None,
+            local_history_file: None,
             notice: None,
             local_day: 1..u64::MAX,
         },
@@ -1781,6 +1790,7 @@ fn command_center_pinned_frames_distinguish_loading_empty_and_failure() {
                     sessions: vec![],
                     older: None,
                     request_continuation: None,
+                    local_history_file: None,
                     notice: None,
                     local_day: 1..u64::MAX,
                 });
