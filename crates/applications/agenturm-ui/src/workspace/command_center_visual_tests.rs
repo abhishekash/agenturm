@@ -1044,6 +1044,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             turn_id: web.turn_id.clone().unwrap(),
             worker_id: None,
             snapshot_id: web.snapshot_id,
+            observed_at_unix_ns: evidence[2].observed_at_unix_ns,
             lifecycle: Some(("completed".into(), None)),
         },
         changed_at_unix_ns: evidence[2].observed_at_unix_ns,
@@ -1873,4 +1874,93 @@ fn command_center_pinned_frames_single_provider_avoids_repeated_boilerplate() {
         );
         capture("tasks-single-provider", &buffer);
     }
+}
+
+#[test]
+fn duplicate_saved_tasks_show_project_runtime_and_confirm_same_owner_in_from_to() {
+    use crate::workbench::{WorkResult, Workbench};
+    use crate::{TaskEntry, WorkAnchor};
+
+    let mut pi = task(
+        "shared-session",
+        "Checkout review",
+        "completed",
+        "/work/payments-web",
+        2,
+    );
+    pi.harness_id = "harness.pi.fixture".into();
+    pi.provider_display_name = Some("Pi".into());
+    let mut claude = task(
+        "shared-session",
+        "Checkout review",
+        "completed",
+        "/work/payments-api",
+        1,
+    );
+    claude.harness_id = "harness.claude.fixture".into();
+    claude.provider_display_name = Some("Claude Code".into());
+    let mut labels = command_center::CatalogLabels::default();
+    labels.update(&[pi.clone(), claude.clone()]);
+
+    let mut work = Workbench::new(
+        WorkResult::Tasks {
+            items: vec![
+                TaskEntry {
+                    id: 1,
+                    revision: 1,
+                    anchor: Some(WorkAnchor::from(&pi)),
+                    title: "Checkout review".into(),
+                    note: String::new(),
+                    completed: false,
+                    workspace_directory: Some("/work/payments-web".into()),
+                },
+                TaskEntry {
+                    id: 2,
+                    revision: 1,
+                    anchor: Some(WorkAnchor::from(&claude)),
+                    title: "Checkout review".into(),
+                    note: String::new(),
+                    completed: false,
+                    workspace_directory: Some("/work/payments-api".into()),
+                },
+            ],
+            older: None,
+        },
+        Some(WorkAnchor::from(&claude)),
+    );
+    let render = |work: &mut Workbench| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| work.draw(frame, frame.area(), false, None, &labels))
+            .unwrap();
+        terminal.backend().to_string()
+    };
+    let list = render(&mut work);
+    assert!(list.contains("Checkout review"), "{list}");
+    assert!(list.contains("payments-web"), "{list}");
+    assert!(list.contains("payments-api"), "{list}");
+    assert!(
+        list.lines()
+            .any(|line| line.contains("payments-web") && line.contains("Pi")),
+        "{list}"
+    );
+    assert!(
+        list.lines()
+            .any(|line| line.contains("payments-api") && line.contains("Claude Code")),
+        "{list}"
+    );
+    work.key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('h'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let draft = render(&mut work);
+    assert!(draft.contains("New handoff"), "{draft}");
+    assert!(
+        draft.contains("From  Pi · Checkout review · payments-web"),
+        "{draft}"
+    );
+    assert!(
+        draft.contains("To    Claude Code · Checkout review · payments-api"),
+        "{draft}"
+    );
 }

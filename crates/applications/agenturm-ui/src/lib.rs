@@ -699,7 +699,7 @@ impl UiModel {
 
     pub(crate) fn selected_trace_operation_targets(&self) -> Option<&[TraceOperationTarget]> {
         let table = self.selected_evidence()?;
-        if table.spec.title != "Traces" {
+        if !table.is_traces() {
             return None;
         }
         let actual = self.evidence_actual_row()?;
@@ -888,6 +888,9 @@ pub struct RecordedTurn {
     pub turn_id: String,
     pub worker_id: Option<String>,
     pub snapshot_id: ReadSnapshot,
+    /// Latest recorded observation time in this turn, used to lead ordinary
+    /// turn labels with human-readable time instead of opaque keys.
+    pub observed_at_unix_ns: u64,
     pub lifecycle: Option<(String, Option<String>)>,
 }
 
@@ -1275,6 +1278,7 @@ fn draw(
         has_newer_page,
         turn_picker,
         None,
+        None,
     );
 }
 
@@ -1284,6 +1288,7 @@ fn draw_at(
     model: &UiModel,
     has_newer_page: bool,
     turn_picker: Option<(&[RecordedTurn], &mut ListState)>,
+    labels: Option<&workspace::command_center::CatalogLabels>,
     pointer: Option<&mut workspace::navigation::Pointer>,
 ) {
     frame.render_widget(
@@ -1405,7 +1410,7 @@ fn draw_at(
 
     let picking_turn = turn_picker.is_some();
     if let Some((turns, state)) = turn_picker {
-        render_turn_picker(frame, turns, state, rows[1]);
+        render_turn_picker(frame, turns, state, labels, rows[1]);
     } else if model.panes.is_empty() {
         frame.render_widget(
             Paragraph::new("No panes are registered yet.\nAdd a UI contribution to inspect data.")
@@ -1446,6 +1451,7 @@ fn render_turn_picker(
     frame: &mut Frame,
     turns: &[RecordedTurn],
     state: &mut ListState,
+    labels: Option<&workspace::command_center::CatalogLabels>,
     area: Rect,
 ) {
     let items = turns.iter().map(|turn| {
@@ -1456,19 +1462,38 @@ fn render_turn_picker(
                 (status.as_str(), reason.as_deref())
             });
         let reason = reason.map_or_else(String::new, |reason| format!(" · {reason}"));
-        let summary = visible_text(&format!("{status} · {}{reason}", turn.turn_id));
+        let time = crate::time_format::timestamp(turn.observed_at_unix_ns);
+        let summary = visible_text(&format!("{time} · {status}{reason}"));
+        let owner = labels.map_or_else(
+            || {
+                let provider =
+                    workspace::command_center::provider_label_for_source(&turn.harness_id);
+                format!(
+                    "{} {}",
+                    provider,
+                    if turn.worker_id.is_some() {
+                        "worker"
+                    } else {
+                        "session"
+                    }
+                )
+            },
+            |labels| {
+                labels.owner_context(&WorkAnchor {
+                    source: turn.harness_id.clone(),
+                    session: turn.session_id.clone(),
+                    worker: turn.worker_id.clone(),
+                    turn: Some(turn.turn_id.clone()),
+                })
+            },
+        );
         if area.height < 6 {
-            return ListItem::new(summary);
+            return ListItem::new(visible_text(&format!("{summary} · {owner}")));
         }
-        let worker = turn
-            .worker_id
-            .as_deref()
-            .map_or_else(String::new, |worker| format!(" · worker {worker}"));
-        let source = visible_text(&format!(
-            "{} · {}{worker}",
-            turn.harness_id, turn.session_id
-        ));
-        ListItem::new(Text::from(vec![Line::from(summary), Line::from(source)]))
+        ListItem::new(Text::from(vec![
+            Line::from(summary),
+            Line::from(visible_text(&owner)),
+        ]))
     });
     let list = List::new(items)
         .block(panel("Turns on this page"))
@@ -2001,5 +2026,88 @@ mod tests {
             assert!(text.contains("harness.fixture"));
             assert!(text.contains("1 total"));
         }
+    }
+
+    #[test]
+    fn turn_picker_leads_with_human_time_and_safe_owner_without_opaque_keys() {
+        let turn = RecordedTurn {
+            harness_id: "harness.pi.84696a53dd5da30d7b963bfa8731a852".into(),
+            session_id: "7bbdcf41-b1a6-47c0-ad1e-c12cb81ea903".into(),
+            turn_id: "a44d1f21-17ec-46ad-9dce-2949e884417a".into(),
+            worker_id: None,
+            snapshot_id: 9.into(),
+            observed_at_unix_ns: 1_700_000_000_000_000_000,
+            lifecycle: Some(("completed".into(), None)),
+        };
+        let labels = workspace::command_center::CatalogLabels::default();
+        let mut state = ListState::default().with_selected(Some(0));
+        for (width, height) in [(120, 30), (80, 24), (60, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_turn_picker(
+                        frame,
+                        std::slice::from_ref(&turn),
+                        &mut state,
+                        Some(&labels),
+                        frame.area(),
+                    )
+                })
+                .unwrap();
+            let text = terminal.backend().to_string();
+            assert!(
+                text.contains(&time_format::timestamp(turn.observed_at_unix_ns)),
+                "{text}"
+            );
+            assert!(text.contains("completed"), "{text}");
+            assert!(text.contains("Pi session"), "{text}");
+            for key in [&turn.harness_id, &turn.session_id, &turn.turn_id] {
+                assert!(!text.contains(key), "leaked {key}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn selected_session_trace_tables_keep_linked_operation_targets() {
+        let mut snapshot = snapshot_with_panes();
+        let id = ExtensionId::parse("session-traces").unwrap();
+        snapshot.panes.insert(
+            id.clone(),
+            PaneModel {
+                title: "Traces".into(),
+                rows: vec![MetricRow {
+                    label: "Scope".into(),
+                    value: "Explicit links to the selected session".into(),
+                }],
+            },
+        );
+        let mut model = UiModel::from_snapshot(snapshot);
+        model.selected = model.panes.len() - 1;
+        let mut table = EvidenceSpec {
+            title: "Traces · Selected session",
+            inspector: "Execution tree",
+            columns: &[("Root result", 3)],
+            empty: "No trace evidence explicitly linked to this session.",
+        }
+        .table(vec![EvidenceRow {
+            cells: vec!["ok".into()],
+            details: Vec::new(),
+        }]);
+        table.operation_targets = vec![vec![TraceOperationTarget {
+            trace_id: "trace".into(),
+            span_id: "span".into(),
+            source_id: "harness.codex".into(),
+            session_id: "session".into(),
+            worker_id: None,
+            turn_id: None,
+            operation_id: "operation".into(),
+        }]];
+        model.evidence.insert(id, table);
+        assert_eq!(
+            model
+                .selected_trace_operation_targets()
+                .map(<[TraceOperationTarget]>::len),
+            Some(1)
+        );
     }
 }

@@ -65,6 +65,10 @@ pub(super) fn provider(row: &RecordedSession) -> &str {
         .map_or_else(|| legacy_provider_label(&row.harness_id), str::trim)
 }
 
+pub(crate) fn provider_label_for_source(source: &str) -> &'static str {
+    legacy_provider_label(source)
+}
+
 fn legacy_provider_label(source: &str) -> &'static str {
     // These legacy aliases are for presentation only; in particular, they
     // do not establish a configured source binding or grant handoff authority.
@@ -337,19 +341,49 @@ impl CatalogLabels {
     }
 
     pub(crate) fn request_context(&self, owner: &WorkAnchor) -> String {
-        let provider = self
-            .providers
-            .get(&owner.source)
-            .map_or_else(|| legacy_provider_label(&owner.source), String::as_str);
+        let provider = self.owner_provider(&owner.source);
         let key = (
             owner.source.clone(),
             owner.session.clone(),
             owner.worker.clone(),
         );
         self.names.get(&key).map_or_else(
-            || fallback_name(provider, owner.worker.is_some()),
+            || fallback_name(&provider, owner.worker.is_some()),
             |name| format!("{provider} · {name}"),
         )
+    }
+
+    /// Safe provider label for an exact source, including sources outside the
+    /// currently loaded catalog page.
+    pub(crate) fn owner_provider(&self, source: &str) -> String {
+        self.providers
+            .get(source)
+            .map_or_else(|| legacy_provider_label(source).to_owned(), Clone::clone)
+    }
+
+    /// Project label for the exact owner key. Workers and reused session IDs
+    /// never borrow another owner's project.
+    pub(crate) fn owner_project(&self, owner: &WorkAnchor) -> Option<&str> {
+        let key = (
+            owner.source.clone(),
+            owner.session.clone(),
+            owner.worker.clone(),
+        );
+        self.owner_projects.get(&key).map(String::as_str)
+    }
+
+    /// Human owner label that always retains a recorded project when known,
+    /// so handoff From/To and duplicate saved tasks identify the same owner.
+    pub(crate) fn owner_context(&self, owner: &WorkAnchor) -> String {
+        let context = self.request_context(owner);
+        let Some(project) = self.owner_project(owner) else {
+            return context;
+        };
+        if context.ends_with(&format!(" · {project}")) {
+            context
+        } else {
+            format!("{context} · {project}")
+        }
     }
 
     #[cfg(test)]

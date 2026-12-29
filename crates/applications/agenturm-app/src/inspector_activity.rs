@@ -27,11 +27,13 @@ pub(super) fn overview_page(snapshot: Snapshot) -> HistoryPage {
                     turn_id: turn_id.clone(),
                     worker_id: row.identity.worker_id.clone(),
                     snapshot_id: snapshot.history_snapshot_id,
+                    observed_at_unix_ns: row.observed_at_unix_ns,
                     lifecycle: None,
                 });
                 position
             });
         let turn = &mut turns[*position];
+        turn.observed_at_unix_ns = turn.observed_at_unix_ns.max(row.observed_at_unix_ns);
         if let ObservationKind::Lifecycle { state, reason_code } = &row.kind
             && turn
                 .lifecycle
@@ -208,17 +210,38 @@ fn is_turn_end(state: &str) -> bool {
 }
 
 pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
-    let mut rows = vec![MetricRow {
-        label: "Turn owner".into(),
-        value: if turn.worker_id.is_some() {
-            "Worker"
-        } else {
-            "Main agent"
-        }
-        .into(),
-    }];
+    let latest = snapshot
+        .observations
+        .iter()
+        .map(|row| row.observed_at_unix_ns)
+        .max()
+        .unwrap_or(0)
+        .max(turn.observed_at_unix_ns);
+    let mut rows = vec![
+        MetricRow {
+            label: "Turn owner".into(),
+            value: if turn.worker_id.is_some() {
+                "Worker"
+            } else {
+                "Main agent"
+            }
+            .into(),
+        },
+        MetricRow {
+            label: "Turn observed".into(),
+            value: agenturm_ui::time_format::timestamp(latest),
+        },
+    ];
     rows.extend(snapshot.observations.iter().rev().map(|row| {
         let (label, value) = crate::session_evidence::describe_observation(row);
+        let value = if row.observed_at_unix_ns == 0 {
+            value
+        } else {
+            format!(
+                "{} · {value}",
+                agenturm_ui::time_format::timestamp(row.observed_at_unix_ns)
+            )
+        };
         MetricRow {
             label: label.into(),
             value,
@@ -311,6 +334,7 @@ mod tests {
             turn_id: "turn-1".into(),
             worker_id: Some("worker-a".into()),
             snapshot_id: Default::default(),
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let page = turn_page(
@@ -328,21 +352,31 @@ mod tests {
                 value: "Worker".into(),
             }
         );
+        assert_eq!(
+            pane.rows[1],
+            MetricRow {
+                label: "Turn observed".into(),
+                value: agenturm_ui::time_format::timestamp(2_000_000_000),
+            }
+        );
         let rows: Vec<_> = pane
             .rows
             .iter()
             .filter(|row| row.label == "Permission decision")
             .collect();
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().any(|row| row.value == "allowed · once"));
         assert!(
             rows.iter()
-                .any(|row| row.value == format!("allowed {SECRET} · ./{SECRET}/ · once"))
+                .any(|row| row.value.ends_with("· allowed · once"))
         );
+        assert!(rows.iter().any(|row| {
+            row.value
+                .ends_with(&format!("· allowed {SECRET} · ./{SECRET}/ · once"))
+        }));
         assert!(
             !rows
                 .iter()
-                .find(|row| row.value == "allowed · once")
+                .find(|row| row.value.ends_with("· allowed · once"))
                 .unwrap()
                 .value
                 .contains(SECRET)
@@ -723,13 +757,13 @@ mod tests {
             snapshot_id: turn.snapshot_id,
         });
         let detail = turn_page(snapshot, &turn);
-        assert_eq!(
+        assert!(
             detail.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()]
                 .rows
                 .last()
                 .unwrap()
-                .value,
-            "interrupted"
+                .value
+                .ends_with(" · interrupted")
         );
         query.limit = 2;
         let older = app
@@ -749,7 +783,9 @@ mod tests {
         let pane = &page.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()];
         assert!(pane.rows.iter().any(|row| {
             row.label == "Pull request raised"
-                && row.value == "https://github.com/owner/repo/pull/16"
+                && row
+                    .value
+                    .ends_with(" · https://github.com/owner/repo/pull/16")
         }));
         assert!(
             pane.rows

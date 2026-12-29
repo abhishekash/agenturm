@@ -42,6 +42,7 @@ pub struct TaskEntry {
     pub title: String,
     pub note: String,
     pub completed: bool,
+    pub workspace_directory: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -773,6 +774,8 @@ enum Draft {
         id: Option<u64>,
         from: WorkAnchor,
         to: WorkAnchor,
+        from_project: Option<String>,
+        to_project: Option<String>,
         note: String,
     },
 }
@@ -887,6 +890,9 @@ impl Workbench {
                     if let Some(turn) = &anchor.turn {
                         fields.push(turn.clone());
                     }
+                }
+                if let Some(directory) = &task.workspace_directory {
+                    fields.push(directory.clone());
                 }
                 self.task_search
                     .matches(fields.iter().map(String::as_str))
@@ -1468,6 +1474,26 @@ impl Workbench {
         self.task_indices()
             .get(position)
             .and_then(|index| items.get(*index))
+    }
+
+    fn task_project_for_anchor(&self, anchor: &WorkAnchor) -> Option<String> {
+        let WorkResult::Tasks { items, .. } = &self.data else {
+            return None;
+        };
+        items
+            .iter()
+            .filter(|task| {
+                task.anchor.as_ref().is_some_and(|candidate| {
+                    candidate.source == anchor.source
+                        && candidate.session == anchor.session
+                        && candidate.worker == anchor.worker
+                })
+            })
+            .find_map(|task| {
+                task.workspace_directory
+                    .as_deref()
+                    .and_then(task_project_basename)
+            })
     }
 
     pub(super) fn start_task_search(&mut self) {
@@ -2077,14 +2103,22 @@ impl Workbench {
                 });
             }
             (WorkResult::Tasks { .. }, KeyCode::Char('h'))
-                if let Some(from) = self.task_at(selected).and_then(|task| task.anchor.clone())
+                if let Some(task) = self.task_at(selected)
+                    && let Some(from) = task.anchor.clone()
                     && let Some(to) = self.target.clone()
                     && (from.source != to.source || from.session != to.session) =>
             {
+                let from_project = task
+                    .workspace_directory
+                    .as_deref()
+                    .and_then(task_project_basename);
+                let to_project = self.task_project_for_anchor(&to);
                 self.draft = Some(Draft::Handoff {
                     id: None,
                     from,
                     to,
+                    from_project,
+                    to_project,
                     note: String::new(),
                 });
             }
@@ -2165,6 +2199,8 @@ impl Workbench {
                     id: Some(item.id),
                     from: item.from.clone(),
                     to: item.to.clone(),
+                    from_project: None,
+                    to_project: None,
                     note: item.note.clone(),
                 });
             }
@@ -2282,14 +2318,14 @@ impl Workbench {
                     title: title.trim().to_owned(),
                     note: note.clone(),
                 }),
-                Draft::Handoff { id, from, to, note } if !note.trim().is_empty() => {
-                    WorkInput::Command(WorkCommand::SaveHandoff {
-                        id: *id,
-                        from: from.clone(),
-                        to: to.clone(),
-                        note: note.clone(),
-                    })
-                }
+                Draft::Handoff {
+                    id, from, to, note, ..
+                } if !note.trim().is_empty() => WorkInput::Command(WorkCommand::SaveHandoff {
+                    id: *id,
+                    from: from.clone(),
+                    to: to.clone(),
+                    note: note.clone(),
+                }),
                 Draft::Capture { id, directory } if !directory.trim().is_empty() => {
                     WorkInput::Command(WorkCommand::CaptureWorkspace {
                         id: *id,
@@ -2890,9 +2926,10 @@ impl Workbench {
                     })
                     .map(|item| {
                         format!(
-                            "{}  {}",
+                            "{}  {}  ·  {}",
                             if item.completed { "Done" } else { "Open" },
-                            crate::human_task_title(&item.title)
+                            crate::human_task_title(&item.title),
+                            task_owner_summary(item, labels)
                         )
                     })
                     .collect(),
@@ -2914,8 +2951,8 @@ impl Workbench {
                         format!(
                             "#{}  {} → {}",
                             item.id,
-                            labels.request_context(&item.from),
-                            labels.request_context(&item.to),
+                            labels.owner_context(&item.from),
+                            labels.owner_context(&item.to),
                         )
                     })
                     .collect(),
@@ -3154,11 +3191,61 @@ fn draw_footer(frame: &mut Frame, area: Rect, keys: &str, pending: bool, status:
     frame.render_widget(Paragraph::new(lines).style(theme::footer()), area);
 }
 
+fn task_project_basename(path: &str) -> Option<String> {
+    let path = path.trim().trim_end_matches(['/', '\\']);
+    if path.is_empty() {
+        return None;
+    }
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn task_owner_summary(task: &TaskEntry, labels: &command_center::CatalogLabels) -> String {
+    let Some(anchor) = &task.anchor else {
+        return "Unlinked".into();
+    };
+    let runtime = labels.owner_provider(&anchor.source);
+    let project = labels.owner_project(anchor).map(str::to_owned).or_else(|| {
+        task.workspace_directory
+            .as_deref()
+            .and_then(task_project_basename)
+    });
+    match project {
+        Some(project) => format!("{project} · {runtime}"),
+        None => runtime,
+    }
+}
+
+fn owner_label_with_project(
+    owner: &WorkAnchor,
+    labels: &command_center::CatalogLabels,
+    fallback_project: Option<&str>,
+) -> String {
+    let context = labels.owner_context(owner);
+    if labels.owner_project(owner).is_some() {
+        return context;
+    }
+    match fallback_project {
+        Some(project) if !context.ends_with(project) => format!("{context} · {project}"),
+        _ => context,
+    }
+}
+
 fn task_details(task: &TaskEntry, labels: &command_center::CatalogLabels) -> Vec<Line<'static>> {
-    let mut details = task.anchor.as_ref().map_or_else(
-        || vec![Line::from("Unlinked task")],
-        |anchor| anchor_details(anchor, labels),
-    );
+    let mut details = match &task.anchor {
+        Some(anchor) => vec![
+            Line::from("Owner"),
+            Line::from(visible_text(&labels.owner_context(anchor))),
+            Line::from(format!(
+                "Project/runtime  {}",
+                visible_text(&task_owner_summary(task, labels))
+            )),
+        ],
+        None => vec![Line::from("Unlinked task")],
+    };
     details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
     details
 }
@@ -3168,8 +3255,8 @@ fn handoff_details(
     labels: &command_center::CatalogLabels,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!("From  {}", labels.request_context(&handoff.from))),
-        Line::from(format!("To  {}", labels.request_context(&handoff.to))),
+        Line::from(format!("From  {}", labels.owner_context(&handoff.from))),
+        Line::from(format!("To    {}", labels.owner_context(&handoff.to))),
     ];
     lines.extend(
         handoff
@@ -3262,10 +3349,23 @@ fn draft_text(
                 vec![Line::from(format!("Delete saved {kind} #{id}?"))],
             )
         }
-        Draft::Handoff { from, to, note, .. } => {
+        Draft::Handoff {
+            from,
+            to,
+            from_project,
+            to_project,
+            note,
+            ..
+        } => {
             let mut lines = vec![
-                Line::from(format!("From  {}", labels.request_context(from))),
-                Line::from(format!("To    {}", labels.request_context(to))),
+                Line::from(format!(
+                    "From  {}",
+                    owner_label_with_project(from, labels, from_project.as_deref())
+                )),
+                Line::from(format!(
+                    "To    {}",
+                    owner_label_with_project(to, labels, to_project.as_deref())
+                )),
                 Line::from("› Handoff notes"),
             ];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
@@ -3313,6 +3413,7 @@ mod tests {
                     title: "Payments API follow-up".into(),
                     note: "check retries".into(),
                     completed: false,
+                    workspace_directory: None,
                 },
                 TaskEntry {
                     id: 2,
@@ -3321,6 +3422,7 @@ mod tests {
                     title: "Agenturm docs".into(),
                     note: String::new(),
                     completed: false,
+                    workspace_directory: None,
                 },
             ],
             older: Some(9),
@@ -3560,6 +3662,7 @@ mod tests {
                     title: "Follow up".into(),
                     note: owner.session.clone(),
                     completed: false,
+                    workspace_directory: None,
                 }],
                 older: None,
             },

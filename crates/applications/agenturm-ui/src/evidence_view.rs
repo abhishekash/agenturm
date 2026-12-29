@@ -147,6 +147,12 @@ impl EvidenceTable {
         self.spec.title == "Work log" || !self.work_log.is_empty()
     }
 
+    /// All-source and selected-session trace tables keep their scope in the
+    /// title while preserving linked-operation navigation.
+    pub(crate) fn is_traces(&self) -> bool {
+        self.spec.title == "Traces" || self.spec.title.starts_with("Traces · ")
+    }
+
     fn details(&self, selected: usize) -> impl Iterator<Item = &MetricRow> {
         self.context.iter().chain(
             self.rows

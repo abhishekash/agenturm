@@ -5130,13 +5130,16 @@ impl Workspace {
             "Recorded findings are separate from collection health: press 7 for grouped recorded failure metadata; press s on an exact occurrence for its source route and availability."
                 .into(),
         );
-        self.help.open(
-            "Collection diagnostics",
-            vec![
-                ("COLLECTION STATUS", collection),
-                ("RECORDED AGENT FAILURES", recorded),
-            ],
-        );
+        let mut sections = Vec::new();
+        let actions = self.help_actions(keymap::Context::CommandCenter);
+        if !actions.is_empty() {
+            sections.push(("KEY ACTIONS", vec![actions.join(" · ")]));
+        }
+        sections.push(("COLLECTION STATUS", collection));
+        sections.push(("RECORDED AGENT FAILURES", recorded));
+        self.help.open("Collection diagnostics", sections);
+    }
+
     fn empty_decisions(&self) -> bool {
         self.work
             .as_ref()
@@ -7286,6 +7289,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     .turn_picker
                     .as_mut()
                     .map(|state| (view.page.turns.as_slice(), state)),
+                Some(&workspace.agents.catalog_labels),
                 (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
         }
@@ -9059,6 +9063,7 @@ mod tests {
             turn_id: "chosen-turn".into(),
             worker_id: Some("worker-1".into()),
             snapshot_id: 17.into(),
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         workspace.agents.update(catalog(vec![session.clone()]));
@@ -9261,6 +9266,7 @@ mod tests {
             worker_id: row.worker_id.clone(),
             turn_id: "explicitly-selected-turn".into(),
             snapshot_id: row.snapshot_id,
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let mut page = empty_history_page();
@@ -10634,7 +10640,11 @@ mod tests {
                 }
                 assert!(!text.contains("Unknown"), "{text}");
             }
-            assert!(text.contains("Tab filter"), "{text}");
+            if width >= 120 {
+                assert!(text.contains("Tab filter"), "{text}");
+            } else {
+                assert!(text.contains("Recorded failures"), "{text}");
+            }
             assert!(!text.contains("Session inspector"));
             assert_eq!(agents.current().unwrap().session_id, "a-session");
         }
@@ -11849,6 +11859,7 @@ mod tests {
             turn_id: "turn-a".into(),
             worker_id: None,
             snapshot_id: 9.into(),
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let mut page = empty_history_page();
@@ -12626,6 +12637,7 @@ mod tests {
             turn_id: "turn-7".into(),
             worker_id: Some("worker-a".into()),
             snapshot_id: row.snapshot_id,
+            observed_at_unix_ns: 0,
             lifecycle: Some(("completed".into(), None)),
         };
         let mut workspace = Workspace::new();
@@ -12668,6 +12680,7 @@ mod tests {
             turn_id: "turn-7".into(),
             worker_id: None,
             snapshot_id: row.snapshot_id,
+            observed_at_unix_ns: 0,
             lifecycle: Some(("completed".into(), None)),
         };
         let mut page = review_page();
@@ -13350,6 +13363,7 @@ mod tests {
                     worker_id: None,
                     turn_id: "exact-turn".into(),
                     snapshot_id: row.snapshot_id,
+                    observed_at_unix_ns: 0,
                     lifecycle: None,
                 };
                 workspace.history.push(HistoryView::new(
@@ -13542,6 +13556,8 @@ mod tests {
         assert!(!press(&mut workspace, &sender, KeyCode::Char('d')));
         assert_eq!(workspace.help.title(), "Collection diagnostics");
         let diagnostics = workspace_text(&mut workspace, 80, 24);
+        assert!(diagnostics.contains("KEY ACTIONS"), "{diagnostics}");
+        assert!(diagnostics.contains("N Recorded failures"), "{diagnostics}");
         for marker in [
             "Collection diagnostics",
             "COLLECTION STATUS",

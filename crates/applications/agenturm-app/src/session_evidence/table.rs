@@ -176,7 +176,7 @@ pub(super) fn trace(
         metric("Root tokens in / out", &tokens),
     ];
     details.extend(evidence.progress.values().map(|(row, progress)| {
-        let mut progress = progress_description(progress);
+        let mut progress = format!("{} · {}", timestamp(row), progress_description(progress));
         if let Some(turn) = row.identity.turn_id.as_deref() {
             progress.push_str(&format!(" · turn {turn}"));
         }

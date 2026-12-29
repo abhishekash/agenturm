@@ -830,6 +830,7 @@ fn tasks(ledger: &WorkspaceLedger, before: Option<u64>) -> Result<WorkResult, St
                 title: task.title,
                 note: task.note,
                 completed: task.completed,
+                workspace_directory: task.workspace_directory,
             })
             .collect(),
         older: page.next_before,
@@ -1945,6 +1946,7 @@ mod tests {
                 worker_id: None,
                 turn_id: turn_id.into(),
                 snapshot_id: sessions.snapshot_id,
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             None,

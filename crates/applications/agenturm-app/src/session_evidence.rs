@@ -368,6 +368,13 @@ pub(super) fn turn_review_rows(
             .reported_state
             .unwrap_or_else(|| "No terminal outcome on this page".into())
     };
+    let observed = snapshot
+        .observations
+        .iter()
+        .map(|row| row.observed_at_unix_ns)
+        .max()
+        .unwrap_or(0)
+        .max(turn.observed_at_unix_ns);
     context.extend([
         metric("Reported state", outcome),
         metric("Checks and edits", review.summary),
@@ -377,6 +384,7 @@ pub(super) fn turn_review_rows(
                 .note()
                 .unwrap_or("Recorded turn only · unrecorded work is unknown"),
         ),
+        metric("Turn observed", timestamp_at(observed)),
     ]);
     let spec = EvidenceSpec {
         title: "Review · exact turn",
@@ -2779,6 +2787,7 @@ mod tests {
             worker_id: session.worker_id.clone(),
             turn_id: "turn-1".into(),
             snapshot_id: session.snapshot_id,
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let fail = check(1, "test", "failed", Some("turn-1"));
@@ -2988,6 +2997,7 @@ mod tests {
                 worker_id: None,
                 turn_id: turn_id.into(),
                 snapshot_id: session.snapshot_id,
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             Some(before),
@@ -3160,6 +3170,7 @@ mod tests {
                 worker_id: None,
                 turn_id: "turn-1".into(),
                 snapshot_id,
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             None,
@@ -3202,6 +3213,7 @@ mod tests {
                 worker_id: None,
                 turn_id: "turn-1".into(),
                 snapshot_id: agenturm_kernel::ReadSnapshot::from(1),
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             None,
