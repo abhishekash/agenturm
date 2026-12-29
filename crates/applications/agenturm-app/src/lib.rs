@@ -2017,6 +2017,7 @@ pub fn execute_cockpit_with_extensions(
     install_process_extensions(&mut app, &extensions)?;
     // Report an invalid explicit archive before entering the terminal, and
     // let the refresh worker reuse that read-only connection.
+    let archive_database = db.and_then(roster_refresh::database_stamp);
     let archive = db
         .map(Store::open_read_only)
         .transpose()
@@ -2038,7 +2039,9 @@ pub fn execute_cockpit_with_extensions(
         });
         Ok::<_, String>(startup)
     };
-    let lane = |mut app: AgenturmApp, mut store: Option<Store>| {
+    let lane = |mut app: AgenturmApp| {
+        let mut store: Option<Store> = None;
+        let mut database = None;
         move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
             let startup = open()?;
             if cancel.load(Ordering::Acquire) {
@@ -2064,11 +2067,13 @@ pub fn execute_cockpit_with_extensions(
                 }
                 request => request,
             };
-            if store.is_none() {
+            let current_database = roster_refresh::database_stamp(&startup.db);
+            if store.is_none() || database != current_database {
                 store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open history failed: {error}"))?,
                 );
+                database = current_database;
             }
             let native_sources = matches!(
                 request,
@@ -2104,13 +2109,14 @@ pub fn execute_cockpit_with_extensions(
                         &cancel,
                     )
                 })
+                .map(|response| bind_roster_file(response, &startup.db, database))
         }
     };
     let ui_stop = Arc::new(AtomicBool::new(false));
-    let mut commands = lane(AgenturmApp::default_composition(), None);
-    let foreground = lane(app, None);
+    let mut commands = lane(AgenturmApp::default_composition());
+    let foreground = lane(app);
     let mut roster_store = archive;
-    let mut roster_database = None;
+    let mut roster_database = archive_database;
     let mut roster_revision = None;
     let mut first_roster = true;
     let exit = agenturm_ui::run_workspace_with_tracing(
@@ -2127,12 +2133,7 @@ pub fn execute_cockpit_with_extensions(
                 return Err("Roster read cancelled".into());
             }
             let current_database = roster_refresh::database_stamp(&startup.db);
-            if roster_store.is_some() && roster_database.is_none() {
-                roster_database = current_database;
-            }
-            if roster_store.is_none()
-                || (roster_database.is_some() && roster_database != current_database)
-            {
+            if roster_store.is_none() || roster_database != current_database {
                 roster_store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open roster history failed: {error}"))?,
@@ -2168,8 +2169,11 @@ pub fn execute_cockpit_with_extensions(
                                 &mut catalog,
                                 "Loading run states and task details…".into(),
                             );
-                            if !publish(WorkspaceResponse::Sessions(catalog))
-                                || cancel.load(Ordering::Acquire)
+                            if !publish(bind_roster_file(
+                                WorkspaceResponse::Sessions(catalog),
+                                &startup.db,
+                                roster_database,
+                            )) || cancel.load(Ordering::Acquire)
                             {
                                 return Err("Roster read cancelled".into());
                             }
@@ -2202,13 +2206,15 @@ pub fn execute_cockpit_with_extensions(
                                 .or_else(|| native_session_context::configured_sources(&startup.db))
                         },
                         &cancel,
-                        publish,
+                        &mut |response| {
+                            publish(bind_roster_file(response, &startup.db, roster_database))
+                        },
                     );
                     // The recent subset still needs a full page even on an idle database.
                     if !loading_older && result.is_ok() && !cancel.load(Ordering::Acquire) {
                         roster_revision = revision.map(|revision| (revision, Instant::now()));
                     }
-                    result
+                    result.map(|response| bind_roster_file(response, &startup.db, roster_database))
                 })
         },
         Arc::clone(&ui_stop),
@@ -2487,6 +2493,21 @@ fn append_roster_notice(catalog: &mut SessionCatalog, status: String) {
     });
 }
 
+fn bind_roster_file(
+    mut response: WorkspaceResponse,
+    db: &std::path::Path,
+    database: Option<roster_refresh::DatabaseStamp>,
+) -> WorkspaceResponse {
+    if let WorkspaceResponse::Sessions(catalog) = &mut response {
+        let current = roster_refresh::database_stamp(db)
+            .and_then(roster_refresh::DatabaseStamp::history_file_binding);
+        catalog.local_history_file = database
+            .and_then(roster_refresh::DatabaseStamp::history_file_binding)
+            .filter(|opened| current == Some(*opened));
+    }
+    response
+}
+
 fn query_roster_page(
     store: &impl HistoryReader,
     before: Option<SessionCursor>,
@@ -2593,6 +2614,7 @@ fn basic_session_catalog(
     });
     SessionCatalog {
         sessions,
+        local_history_file: None,
         older,
         request_continuation: None,
         notice: page
@@ -3634,13 +3656,29 @@ fn load_workspace_history(
             Ok(page)
         }
         HistorySelection::All(view) => {
-            let history = if view == WorkspaceView::Traces {
-                let retained = store.query_projected_history(
+            use agenturm_kernel::retained_history::{FindingProjection, RetainedFindingMode};
+
+            let retained = match view {
+                WorkspaceView::Traces => Some(store.query_projected_history(
                     &query,
                     &HistoryProjection::Traces { trace_id: None },
                     None,
                     None,
-                )?;
+                )?),
+                WorkspaceView::Findings => store.query_retained_findings(
+                    &query,
+                    FindingProjection::Findings { include_reviews },
+                    None,
+                    None,
+                )?,
+                _ => None,
+            };
+            let retained_mode = if retained.is_some() {
+                RetainedFindingMode::Projected
+            } else {
+                RetainedFindingMode::BoundedScan
+            };
+            let history = if let Some(retained) = retained {
                 Snapshot {
                     observations: retained.observations,
                     observations_truncated: retained.has_more,
@@ -3650,6 +3688,7 @@ fn load_workspace_history(
             } else {
                 app.refresh_history_query(store, query)
             };
+            let examined = history.observations.len();
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
             let mut ids = session_evidence::add_workspace_panes(&mut snapshot);
             let host = store.local_host_data().then(|| {
@@ -3698,6 +3737,8 @@ fn load_workspace_history(
                 None
             });
             if view == WorkspaceView::Findings {
+                findings.retained_mode = retained_mode;
+                findings.scanned = examined;
                 findings::include_failed_evaluations(
                     &mut findings,
                     &page.snapshot,
@@ -5929,6 +5970,183 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn roster_file_binding_attaches_and_clears_catalog_proof() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-roster-file-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let page = query_roster_page(&store, None).unwrap();
+        let catalog = basic_session_catalog(&store, &page);
+        let opened = roster_refresh::database_stamp(&db).unwrap();
+        let binding = roster_refresh::database_stamp(&db)
+            .and_then(roster_refresh::DatabaseStamp::history_file_binding);
+        assert!(binding.is_some());
+
+        let response = bind_roster_file(
+            WorkspaceResponse::Sessions(catalog.clone()),
+            &db,
+            Some(opened),
+        );
+        let WorkspaceResponse::Sessions(bound) = response else {
+            panic!("expected roster response");
+        };
+        assert_eq!(bound.local_history_file, binding);
+
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            None,
+            "changed",
+            &[Observation {
+                harness_id: source.clone(),
+                event_id: "changed".into(),
+                revision: 0,
+                identity: agenturm_kernel::ObservationIdentity::session("changed"),
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::Activity {
+                    category: "session_discovered".into(),
+                },
+            }],
+        )
+        .unwrap();
+        drop(store);
+        let response = bind_roster_file(
+            WorkspaceResponse::Sessions(catalog.clone()),
+            &db,
+            Some(opened),
+        );
+        let WorkspaceResponse::Sessions(stale) = response else {
+            panic!("expected roster response");
+        };
+        assert_eq!(stale.local_history_file, None);
+
+        let response = bind_roster_file(WorkspaceResponse::Sessions(catalog), &db, None);
+        let WorkspaceResponse::Sessions(unbound) = response else {
+            panic!("expected roster response");
+        };
+        assert_eq!(unbound.local_history_file, None);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_archive_roster_binding_rejects_in_place_and_atomic_replacement() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-legacy-roster-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let db = directory.join("history.sqlite");
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut identity = agenturm_kernel::ObservationIdentity::session("legacy-session");
+        identity.turn_id = Some("turn".into());
+        identity.operation_id = Some("call".into());
+        let row = Observation {
+            harness_id: source.clone(),
+            event_id: "codex:legacy-session:turn:call:tool".into(),
+            identity,
+            revision: 0,
+            observed_at_unix_ns: 100,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            },
+        };
+        let mut writer = Store::open_collector(&db).unwrap();
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            None,
+            "receipt",
+            std::slice::from_ref(&row),
+        )
+        .unwrap();
+        drop(writer);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "DELETE FROM agenturm_store_meta WHERE key = 'history_identity'",
+                [],
+            )
+            .unwrap();
+
+        let store = Store::open_read_only(&db).unwrap();
+        assert!(Store::history_identity(&store).is_err());
+        let mut catalog = load_session_catalog(&store, &db, None).unwrap();
+        assert_eq!(catalog.sessions.len(), 1);
+        assert!(catalog.sessions[0].history_identity.is_none());
+        assert!(catalog.sessions[0].snapshot_id.incarnation().is_none());
+        let opened = roster_refresh::database_stamp(&db).unwrap();
+        let WorkspaceResponse::Sessions(bound_catalog) =
+            bind_roster_file(WorkspaceResponse::Sessions(catalog), &db, Some(opened))
+        else {
+            panic!("expected roster response");
+        };
+        catalog = bound_catalog;
+        let local_file = catalog.local_history_file.expect("legacy file proof");
+        assert_eq!(
+            Some(local_file),
+            roster_refresh::database_stamp(&db)
+                .and_then(roster_refresh::DatabaseStamp::history_file_binding)
+        );
+        let selected = &catalog.sessions[0];
+        let request = agenturm_ui::InvestigationRead {
+            kind: agenturm_ui::InvestigationKind::Failures,
+            query: String::new(),
+            owner: Some(agenturm_ui::WorkAnchor::from(selected)),
+            history_identity: None,
+            snapshot_id: Some(selected.snapshot_id),
+            cursor: None,
+            selected_history: Some(agenturm_ui::SelectedHistory {
+                local_file: Some(local_file),
+            }),
+        };
+        assert!(matches!(
+            crate::investigate_cli::cockpit::failures(&request, &store, &db),
+            Ok(agenturm_ui::WorkResult::Investigation(_))
+        ));
+
+        let replacement = directory.join("replacement.sqlite");
+        std::fs::copy(&db, &replacement).unwrap();
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&db).unwrap().ino()
+        };
+        std::fs::copy(&replacement, &db).unwrap();
+        let mut changed = std::fs::OpenOptions::new().append(true).open(&db).unwrap();
+        std::io::Write::write_all(&mut changed, b"x").unwrap();
+        drop(changed);
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&db).unwrap().ino(), inode);
+        }
+        assert!(matches!(
+            crate::investigate_cli::cockpit::failures(&request, &store, &db),
+            Err(error) if error.contains("Selected history changed")
+        ));
+        std::fs::rename(&replacement, &db).unwrap();
+        assert!(matches!(
+            crate::investigate_cli::cockpit::failures(&request, &store, &db),
+            Err(error) if error.contains("Selected history changed")
+        ));
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn standalone_registered_provider_label_reaches_session_catalog() {
         use serde_json::json;
         use std::fs;
@@ -6493,6 +6711,126 @@ mod tests {
         let pane = page.initial_pane.as_ref().unwrap();
         assert_eq!(page.evidence_tables[pane].rows.len(), 1);
         assert!(page.features.continuation.is_none());
+    }
+
+    #[test]
+    fn workspace_findings_keeps_nonfailure_diagnostics_requests_and_evaluation_support() {
+        use agenturm_kernel::native_review::{
+            NativeRequest, NativeRequestKind, NativeRequestState,
+        };
+        use agenturm_kernel::retained_history::RetainedFindingMode;
+
+        let mut store = Store::open(":memory:").unwrap();
+        let trace_source = ExtensionId::parse("otlp.fixture").unwrap();
+        let trace_id = "a".repeat(32);
+        let span_id = "b".repeat(16);
+        let trace = Observation {
+            harness_id: trace_source.clone(),
+            event_id: format!("otlp:{trace_id}:{span_id}"),
+            revision: 0,
+            identity: agenturm_kernel::ObservationIdentity::session("trace-session"),
+            observed_at_unix_ns: 2,
+            kind: ObservationKind::TraceSpan(agenturm_kernel::TraceSpan {
+                trace_id: trace_id.clone(),
+                span_id,
+                parent_span_id: None,
+                target_source_id: None,
+                target_operation_id: None,
+                started_at_unix_ns: 1,
+                status: agenturm_kernel::TraceStatus::Ok,
+            }),
+        };
+        ObservationStore::commit(&mut store, trace_source.as_str(), None, "trace", &[trace])
+            .unwrap();
+        store
+            .import_eval_outcomes(
+                &trace_source,
+                &[agenturm_store::EvalOutcome {
+                    trace_id,
+                    passed: false,
+                    task_id: None,
+                    provider_model: None,
+                    scores: Vec::new(),
+                }],
+            )
+            .unwrap();
+
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        let seed = |event_id: &str, time, kind| {
+            let mut identity = agenturm_kernel::ObservationIdentity::session("session");
+            identity.turn_id = Some("turn".into());
+            Observation {
+                harness_id: source.clone(),
+                event_id: event_id.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: time,
+                kind,
+            }
+        };
+        let mut observations = vec![
+            Observation {
+                identity: agenturm_kernel::ObservationIdentity::source(),
+                ..seed(
+                    "diagnostic",
+                    3,
+                    ObservationKind::Diagnostic {
+                        code: "possible_source_gap".into(),
+                        severity: "warning".into(),
+                    },
+                )
+            },
+            seed(
+                "approval",
+                4,
+                ObservationKind::NativeRequest(NativeRequest {
+                    request_id: "c".repeat(64),
+                    request_kind: NativeRequestKind::Approval,
+                    state: NativeRequestState::Requested,
+                }),
+            ),
+            seed(
+                "failure",
+                5,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+            ),
+        ];
+        observations.extend((0..INSPECT_PAGE_SIZE + 10).map(|i| {
+            seed(
+                &format!("routine-{i:03}"),
+                10 + i as u64,
+                ObservationKind::Message {
+                    role: "assistant".into(),
+                },
+            )
+        }));
+        ObservationStore::commit(&mut store, source.as_str(), None, "native", &observations)
+            .unwrap();
+        let page = load_workspace_history(
+            &mut AgenturmApp::empty_composition(),
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            HistorySelection::All(WorkspaceView::Findings),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(page.features.continuation.is_none());
+        let (_, findings) = page.features.findings.unwrap();
+        assert_eq!(findings.retained_mode, RetainedFindingMode::Projected);
+        assert_eq!(findings.scanned, 4);
+        assert!(!findings.evaluation_partial);
+        assert_eq!(
+            findings
+                .groups
+                .iter()
+                .map(|group| group.kind)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["Check", "Diagnostic", "Evaluation", "Request"]),
+        );
     }
 
     #[test]

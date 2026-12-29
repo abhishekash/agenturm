@@ -1,7 +1,7 @@
 //! Resolve only explicitly attributed, retained OTLP execution scope.
 
 use super::*;
-use agenturm_kernel::retained_history::HistoryProjection;
+use agenturm_kernel::retained_history::{FindingProjection, HistoryProjection};
 use agenturm_kernel::{ObservationPosition, ReadSnapshot};
 
 const MAX_TRACE_SCOPE_ROWS: usize = 4096;
@@ -13,6 +13,7 @@ pub(super) enum TraceLink<'a> {
     McpOperation(&'a str),
     Projected(&'a HistoryProjection),
     Review,
+    Findings(FindingProjection),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

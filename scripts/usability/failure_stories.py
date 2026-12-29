@@ -2,8 +2,8 @@
 """Replay failure triage against disposable synthetic archives.
 
 Run one story with --story NAME or all stories by default. The default checks
-retained fixture evidence. Add --baseline for the known dcb8ab46 cockpit
-behavior; those PTY assertions should change when the corresponding UI is fixed.
+retained fixture evidence and fixed cockpit paths. Add --baseline to replay
+the known dcb8ab46 behavior instead of the corresponding fixed paths.
 
 Stories: recovered (QA-01), older-page (QA-02), owner-match (QA-03/06),
 workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
@@ -15,8 +15,10 @@ workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
 import argparse
 import json
 import re
+import shutil
+import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -37,8 +39,8 @@ def private_free(text):
 
 
 @contextmanager
-def cockpit(fixture, size):
-    with terminal(fixture, *size) as send:
+def cockpit(fixture, size, *, live=False, monochrome=False, verify_exit=False):
+    with terminal(fixture, *size, live=live, monochrome=monochrome) as send:
         def key(value):
             send("key", key=value)
             if value == "\x1b":
@@ -52,9 +54,11 @@ def cockpit(fixture, size):
             send("resize", width=width, height=height)
 
         yield key, wait, resize
+        if verify_exit:
+            send("wait-exit")
 
 
-def recovered_fixture(root, binaries, *, newer=0):
+def recovered_fixture(root, binaries, *, newer=0, replacement=False):
     f = Fixture(root, binaries)
     start = datetime.now(UTC) - timedelta(minutes=1)
 
@@ -68,11 +72,12 @@ def recovered_fixture(root, binaries, *, newer=0):
     rows = [
         {"type": "session", "id": RECOVERED_SESSION, "timestamp": stamp(0)},
         message(1, "request", "user", content=PROMPT),
-        message(2, "failed-test", "bashExecution", command="cargo test -p checkout", exitCode=1,
+        message(2, "failed-test", "bashExecution", command="cargo test -p checkout", exitCode=0 if replacement else 1,
                 cancelled=False, output=CANARY),
         message(3, "passing-retry", "bashExecution", command="cargo test -p checkout", exitCode=0,
                 cancelled=False),
-        message(4, "completed", "assistant", stopReason="stop", content=[{"type": "text", "text": "Recovered"}]),
+        message(4, "completed", "assistant", stopReason="error" if replacement else "stop",
+                content=[{"type": "text", "text": "Synthetic provider outcome"}]),
     ]
     for i in range(newer):
         rows.append(message(5 + i, f"routine-{i}", "assistant", stopReason="stop",
@@ -118,12 +123,15 @@ def failed_test(candidates):
     )
     check = next(row for row in candidates if row["kind"] == "check")
     tool = next(row for row in candidates if row["kind"] == "tool")
+    check_origin, check_suffix = check["position"]["event_id"].rsplit(":", 1)
+    tool_origin, tool_suffix = tool["position"]["event_id"].rsplit(":", 1)
     require(
         check["identity"] == tool["identity"]
-        and check["identity"]["operation_id"]
+        and (check["identity"]["operation_id"] or "").startswith("pi-shell/")
         and check["position"]["observed_at_unix_ns"] == tool["position"]["observed_at_unix_ns"]
-        and check["position"]["event_id"] != tool["position"]["event_id"],
-        "two failure signals must prove one operation with distinct event identities",
+        and check_origin == tool_origin and check_origin.startswith("pi:")
+        and (check_suffix, tool_suffix) == ("check", "shell"),
+        "two failure signals must prove the same Pi shell record",
     )
     return check
 
@@ -185,6 +193,97 @@ def recovered(root, binaries, baseline):
                 key("7")
                 wait("2 groups · 2 occurrences", "test · failed", "shell · failed")
                 check_receipt(key, wait, size, check)
+        return
+
+    scope = "Pi session · Pi · Selected session"
+    for size, monochrome in [(size, False) for size in SIZES] + [((80, 24), True)]:
+        with cockpit(f, size, monochrome=monochrome, verify_exit=True) as (key, wait, resize):
+            agent = wait("Pi session", "Ready", "saved history", "Prompt history", "Recorded failures")
+            actions = "\n".join(agent.splitlines()[-7:])
+            require(re.search(r"\bP +Prompt history", actions) and re.search(r"\bN +Recorded failures", actions),
+                    f"direct actions missing or clipped at {size}\n{agent}")
+            key("E")
+            chip = "E Failed/interrupted runs"
+            wait(f"[{chip} 0]", "No matching failed/interrupted runs", "E clears the run filter",
+                 absent=("Pi session",))
+            key("E")
+            wait("›   Pi session", "Ready")
+            key("P")
+            wait("Prompt", PROMPT)
+            key("\x1b")
+            wait("›   Pi session", "Ready")
+            key("/Pi\r")
+            narrowed = wait("/  Pi", "1 shown", "›   Pi session", "Esc clear search")
+
+            key("N")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back",
+                 absent=("All authorized sources", "s scope", "Tab mode"))
+            key("s\t")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", absent=("All authorized sources",))
+            if size == (80, 24) and not monochrome:
+                resize(60, 18)
+                wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+                resize(*size)
+                wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+            key("\x1b")
+            restored = wait("›   Pi session", "Ready", "1 shown", "Esc clear search",
+                            absent=("Investigate retained history",))
+            require(restored.splitlines()[-4:] == narrowed.splitlines()[-4:],
+                    f"search or roster position changed after Esc at {size}\n{restored}")
+
+            key(":recorded failures")
+            wait("Command palette", "› Recorded failures", "N · Search")
+            key("\r")
+            wait("Recorded failures", scope, "Check failed", "Tool failed", "Esc back")
+            key("\x1b")
+            wait("›   Pi session", "Ready", "Esc clear search")
+            key("q")
+    print("recovered: recorded-failure key/palette, pinned scope, Esc, resize, monochrome and PTY exit")
+    check_replaced_archive(binaries, overwrite=False)
+    check_replaced_archive(binaries, overwrite=True)
+
+
+def check_replaced_archive(binaries, *, overwrite):
+    with tempfile.TemporaryDirectory(prefix="agenturm-failure-replacement-") as root:
+        original_dir = Path(root) / "original"
+        replacement_dir = Path(root) / "replacement"
+        original_dir.mkdir()
+        replacement_dir.mkdir()
+        original = recovered_fixture(original_dir, binaries)
+        original_rows, original_coverage = failure_page(original, RECOVERED_SOURCE, RECOVERED_SESSION)
+        failed_test(original_rows)
+        replacement = recovered_fixture(replacement_dir, binaries, replacement=True)
+        candidates, coverage = failure_page(replacement, RECOVERED_SOURCE, RECOVERED_SESSION)
+        require(coverage["snapshot_id"] == original_coverage["snapshot_id"],
+                "replacement must reuse the numeric snapshot")
+        require([row["kind"] for row in candidates] == ["lifecycle"],
+                "replacement must carry a different failure for the same scope")
+        with cockpit(original, (80, 24), verify_exit=True) as (key, wait, _):
+            wait("›   Pi session", "Ready", "Recorded failures")
+            key("p")
+            wait("Paused")
+            key("N")
+            wait("Check failed", "Tool failed")
+            key("\x1b")
+            wait("Paused", "Ready")
+            if overwrite:
+                inode = original.db.stat().st_ino
+                shutil.copyfile(replacement.db, original.db)
+                require(original.db.stat().st_ino == inode, "in-place control must keep the original inode")
+            else:
+                replacement.db.replace(original.db)
+            key("N")
+            wait("Selected history changed", absent=("Check failed", "Lifecycle failed"))
+            key("\x1b")
+            key("p")
+            key("R")
+            wait("Pi session", "Failed", absent=("Ready", "Paused"))
+            key("N")
+            wait("Lifecycle failed", absent=("Check failed", "Selected history changed"))
+            key("\x1b")
+            key("q")
+    mode = "in-place" if overwrite else "atomic"
+    print(f"recovered: {mode} same-snapshot replacement rejected until roster refresh")
 
 
 def older_page(root, binaries, baseline):
@@ -194,6 +293,10 @@ def older_page(root, binaries, baseline):
     rows, page = failure_page(f, RECOVERED_SOURCE, RECOVERED_SESSION, *options)
     if baseline:
         require(not rows and not page["scope_exhausted"], "first retained scan did not reproduce the empty batch")
+    else:
+        require(page.get("read_mode") == "projected" and page["scope_exhausted"],
+                "local failure projection did not exhaust the small matching scope")
+        failed_test(rows)
     snapshot = page["snapshot_id"]
     for _ in range(10):
         if page["scope_exhausted"]:
@@ -217,6 +320,24 @@ def older_page(root, binaries, baseline):
             key("]")
             wait("2 groups · 2 occurrences", "test · failed", "shell · failed", absent=("No findings",))
             check_receipt(key, wait, size, check)
+    else:
+        for size in SIZES:
+            with cockpit(f, size) as (key, wait, _):
+                wait("Pi session")
+                key("7")
+                wait("end of scope", "test · failed",
+                     absent=("No findings", "] Older page"))
+        collector_db = f.home / ".local/state/agenturm-rust/history.sqlite"
+        collector_db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(sqlite3.connect(f.db)) as archive, closing(sqlite3.connect(collector_db)) as collector:
+            archive.backup(collector)
+        collector_db.chmod(0o600)
+        with cockpit(f, (80, 24), live=True) as (key, wait, _):
+            wait("Pi session", "Enable local OpenTelemetry tracing")
+            key("\x1b")
+            wait("Pi session", absent=("Enable local OpenTelemetry tracing",))
+            key("7")
+            wait("end of scope", "test · failed", absent=("No findings", "] Older page"))
 
 
 def is_scoped_pi_result(screen, width, coverage):
@@ -234,8 +355,9 @@ def is_scoped_pi_result(screen, width, coverage):
 
 
 def owner_match(root, binaries, baseline):
-    """QA-03/06: an older matching owner opens the newer sibling in a source group."""
-    f = seed(root, binaries, newer_log_owner=NEWER_OWNER)
+    """QA-03/06: an exact older owner wins over a newer prefix collision."""
+    foreign_owner = NEWER_OWNER if baseline else f"{SESSION}-suffix"
+    f = seed(root, binaries, newer_log_owner=foreign_owner)
     anchors = f.data("task", "list", "--search", TITLE, "--all", "--limit", "10")["items"]
     require(
         {(t["anchor"]["source_id"], t["anchor"]["session_id"], Path(t["workspace_directory"]).name)
@@ -251,7 +373,7 @@ def owner_match(root, binaries, baseline):
         return error_logs[0]["position"]
 
     intended = log_for(SESSION)
-    other = log_for(NEWER_OWNER)
+    other = log_for(foreign_owner)
     require(
         intended["observed_at_unix_ns"] < other["observed_at_unix_ns"]
         and intended["event_id"] != other["event_id"],
@@ -324,6 +446,81 @@ def owner_match(root, binaries, baseline):
                         f"the widened result lost its pinned scope:\n{wide}")
                 key("\x1b")
                 wait("1 shown", "Checkout review")
+        return
+
+    for size in SIZES[:2]:
+        with cockpit(f, size) as (key, wait, _):
+            wait(TITLE)
+            key("7")
+            wait("Recorded error log")
+            key(f"/{SESSION} error log\r")
+            wait("Filter page:", "Recorded error log", absent=("Reported span error",))
+            key("\r")
+            wait("1 matching / 2", "Observed", "o show others", absent=(SESSION, foreign_owner))
+            key("\r")
+            top = wait("Exact retained occurrence", "Runtime  OTLP", "Observed",
+                       "Signal  Error log · Recorded error log", "Action / target  Not reported",
+                       absent=(TITLE, intended["event_id"], other["event_id"]))
+            require(re.search(r"Observed\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", top),
+                    f"error log lacks readable observed time:\n{top}")
+            key("#")
+            screen = wait("References", f"Source  {OTLP}", "Revision  0")
+            assert_reference(screen, "Event", intended["event_id"])
+            assert_reference(screen, "Snapshot", intended["snapshot_id"])
+            wait(f"Session  {SESSION}", absent=(foreign_owner,))
+            key("\x1b")
+            wait("Exact retained occurrence")
+            key("\x1b")
+            wait("1 matching / 2", "o show others")
+            key("o")
+            wait("All 2 occurrences", "outside filter", "o matches only")
+            key("k")
+            key("\r")
+            wait("Exact retained occurrence")
+            key("#")
+            screen = wait("References", f"Session  {foreign_owner}")
+            assert_reference(screen, "Event", other["event_id"])
+            for _ in range(3):
+                key("\x1b")
+            wait("Filter page:", "Recorded error log")
+
+            key("1")
+            wait(TITLE)
+            key(f"/{PI}\r")
+            wait("1 shown", TITLE, "Pi", "Ready")
+            key(":")
+            wait("Command palette")
+            key("Investigate failures\r")
+            wait("Investigate retained history", f"{TITLE} · Pi", "Selected session",
+                 "Press Enter to search", absent=("payments-web", "payments-api"))
+            key("\r")
+            screen = wait(TITLE, "Check failed · test", "Tool failed · shell",
+                          absent=("Claude Code", "All authorized sources", SESSION, PI))
+            require("2 matches /" in screen or "2 recorded matches" in screen,
+                    f"expected two results in the exact Pi scope:\n{screen}")
+            require(re.search(r"Pi · \d{4}-\d\d-\d\d \d\d:\d\d:\d\d", screen),
+                    f"Pi result lacks readable observed time:\n{screen}")
+            key("#")
+            screen = wait("References", f"Source  {PI}", f"Session  {SESSION}")
+            assert_reference(screen, "Event", pi_candidates[0]["position"]["event_id"])
+            assert_reference(screen, "Snapshot", coverage["snapshot_id"])
+            key("\x1b")
+            wait("Check failed · test", f"{TITLE} · Pi")
+            key("s")
+            wait("All authorized sources", "Press Enter to search")
+            key("\r")
+            wait("All authorized sources", f"{TITLE} · Pi", f"{TITLE} · Claude Code",
+                 absent=(SESSION, CLAUDE))
+            key("\x1b[B" * 3)
+            wait("MCP failed · github / search_code", absent=(SESSION, CLAUDE))
+            claude_calls, _ = failure_page(f, CLAUDE, SESSION, "--kind", "mcp")
+            key("#")
+            receipt = wait("References", f"Source  {CLAUDE}", f"Session  {SESSION}")
+            assert_reference(receipt, "Event", claude_calls[0]["position"]["event_id"])
+            key("\x1b")
+            wait("MCP failed · github / search_code")
+            key("\x1b")
+            wait("1 shown", TITLE, "Pi", "Ready")
 
 
 def workers(root, binaries, baseline):
@@ -486,6 +683,25 @@ def mcp_count(root, binaries, baseline):
             screen = wait("MCP servers", "Page calls", "Errors", "Counts cover loaded calls")
             require(re.search(r"github\s+Observed\b.*\s2\s+1$", screen, re.MULTILINE),
                     "expected two page calls and one error for the single invocation")
+        return
+    for size in SIZES[:2]:
+        with cockpit(f, size) as (key, wait, _):
+            wait(TITLE)
+            key("3")
+            wait("MCP · 2 records on page", "search_code", "started", "failed")
+            key("i")
+            screen = wait("MCP servers", "Records", "Error records", "one invocation can have several",
+                          absent=("Page calls",))
+            require(re.search(r"github\s+Observed\b.*\s2\s+1$", screen, re.MULTILINE),
+                    f"expected two page records and one error record for the single invocation:\n{screen}")
+            key("7")
+            wait("test · failed", "signals", absent=("shell · failed",))
+            key("/test\r")
+            wait("Filter page:", "test · failed")
+            key("\r")
+            wait("1 occurrence · test · failed", "2 signals", TITLE, "Pi")
+            key("\r")
+            wait("Exact retained occurrence", "Signals  2 for this operation", "Also recorded  Tool · shell · failed")
 
 
 STORIES = {
@@ -503,7 +719,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin-dir", required=True, type=Path, help="directory with Agenturm, host, Pi and Claude adapters")
     parser.add_argument("--story", action="append", choices=STORIES, help="run only this story (repeatable)")
-    parser.add_argument("--baseline", action="store_true", help="also assert the known dcb8ab46 PTY behavior")
+    parser.add_argument("--baseline", action="store_true", help="assert the known dcb8ab46 PTY behavior")
     args = parser.parse_args()
     for name in args.story or STORIES:
         with tempfile.TemporaryDirectory(prefix=f"agenturm-failure-{name}-") as root:

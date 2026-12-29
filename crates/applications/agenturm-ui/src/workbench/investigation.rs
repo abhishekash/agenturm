@@ -2,7 +2,10 @@
 
 use super::WorkAnchor;
 use crate::theme;
+use crate::time_format;
+use crate::workspace::command_center::CatalogLabels;
 use crate::{heading_style, label_style, panel, surface, visible_text};
+use agenturm_kernel::retained_history::RetainedFindingMode;
 use agenturm_kernel::{ObservationPosition, ReadSnapshot};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -64,6 +67,19 @@ pub struct InvestigationRead {
     pub history_identity: Option<String>,
     pub snapshot_id: Option<ReadSnapshot>,
     pub cursor: Option<String>,
+    pub selected_history: Option<SelectedHistory>,
+}
+
+/// A shortcut must prove its selected history even when an older archive has
+/// no persisted history identity.
+pub struct SelectedHistory {
+    pub local_file: Option<LocalHistoryFile>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalHistoryFile {
+    pub identity: [u8; 32],
+    pub version: [u8; 32],
 }
 
 pub struct InvestigationMatch {
@@ -71,7 +87,10 @@ pub struct InvestigationMatch {
     pub session: Option<String>,
     pub turn: Option<String>,
     pub worker: Option<String>,
+    pub operation: Option<String>,
     pub label: &'static str,
+    /// Recorded category or named tool, without captured arguments or output.
+    pub action: Option<String>,
     pub source_reference: Option<String>,
 }
 
@@ -83,6 +102,7 @@ pub struct InvestigationPage {
     pub verified: Option<usize>,
     pub unavailable: usize,
     pub next_cursor: Option<String>,
+    pub failure_mode: Option<RetainedFindingMode>,
 }
 
 pub(crate) enum InvestigationInput {
@@ -101,6 +121,8 @@ pub(crate) struct Investigation {
     history_identity: Option<String>,
     snapshot_id: Option<ReadSnapshot>,
     all_sources: bool,
+    recorded_failures: bool,
+    local_history_file: Option<LocalHistoryFile>,
     kind: usize,
     query: String,
     page: Option<InvestigationPage>,
@@ -108,6 +130,7 @@ pub(crate) struct Investigation {
     page_number: usize,
     advancing: bool,
     selection: ListState,
+    references: Option<u16>,
 }
 
 const MAX_PREVIOUS_PAGES: usize = 4;
@@ -120,6 +143,8 @@ impl Investigation {
     ) -> Self {
         Self {
             all_sources: owner.is_none(),
+            recorded_failures: false,
+            local_history_file: None,
             owner,
             history_identity,
             snapshot_id,
@@ -130,7 +155,32 @@ impl Investigation {
             page_number: 0,
             advancing: false,
             selection: ListState::default(),
+            references: None,
         }
+    }
+
+    pub fn recorded_failures(
+        owner: WorkAnchor,
+        history_identity: Option<String>,
+        snapshot_id: ReadSnapshot,
+        local_history_file: Option<LocalHistoryFile>,
+    ) -> Self {
+        let mut investigation = Self::new(Some(owner), history_identity, Some(snapshot_id));
+        investigation.recorded_failures = true;
+        investigation.local_history_file = local_history_file;
+        investigation
+    }
+
+    fn needs_worker_turn(&self) -> bool {
+        self.recorded_failures
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.worker.is_some() && owner.turn.is_none())
+    }
+
+    pub fn initial_failure_read(&self) -> Option<Box<InvestigationRead>> {
+        (!self.needs_worker_turn()).then(|| self.request(None))
     }
 
     pub fn apply(&mut self, page: InvestigationPage) {
@@ -150,6 +200,7 @@ impl Investigation {
             self.page_number = 1;
         }
         self.advancing = false;
+        self.references = None;
         self.selection = ListState::default().with_selected((!page.rows.is_empty()).then_some(0));
         self.page = Some(page);
     }
@@ -159,12 +210,17 @@ impl Investigation {
         self.previous.clear();
         self.page_number = 0;
         self.advancing = false;
+        self.references = None;
     }
 
-    fn request(&self, cursor: Option<String>) -> InvestigationInput {
+    fn selected_row(&self) -> Option<&InvestigationMatch> {
+        self.page.as_ref()?.rows.get(self.selection.selected()?)
+    }
+
+    fn request(&self, cursor: Option<String>) -> Box<InvestigationRead> {
         let kind = InvestigationKind::ALL[self.kind];
         let all = !kind.is_private() && self.all_sources;
-        InvestigationInput::Read(Box::new(InvestigationRead {
+        Box::new(InvestigationRead {
             kind,
             query: if kind.is_private() {
                 self.query.clone()
@@ -175,15 +231,27 @@ impl Investigation {
             history_identity: self.history_identity.clone(),
             snapshot_id: self.snapshot_id,
             cursor,
-        }))
+            selected_history: self.recorded_failures.then_some(SelectedHistory {
+                local_file: self.local_history_file,
+            }),
+        })
     }
 
     pub fn key(&mut self, event: KeyEvent, loading: bool) -> InvestigationInput {
         let key = crate::keymap::plain(event).unwrap_or(KeyCode::Null);
+        if let Some(scroll) = &mut self.references {
+            match key {
+                KeyCode::Esc | KeyCode::F(3) | KeyCode::Char('#') => self.references = None,
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                _ => {}
+            }
+            return InvestigationInput::Handled;
+        }
         if key == KeyCode::Esc {
             return InvestigationInput::Close;
         }
-        if loading {
+        if loading || self.needs_worker_turn() {
             return InvestigationInput::Handled;
         }
         let kind = InvestigationKind::ALL[self.kind];
@@ -194,7 +262,7 @@ impl Investigation {
             MAX_INVESTIGATION_QUERY_BYTES
         };
         match key {
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab | KeyCode::BackTab if !self.recorded_failures => {
                 let modes = InvestigationKind::ALL.len();
                 let advance = if key == KeyCode::Tab { 1 } else { modes - 1 };
                 self.kind = (self.kind + advance) % modes;
@@ -202,7 +270,7 @@ impl Investigation {
                 self.reset_pages();
                 return InvestigationInput::Edited;
             }
-            KeyCode::Char('s') if !private && self.owner.is_some() => {
+            KeyCode::Char('s') if !self.recorded_failures && !private && self.owner.is_some() => {
                 self.all_sources = !self.all_sources;
                 self.reset_pages();
                 return InvestigationInput::Edited;
@@ -220,14 +288,20 @@ impl Investigation {
                     };
                 }
                 self.reset_pages();
-                return self.request(None);
+                return InvestigationInput::Read(self.request(None));
+            }
+            KeyCode::Char('#') | KeyCode::F(3)
+                if (!private || key == KeyCode::F(3)) && self.selected_row().is_some() =>
+            {
+                self.references = Some(0);
+                return InvestigationInput::Handled;
             }
             KeyCode::PageDown
                 if let Some(next) =
                     self.page.as_ref().and_then(|page| page.next_cursor.clone()) =>
             {
                 self.advancing = true;
-                return self.request(Some(next));
+                return InvestigationInput::Read(self.request(Some(next)));
             }
             KeyCode::PageUp if !self.previous.is_empty() => {
                 if let Some(previous) = self.previous.pop() {
@@ -264,13 +338,26 @@ impl Investigation {
         InvestigationInput::Handled
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, loading: bool, status: Option<&str>) {
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        loading: bool,
+        status: Option<&str>,
+        labels: &CatalogLabels,
+    ) {
         let area = frame.area();
         if area.width < crate::MIN_WIDTH || area.height < crate::MIN_HEIGHT {
             frame.render_widget(
                 Paragraph::new("Terminal too small · resize · Esc back"),
                 area,
             );
+            return;
+        }
+        if let Some(scroll) = self.references
+            && let Some(row) = self.selected_row()
+        {
+            let max_scroll = draw_references(frame, row, labels, scroll);
+            self.references = Some(scroll.min(max_scroll));
             return;
         }
         let [header, body, footer] = Layout::vertical([
@@ -283,18 +370,24 @@ impl Investigation {
         let scope = if !kind.is_private() && self.all_sources {
             "All authorized sources".to_owned()
         } else if let Some(owner) = &self.owner {
-            let mut text = format!(
-                "{} / {}",
-                visible_text(&owner.source),
-                visible_text(&owner.session)
-            );
-            if let Some(turn) = &owner.turn {
-                text.push_str(&format!(" / {}", visible_text(turn)));
+            let (task, runtime) =
+                labels.evidence_owner(&owner.source, Some(&owner.session), owner.worker.as_deref());
+            let scope = if owner.turn.is_some() {
+                "Exact turn"
+            } else if owner.worker.is_some() {
+                "Selected worker"
+            } else {
+                "Selected session"
+            };
+            if task.split(" · ").any(|part| part == runtime.as_ref()) {
+                format!("{} · {scope}", visible_text(task))
+            } else {
+                format!(
+                    "{} · {} · {scope}",
+                    visible_text(task),
+                    visible_text(&runtime)
+                )
             }
-            if let Some(worker) = &owner.worker {
-                text.push_str(&format!(" / {}", visible_text(worker)));
-            }
-            text
         } else {
             "Select a session or turn for private searches".into()
         };
@@ -307,10 +400,14 @@ impl Investigation {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled("Investigate retained history", heading_style()),
-                Line::from(vec![
-                    Span::styled(kind.label(), heading_style()),
-                    Span::raw("  ·  Tab mode"),
-                ]),
+                if self.recorded_failures {
+                    Line::styled(crate::keymap::RECORDED_FAILURES_LABEL, heading_style())
+                } else {
+                    Line::from(vec![
+                        Span::styled(kind.label(), heading_style()),
+                        Span::raw("  ·  Tab mode"),
+                    ])
+                },
                 Line::from(scope),
                 query,
             ])
@@ -322,30 +419,18 @@ impl Investigation {
             .iter()
             .flat_map(|page| page.rows.iter())
             .map(|row| {
-                let owner = row.session.as_deref().map_or_else(
-                    || visible_text(&row.position.harness_id),
-                    |session| {
-                        format!(
-                            "{} / {}",
-                            visible_text(&row.position.harness_id),
-                            visible_text(session)
-                        )
-                    },
-                );
-                let mut occurrence = format!(
-                    "{} · rev {}",
-                    visible_text(&row.position.event_id),
-                    row.position.revision
-                );
-                if let Some(turn) = &row.turn {
-                    occurrence.push_str(&format!(" · turn {}", visible_text(turn)));
-                }
-                if let Some(worker) = &row.worker {
-                    occurrence.push_str(&format!(" · worker {}", visible_text(worker)));
-                }
+                let (task, runtime) = row.owner(labels);
                 ListItem::new(vec![
-                    Line::from(format!("{} · {owner}", row.label)),
-                    Line::styled(occurrence, label_style()),
+                    Line::from(visible_text(task)),
+                    Line::styled(
+                        format!(
+                            "{} · {}",
+                            visible_text(&runtime),
+                            time_format::timestamp(row.position.observed_at_unix_ns)
+                        ),
+                        label_style(),
+                    ),
+                    Line::from(format!("{} · {}", row.label, row.action_text())),
                 ])
             });
         let block = panel(" Evidence metadata ");
@@ -359,17 +444,39 @@ impl Investigation {
             &mut self.selection,
         );
         if self.page.as_ref().is_none_or(|page| page.rows.is_empty()) {
-            let empty = if loading {
+            let empty = if self.needs_worker_turn() {
+                "Worker-wide failure search is unavailable.\nOpen session details and use T to select an exact worker turn, then Ctrl+F and Enter to search."
+            } else if loading {
                 "Searching retained evidence…"
-            } else if self.page.is_some() {
-                "No matches on this bounded page."
             } else {
-                "Press Enter to search."
+                match self.page.as_ref() {
+                    Some(page) if page.failure_mode.is_some() && page.next_cursor.is_some() => {
+                        "No failures on this page. PgDn searches older history."
+                    }
+                    Some(page) if page.failure_mode == Some(RetainedFindingMode::Projected) => {
+                        "No failures in the remaining retained scope."
+                    }
+                    Some(page) if page.failure_mode == Some(RetainedFindingMode::BoundedScan) => {
+                        "No failures on this page. Observation scan exhausted."
+                    }
+                    Some(_) => "No matches on this bounded page.",
+                    None => "Press Enter to search.",
+                }
             };
-            frame.render_widget(Paragraph::new(empty), inner);
+            frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: true }), inner);
         }
         let coverage = self.page.as_ref().map(|page| {
-            let mut text = format!("{} matches / {} inspected", page.rows.len(), page.inspected);
+            let mut text = match page.failure_mode {
+                Some(RetainedFindingMode::Projected) => {
+                    format!("{} recorded matches", page.rows.len())
+                }
+                Some(RetainedFindingMode::BoundedScan) => format!(
+                    "{} matches / {} scanned · may include older revisions",
+                    page.rows.len(),
+                    page.inspected
+                ),
+                None => format!("{} matches / {} inspected", page.rows.len(), page.inspected),
+            };
             if let Some(verified) = page.verified {
                 text.push_str(&format!(
                     " · {verified} verified / {} unavailable",
@@ -381,13 +488,16 @@ impl Investigation {
         let status = status
             .map(visible_text)
             .or_else(|| loading.then(|| "Searching retained evidence…".into()))
+            .or_else(|| {
+                self.needs_worker_turn()
+                    .then(|| "Unavailable · exact worker turn required".into())
+            })
             .or(coverage)
             .unwrap_or_else(|| "Bounded retained evidence · page-local results".into());
-        let snapshot = self.page.as_ref().map_or_else(String::new, |page| {
+        let page_status = self.page.as_ref().map_or_else(String::new, |page| {
             format!(
-                "Page {} · Snapshot {}{}",
+                "Page {}{}",
                 self.page_number,
-                page.snapshot_id,
                 if page.next_cursor.is_none() {
                     " · end of scope"
                 } else {
@@ -395,7 +505,7 @@ impl Investigation {
                 }
             )
         });
-        let scope_hint = if !kind.is_private() && self.owner.is_some() {
+        let scope_hint = if !self.recorded_failures && !kind.is_private() && self.owner.is_some() {
             " · s scope"
         } else {
             ""
@@ -412,26 +522,103 @@ impl Investigation {
             paging.push_str(" · PgDn more");
         }
         let enter = if self
-            .page
-            .as_ref()
-            .and_then(|page| page.rows.get(self.selection.selected()?))
+            .selected_row()
             .is_some_and(|row| row.source_reference.is_some())
         {
             "Enter open source"
         } else {
             "Enter search"
         };
-        let keys = format!("{enter}{scope_hint}{paging} · Esc back");
+        let references = match (self.selected_row().is_some(), kind.is_private()) {
+            (true, true) => " · F3 refs",
+            (true, false) => " · # refs",
+            (false, _) => "",
+        };
+        let keys = if self.needs_worker_turn() {
+            "Esc back".to_owned()
+        } else {
+            format!("{enter}{references}{scope_hint}{paging} · Esc back")
+        };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(status, crate::theme::muted()),
                 crate::components::legend(&keys, footer),
-                Line::styled(snapshot, crate::theme::muted()),
+                Line::styled(page_status, crate::theme::muted()),
             ])
             .wrap(Wrap { trim: true }),
             footer,
         );
     }
+}
+
+impl InvestigationMatch {
+    fn owner<'a>(&self, labels: &'a CatalogLabels) -> (&'a str, std::borrow::Cow<'a, str>) {
+        labels.evidence_owner(
+            &self.position.harness_id,
+            self.session.as_deref(),
+            self.worker.as_deref(),
+        )
+    }
+
+    fn action_text(&self) -> String {
+        self.action
+            .as_deref()
+            .map_or_else(|| "Action not reported".into(), visible_text)
+    }
+}
+
+fn draw_references(
+    frame: &mut Frame,
+    row: &InvestigationMatch,
+    labels: &CatalogLabels,
+    scroll: u16,
+) -> u16 {
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    let block = panel(" References ");
+    let inner = block.inner(body);
+    let (task, runtime) = row.owner(labels);
+    let position = &row.position;
+    let mut fields = vec![
+        ("Task", visible_text(task)),
+        ("Runtime", visible_text(&runtime)),
+        (
+            "Observed",
+            time_format::timestamp(position.observed_at_unix_ns),
+        ),
+        ("Result", format!("{} · {}", row.label, row.action_text())),
+        ("Source", visible_text(&position.harness_id)),
+        ("Event", visible_text(&position.event_id)),
+        ("Revision", position.revision.to_string()),
+        ("Snapshot", position.snapshot_id.to_string()),
+        ("Observed Unix ns", position.observed_at_unix_ns.to_string()),
+    ];
+    for (label, value) in [
+        ("Session", row.session.as_deref()),
+        ("Turn", row.turn.as_deref()),
+        ("Worker", row.worker.as_deref()),
+        ("Operation", row.operation.as_deref()),
+    ] {
+        fields.extend(value.map(|value| (label, visible_text(value))));
+    }
+    let lines: Vec<_> = fields
+        .into_iter()
+        .flat_map(|(label, value)| {
+            crate::wrap_display_width(&format!("{label}  {value}"), usize::from(inner.width))
+        })
+        .collect();
+    let max_scroll = lines.len().saturating_sub(usize::from(inner.height)) as u16;
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+            .scroll((scroll.min(max_scroll), 0))
+            .block(block),
+        body,
+    );
+    frame.render_widget(
+        Paragraph::new(crate::components::legend("↑↓ scroll · Esc results", footer)),
+        footer,
+    );
+    max_scroll
 }
 
 #[cfg(test)]
@@ -456,7 +643,9 @@ mod tests {
             session: Some("session".into()),
             turn: None,
             worker: None,
+            operation: None,
             label: "Recorded failure",
+            action: None,
             source_reference: None,
         }
     }
@@ -470,13 +659,14 @@ mod tests {
             verified: None,
             unavailable: 0,
             next_cursor: next.map(str::to_owned),
+            failure_mode: None,
         }
     }
 
     fn screen(investigation: &mut Investigation, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| investigation.draw(frame, false, None))
+            .draw(|frame| investigation.draw(frame, false, None, &CatalogLabels::default()))
             .unwrap();
         terminal
             .backend()
@@ -485,6 +675,28 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn empty_failure_scan_offers_continuation_and_distinguishes_exhaustion() {
+        let mut investigation = Investigation::new(None, Some("history".into()), Some(0.into()));
+        let mut partial = page(&[], Some("older"));
+        partial.failure_mode = Some(RetainedFindingMode::BoundedScan);
+        investigation.apply(partial);
+        let text = screen(&mut investigation, 60, 18);
+        assert!(text.contains("PgDn searches older history"), "{text}");
+        assert!(text.contains("0 matches / 5 scanned"), "{text}");
+        assert!(matches!(
+            investigation.key(key(KeyCode::PageDown), false),
+            InvestigationInput::Read(request) if request.cursor.as_deref() == Some("older")
+        ));
+
+        let mut exhausted = page(&[], None);
+        exhausted.failure_mode = Some(RetainedFindingMode::BoundedScan);
+        investigation.apply(exhausted);
+        let text = screen(&mut investigation, 60, 18);
+        assert!(text.contains("Observation scan exhausted"), "{text}");
+        assert!(!text.contains("PgDn more"), "{text}");
     }
 
     #[test]
@@ -517,9 +729,21 @@ mod tests {
         assert_eq!(request.cursor.as_deref(), Some("cursor-1"));
         investigation.apply(page(&["failure-b"], None));
         let text = screen(&mut investigation, 80, 24);
-        for marker in ["Page 2", "failure-b", "PgUp previous", "end of scope"] {
+        for marker in [
+            "Page 2",
+            "Recorded failure",
+            "PgUp previous",
+            "end of scope",
+        ] {
             assert!(text.contains(marker), "{marker}\n{text}");
         }
+        investigation.key(key(KeyCode::Char('#')), false);
+        assert!(screen(&mut investigation, 60, 18).contains("Event  failure-b"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Esc), false),
+            InvestigationInput::Handled
+        ));
+        assert_eq!(investigation.selection.selected(), Some(0));
 
         assert!(matches!(
             investigation.key(key(KeyCode::PageUp), false),
@@ -527,7 +751,8 @@ mod tests {
         ));
         let text = screen(&mut investigation, 80, 24);
         assert!(
-            text.contains("Page 1") && text.contains("failure-a"),
+            text.contains("Page 1")
+                && investigation.selected_row().unwrap().position.event_id == "failure-a",
             "{text}"
         );
         assert!(text.contains("PgDn more") && !text.contains("PgUp previous"));
@@ -538,6 +763,37 @@ mod tests {
             InvestigationInput::Handled
         ));
         assert!(screen(&mut investigation, 80, 24).contains("Page 1"));
+    }
+
+    #[test]
+    fn worker_unavailable_status_does_not_claim_bounded_results() {
+        let mut investigation = Investigation::recorded_failures(
+            WorkAnchor {
+                source: "harness.pi".into(),
+                session: "worker-session".into(),
+                turn: None,
+                worker: Some("worker-1".into()),
+            },
+            Some("history".into()),
+            0.into(),
+            None,
+        );
+        assert!(investigation.initial_failure_read().is_none());
+        for (width, height) in [(60, 18), (80, 24)] {
+            let text = screen(&mut investigation, width, height);
+            assert!(
+                text.contains("Worker-wide failure search is unavailable"),
+                "{width}×{height}: {text}"
+            );
+            assert!(
+                text.contains("Unavailable · exact worker turn required"),
+                "{width}×{height}: {text}"
+            );
+            assert!(
+                !text.contains("Bounded retained evidence"),
+                "{width}×{height}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -570,11 +826,23 @@ mod tests {
         investigation.apply(page(&["match-b"], None));
         assert!(screen(&mut investigation, 60, 18).contains("PgUp previous"));
         investigation.key(key(KeyCode::PageUp), false);
+        investigation.key(key(KeyCode::F(3)), false);
         let text = screen(&mut investigation, 60, 18);
         assert!(
             text.contains("match-a") && !text.contains("match-b"),
             "{text}"
         );
+        investigation.key(key(KeyCode::Esc), false);
+        assert!(screen(&mut investigation, 60, 18).contains("F3 refs"));
+        assert!(matches!(
+            investigation.key(key(KeyCode::Char('#')), false),
+            InvestigationInput::Edited
+        ));
+        let InvestigationInput::Read(request) = investigation.key(key(KeyCode::Enter), false)
+        else {
+            panic!("Enter should submit the edited query rather than reveal the old result");
+        };
+        assert_eq!(request.query, "needle#");
         assert!(matches!(
             investigation.key(key(KeyCode::Esc), false),
             InvestigationInput::Close

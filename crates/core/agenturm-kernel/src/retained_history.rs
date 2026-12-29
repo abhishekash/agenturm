@@ -1,7 +1,7 @@
 //! Bounded metadata views shared by stores and readers.
 
 use crate::metric::{MetricPoint, MetricSeries};
-use crate::{ExtensionId, ReadSnapshot, TraceSpan};
+use crate::{ExtensionId, ObservationKind, ReadSnapshot, TraceSpan, TraceStatus};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_METRIC_HISTORY_PAGE: usize = 64;
@@ -46,6 +46,76 @@ impl HistoryProjection {
             && query.len() <= MAX_MCP_SEARCH_BYTES
             && !query.chars().any(char::is_control)
     }
+}
+
+/// Local read port; intentionally separate from the closed wire projections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FindingProjection {
+    Failures(Option<FailureKind>),
+    /// Also includes diagnostics, interrupted reviews, requests, and spans
+    /// eligible for a separately bounded evaluation lookup.
+    Findings {
+        include_reviews: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Lifecycle,
+    Tool,
+    Mcp,
+    Check,
+    Trace,
+    Log,
+}
+
+impl FailureKind {
+    pub fn classify(kind: &ObservationKind) -> Option<(Self, &str, Option<&str>)> {
+        Some(match kind {
+            ObservationKind::Lifecycle { state, .. } if crate::is_failure_outcome(state) => {
+                (Self::Lifecycle, state.as_str(), None)
+            }
+            ObservationKind::Tool { category, result }
+                if matches!(result.as_str(), "failed" | "denied") =>
+            {
+                (Self::Tool, result.as_str(), Some(category.as_str()))
+            }
+            ObservationKind::McpCall { result, .. }
+                if matches!(result.as_str(), "failed" | "denied") =>
+            {
+                (Self::Mcp, result.as_str(), None)
+            }
+            ObservationKind::Check { category, result } if result == "failed" => {
+                (Self::Check, "failed", Some(category.as_str()))
+            }
+            ObservationKind::TraceSpan(span) if span.status == TraceStatus::Error => {
+                (Self::Trace, "error", None)
+            }
+            ObservationKind::OtlpErrorLog(log) => (
+                Self::Log,
+                if log.severity_number >= 21 {
+                    "fatal"
+                } else {
+                    "error"
+                },
+                None,
+            ),
+            ObservationKind::OtlpActivityLog(log) if log.reported_error => {
+                (Self::Log, "error", None)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Projection coverage describes retained, reported metadata at a watermark.
+/// An observation scan can also contain revisions superseded on another page.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedFindingMode {
+    Projected,
+    BoundedScan,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
