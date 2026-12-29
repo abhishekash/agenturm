@@ -352,6 +352,26 @@ impl CatalogLabels {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_owner(
+        &mut self,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        name: &str,
+        project: &str,
+        runtime: &str,
+    ) {
+        let key = (
+            source.to_owned(),
+            session.to_owned(),
+            worker.map(str::to_owned),
+        );
+        self.names.insert(key.clone(), name.to_owned());
+        self.owner_projects.insert(key, project.to_owned());
+        self.providers.insert(source.to_owned(), runtime.to_owned());
+    }
+
     pub(crate) fn exact_owner(
         &self,
         source: &str,

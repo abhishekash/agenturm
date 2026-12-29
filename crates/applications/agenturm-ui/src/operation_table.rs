@@ -438,8 +438,9 @@ impl OperationList {
             && !self.servers.is_empty()
             && area.height >= 19
         {
-            let [inventory, content] = Layout::vertical([
+            let [inventory, note, content] = Layout::vertical([
                 Constraint::Length((self.servers.len() as u16 + 3).min(7)),
+                Constraint::Length(1),
                 Constraint::Min(1),
             ])
             .areas(area);
@@ -464,13 +465,21 @@ impl OperationList {
                     rows,
                     [
                         Constraint::Fill(1),
-                        Constraint::Length(9),
-                        Constraint::Length(9),
+                        Constraint::Length(7),
+                        Constraint::Length(13),
                     ],
                 )
-                .header(Row::new(["Observed server", "Calls", "Errors"]).style(heading_style()))
+                .header(
+                    Row::new(["Observed server", "Records", "Error records"])
+                        .style(heading_style()),
+                )
                 .block(panel(" MCP servers on this page · f filter ")),
                 inventory,
+            );
+            frame.render_widget(
+                Paragraph::new("Counts are records · one invocation can have several")
+                    .style(theme::muted()),
+                note,
             );
             content
         } else {
@@ -1207,6 +1216,63 @@ mod tests {
             prior.selected_row().map(|row| row.tool.as_str()),
             Some("tool-check")
         );
+    }
+
+    #[test]
+    fn secondary_server_sidebar_uses_record_counts_at_wide_sizes() {
+        let pane = ExtensionId::parse("app.workspace-operations").unwrap();
+        let rows = [
+            ("github", "search_code", "started"),
+            ("github", "search_code", "failed"),
+            ("docs", "lookup", "succeeded"),
+        ]
+        .into_iter()
+        .map(|(server, tool, result)| OperationRow {
+            time: "2026-11-29 12:34:56Z".into(),
+            server: Some(server.into()),
+            tool: tool.into(),
+            result: Some(result.into()),
+            latency: None,
+            activity: Vec::new(),
+            evidence: Vec::new(),
+            mcp_event: None,
+            identity: None,
+        })
+        .collect();
+        let mut browser = Browser::new([(pane.clone(), rows)].into(), None);
+        let list = browser.panes.get_mut(&pane).unwrap();
+        assert!(list.inventory.is_none() && !list.servers.is_empty());
+        for (width, height) in [(120, 30), (120, 36)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| list.draw(frame, frame.area(), "Operations"))
+                .unwrap();
+            let screen = terminal.backend().to_string();
+            for text in [
+                "Observed server",
+                "Records",
+                "Error records",
+                "Counts are records · one invocation can have several",
+            ] {
+                assert!(
+                    screen.contains(text),
+                    "missing {text} at {width}×{height}:\n{screen}"
+                );
+            }
+            assert!(
+                screen.lines().any(|line| {
+                    line.contains("github")
+                        && line
+                            .trim_matches('"')
+                            .split_whitespace()
+                            .rev()
+                            .take(2)
+                            .eq(["1", "2"])
+                }),
+                "{width}×{height}:\n{screen}"
+            );
+        }
     }
 
     #[test]

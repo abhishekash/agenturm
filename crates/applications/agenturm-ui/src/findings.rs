@@ -204,22 +204,28 @@ impl Browser {
             return;
         }
         self.filter_dirty = false;
-        // A whole token naming an owner on this page is an exact constraint.
-        // Other terms retain the pane's case-insensitive substring search.
-        let owner_ids: BTreeSet<_> = self
+        // A whole token naming an owner on this page is an exact, case-insensitive
+        // constraint. Other terms retain the pane's case-insensitive substring search.
+        let owner_ids: BTreeSet<String> = self
             .page
             .groups
             .iter()
             .flat_map(|group| &group.occurrences)
             .flat_map(owner_ids)
+            .map(str::to_lowercase)
             .collect();
-        let (exact, fuzzy): (Vec<_>, Vec<_>) = self
-            .filter
-            .query()
-            .split_whitespace()
-            .partition(|term| owner_ids.contains(term));
-        self.exact_owner_terms = exact.into_iter().map(str::to_owned).collect();
-        self.fuzzy_terms = Filter::with_query(fuzzy.join(" ")).matcher();
+        let mut exact_owner_terms = Vec::new();
+        let mut fuzzy_terms = Vec::new();
+        for term in self.filter.query().split_whitespace() {
+            let lower = term.to_lowercase();
+            if owner_ids.contains(&lower) {
+                exact_owner_terms.push(lower);
+            } else {
+                fuzzy_terms.push(term);
+            }
+        }
+        self.exact_owner_terms = exact_owner_terms;
+        self.fuzzy_terms = Filter::with_query(fuzzy_terms.join(" ")).matcher();
         let previous = self
             .group
             .selected()
@@ -250,7 +256,7 @@ impl Browser {
         if !self
             .exact_owner_terms
             .iter()
-            .all(|term| owner_ids(row).any(|id| id == term))
+            .all(|term| owner_ids(row).any(|id| id.to_lowercase() == *term))
         {
             return false;
         }
@@ -561,7 +567,7 @@ impl Browser {
                     )
                 };
                 if self.show_other_occurrences && !self.matches_occurrence(group, row, labels) {
-                    context.push_str(" · outside filter");
+                    context = format!("outside filter · {context}");
                 }
                 Row::new([
                     Cell::from(vec![
@@ -692,7 +698,7 @@ fn owner_ids(row: &FindingOccurrence) -> impl Iterator<Item = &str> {
     .flatten()
 }
 
-fn field<'a>(label: &'a str, value: impl Into<String>) -> (&'a str, String) {
+fn field(label: &str, value: impl Into<String>) -> (&str, String) {
     (label, value.into())
 }
 
@@ -989,7 +995,7 @@ mod tests {
             assert!(render(&mut browser).contains("No matching findings on this page."));
             for key in [KeyCode::Esc, KeyCode::Char('/')]
                 .into_iter()
-                .chain("ERROR worker-b".chars().map(KeyCode::Char))
+                .chain("ERROR WORKER-B".chars().map(KeyCode::Char))
                 .chain([KeyCode::Enter])
             {
                 assert!(press(&mut browser, key));
@@ -1021,7 +1027,7 @@ mod tests {
                 "fixture-event-b"
             );
             assert!(press(&mut browser, KeyCode::Esc));
-            for term in ["fixture-session", "fixture-turn"] {
+            for term in ["FIXTURE-SESSION", "FIXTURE-TURN"] {
                 browser.set_filter(Filter::with_query(format!("recORdeD {term}")));
                 assert!(press(&mut browser, KeyCode::Enter));
                 assert!(render(&mut browser).contains("1 matching / 2"));
@@ -1037,6 +1043,106 @@ mod tests {
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(!press(&mut browser, KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn outside_filter_marker_stays_visible_at_compact_widths() {
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let mut labels = CatalogLabels::default();
+        for (session, worker, name) in [
+            ("session-exact", "worker-exact", "Checkout reconciliation"),
+            (
+                "session-exact-sibling",
+                "worker-exact-sibling",
+                "Checkout reconciliation sibling",
+            ),
+        ] {
+            labels.insert_test_owner(
+                source.as_str(),
+                session,
+                Some(worker),
+                name,
+                "checkout-payment-reconciliation-long-project",
+                "Codex",
+            );
+        }
+        let one = |event: &str, session: &str, worker: &str, revision| FindingOccurrence {
+            position: ObservationPosition {
+                observed_at_unix_ns: 12,
+                harness_id: source.as_str().to_owned(),
+                event_id: event.into(),
+                revision,
+                snapshot_id: 88.into(),
+            },
+            identity: {
+                let mut identity = ObservationIdentity::session(session);
+                identity.worker_id = Some(worker.into());
+                identity
+            },
+            evaluation: None,
+            details: Vec::new(),
+            source: None,
+            related_signals: Vec::new(),
+        };
+        let page = FindingsPage {
+            groups: vec![FindingGroup {
+                source_id: source.clone(),
+                kind: "Lifecycle",
+                severity: "error".into(),
+                signal: "Recorded fixture failure".into(),
+                occurrences: vec![
+                    one("exact-event", "session-exact", "worker-exact", 1),
+                    one(
+                        "sibling-event",
+                        "session-exact-sibling",
+                        "worker-exact-sibling",
+                        2,
+                    ),
+                ],
+            }],
+            snapshot_id: 88.into(),
+            scanned: 2,
+            has_older: false,
+            evaluation_partial: false,
+        };
+        for (width, height) in [(80, 24), (60, 18)] {
+            let mut browser = Browser::new(page.clone());
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut render = |browser: &mut Browser| {
+                terminal
+                    .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                    .unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .chunks(usize::from(width))
+                    .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            browser.set_filter(Filter::with_query("SESSION-EXACT".into()));
+            assert!(browser.key(KeyCode::Enter, &labels));
+            let listing = render(&mut browser);
+            assert!(
+                listing.contains("1 matching / 2"),
+                "{width}×{height}: {listing}"
+            );
+            assert_eq!(
+                browser.selected_occurrence().unwrap().position.event_id,
+                "exact-event"
+            );
+            assert!(browser.key(KeyCode::Char('o'), &labels));
+            let screen = render(&mut browser);
+            assert!(
+                screen.contains("All 2 occurrences"),
+                "{width}×{height}: {screen}"
+            );
+            assert!(
+                screen.lines().any(|line| line.contains("outside filter")),
+                "{width}×{height}: marker clipped\n{screen}"
+            );
         }
     }
 
