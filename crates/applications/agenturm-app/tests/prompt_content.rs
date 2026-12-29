@@ -582,9 +582,30 @@ fn failure_projection_fences_late_retirements_and_pages_host_diagnostics() {
         commit(
             source,
             Some("original"),
+            "retired-unrelated",
+            &[event("unrelated", 1, 49, "passed")],
+        );
+        assert_eq!(
+            find(&pinned, failures).unwrap().observations[0].event_id,
+            "next"
+        );
+        commit(
+            source,
+            Some("retired-unrelated"),
             "retired-next",
             &[event("next", 1, 49, "passed")],
         );
+        if version == 4 {
+            assert_eq!(
+                find(&pinned, failures).unwrap().observations[0].event_id,
+                "next"
+            );
+        } else {
+            assert!(matches!(
+                find(&pinned, failures),
+                Err(StoreError::ExpiredHistorySnapshot { .. })
+            ));
+        }
         let new_first = find(&ObservationQuery::latest(1), failures).unwrap();
         let new_pinned = continuation(&new_first);
         assert_eq!(
