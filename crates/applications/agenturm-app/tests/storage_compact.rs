@@ -133,6 +133,131 @@ fn conditional_compaction_respects_saved_budget_without_deleting_history() {
 }
 
 #[test]
+fn over_budget_guidance_keeps_the_explicit_database() {
+    let scratch = Scratch::new("preview-target");
+    let archive = scratch.root.join("private archive.sqlite");
+    create_fixture(&archive, "archive-session", "work");
+    let default_directory = scratch.state.join("agenturm-rust");
+    fs::create_dir_all(&default_directory).unwrap();
+    let default_db = default_directory.join("history.sqlite");
+
+    for (db, profile, budget) in [
+        (&archive, "balanced", "1"),
+        (&default_db, "lightweight", "100"),
+    ] {
+        run_storage_ok(
+            &scratch,
+            &[
+                "configure",
+                "--profile",
+                profile,
+                "--max-size-mib",
+                budget,
+                "--db",
+                path(db),
+            ],
+        );
+        run_storage_ok(
+            &scratch,
+            &["cleanup", "--init-protection", "--db", path(db)],
+        );
+    }
+
+    let before = directory_snapshot(&scratch.root);
+    let status = run_storage_ok(&scratch, &["status", "--db", path(&archive)]);
+    let guidance = String::from_utf8(status.stdout).unwrap();
+    assert!(guidance.contains("same value you passed to storage status --db"));
+    let default_status = run_storage_ok(&scratch, &["status"]);
+    let default_status = String::from_utf8(default_status.stdout).unwrap();
+    assert!(!default_status.contains("Over budget:"));
+
+    let follow = |guidance: &str, command: &str, target: &Path| {
+        let line = guidance
+            .lines()
+            .filter_map(|line| line.strip_prefix("  agenturm storage "))
+            .find(|line| line.starts_with(command))
+            .unwrap_or_else(|| panic!("missing {command} in {guidance}"));
+        let args: Vec<_> = line
+            .strip_suffix(" --db <path>")
+            .expect("follow-up must have an explicit database placeholder")
+            .split_ascii_whitespace()
+            .chain(["--db", path(target)])
+            .collect();
+        run_storage(&scratch, &args)
+    };
+
+    let compact = follow(&guidance, "compact --if-over-budget --dry-run", &archive);
+    assert!(compact.status.success());
+    let compact = String::from_utf8(compact.stdout).unwrap();
+    let archive_bytes = fs::metadata(&archive).unwrap().len();
+    assert!(archive_bytes > fs::metadata(&default_db).unwrap().len());
+    assert!(compact.contains(&format!("Before: main={archive_bytes} bytes")));
+    assert!(compact.contains("Dry run: true"));
+
+    let cleanup = follow(&guidance, "cleanup --dry-run --use-saved", &archive);
+    assert!(cleanup.status.success());
+    let confirmation = String::from_utf8(cleanup.stdout).unwrap();
+    assert!(confirmation.contains("Saved profile: balanced"));
+    assert!(confirmation.contains("the path of the database you previewed"));
+
+    let wrong_target = follow(&confirmation, "cleanup --apply --use-saved", &default_db);
+    assert!(!wrong_target.status.success());
+    let error = String::from_utf8(wrong_target.stderr).unwrap();
+    assert!(error.contains("cleanup preview expired or changed"));
+    assert_eq!(directory_snapshot(&scratch.root), before);
+
+    let default_before = directory_snapshot(&default_directory);
+    let applied = follow(&confirmation, "cleanup --apply --use-saved", &archive);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied = String::from_utf8(applied.stdout).unwrap();
+    assert!(applied.contains("removed 2 ·"), "{applied}");
+    assert!(event_ids(&archive).is_empty());
+    assert_eq!(directory_snapshot(&default_directory), default_before);
+    for text in [guidance, compact, confirmation, error, applied] {
+        assert!(!text.contains(path(&scratch.root)));
+        assert!(!text.contains("private archive.sqlite"));
+    }
+}
+
+#[test]
+fn over_budget_guidance_for_default_history_omits_db_flag() {
+    let scratch = Scratch::new("default-preview-target");
+    let default_directory = scratch.state.join("agenturm-rust");
+    fs::create_dir_all(&default_directory).unwrap();
+    let default_db = default_directory.join("history.sqlite");
+    create_fixture(&default_db, "default-session", "work");
+    run_storage_ok(
+        &scratch,
+        &[
+            "configure",
+            "--max-size-mib",
+            "1",
+            "--db",
+            path(&default_db),
+        ],
+    );
+
+    let status = run_storage_ok(&scratch, &["status"]);
+    let guidance = String::from_utf8(status.stdout).unwrap();
+    assert!(guidance.contains("Over budget:"));
+    let suggestions: Vec<_> = guidance
+        .lines()
+        .filter_map(|line| line.strip_prefix("  agenturm storage "))
+        .collect();
+    assert_eq!(
+        suggestions,
+        [
+            "compact --if-over-budget --dry-run",
+            "cleanup --dry-run --use-saved",
+        ]
+    );
+}
+
+#[test]
 fn compact_cli_contract() {
     let scratch = Scratch::new("contract");
     let db = scratch.root.join("history.sqlite");
