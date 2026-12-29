@@ -3116,6 +3116,7 @@ mod tests {
 }
 
 pub mod evidence_contracts;
+pub mod exception_candidates;
 pub mod operation_lifecycle;
 pub mod retained_history;
 pub mod session_scope;
