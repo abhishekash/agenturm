@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm for AI engineers: the harsh review</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm for AI engineers: the harsh review</h1>
+<p><strong>Review date:</strong> 29 December 2026</p>
+<p><strong>Reviewed source:</strong> upstream <code>main</code> at <code>48925a7e3ed7b64d3986c34e0491bb2591841f2a</code></p>
+<p><strong>Latest published release when reviewed:</strong> Rust 0.3.32; some inspected fixes on <code>main</code> are newer than that release</p>
+<p><strong>Method:</strong> source and documentation inspection, current competitor documentation, and a workspace test run. No private session history was opened. This is not a production deployment study or a measured multi-agent productivity trial.</p>
+<h2 id="verdict">Verdict</h2>
+<p><strong>Yes—if “AI engineer” means an engineer supervising several local coding agents and trying to decide which run needs attention and what supports its claim of completion.</strong></p>
+<p><strong>No—if it means a general platform for developing, evaluating, and operating AI applications.</strong></p>
+<p>Agenturm is best understood as a <strong>local, cross-runtime review inbox for coding agents</strong>, with OpenTelemetry inspection attached. It is not a replacement for Phoenix, Langfuse, LangSmith, a production telemetry backend, CI, or code review.</p>
+<p>My blunt assessment:</p>
+<ul>
+<li><strong>Narrow coding-agent supervision:</strong> promising and potentially useful; worth a measured trial.</li>
+<li><strong>General LLM/AI engineering workbench:</strong> inadequate as the primary tool.</li>
+<li><strong>Proven productivity improvement:</strong> not established.</li>
+<li><strong>Production/team observability:</strong> the wrong product shape.</li>
+</ul>
+<p>The product's strongest asset is not “AI observability.” It is preserving <strong>which agent did what, in which execution, and what evidence does—or does not—support accepting its work</strong>.</p>
+<h2 id="the-decision-table">The decision table</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>AI engineer's actual job</th>
+<th>Does Agenturm fit?</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Supervise concurrent Codex, Claude Code, Kiro, OpenCode, or Pi sessions</td>
+<td><strong>Yes, conditionally</strong></td>
+<td>Native local discovery, a shared roster, attention signals, worker relationships, and work logs address real reconstruction work. Coverage and runtime/version support remain bounded.</td>
+</tr>
+<tr>
+<td>Review an agent's “done” before integrating its changes</td>
+<td><strong>Yes; best use case</strong></td>
+<td>Checks, reported edits, errors, and completion claims remain separate. Current <code>main</code> can show a reported change after a passing check and explicitly say that no later check was recorded in scope.</td>
+</tr>
+<tr>
+<td>Find a failed operation across several terminals</td>
+<td><strong>Potentially</strong></td>
+<td>The current source adds selected-run failure navigation and pre-limit failure reads. The human acceptance gate is still unrun, so ease and correctness of triage are not yet demonstrated with operators.</td>
+</tr>
+<tr>
+<td>Keep sensitive coding-session evidence on one machine</td>
+<td><strong>Useful, not automatically safe</strong></td>
+<td>Local SQLite, loopback receivers, owner-only defaults, grants, and export previews are meaningful controls. They are not secret-proof capture, secure erasure, or enterprise authorization.</td>
+</tr>
+<tr>
+<td>Debug prompts, retrieval, model parameters, and application outputs</td>
+<td><strong>Limited</strong></td>
+<td>Generic OTLP ingestion is not the same as a mature LLM-specific debugging workflow. Agenturm does not instrument an arbitrary application for you.</td>
+</tr>
+<tr>
+<td>Run evaluations and compare prompt/model/agent versions</td>
+<td><strong>No, as the primary tool</strong></td>
+<td>It imports external pass/fail and score results attached to existing traces. It does not provide the full dataset, experiment, prompt-version, judge-validation, and regression-comparison loop.</td>
+</tr>
+<tr>
+<td>Operate a shared production AI service</td>
+<td><strong>No</strong></td>
+<td>Loopback-only collection, single-operator storage, no multiuser authorization, and no internet-facing collector/TLS model are deliberate local-product boundaries.</td>
+</tr>
+<tr>
+<td>Monitor one coding agent in a terminal already visible to you</td>
+<td><strong>Usually unnecessary</strong></td>
+<td>A second cockpit and another evidence model add overhead without much reconstruction to save.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="what-agenturm-gets-right">What Agenturm gets right</h2>
+<h3>1. It attacks a concrete problem rather than only displaying token charts</h3>
+<p>An agent saying “done; tests pass” does not establish that the final change passed. The valuable sequence is:</p>
+<ol>
+<li>a check fails;</li>
+<li>a retry passes;</li>
+<li>another file change is reported;</li>
+<li>the agent announces completion.</li>
+</ol>
+<p>Agenturm's current review projection separates those facts and says <strong>“Reported change after the test passed · No later check recorded in this scope.”</strong> That is a useful engineering cue. It tells the reviewer where to look without pretending to certify the worktree.</p>
+<p>This is a stronger product proposition than a generic activity feed: <strong>reduce the work of reconstructing concurrent runs and reduce mistaken acceptance of stale evidence</strong>.</p>
+<p>Evidence: <a href="../../crates/applications/agenturm-app/src/session_evidence/turn_review.rs"><code>session_evidence/turn_review.rs</code></a> and its tests; <a href="../../crates/applications/agenturm-app/src/review_receipt.rs"><code>review_receipt.rs</code></a>.</p>
+<h3>2. It is unusually careful about evidence boundaries</h3>
+<p>Agenturm distinguishes recorded checks from assistant claims, keeps source/session/worker/turn scope explicit, treats missing evidence as missing rather than as success, and discloses partial pages. Its documentation also states plainly that it neither reruns checks nor certifies current files.</p>
+<p>That restraint matters. A polished dashboard that confidently mixes a sibling worker's passing test into the selected run is worse than no dashboard.</p>
+<p>The cost is cognitive: “captured,” “reported,” “available on this page,” “authorized,” and “verified” are different concepts. Agenturm's correctness discipline is real, but the interface must make it comprehensible without turning every review into a provenance lecture.</p>
+<h3>3. Cross-runtime native records are more useful than another OTLP endpoint</h3>
+<p>The README lists native discovery for Codex, Claude Code, Kiro, OpenCode, and Pi. The collector reads existing records, while OpenCode's database is opened read-only. Local inspection needs no Agenturm account or API key.</p>
+<p>OTLP support is useful, but it is not unique. The more defensible capability is <strong>normalizing existing coding-agent work into one operator workflow</strong>, including delegated-worker ownership when the source records it.</p>
+<p>Evidence: <a href="../../README.md"><code>README.md</code></a>, <a href="../usage.md"><code>usage.md</code></a>, and <a href="../rust-workspace-architecture.md"><code>rust-workspace-architecture.md</code></a>.</p>
+<h3>4. Local privacy controls are substantive, not just the word “local”</h3>
+<p>The receiver is loopback-only; common state and tokens have owner-only requirements; private payload/log capture has separate opt-ins; private evidence has exact source/grant checks; and exports have a privacy preview and no-overwrite behavior.</p>
+<p>The documentation is also commendably explicit that logical deletion is not secure erasure and that tokens do not isolate processes running as the same OS user.</p>
+<p>Evidence: <a href="../privacy.md"><code>privacy.md</code></a> and <a href="../receiver.md"><code>receiver.md</code></a>.</p>
+<h3>5. This is not a toy shell script</h3>
+<p>The workspace has real adapter boundaries, typed observations, storage/read-snapshot contracts, synthetic fixtures, focused integration tests, PTY tests, and large synthetic performance workloads. The architecture separates applications, core contracts, providers, and storage rather than scattering provider-name branches through the UI.</p>
+<p>That raises confidence in the implementation's seriousness. It does <strong>not</strong> establish customer value, universal runtime compatibility, or production readiness for arbitrary AI systems.</p>
+<h2 id="the-harsh-criticisms">The harsh criticisms</h2>
+<h3>1. The name “AI engineer” hides two very different customers</h3>
+<p>An engineer supervising coding agents needs attention, execution ownership, evidence review, and a route back to the right terminal.</p>
+<p>An engineer building an AI product needs prompt/model/retrieval inspection, datasets, repeatable experiments, evaluator management, human feedback, regression comparisons, production quality trends, and team workflows.</p>
+<p>Agenturm serves the first customer. It has pieces of telemetry for the second, but not the complete job. Marketing the second job would expose the product's gaps and weaken the one job where it has a credible advantage.</p>
+<p><strong>Recommendation:</strong> say “local coding-agent review cockpit,” not simply “AI observability,” whenever the audience could confuse those jobs.</p>
+<h3>2. “Local-first” and “terminal-first” are not a moat</h3>
+<p>Current Phoenix documentation offers local/self-hosted deployment, OTLP/OpenInference ingestion, coding-agent integrations, trace inspection, evaluators, datasets, experiments, and CI evaluation. Langfuse can be self-hosted and documents prompt management, experiments/datasets, evaluation, custom dashboards, and alerts. LangSmith covers tracing, online evaluation, monitoring, feedback, and broader production workflows.</p>
+<p>Therefore:</p>
+<ul>
+<li>“local” is not unique;</li>
+<li>“OTLP” is not unique;</li>
+<li>“coding-agent tracing” is not unique;</li>
+<li>a TUI is a preference, not a durable technical moat.</li>
+</ul>
+<p>The defensible asset is narrower: <strong>reliable native cross-runtime evidence plus a fast human review and intervention workflow</strong>. If Agenturm does not become demonstrably better at that workflow, its architecture will not save it.</p>
+<p>External sources: <a href="https://arize.com/docs/phoenix">Phoenix overview</a>, <a href="https://langfuse.com/docs/observability/overview">Langfuse observability</a>, and <a href="https://docs.langchain.com/langsmith/observability">LangSmith observability</a>. These are vendor capability claims, not an independent benchmark.</p>
+<h3>3. The core value remains unproven with humans</h3>
+<p>The repository has extensive synthetic validation. It does not have evidence that real engineers consistently find the right run faster, miss fewer requests, or make fewer false acceptance decisions using Agenturm.</p>
+<p>The current human-review protocol is explicitly <strong>“Status: not run”</strong>, and its results section says no human results are recorded. That is the central product gap—not a missing storage preference or another telemetry panel.</p>
+<p>The recent QA baseline found 12 issues, including missed failure routes, page-first filtering that hid retained failures, raw-ID-heavy run selection, worker-scope problems, and insufficient review chronology. Many fixes have since landed on <code>main</code>; that is good engineering, but not proof that the integrated workflow now works for a new user. The protocol must be executed, not merely written.</p>
+<p>Evidence: <a href="../usability/cockpit-human-review.md"><code>cockpit-human-review.md</code></a>, <a href="../usability/2026-12-26-cockpit-qa.md"><code>2026-12-26-cockpit-qa.md</code></a>, and <a href="../usability/2026-12-26-cockpit-implementation-plan.md"><code>2026-12-26-cockpit-implementation-plan.md</code></a>.</p>
+<h3>4. Evidence correctness can become its own form of complexity</h3>
+<p>Agenturm often has to say that evidence is partial, unlinked, unauthorized, unreported, or only present on a loaded page. Those are honest statements. They are also a lot for an operator to hold in mind while trying to answer a simple question.</p>
+<p>A user should not need to understand database snapshots, turn anchors, source proofs, content grants, and page cursors to learn which test failed. Technical provenance belongs one deliberate action away, not in the main decision path.</p>
+<p>If the cockpit requires a cheat sheet, it has exported its internal complexity to the user. Passing terminal-cell assertions does not refute that risk.</p>
+<h3>5. It does not verify the thing you ultimately care about</h3>
+<p>Agenturm does not rerun tests, inspect every external side effect, prove that a file operation produced the current diff, or certify that the current worktree matches the reviewed execution. A reported file-change target is not an independently verified write. A passing check is scoped historical evidence, not a release certificate.</p>
+<p>This boundary is correctly documented, but it caps the product's value. Agenturm can prioritize review; CI and actual artifact review still decide acceptance.</p>
+<p>The next meaningful verification investment should be <strong>artifact/revision-linked evidence</strong>, not stronger wording around unlinked observations.</p>
+<h3>6. Accepting OTLP is not the same as understanding an AI workload</h3>
+<p>The receiver accepts traces, logs, and metrics in JSON and protobuf. But the span importer retains a deliberately narrow projection: structural IDs, parent/timing/status, selected ownership and usage/cost fields, and an <code>agent.run</code> name classification. It does not preserve arbitrary span names and attributes as a general, rich AI-debugging model. Input/output payloads have a separate, custom opt-in path.</p>
+<p>That is useful for structural inspection. It is not the same as browsing model/provider configuration, prompt and response messages, retrieval context, tool arguments, and error detail in a purpose-built LLM observability workbench. An engineer with standard OTel instrumentation should not assume that “OTLP accepted” means their workload's semantics are fully represented.</p>
+<p>Evidence: <a href="../../crates/applications/agenturm-app/src/trace_import.rs"><code>trace_import.rs</code></a>, particularly the <code>TraceScope</code> attribute handling and <code>OtlpSpan</code> projection; <a href="../receiver.md"><code>receiver.md</code></a>.</p>
+<h3>7. Its evaluation support is an import format, not an AI improvement loop</h3>
+<p>The evaluation model includes trace ID, pass/fail, optional task/model metadata, and bounded scorer scores. <code>import-evals</code> attaches externally produced outcomes to existing retained traces. This is useful for inspection and history.</p>
+<p>It does not by itself provide:</p>
+<ul>
+<li>versioned datasets and failure curation;</li>
+<li>repeatable experiments across prompt/model/agent revisions;</li>
+<li>side-by-side regressions and per-example changes;</li>
+<li>evaluator/judge validation;</li>
+<li>online and offline evaluation orchestration;</li>
+<li>a CI quality gate tied to those experiments.</li>
+</ul>
+<p>Do not claim “supports evaluations” without the word <strong>imports</strong>. Otherwise an AI engineer will reasonably expect a category of workflow Agenturm does not deliver.</p>
+<p>Evidence: <a href="../../crates/applications/agenturm-app/src/eval_import.rs"><code>eval_import.rs</code></a> and <a href="../../crates/storage/agenturm-store/src/eval_outcome.rs"><code>eval_outcome.rs</code></a>.</p>
+<h3>8. “Local” does not mean “harmless”</h3>
+<p>Prompts, commands, file paths, tool arguments/results, and model telemetry are sensitive. Normal managed history is retained indefinitely. Prompt history is not heuristically filtered for secrets. On Linux and macOS, native prompt reading opens without an enable step and remains available even after a content grant revocation; tool payload permissions are separate. Retention is logical deletion, not guaranteed erasure.</p>
+<p>These choices are documented, but a surprise-free permission model matters as much as a technically correct one. A new user can reasonably interpret “revoke content” more broadly than Agenturm does.</p>
+<p>Do not put an employer's or client's agent history into Agenturm without an explicit data-handling decision. Do not treat exports as redacted.</p>
+<p>Evidence: <a href="../privacy.md"><code>privacy.md</code></a>, especially Native prompt history and Network and retention.</p>
+<h3>9. Adapter maintenance is a permanent tax</h3>
+<p>Native formats change, tool names and lifecycle records differ, and telemetry support is not uniform. The usage guide qualifies specific Claude Code, Codex, OpenCode, and Pi versions; Kiro tracing remains read-only. Other versions require qualification. Kiro's native permission-capture comparison is explicitly unrun; synthetic fixtures do not qualify a Kiro client version. Recent-session backfill is limited to the latest 10 sessions per runtime within 48 hours; older history is not universally recoverable.</p>
+<p>A cross-runtime cockpit can easily become a set of brittle parsers whose visible UI stays green while an upstream record shape silently loses meaning. Agenturm's missing-evidence posture reduces the danger; it does not remove the maintenance cost.</p>
+<p>Publish and continuously test a runtime/version/capability matrix. Treat partial support as a first-class product state, not a documentation footnote.</p>
+<h3>10. Engineering sophistication is crowding out proof of demand</h3>
+<p>The repository contains roughly <strong>453,000 lines of Rust</strong>, with substantial work on storage indexes, retention, snapshots, admission, grants, exports, and performance. Line count is not a defect metric, and much of this machinery supports correctness. But it is an enormous maintenance surface for a focused cockpit whose central human-value gate remains unrun.</p>
+<p>From a harsh product perspective, the sequence is questionable: the platform continues to broaden before real operators have demonstrated that they need it.</p>
+<p>Public traction is also minimal—three GitHub stars and no forks when checked. That is not a measure of technical quality, and a new niche tool can absolutely be useful before it is popular. It is, however, no external validation that an always-on multi-agent cockpit is a widespread need.</p>
+<p><strong>Freeze nonessential expansion until real operators complete the core journeys.</strong> The next milestone should be measured review accuracy and voluntary repeat use, not feature count.</p>
+<h2 id="what-i-would-change-in-order">What I would change, in order</h2>
+<h3>P0 — Own one sentence and one journey</h3>
+<p>Position it as:</p>
+<blockquote>
+<p><strong>See which coding-agent run needs you, then inspect what actually supports “done.”</strong></p>
+</blockquote>
+<p>Optimize the default path from roster → exact failure/review evidence → native terminal. Everything else is secondary. Do not turn it into an orchestrator; do not chase the entire production observability market.</p>
+<h3>P0 — Run the human gate before more platform expansion</h3>
+<p>Use the existing blinded protocol with 3–5 engineers who genuinely supervise concurrent agents. Then run a two-week pilot against their normal terminals/tmux workflow.</p>
+<p>Measure:</p>
+<ul>
+<li>wrong-run selections;</li>
+<li>time to the exact failure;</li>
+<li>missed and falsely raised requests;</li>
+<li>correct answers to “was the final change tested?”;</li>
+<li>time spent maintaining/interpreting Agenturm itself;</li>
+<li>voluntary use after the novelty wears off.</li>
+</ul>
+<p>Report failures and drop rates. Do not substitute PTY latency for human time or unit tests for usefulness.</p>
+<h3>P1 — Make the default cockpit dramatically smaller</h3>
+<p>Lead with <strong>Working / Needs a response / Ready for review</strong>. Put raw IDs, snapshot/provenance, and secondary telemetry behind explicit inspection. Keep one unambiguous route to recorded failures and one to review chronology. Hide empty technical surfaces until they have evidence and a next action.</p>
+<p>The acceptance test is not whether every view exists. It is whether a new reviewer can make the right decision without a cheat sheet.</p>
+<h3>P1 — Connect verification to artifacts, not only chronology</h3>
+<p>Where source evidence permits, bind checks and edits to an exact commit, diff, or content-addressed artifact. Distinguish a check associated with the reviewed revision from a merely earlier check. Keep unsupported cases explicitly unknown.</p>
+<p>This would improve acceptance decisions more than adding another generic dashboard.</p>
+<h3>P1 — Publish a live compatibility matrix</h3>
+<p>For every runtime/version, show discovery, prompts, commands/checks, edits, failures, approvals, delegated workers, usage, and native OTLP support as supported, partial, or unsupported—with the last live qualification date. Include release binaries, not just upstream <code>main</code>.</p>
+<h3>P2 — Integrate with AI workbenches instead of recreating them</h3>
+<p>Keep external evaluation imports, but make export/interchange with Phoenix/Langfuse/OpenTelemetry ecosystems straightforward. Let those systems handle datasets, experiments, prompt management, and production monitoring. Agenturm should add local execution ownership and review context rather than build an inferior full workbench.</p>
+<h3>P2 — Revisit sensitive-access ergonomics</h3>
+<p>Keep local operation low friction, but make the scope of prompt access and revocation unmistakable at first use. Provide practical retention controls and safe sharing guidance. “Documented behavior” is necessary; it is not sufficient when the user's natural interpretation is broader.</p>
+<h2 id="should-an-ai-engineer-adopt-it">Should an AI engineer adopt it?</h2>
+<h3>Trial it if all of these are true</h3>
+<ul>
+<li>You routinely supervise several supported coding agents at once.</li>
+<li>You lose time reconstructing which worker ran which check or made which later edit.</li>
+<li>You prefer a keyboard-driven terminal companion.</li>
+<li>Local-only storage fits your data policy.</li>
+<li>You understand that Agenturm guides review; it does not replace CI or code review.</li>
+</ul>
+<h3>Skip it if any of these is the real requirement</h3>
+<ul>
+<li>You primarily run one visible agent at a time.</li>
+<li>You need a shared production observability service.</li>
+<li>You need datasets, experiments, prompt/model comparison, evaluator execution, or CI quality gates.</li>
+<li>You need enterprise IAM, multiuser authorization, or tamper-evident audit.</li>
+<li>Your agents/runtimes are unsupported or you cannot tolerate partial capture.</li>
+</ul>
+<h2 id="bottom-line">Bottom line</h2>
+<p><strong>Agenturm is useful, but only in a narrower market than “AI observability” suggests.</strong></p>
+<p>Its best feature is a humble one: helping an engineer avoid confusing an agent's completion claim with verified work. That can be valuable when several coding agents run concurrently. Its biggest weakness is that the product has invested far more in proving internal correctness than in proving that real engineers benefit from the cockpit.</p>
+<p>I would <strong>trial Agenturm as a review inbox, not adopt it as an AI engineering platform</strong>. If it cannot demonstrate faster, more accurate run triage with real users, it is an elaborate secondary dashboard. If it can, the focused workflow is worth keeping—even if all the broader observability ambitions are discarded.</p>
+<h2 id="evidence-and-limitations-of-this-review">Evidence and limitations of this review</h2>
+<ul>
+<li>Product scope and supported sources: <a href="../../README.md"><code>README.md</code></a>, <a href="../usage.md"><code>usage.md</code></a>.</li>
+<li>Review behavior: <a href="../../crates/applications/agenturm-app/src/session_evidence/turn_review.rs"><code>turn_review.rs</code></a>, <a href="../../crates/applications/agenturm-app/src/review_receipt.rs"><code>review_receipt.rs</code></a>.</li>
+<li>Evaluation import boundary: <a href="../../crates/applications/agenturm-app/src/eval_import.rs"><code>eval_import.rs</code></a>, <a href="../../crates/storage/agenturm-store/src/eval_outcome.rs"><code>eval_outcome.rs</code></a>.</li>
+<li>Human and usability evidence: <a href="../usability/cockpit-human-review.md"><code>cockpit-human-review.md</code></a>, <a href="../usability/2026-12-26-cockpit-qa.md"><code>2026-12-26-cockpit-qa.md</code></a>, <a href="../rfcs/local-agent-observability-qualification.md"><code>local-agent-observability-qualification.md</code></a>.</li>
+<li>Privacy and receiver boundaries: <a href="../privacy.md"><code>privacy.md</code></a>, <a href="../receiver.md"><code>receiver.md</code></a>.</li>
+<li>Architecture: <a href="../rust-workspace-architecture.md"><code>rust-workspace-architecture.md</code></a>.</li>
+<li>External capability comparisons: official Phoenix, Langfuse, and LangSmith documentation linked above. No competitor was installed or benchmarked for this review.</li>
+<li>The review did not use real customer sessions, quantify productivity gains, or establish runtime parity. Workspace tests and any remaining qualifications are recorded separately in the delivery summary.</li>
+</ul>
+<footer><a href="2026-12-29-ai-engineer-critical-review.md">Markdown source</a></footer></main></body></html>

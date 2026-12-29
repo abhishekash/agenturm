@@ -16,6 +16,7 @@ SOURCES = (
     "docs/usability/2026-12-26-cockpit-qa.md",
     "docs/usability/2026-12-26-cockpit-implementation-plan.md",
     "docs/usability/cockpit-human-review.md",
+    "docs/reviews/2026-12-29-ai-engineer-critical-review.md",
     ".agents/skills/agenturm-inspect/SKILL.md",
 )
 CSS = """
