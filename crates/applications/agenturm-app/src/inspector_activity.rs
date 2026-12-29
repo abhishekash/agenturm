@@ -221,7 +221,7 @@ fn is_turn_end(state: &str) -> bool {
 
 #[cfg(test)]
 pub(super) fn turn_page(snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
-    let runtime = crate::session_evidence::safe_runtime(&turn.harness_id);
+    let runtime = crate::session_evidence::provider_label(&turn.harness_id, None);
     let owner = format!(
         "{runtime} {}",
         if turn.worker_id.is_some() {
@@ -324,10 +324,10 @@ pub(super) fn turn_review_page(
     snapshot: Snapshot,
     turn: &RecordedTurn,
     task: Option<&str>,
+    runtime: &str,
     preview: bool,
     coverage: crate::session_evidence::turn_review::Coverage,
 ) -> HistoryPage {
-    let runtime = crate::session_evidence::safe_runtime(&turn.harness_id);
     let owner = task.map(str::to_owned).unwrap_or_else(|| {
         format!(
             "{runtime} {}",
@@ -338,7 +338,7 @@ pub(super) fn turn_review_page(
             }
         )
     });
-    let mut page = turn_page_with_owner(snapshot, turn, task, &owner, &runtime);
+    let mut page = turn_page_with_owner(snapshot, turn, task, &owner, runtime);
     let (rows, table, targets) =
         crate::session_evidence::turn_review_rows(&page.snapshot, turn, task, coverage);
     let pane = crate::session_evidence::insert_pane(

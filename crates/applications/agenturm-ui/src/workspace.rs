@@ -13361,6 +13361,127 @@ mod tests {
     }
 
     #[test]
+    fn hash_in_filter_is_typed_and_shown_references_are_filterable_copyable_and_advertised() {
+        let id = ExtensionId::parse("app.workspace-traces").unwrap();
+        let trace_id = "0123456789abcdef0123456789abcdef";
+        let mut page = empty_history_page();
+        page.snapshot.panes.insert(
+            id.clone(),
+            agenturm_kernel::PaneModel {
+                title: "Traces".into(),
+                rows: vec![MetricRow {
+                    label: "Trace".into(),
+                    value: "Trace 1 · Codex".into(),
+                }],
+            },
+        );
+        page.initial_pane = Some(id.clone());
+        let mut table = crate::EvidenceSpec {
+            title: "Traces",
+            inspector: "Execution tree",
+            columns: &[("Root result", 3), ("Started", 5)],
+            empty: "No trace evidence",
+        }
+        .table(vec![crate::EvidenceRow {
+            cells: vec!["ok".into(), "00:00:00Z".into()],
+            details: vec![MetricRow {
+                label: "Owner".into(),
+                value: "Codex session".into(),
+            }],
+        }]);
+        table.references = vec![vec![MetricRow {
+            label: "Trace".into(),
+            value: trace_id.into(),
+        }]];
+        page.evidence_tables.insert(id, table);
+        let mut workspace = Workspace::new();
+        workspace.history.push(HistoryView::new(
+            HistorySelection::All(WorkspaceView::Traces),
+            page,
+        ));
+        let (sender, _) = mpsc::channel();
+
+        // While `/` owns text, `#` is part of the filter draft, never the
+        // References toggle.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('/')));
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        {
+            let view = workspace.history.last().unwrap();
+            assert!(!view.page.ui.selected_evidence().unwrap().show_references);
+            assert!(view.page.ui.evidence_filter_label().unwrap().contains('#'));
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        {
+            let view = workspace.history.last().unwrap();
+            assert!(view.page.ui.evidence_visible().unwrap().is_empty());
+            assert!(
+                !workspace
+                    .loaded_view()
+                    .unwrap()
+                    .plain_text()
+                    .unwrap()
+                    .contains(trace_id)
+            );
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+
+        // References remain hidden until explicitly shown, and copy/export
+        // includes exact IDs only while `#` is on.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        {
+            let view = workspace.history.last().unwrap();
+            assert!(view.page.ui.selected_evidence().unwrap().show_references);
+            assert!(view.page.ui.selected_evidence_has_references());
+            assert!(
+                view.page
+                    .ui
+                    .selected_evidence_references()
+                    .iter()
+                    .any(|row| row.label == "Trace" && row.value == trace_id)
+            );
+        }
+        let shown = workspace.loaded_view().unwrap().plain_text().unwrap();
+        assert!(shown.contains(&format!("Trace: {trace_id}")), "{shown}");
+        let screen = workspace_text(&mut workspace, 120, 32);
+        assert!(screen.contains("# refs"), "{screen}");
+        let keymap_action =
+            crate::keymap::find_action(crate::keymap::id::WORK_LOG_REFERENCES).unwrap();
+        assert_eq!(keymap_action.label, "References");
+        assert!(keymap_action.detail.contains("selected evidence row"));
+
+        // A committed filter matches shown references, then drops the row
+        // again when references are hidden.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('/')));
+        for ch in trace_id.chars() {
+            assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert_eq!(
+            workspace.history.last().unwrap().page.ui.evidence_visible(),
+            Some(&[0][..])
+        );
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        {
+            let view = workspace.history.last().unwrap();
+            assert!(view.page.ui.evidence_visible().unwrap().is_empty());
+            assert!(
+                !workspace
+                    .loaded_view()
+                    .unwrap()
+                    .plain_text()
+                    .unwrap()
+                    .contains(trace_id)
+            );
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        let expanded = workspace_text(&mut workspace, 120, 32);
+        assert!(expanded.contains("Execution tree"), "{expanded}");
+        assert!(expanded.contains("# refs"), "{expanded}");
+    }
+
+    #[test]
     fn evidence_filter_is_pane_local_and_survives_a_page_replacement() {
         let width = 80;
         let id = agenturm_kernel::ExtensionId::parse("app.session-activity").unwrap();

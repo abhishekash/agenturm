@@ -58,28 +58,30 @@ pub(super) struct TraceOwnerContext {
     pub runtime: Option<String>,
 }
 
-pub(super) fn safe_runtime(source: &str) -> String {
-    let source = if let Some((family, suffix)) = source.rsplit_once('.')
-        && family.starts_with("harness.")
-        && suffix.len() == 32
-        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        family
-    } else {
-        source
-    };
-    let family = source.strip_prefix("harness.").unwrap_or(source);
-    let root = family.split('.').next().unwrap_or(family);
-    match root {
-        "codex" => "Codex",
-        "claude" => "Claude Code",
-        "pi" => "Pi",
-        "kiro" => "Kiro",
-        "opencode" => "OpenCode",
-        _ if source.starts_with("otlp.") => "OTLP",
-        _ => "Agent",
-    }
-    .to_owned()
+pub(super) fn provider_label(source: &str, configured: Option<&str>) -> String {
+    agenturm_ui::provider_label_for_source(source, configured)
+}
+
+pub(super) fn workspace_provider_labels(
+    snapshot: &Snapshot,
+    sources: Option<&crate::discovery::SourceAuthority>,
+) -> BTreeMap<String, String> {
+    snapshot
+        .observations
+        .iter()
+        .map(|row| row.harness_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|source| {
+            (
+                source.to_owned(),
+                provider_label(
+                    source,
+                    sources.and_then(|sources| sources.provider_display_name(source)),
+                ),
+            )
+        })
+        .collect()
 }
 
 impl TraceOwnerContext {
@@ -119,7 +121,7 @@ pub(super) fn add_session_trace_pane(
     source_id: &str,
     session_id: &str,
 ) -> (ExtensionId, EvidenceTable) {
-    let runtime = safe_runtime(source_id);
+    let runtime = provider_label(source_id, None);
     add_session_trace_pane_with_owner(
         snapshot,
         source_id,
@@ -195,7 +197,15 @@ fn add_session_trace_pane_with_owner(
     )
 }
 
+#[cfg(test)]
 pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
+    add_workspace_panes_with_providers(snapshot, &BTreeMap::new())
+}
+
+pub(super) fn add_workspace_panes_with_providers(
+    snapshot: &mut Snapshot,
+    providers: &BTreeMap<String, String>,
+) -> WorkspacePaneIds {
     let mut evidence: Vec<_> = snapshot.observations.iter().collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
     let scope = ViewScope::Workspace;
@@ -218,7 +228,8 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
     let (operations, groups) = operation_rows(&evidence);
     let operations = rows_or_empty(operations, "No recorded operation identities on this page");
     let usage = usage_rows(&evidence, scope);
-    let (traces, trace_table) = trace_presentation(&evidence, scope, None);
+    let (traces, trace_table) =
+        trace_presentation_with_providers(&evidence, scope, None, providers);
     let traces = rows_or_empty(traces, "No trace evidence on this page");
     let activity_table = work_log::evidence_table(&work_log, false);
     let findings_table = table::findings(&evidence);
@@ -1490,6 +1501,15 @@ fn trace_presentation(
     scope: ViewScope,
     owner: Option<&TraceOwnerContext>,
 ) -> (Vec<MetricRow>, EvidenceTable) {
+    trace_presentation_with_providers(evidence, scope, owner, &BTreeMap::new())
+}
+
+fn trace_presentation_with_providers(
+    evidence: &[&Observation],
+    scope: ViewScope,
+    owner: Option<&TraceOwnerContext>,
+    providers: &BTreeMap<String, String>,
+) -> (Vec<MetricRow>, EvidenceTable) {
     let mut traces = BTreeMap::<_, TraceEvidence<'_>>::new();
     for &row in evidence {
         let Some(session) = row.identity.session_id.as_deref() else {
@@ -1557,15 +1577,20 @@ fn trace_presentation(
     let mut trace_targets = Vec::with_capacity(groups.len());
     let mut trace_references = Vec::with_capacity(groups.len());
     for (index, ((source, session, _trace), evidence)) in groups.into_iter().enumerate() {
-        let (trace_row, operation_targets, references) =
-            table::trace(source, session, _trace, &evidence, owner);
-        trace_rows.push(trace_row);
-        trace_targets.push(operation_targets);
-        trace_references.push(references);
         let runtime = owner
             .and_then(|owner| owner.runtime.clone())
             .filter(|runtime| !runtime.trim().is_empty())
-            .unwrap_or_else(|| safe_runtime(source));
+            .unwrap_or_else(|| {
+                providers
+                    .get(source)
+                    .cloned()
+                    .unwrap_or_else(|| provider_label(source, None))
+            });
+        let (trace_row, operation_targets, references) =
+            table::trace(source, session, _trace, &evidence, owner, &runtime);
+        trace_rows.push(trace_row);
+        trace_targets.push(operation_targets);
+        trace_references.push(references);
         let label = match scope {
             ViewScope::Workspace | ViewScope::Session => {
                 format!("Trace {} · {runtime}", index + 1)
@@ -1606,9 +1631,6 @@ fn progress_description(progress: &TraceProgress) -> String {
         Some(points) if points % 100 == 0 => value.push_str(&format!(" · {}%", points / 100)),
         Some(points) => value.push_str(&format!(" · {}.{:02}%", points / 100, points % 100)),
         None => value.push_str(" · percent unavailable"),
-    }
-    if let Some(target) = &progress.target_source_id {
-        value.push_str(&format!(" · target {target}"));
     }
     value
 }
@@ -2132,7 +2154,8 @@ mod tests {
         let old = progress(1, "worker-one", "first-stage", Some(0));
         let latest = progress(3, "worker-one", "new-stage", None);
         let sibling = progress(2, "worker-two", "sibling-stage", Some(0));
-        let (rows, _) = trace_presentation(&[&latest, &old, &sibling], ViewScope::Workspace, None);
+        let (rows, table) =
+            trace_presentation(&[&latest, &old, &sibling], ViewScope::Workspace, None);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].label, "Trace");
         assert_eq!(rows[1].label, "Latest progress");
@@ -2142,11 +2165,27 @@ mod tests {
         assert!(rows[2].value.contains("sibling-stage · 0%"));
         assert!(rows[2].value.ends_with(" · Worker"));
         assert!(!rows[2].value.contains("worker-two"));
+        for value in rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .chain(table.rows[0].details.iter().map(|row| row.value.as_str()))
+        {
+            assert!(!value.contains("harness.codex"), "{value}");
+            assert!(!value.contains("otlp.fixture"), "{value}");
+        }
         assert!(
-            activity_row(&old, ViewScope::Session)
-                .value
-                .contains("first-stage · 0%")
+            table.references[0]
+                .iter()
+                .any(|row| row.label == "Progress target" && row.value == "harness.codex")
         );
+        assert!(
+            table.references[0]
+                .iter()
+                .any(|row| row.label == "Source" && row.value == "otlp.fixture")
+        );
+        let activity = activity_row(&old, ViewScope::Session);
+        assert!(activity.value.contains("first-stage · 0%"));
+        assert!(!activity.value.contains("harness.codex"));
     }
 
     #[test]
@@ -2365,6 +2404,104 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Span" && row.value.contains("operation-uuid"))
         );
+    }
+
+    #[test]
+    fn trace_owner_context_preserves_configured_names_and_otlp_without_catalog() {
+        let otlp = recorded_session("otlp.fixture", "session-a");
+        let context = TraceOwnerContext::for_session(&otlp);
+        assert_eq!(context.owner.as_deref(), Some("OTLP session"));
+        assert_eq!(context.runtime.as_deref(), Some("OTLP"));
+        let mut configured = recorded_session("harness.reader", "session-b");
+        configured.provider_display_name = Some("Independent Reader".into());
+        let context = TraceOwnerContext::for_session(&configured);
+        assert_eq!(context.owner.as_deref(), Some("Independent Reader session"));
+        assert_eq!(context.runtime.as_deref(), Some("Independent Reader"));
+    }
+
+    #[test]
+    fn workspace_provider_labels_feed_trace_owner_and_runtime_labels() {
+        use agenturm_kernel::TraceStatus;
+        let span = |sequence: u64, source: &str, trace_id: &str, span_id: &str| {
+            let mut row = observation(
+                sequence,
+                ObservationKind::TraceSpan(TraceSpan {
+                    trace_id: trace_id.into(),
+                    span_id: span_id.into(),
+                    parent_span_id: None,
+                    target_source_id: None,
+                    target_operation_id: None,
+                    started_at_unix_ns: sequence,
+                    status: TraceStatus::Ok,
+                }),
+                Some("turn-a"),
+            );
+            row.harness_id = ExtensionId::parse(source).unwrap();
+            row
+        };
+        let mut snapshot = Snapshot {
+            observations: vec![
+                span(1, "harness.reader", &"11".repeat(16), &"aa".repeat(8)),
+                span(2, "otlp.fixture", &"22".repeat(16), &"bb".repeat(8)),
+            ],
+            ..Default::default()
+        };
+        let authority = crate::discovery::SourceAuthority {
+            follow: None,
+            sources: vec![crate::discovery::AuthorizedSource {
+                source_id: "harness.reader".into(),
+                plugin_id: "reader.plugin".into(),
+                source_root: std::path::PathBuf::from("/tmp/reader"),
+            }],
+            codex_home: None,
+            provider_display_names: BTreeMap::from([(
+                "reader.plugin".to_owned(),
+                Box::<str>::from("Independent Reader"),
+            )]),
+            roster_formats: BTreeMap::new(),
+        };
+        let providers = workspace_provider_labels(&snapshot, Some(&authority));
+        assert_eq!(
+            providers.get("harness.reader").map(String::as_str),
+            Some("Independent Reader")
+        );
+        assert_eq!(
+            providers.get("otlp.fixture").map(String::as_str),
+            Some("OTLP")
+        );
+        let mut panes = add_workspace_panes_with_providers(&mut snapshot, &providers);
+        let table = panes.evidence.remove(&panes.traces).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        for (row, references) in table.rows.iter().zip(&table.references) {
+            let source = references
+                .iter()
+                .find(|entry| entry.label == "Source")
+                .unwrap()
+                .value
+                .as_str();
+            let expected = match source {
+                "harness.reader" => "Independent Reader",
+                "otlp.fixture" => "OTLP",
+                other => panic!("unexpected source {other}"),
+            };
+            assert!(
+                row.details
+                    .iter()
+                    .any(|entry| { entry.label == "Runtime" && entry.value == expected }),
+                "{source}: {:?}",
+                row.details
+            );
+            assert!(
+                row.details.iter().any(|entry| {
+                    entry.label == "Owner" && entry.value == format!("{expected} session")
+                }),
+                "{source}: {:?}",
+                row.details
+            );
+            assert!(!row.details.iter().any(|entry| {
+                entry.value.contains("harness.reader") || entry.value.contains("otlp.fixture")
+            }));
+        }
     }
 
     #[test]

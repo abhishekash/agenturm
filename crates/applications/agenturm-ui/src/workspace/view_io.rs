@@ -462,11 +462,13 @@ impl Workspace {
                     truncated: false,
                 });
             }
+            let references = page.ui.selected_evidence_references();
             if let Some((title, row, position, total)) = page.ui.selected_evidence_export() {
                 return Some(LoadedView::selected_evidence(
                     format!("{title} · selected evidence"),
                     scope,
                     row,
+                    &references,
                     position,
                     total,
                 ));

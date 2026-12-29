@@ -83,6 +83,12 @@ pub use work_log::{
     WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
     WorkLogEntryId, WorkLogFilter, WorkLogPage, WorkLogResult,
 };
+
+/// Shared human provider/runtime label: configured display names first, then
+/// explicit OTLP source labeling, then the existing presentation aliases.
+pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> String {
+    workspace::command_center::provider_label_for_source(source, configured)
+}
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
@@ -366,6 +372,10 @@ impl UiModel {
                 matcher
                     .as_ref()
                     .is_none_or(|matcher| {
+                        let references = table
+                            .show_references
+                            .then(|| table.reference_rows(index))
+                            .unwrap_or_default();
                         matcher.matches(
                             row.cells
                                 .iter()
@@ -378,6 +388,11 @@ impl UiModel {
                                 .chain(
                                     table
                                         .context
+                                        .iter()
+                                        .flat_map(|row| [row.label.as_str(), row.value.as_str()]),
+                                )
+                                .chain(
+                                    references
                                         .iter()
                                         .flat_map(|row| [row.label.as_str(), row.value.as_str()]),
                                 ),
@@ -499,22 +514,37 @@ impl UiModel {
             return None;
         }
         let id = self.selected_evidence_id()?;
-        let table = self.evidence.get_mut(&id)?;
-        table.show_references = !table.show_references;
-        Some(table.show_references)
+        let previous = self.evidence_actual_row();
+        let shown = {
+            let table = self.evidence.get_mut(&id)?;
+            table.show_references = !table.show_references;
+            table.show_references
+        };
+        self.refresh_evidence_projection(&id);
+        self.reselect_after_projection_change(&id, previous);
+        Some(shown)
     }
 
     /// `#`: toggle exact references for any selected evidence row that has
-    /// them, including trace spans.
+    /// them, including trace spans. The `/` draft owns printable keys.
     pub(crate) fn toggle_references(&mut self) -> Option<bool> {
-        let id = self.selected_evidence_id()?;
-        let actual = self.evidence_actual_row()?;
-        let table = self.evidence.get_mut(&id)?;
-        if !table.has_references(actual) {
+        if self.evidence_filter_editing() {
             return None;
         }
-        table.show_references = !table.show_references;
-        Some(table.show_references)
+        let id = self.selected_evidence_id()?;
+        let actual = self.evidence_actual_row()?;
+        let previous = actual;
+        let shown = {
+            let table = self.evidence.get_mut(&id)?;
+            if !table.has_references(actual) {
+                return None;
+            }
+            table.show_references = !table.show_references;
+            table.show_references
+        };
+        self.refresh_evidence_projection(&id);
+        self.reselect_after_projection_change(&id, Some(previous));
+        Some(shown)
     }
 
     /// Worker options derived from the loaded entries, in first-seen
@@ -710,6 +740,30 @@ impl UiModel {
         ))
     }
 
+    /// Exact references visible for the selected evidence row when `#` is on.
+    pub(crate) fn selected_evidence_references(&self) -> Vec<MetricRow> {
+        let Some(table) = self.selected_evidence() else {
+            return Vec::new();
+        };
+        if !table.show_references {
+            return Vec::new();
+        }
+        let Some(actual) = self.evidence_actual_row() else {
+            return Vec::new();
+        };
+        table.reference_rows(actual)
+    }
+
+    pub(crate) fn selected_evidence_has_references(&self) -> bool {
+        let Some(table) = self.selected_evidence() else {
+            return false;
+        };
+        let Some(actual) = self.evidence_actual_row() else {
+            return false;
+        };
+        table.has_references(actual)
+    }
+
     pub(crate) fn selected_trace_operation_targets(&self) -> Option<&[TraceOperationTarget]> {
         let table = self.selected_evidence()?;
         if !table.is_traces() {
@@ -762,6 +816,7 @@ impl UiModel {
         match key {
             KeyCode::Esc => self.evidence_inspection = None,
             KeyCode::Char('q' | '?') | KeyCode::F(1) => return false,
+            KeyCode::Char('#') if self.toggle_references().is_some() => {}
             _ => {
                 let (page, limit) = self.evidence_inspection_bounds();
                 if let Some(inspection) = &mut self.evidence_inspection {
@@ -1334,30 +1389,42 @@ fn draw_at(
         );
         evidence_view::header(frame, model, head, pointer);
         let rows = model.evidence_visible();
+        let refs = if model.selected_evidence_has_references() && !table.is_work_log() {
+            " · # refs"
+        } else {
+            ""
+        };
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
-            "↑↓ scroll · PgUp/PgDn page · Esc back"
+            format!("↑↓ scroll · PgUp/PgDn page{refs} · Esc back")
         } else if table.is_work_log() {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
             "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · ? help"
+                .to_owned()
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · / filter · F requests only · ←/→ panes · ? help"
+            format!(
+                "↑↓ select · Enter inspect · / filter{refs} · F requests only · ←/→ panes · ? help"
+            )
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() == 1)
         {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · o linked operation · / filter · ←/→ panes · ? help"
+            format!(
+                "↑↓ select · Enter inspect · o linked operation · / filter{refs} · ←/→ panes · ? help"
+            )
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() > 1)
         {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · o choose linked span · / filter · ←/→ panes · ? help"
+            format!(
+                "↑↓ select · Enter inspect · o choose linked span · / filter{refs} · ←/→ panes · ? help"
+            )
         } else {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · / filter · ←/→ panes · ? help"
+            format!("↑↓ select · Enter inspect · / filter{refs} · ←/→ panes · ? help")
         };
         let [state, controls] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(foot);
@@ -1381,7 +1448,7 @@ fn draw_at(
         }
         let keys = active_filter
             .and_then(pane_filter::Filter::keys)
-            .unwrap_or(keys);
+            .unwrap_or(keys.as_str());
         frame.render_widget(Paragraph::new(components::legend(keys, controls)), controls);
         return;
     }
@@ -1480,8 +1547,7 @@ fn render_turn_picker(
         let summary = visible_text(&format!("{time} · {status}{reason}"));
         let owner = labels.map_or_else(
             || {
-                let provider =
-                    workspace::command_center::provider_label_for_source(&turn.harness_id);
+                let provider = crate::provider_label_for_source(&turn.harness_id, None);
                 format!(
                     "{} {}",
                     provider,
@@ -2114,7 +2180,10 @@ mod tests {
         }
         .table(vec![EvidenceRow {
             cells: vec!["ok".into()],
-            details: Vec::new(),
+            details: vec![MetricRow {
+                label: "Owner".into(),
+                value: "Codex session".into(),
+            }],
         }]);
         table.operation_targets = vec![vec![TraceOperationTarget {
             trace_id: "trace".into(),
@@ -2138,6 +2207,10 @@ mod tests {
             value: "trace-id".into(),
         }]];
         assert_eq!(model.toggle_references(), Some(true));
+        assert!(model.selected_evidence().unwrap().show_references);
+        assert_eq!(model.toggle_references(), Some(false));
+        assert!(model.evidence_key(KeyCode::Enter));
+        assert!(model.evidence_key(KeyCode::Char('#')));
         assert!(model.selected_evidence().unwrap().show_references);
         assert_eq!(model.toggle_references(), Some(false));
     }

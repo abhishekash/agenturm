@@ -24,9 +24,12 @@ impl LoadedView {
         title: impl Into<String>,
         scope: impl Into<String>,
         row: &crate::EvidenceRow,
+        references: &[MetricRow],
         position: usize,
         total: usize,
     ) -> Self {
+        let mut rows = row.details.clone();
+        rows.extend_from_slice(references);
         Self {
             title: title.into(),
             scope: format!(
@@ -35,7 +38,7 @@ impl LoadedView {
                 position.saturating_add(1),
                 total
             ),
-            rows: row.details.clone(),
+            rows,
             truncated: false,
         }
     }
@@ -840,6 +843,7 @@ mod tests {
             "Activity · selected evidence",
             "harness.fixture / session",
             &row,
+            &[],
             1,
             4,
         );
@@ -852,6 +856,33 @@ mod tests {
         assert!(text.contains("Result: failed"));
         assert!(!text.contains('\x1b'));
         assert!(text.contains("not an evidence receipt"));
+    }
+
+    #[test]
+    fn selected_evidence_export_includes_visible_references_only() {
+        let row = crate::EvidenceRow {
+            cells: vec!["ok".into()],
+            details: vec![MetricRow {
+                label: "Owner".into(),
+                value: "Codex session".into(),
+            }],
+        };
+        let references = vec![MetricRow {
+            label: "Trace".into(),
+            value: "exact-trace-id".into(),
+        }];
+        let view = LoadedView::selected_evidence(
+            "Traces · selected evidence",
+            "Workspace",
+            &row,
+            &references,
+            0,
+            1,
+        );
+        let text = view.plain_text().unwrap();
+        assert!(text.contains("Owner: Codex session"));
+        assert!(text.contains("Trace: exact-trace-id"));
+        assert!(text.contains("rows: 2"));
     }
 
     #[test]

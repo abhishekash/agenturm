@@ -68,6 +68,35 @@ impl SourceAuthority {
         }
     }
 
+    /// Configured display label for one exact source ID, when this config
+    /// binds it to a plugin with a validated display name.
+    pub(crate) fn provider_display_name(&self, source_id: &str) -> Option<&str> {
+        if self.provider_display_names.is_empty() {
+            return None;
+        }
+        if let Some(source) = self
+            .sources
+            .iter()
+            .find(|source| source.source_id == source_id)
+        {
+            return self
+                .provider_display_names
+                .get(&source.plugin_id)
+                .map(Box::as_ref);
+        }
+        let wanted = BTreeSet::from([source_id.to_owned()]);
+        let source = self
+            .follow
+            .as_ref()?
+            .authorize_retained_sources(&wanted)
+            .ok()?
+            .into_iter()
+            .next()?;
+        self.provider_display_names
+            .get(&source.plugin_id)
+            .map(Box::as_ref)
+    }
+
     /// Presentation only: join the catalog to exact configured source IDs, never
     /// to a session ID, an event-supplied name, or a source namespace alone.
     pub(super) fn label_sessions(&self, sessions: &mut [agenturm_ui::RecordedSession]) {

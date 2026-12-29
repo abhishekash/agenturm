@@ -65,13 +65,22 @@ pub(super) fn provider(row: &RecordedSession) -> &str {
         .map_or_else(|| legacy_provider_label(&row.harness_id), str::trim)
 }
 
-pub(crate) fn provider_label_for_source(source: &str) -> &'static str {
-    legacy_provider_label(source)
+/// One provider/runtime display label path for both roster rows and app
+/// projections. Configured display names win; OTLP sources keep their
+/// transport label; otherwise use the existing presentation aliases.
+pub(crate) fn provider_label_for_source(source: &str, configured: Option<&str>) -> String {
+    configured
+        .filter(|label| usable_provider_label(source, label))
+        .map(str::trim)
+        .map_or_else(|| legacy_provider_label(source).to_owned(), str::to_owned)
 }
 
 fn legacy_provider_label(source: &str) -> &'static str {
     // These legacy aliases are for presentation only; in particular, they
     // do not establish a configured source binding or grant handoff authority.
+    if source.starts_with("otlp.") {
+        return "OTLP";
+    }
     let source = source_family(source);
     let family = source.strip_prefix("harness.").unwrap_or(source);
     let root = family.split('.').next().unwrap_or(family);
@@ -85,14 +94,18 @@ fn legacy_provider_label(source: &str) -> &'static str {
     }
 }
 
-fn usable_name(row: &RecordedSession, text: &str) -> bool {
+fn usable_provider_label(source: &str, text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
         && !text.chars().any(char::is_control)
         && !(matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
         && !crate::display_title::uuid(text.as_bytes())
+        && text != source
+}
+
+fn usable_name(row: &RecordedSession, text: &str) -> bool {
+    usable_provider_label(&row.harness_id, text)
         && ![
-            Some(row.harness_id.as_str()),
             Some(row.session_id.as_str()),
             row.worker_id.as_deref(),
             row.turn_id.as_deref(),
@@ -100,7 +113,7 @@ fn usable_name(row: &RecordedSession, text: &str) -> bool {
         ]
         .into_iter()
         .flatten()
-        .any(|key| text == key)
+        .any(|key| text.trim() == key)
 }
 
 fn fallback_name(provider: &str, worker: bool) -> String {

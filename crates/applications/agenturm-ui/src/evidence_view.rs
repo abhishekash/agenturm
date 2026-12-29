@@ -164,6 +164,25 @@ impl EvidenceTable {
             || self.work_log.get(selected).is_some()
     }
 
+    /// Exact references attached to one row, shared by the detail view,
+    /// filter matching and selected-row copy/export.
+    pub(crate) fn reference_rows(&self, selected: usize) -> Vec<MetricRow> {
+        let mut lines = Vec::new();
+        if let Some(entry) = self.work_log.get(selected) {
+            lines.extend(entry.reference_lines().into_iter().map(|line| {
+                let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
+                MetricRow {
+                    label: label.to_owned(),
+                    value: value.to_owned(),
+                }
+            }));
+        }
+        if let Some(references) = self.references.get(selected) {
+            lines.extend(references.iter().cloned());
+        }
+        lines
+    }
+
     fn details(&self, selected: usize) -> impl Iterator<Item = &MetricRow> {
         self.context.iter().chain(
             self.rows
@@ -195,25 +214,8 @@ impl EvidenceTable {
         if let Some(row) = self.rows.get(selected) {
             lines.extend(detail_lines(row.details.iter(), width));
         }
-        if self.show_references
-            && let Some(entry) = self.work_log.get(selected)
-        {
-            let references: Vec<MetricRow> = entry
-                .reference_lines()
-                .into_iter()
-                .map(|line| {
-                    let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
-                    MetricRow {
-                        label: label.to_owned(),
-                        value: value.to_owned(),
-                    }
-                })
-                .collect();
-            lines.extend(detail_lines(references.iter(), width));
-        }
-        if self.show_references
-            && let Some(references) = self.references.get(selected)
-        {
+        if self.show_references {
+            let references = self.reference_rows(selected);
             lines.extend(detail_lines(references.iter(), width));
         }
         lines

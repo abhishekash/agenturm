@@ -533,8 +533,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORK_LOG_REFERENCES,
         "#",
-        "Work log references",
-        "Show or hide technical source, session, turn, event and revision references for the selected operation",
+        "References",
+        "Show or hide technical source, session, trace, turn, event and revision references for the selected evidence row",
         Group::Evidence,
         &[Context::History],
     ),

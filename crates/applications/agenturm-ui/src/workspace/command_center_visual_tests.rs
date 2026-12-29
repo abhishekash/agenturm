@@ -2022,3 +2022,23 @@ fn saved_handoff_rows_details_and_edit_keep_project_fallback_without_catalog() {
     assert!(draft.contains("From  Pi session · payments-web"), "{draft}");
     assert!(draft.contains("To    Pi session · payments-api"), "{draft}");
 }
+
+#[test]
+fn provider_labels_preserve_configured_names_and_otlp() {
+    assert_eq!(
+        crate::provider_label_for_source("harness.claude", None),
+        "Claude Code"
+    );
+    assert_eq!(
+        crate::provider_label_for_source("harness.reader", Some("Independent Reader")),
+        "Independent Reader"
+    );
+    assert_eq!(
+        crate::provider_label_for_source("otlp.fixture", None),
+        "OTLP"
+    );
+    assert_eq!(
+        crate::provider_label_for_source("otlp.fixture", Some("Collector")),
+        "Collector"
+    );
+}

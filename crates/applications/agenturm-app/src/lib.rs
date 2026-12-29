@@ -2084,10 +2084,7 @@ pub fn execute_cockpit_with_extensions(
                             | agenturm_ui::WorkCommand::Locate(_)
                             | agenturm_ui::WorkCommand::WorkflowResume(_)
                     )
-                    | WorkspaceRequest::History {
-                        selection: HistorySelection::All(_),
-                        ..
-                    }
+                    | WorkspaceRequest::History { .. }
             )
             .then(|| {
                 startup
@@ -2412,8 +2409,15 @@ fn workspace_response_with_sources(
             include_reviews,
         } => {
             let selected_agent_scope = matches!(&selection, HistorySelection::Session(_, _));
-            let mut page =
-                load_workspace_history(app, store, db, selection, before, include_reviews)?;
+            let mut page = load_workspace_history_with_sources(
+                app,
+                store,
+                db,
+                selection,
+                before,
+                include_reviews,
+                native_sources,
+            )?;
             if page.features.permission_timeline.is_some() {
                 return Ok(WorkspaceResponse::History(page));
             }
@@ -3318,6 +3322,7 @@ impl HistoryReader for agenturm_storage_service::NativeStore {
     }
 }
 
+#[cfg(test)]
 fn load_workspace_history(
     app: &mut AgenturmApp,
     store: &impl HistoryReader,
@@ -3325,6 +3330,18 @@ fn load_workspace_history(
     selection: HistorySelection,
     before: Option<ObservationPosition>,
     include_reviews: bool,
+) -> Result<agenturm_ui::HistoryPage, String> {
+    load_workspace_history_with_sources(app, store, db, selection, before, include_reviews, None)
+}
+
+fn load_workspace_history_with_sources(
+    app: &mut AgenturmApp,
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    selection: HistorySelection,
+    before: Option<ObservationPosition>,
+    include_reviews: bool,
+    native_sources: Option<&discovery::SourceAuthority>,
 ) -> Result<agenturm_ui::HistoryPage, String> {
     let (source, session, pinned) = match &selection {
         HistorySelection::PermissionTimeline(_)
@@ -3428,7 +3445,9 @@ fn load_workspace_history(
                 history_snapshot_id: retained.snapshot_id,
                 ..Snapshot::default()
             };
-            let ids = session_evidence::add_workspace_panes(&mut snapshot);
+            let providers = session_evidence::workspace_provider_labels(&snapshot, native_sources);
+            let ids =
+                session_evidence::add_workspace_panes_with_providers(&mut snapshot, &providers);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.continuation = continuation.map(Box::new);
             page.operation_tables = ids.tables;
@@ -3458,7 +3477,9 @@ fn load_workspace_history(
                 history_snapshot_id: page.snapshot_id,
                 ..Snapshot::default()
             };
-            let mut ids = session_evidence::add_workspace_panes(&mut snapshot);
+            let providers = session_evidence::workspace_provider_labels(&snapshot, native_sources);
+            let mut ids =
+                session_evidence::add_workspace_panes_with_providers(&mut snapshot, &providers);
             let mut page = inspector_activity::overview_page(snapshot);
             page.initial_pane = Some(ids.traces);
             page.evidence_tables = std::mem::take(&mut ids.evidence);
@@ -3472,7 +3493,10 @@ fn load_workspace_history(
                 turn.worker_id.as_deref(),
             );
             let task = session_titles::review_title(store, db, &turn);
-            let runtime = session_evidence::safe_runtime(&turn.harness_id);
+            let runtime = session_evidence::provider_label(
+                &turn.harness_id,
+                native_sources.and_then(|sources| sources.provider_display_name(&turn.harness_id)),
+            );
             let owner = task.clone().unwrap_or_else(|| {
                 format!(
                     "{runtime} {}",
@@ -3514,15 +3538,26 @@ fn load_workspace_history(
                 snapshot.observations_truncated || older_page,
             );
             let task = session_titles::review_title(store, db, &turn);
+            let runtime = session_evidence::provider_label(
+                &turn.harness_id,
+                native_sources.and_then(|sources| sources.provider_display_name(&turn.harness_id)),
+            );
             Ok(inspector_activity::turn_review_page(
                 snapshot,
                 &turn,
                 task.as_deref(),
+                &runtime,
                 store.allows_private_capture(),
                 coverage,
             ))
         }
-        HistorySelection::Session(session, view) => {
+        HistorySelection::Session(mut session, view) => {
+            if session.provider_display_name.is_none()
+                && let Some(name) = native_sources
+                    .and_then(|sources| sources.provider_display_name(&session.harness_id))
+            {
+                session.provider_display_name = Some(name.into());
+            }
             if view == SessionView::Traces {
                 let page = if session.harness_id.starts_with("otlp.") {
                     store.query_observations(&query)
@@ -3716,7 +3751,9 @@ fn load_workspace_history(
             };
             let examined = history.observations.len();
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
-            let mut ids = session_evidence::add_workspace_panes(&mut snapshot);
+            let providers = session_evidence::workspace_provider_labels(&snapshot, native_sources);
+            let mut ids =
+                session_evidence::add_workspace_panes_with_providers(&mut snapshot, &providers);
             let host = store.local_host_data().then(|| {
                 let (id, evidence) = cockpit_host::add_host_pane(&mut snapshot);
                 ids.evidence.insert(id.clone(), evidence);

@@ -1,6 +1,6 @@
 use super::{
     TraceOwnerContext, describe_observation, duration_millis, metric, progress_description,
-    safe_runtime, timestamp, timestamp_at,
+    timestamp, timestamp_at,
 };
 use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
@@ -143,6 +143,7 @@ pub(super) fn trace(
     trace: &str,
     evidence: &super::TraceEvidence<'_>,
     owner: Option<&TraceOwnerContext>,
+    runtime_fallback: &str,
 ) -> (EvidenceRow, Vec<TraceOperationTarget>, Vec<MetricRow>) {
     let mut root_spans = evidence
         .spans
@@ -177,7 +178,7 @@ pub(super) fn trace(
         .map(str::trim)
         .filter(|runtime| !runtime.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| safe_runtime(source));
+        .unwrap_or_else(|| runtime_fallback.to_owned());
     let worker = evidence
         .spans
         .iter()
@@ -249,6 +250,7 @@ pub(super) fn trace(
     let mut turns = BTreeSet::new();
     let mut workers = BTreeSet::new();
     let mut operations = BTreeSet::new();
+    let mut progress_targets = BTreeSet::new();
     for row in evidence
         .spans
         .iter()
@@ -268,12 +270,22 @@ pub(super) fn trace(
             operations.insert(operation);
         }
     }
+    for (_, progress) in evidence.progress.values() {
+        if let Some(target) = progress.target_source_id.as_deref() {
+            progress_targets.insert(target);
+        }
+    }
     references.extend(turns.into_iter().map(|turn| metric("Turn", turn)));
     references.extend(workers.into_iter().map(|worker| metric("Worker", worker)));
     references.extend(
         operations
             .into_iter()
             .map(|operation| metric("Operation", operation)),
+    );
+    references.extend(
+        progress_targets
+            .into_iter()
+            .map(|target| metric("Progress target", target)),
     );
     if let Some((row, _)) = root {
         references.push(metric(
