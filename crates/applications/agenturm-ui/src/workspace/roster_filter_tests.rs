@@ -112,7 +112,7 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                             errors,
                         );
                     } else {
-                        assert!(!controls[3].contains("E Failed/interrupted"));
+                        assert!(!controls[3].contains("E Failed/interrupted runs"));
                     }
                     for (name, ..) in cases {
                         assert_eq!(screen.contains(name), rows.contains(name), "{screen}");

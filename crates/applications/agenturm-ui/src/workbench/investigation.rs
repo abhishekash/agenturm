@@ -431,6 +431,10 @@ impl Investigation {
         let status = status
             .map(visible_text)
             .or_else(|| loading.then(|| "Searching retained evidence…".into()))
+            .or_else(|| {
+                self.needs_worker_turn()
+                    .then(|| "Unavailable · exact worker turn required".into())
+            })
             .or(coverage)
             .unwrap_or_else(|| "Bounded retained evidence · page-local results".into());
         let snapshot = self.page.as_ref().map_or_else(String::new, |page| {
@@ -595,6 +599,37 @@ mod tests {
             InvestigationInput::Handled
         ));
         assert!(screen(&mut investigation, 80, 24).contains("Page 1"));
+    }
+
+    #[test]
+    fn worker_unavailable_status_does_not_claim_bounded_results() {
+        let mut investigation = Investigation::recorded_failures(
+            WorkAnchor {
+                source: "harness.pi".into(),
+                session: "worker-session".into(),
+                turn: None,
+                worker: Some("worker-1".into()),
+            },
+            Some("history".into()),
+            0.into(),
+            None,
+        );
+        assert!(investigation.initial_failure_read().is_none());
+        for (width, height) in [(60, 18), (80, 24)] {
+            let text = screen(&mut investigation, width, height);
+            assert!(
+                text.contains("Worker-wide failure search is unavailable"),
+                "{width}×{height}: {text}"
+            );
+            assert!(
+                text.contains("Unavailable · exact worker turn required"),
+                "{width}×{height}: {text}"
+            );
+            assert!(
+                !text.contains("Bounded retained evidence"),
+                "{width}×{height}: {text}"
+            );
+        }
     }
 
     #[test]

@@ -990,7 +990,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::RESET,
         "a",
         "Reset roster filters",
-        "Clear time, state, errors, search and agent/subtree filters on the loaded page; keep grouping",
+        "Clear time, state, failed/interrupted runs, search and agent/subtree filters; keep grouping",
         Group::Session,
         &[Context::CommandCenter],
     ),

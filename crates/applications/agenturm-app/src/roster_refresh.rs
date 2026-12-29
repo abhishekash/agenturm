@@ -31,6 +31,10 @@ pub(super) fn database_stamp(path: &Path) -> Option<DatabaseStamp> {
 impl DatabaseStamp {
     /// An in-process roster proof. The file's path and metadata stay out of
     /// the commands and screens that carry the opaque binding.
+    ///
+    /// Non-Unix platforms return `None`: legacy selections without a persisted
+    /// history identity cannot verify their file, so they fail closed and
+    /// require a persisted history identity or incarnation.
     pub(super) fn history_file_binding(self) -> Option<agenturm_ui::LocalHistoryFile> {
         #[cfg(unix)]
         {

@@ -49,7 +49,7 @@ def dated_roster(root, binaries):
 
 
 def replay_roster(fixture, size):
-    failed_runs = "E Failed/interrupted" if size[0] < 100 else "E Failed/interrupted runs"
+    failed_runs = "E Failed/interrupted runs"
     with terminal(fixture, *size) as send:
         def frame(*tokens, absent=()):
             return send("wait", present=tokens, absent=absent)

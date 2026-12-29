@@ -8972,6 +8972,37 @@ mod tests {
     }
 
     #[test]
+    fn selected_run_failure_shortcut_forwards_catalog_file_binding() {
+        let binding = LocalHistoryFile {
+            identity: [3; 32],
+            version: [7; 32],
+        };
+        let mut row = session("harness.pi", "selected", "failed", None);
+        row.history_identity = Some("selected-history".into());
+        let mut page = catalog(vec![row]);
+        page.local_history_file = Some(binding);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(page);
+        let (sender, requests) = mpsc::channel();
+        press(
+            &mut workspace,
+            &sender,
+            KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
+        );
+        let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = requests.try_recv().unwrap()
+        else {
+            panic!("expected selected-run failure investigation");
+        };
+        assert_eq!(read.kind, InvestigationKind::Failures);
+        assert_eq!(
+            read.selected_history
+                .as_ref()
+                .and_then(|selection| selection.local_file),
+            Some(binding)
+        );
+    }
+
+    #[test]
     fn worker_recorded_failures_require_an_exact_turn() {
         let mut workspace = Workspace::new();
         let mut row = session("harness.pi.workers", "session", "failed", None);
@@ -8986,6 +9017,8 @@ mod tests {
         );
         let screen = workspace_text(&mut workspace, 60, 18);
         assert!(screen.contains("Worker-wide failure search is unavailable"));
+        assert!(screen.contains("Unavailable · exact worker turn required"));
+        assert!(!screen.contains("Bounded retained evidence"));
         assert!(screen.contains("Ctrl+F"));
         for key in [KeyCode::Enter, KeyCode::Char('s'), KeyCode::Tab] {
             press(&mut workspace, &sender, key);

@@ -827,13 +827,12 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         })
         .collect::<Vec<_>>();
     let failed_runs = (counts.failed_runs > 0 || agents.failed_runs_only).then(|| {
-        let label = if area.width < 100 {
-            "Failed/interrupted"
-        } else {
-            keymap::FAILED_RUNS_LABEL
-        };
         let mut span = control(
-            &format!("E {label} {}", count(counts.failed_runs)),
+            &format!(
+                "E {} {}",
+                keymap::FAILED_RUNS_LABEL,
+                count(counts.failed_runs)
+            ),
             agents.failed_runs_only,
         );
         if !agents.failed_runs_only {

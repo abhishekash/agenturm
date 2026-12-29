@@ -199,9 +199,9 @@ def recovered(root, binaries, baseline):
             require(re.search(r"\bP +Prompt history", actions) and re.search(r"\bN +Recorded failures", actions),
                     f"direct actions missing or clipped at {size}\n{agent}")
             key("E")
-            chip = "E Failed/interrupted" if size[0] < 100 else "E Failed/interrupted runs"
+            chip = "E Failed/interrupted runs"
             wait(f"[{chip} 0]", "No matching failed/interrupted runs", "E clears the run filter",
-                 absent=("Pi session", "E Errors"))
+                 absent=("Pi session",))
             key("E")
             wait("›   Pi session", "Ready")
             key("P")
