@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm cockpit usability implementation plan</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm cockpit usability implementation plan</h1>
+<p><strong>Goal:</strong> from a selected Agents row, open its recorded failure in at most two actions, identify the correct run, and tell whether an error cause is available. The <a href="2026-12-26-cockpit-qa.md">QA report</a> describes the 12 findings and evidence. This plan covers the fixes; none are implemented by the report PR.</p>
+<h2 id="delivery-order">Delivery order</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Slice</th>
+<th>QA issues</th>
+<th>Depends on</th>
+<th>Owner and change</th>
+<th>Independently testable result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>A · Repro fixtures</strong></td>
+<td>QA-01–07, QA-09</td>
+<td>—</td>
+<td><strong>Release QA.</strong> Extend the synthetic PTY stories in <code>scripts/usability/</code> and use the existing configured-adapter and retained-history test helpers. Keep each story runnable on its own.</td>
+<td>On the current build, reproduce an open prompt with a missed roster failure, an empty newest Findings page with older matches, and a wrong first occurrence for an identical failure from another owner. Preserve assertions for exact identity and absent private canary.</td>
+</tr>
+<tr>
+<td><strong>B · Selected-run shortcut</strong></td>
+<td>QA-01</td>
+<td>A</td>
+<td><strong>Cockpit UI.</strong> Own the Agents inspector, <code>workspace.rs</code>, and <code>keymap.rs</code>. Rename <code>E Errors</code> to <strong>Failed/interrupted runs</strong>, preserve the shortcut and predicate, and put <strong>Recorded failures</strong> beside <strong>Prompt history</strong>. Reuse scoped failure investigation; open it and start the read in one action with the selected owner and snapshot pinned. Keep work-log Errors as a filter of loaded actions.</td>
+<td>A completed session with a failed test and passing retry stays completed. Its recorded failure opens directly from the selected row even if it is absent from the roster facet. The menu and footer agree; Esc restores the same row, filters, and scroll.</td>
+</tr>
+<tr>
+<td><strong>C · Bounded failure reads</strong></td>
+<td>QA-02</td>
+<td>A</td>
+<td><strong>Store + app reader.</strong> Own <code>retained_history.rs</code>, Store projection/query paths and <code>investigate_cli/failures.rs</code>; integrate Findings via <code>load_workspace_history</code>. Reuse the pre-limit <code>WorkLog</code>/<code>Traces</code> pattern. Keep Findings-only diagnostics, requests and evaluation coverage distinct from failure search. Add explicit partial/exhausted states; do not make a new wire shape mandatory for existing readers.</td>
+<td>A known failure behind 500+ newer non-failures is returned or the UI explicitly offers continued scanning. Pages have stable snapshot/scope and no duplicates or newly appended rows. A corrected failure does not resurface as current. Old/unsupported readers remain functional with honest coverage.</td>
+</tr>
+<tr>
+<td><strong>D · Exact worker path</strong></td>
+<td>QA-04</td>
+<td>A; interface coordinated with C</td>
+<td><strong>Investigation app + UI.</strong> Own worker-scope routing in <code>investigate_cli</code> and the investigation overlay. First deliver the smallest safe change: a turn chooser scoped to that worker if a worker-wide read is unavailable; use exact worker-across-turns reads only when supported by the reader.</td>
+<td>Two workers reuse a turn ID. Selecting either never returns the sibling's failure; missing turns are explained, and Back restores the worker. No silent widening to the whole session or all sources.</td>
+</tr>
+<tr>
+<td><strong>E · Readable, correct occurrence</strong></td>
+<td>QA-03, QA-06, QA-09</td>
+<td>A</td>
+<td><strong>Findings UI + app projection.</strong> Own <code>findings.rs</code> on both sides and the investigation result rows. Reuse verified catalog labels and readable observed time; lead with task, runtime, result and safe action. Keep technical refs in the receipt. Select/filter the matching occurrence when an owner matches a group; show other owners only as an explicit action. Name records and invocations separately in Findings/MCP.</td>
+<td>With three sources reusing a session ID and two same-title tasks, choose the intended failure at 60×18 and 80×24 without decoding a key. One call with start/finish records is not presented as two invocations; related signals are grouped only with proven common operation identity.</td>
+</tr>
+<tr>
+<td><strong>F · Explain absent evidence and collection trouble</strong></td>
+<td>QA-05, QA-08</td>
+<td>C and E</td>
+<td><strong>App + cockpit UI.</strong> Own the presentation of capture/reveal availability and collection notices. Explain metadata-only, unsupported, missing, denied, or unavailable states only when the reader can distinguish them; keep a truthful generic state otherwise. Split <strong>Recorded findings</strong> from <strong>Collection diagnostics</strong> and route each to the right details.</td>
+<td>A fixture has a provider failure, a separate source-read error, and metadata-only capture. Both failures are visible in their own lanes; stale saved history is labeled, and no new capture grant or private text is exposed.</td>
+</tr>
+<tr>
+<td><strong>G · Review chronology</strong></td>
+<td>QA-07</td>
+<td>A</td>
+<td><strong>Review app + UI.</strong> Own <code>session_evidence</code> review transition/presentation and the review pane. Show checks and later reported changes in chronological order across the selected scope, preserving proof strength.</td>
+<td><strong>Fail → pass → later change reported</strong> says no later check in that scope. A reported target is not a verified write. Session-only evidence does not appear in exact-turn review.</td>
+</tr>
+<tr>
+<td><strong>H · Scope, compact help, and recovery</strong></td>
+<td>QA-10, QA-11, QA-12</td>
+<td>A; H's shared key/help edits land after B</td>
+<td><strong>Cockpit UI + storage CLI.</strong> Label all-source Metrics vs selected-session Traces, use readable times in ordinary views, word-wrap contextual help, replace empty actions, and disambiguate duplicate Saved Tasks. In <code>storage_cli.rs</code>, preserve the explicit database target in over-budget preview guidance.</td>
+<td>At 80×24, find back/help without clipped words and identify evidence scope before acting. Empty Decisions offers add/back only. On two synthetic databases, every suggested preview uses the one queried; no production-history operation in tests.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Schedule:</strong> land A first. Then run up to four isolated worktrees for B, C, E, and G. D can start once B frees the shared navigation files; F follows C/E. Start H's storage CLI work independently, then land its UI work after B. The integrator serializes shared <code>workspace.rs</code>, keymap, Findings/Investigation data contracts, and reader/wire changes. Each slice gets an independent review on its exact diff, a focused test command, and its own PR; integrate only after required checks pass. Use the operator-selected model for any delegated work.</p>
+<h2 id="first-shippable-change-b">First shippable change: B</h2>
+<ol>
+<li>Replay A's Pi fixture on the base build: <strong>P</strong> opens the prompt, <strong>E</strong> says no matching failures, <strong>7</strong> shows the failed test. Verify the passing retry and completed lifecycle stay in place.</li>
+<li>Rename the lifecycle facet, its empty state, and help together. Make <strong>Recorded failures</strong> an action on the current session, not a second meanings-of-Errors toggle. Use the existing investigation request; keep exact source, session, and snapshot. For a worker without a supported scope, expose the limitation and the exact turn route rather than issuing a failing or broader query.</li>
+<li>Keep the bounded coverage wording until C lands. Opening the new action must not claim there are no retained failures just because the first page returned none.</li>
+<li>Verify at 80×24 and 60×18 that keyboard and palette reach the same scope, one Escape returns to the original row, and a late response from A cannot appear under B after a selection change. No new capture settings, grants, or retention behavior.</li>
+</ol>
+<h2 id="retained-read-contract-for-c-f">Retained read contract for C–F</h2>
+<ul>
+<li><strong>Evidence:</strong> keep lifecycle, tool/check/MCP, trace/log and collection signals distinct. An upstream provider that did not emit an error cannot be made complete by a UI change. New parser work requires a sanitized event from that runtime and belongs in its adapter.</li>
+<li><strong>Scope:</strong> explicit all authorized sources, exact session, exact worker, or exact turn. Never join on native session ID alone or turn a missing worker scope into session scope. Keep source authorization and current read incarnation checks with their existing owners.</li>
+<li><strong>Page contract:</strong> filter the appropriate admitted kinds before the result page limit when supported. Resolve corrections against the pinned snapshot before calling a failure current. Bind continuation to query, scope, snapshot and history identity; use the last examined key for a bounded scan fallback. Present returned count, whether more can be scanned, and whether scope is exhausted. No whole-history prefetch and no schema/index change without a measured blocker.</li>
+<li><strong>Compatibility:</strong> validate explicit archive, local collector history and compatible/older broker reads. Ship the local route first if remote readers cannot support the richer query; keep their existing results and label limits. Test supported legacy/compact readers without activating an experimental storage format. If the typed contract changes, exercise a synthetic independent provider through ordinary registration.</li>
+<li><strong>Private evidence:</strong> metadata-first. A prompt reader already working does not authorize log/command payloads. Existing proof, grants, revocation and stale-source checks remain the only reveal path.</li>
+</ul>
+<h2 id="acceptance-before-calling-triage-fixed">Acceptance before calling triage fixed</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Gate</th>
+<th>Evidence to record</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Correctness</strong></td>
+<td>Recovered tool failure, terminal provider failure, no capture, permission denied, delayed collector, and 500+ newer non-failures. Each has a distinct outcome. Late reads, expired cursors, and cross-source/worker controls fail closed.</td>
+</tr>
+<tr>
+<td><strong>Usability</strong></td>
+<td>At 60×18, 80×24, 120×30, and in monochrome, the selected-run path is at most two actions. The operator reads task, observed time, failure kind and availability before technical refs. Back restores selection and filters. Include resize and a real-PTY exit check.</td>
+</tr>
+<tr>
+<td><strong>Human review</strong></td>
+<td>Run the same tasks blind with a small group of reviewers: “Which run failed?”, “How do you know?”, and “Was the final change tested?” Record wrong-run choices, hints and time to evidence; do not use automation timings as human results.</td>
+</tr>
+<tr>
+<td><strong>Integration</strong></td>
+<td>Record binary/commit, fixture, counts, platform, focused tests and required CI in the report. Keep native macOS and remote gaps explicit where not run. Confirm guide/help/CLI terminology from the integrated build. No new release or tag without authorization.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Release gates:</strong> B is independently useful and can ship with honest paging caveats. Consider failure triage fixed only after <strong>B–F</strong> and the corresponding acceptance cases pass. G/H can land independently. The older screenshot review and intermittent JSON/wrapping report stay separately tracked.</p>
+<h3>Baseline checks for implementation PRs</h3>
+<pre><code class="language-sh">cargo test --locked -p agenturm-ui --lib finding
+cargo test --locked -p agenturm-app --test prompt_content failure
+cargo build --locked --bin agenturm --bin agenturm-plugin-host \
+  --bin agenturm-pi-harness --bin agenturm-claude-harness
+uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/audit.py --bin-dir target/debug --cells
+uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/filters.py --bin-dir target/debug
+</code></pre>
+<p>The broad audit exits <strong>1</strong> when it completes with open findings and <strong>2</strong> for an incomplete replay. Record the affected screen and assertion, not just its exit code. A adds targeted red/green assertions so improvement in one slice does not have to wait for every historical screen flag to clear.</p>
+<footer><a href="2026-12-26-cockpit-implementation-plan.md">Markdown source</a></footer></main></body></html>
