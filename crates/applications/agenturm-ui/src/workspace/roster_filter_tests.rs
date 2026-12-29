@@ -53,7 +53,7 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                 for state in Filter::ORDER {
                     ws.agents.time_scope = scope;
                     ws.agents.filter = state;
-                    ws.agents.errors_only = errors;
+                    ws.agents.failed_runs_only = errors;
                     ws.agents.search = query.into();
                     ws.agents.apply_filters(None);
                     let expected = |time, state, errors: bool| {
@@ -105,9 +105,14 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                     }
                     let error_count = expected(scope, state, true).len();
                     if error_count > 0 || errors {
-                        chip(controls[3], "E Errors", error_count, errors);
+                        chip(
+                            controls[3],
+                            "E Failed/interrupted runs",
+                            error_count,
+                            errors,
+                        );
                     } else {
-                        assert!(!controls[3].contains("E Errors"));
+                        assert!(!controls[3].contains("E Failed/interrupted runs"));
                     }
                     for (name, ..) in cases {
                         assert_eq!(screen.contains(name), rows.contains(name), "{screen}");
@@ -527,7 +532,7 @@ fn chooser_cancel_preserves_home_and_reset_clears_combined_filters() {
     assert!(!ws.home.active);
     ws.run_action(&tx, &choice);
     ws.run_action(&tx, keymap::id::SESSION_SUBTREE);
-    ws.run_action(&tx, keymap::id::SESSION_ERRORS);
+    ws.run_action(&tx, keymap::id::FAILED_RUNS);
     assert!(workspace_text(&mut ws, 60, 18).contains("Tasks · agent + subtree"));
     press(&mut ws, &tx, KeyCode::Char('/'));
     for ch in "other".chars() {
@@ -547,6 +552,6 @@ fn chooser_cancel_preserves_home_and_reset_clears_combined_filters() {
         ws.agents.search.is_empty()
             && ws.agents.session_scope.is_none()
             && !ws.agents.subtree_scope
-            && !ws.agents.errors_only
+            && !ws.agents.failed_runs_only
     );
 }

@@ -8,6 +8,8 @@ use agenturm_ui::{
 
 const HISTORY_CHANGED: &str =
     "Investigation history changed. Reopen the cockpit and select fresh evidence.";
+const SELECTED_HISTORY_CHANGED: &str =
+    "Selected history changed. Return to Agents and refresh before searching again.";
 
 fn bind_history(workspace: &Path, identity: Option<&str>) -> Result<String, String> {
     hash((
@@ -67,9 +69,7 @@ pub(crate) fn failures(
     workspace: &Path,
 ) -> Result<WorkResult, String> {
     let identity = store.workspace_history_identity();
-    if request.history_identity.is_some() && request.history_identity != identity {
-        return Err(HISTORY_CHANGED.into());
-    }
+    validate_failure_history(request, identity.as_deref(), workspace)?;
     let history = bind_history(workspace, identity.as_deref())?;
     let private = identity.is_some() && store.allows_private_capture();
     let search = failures::FailureSearch::for_cockpit(request)?;
@@ -88,6 +88,16 @@ pub(crate) fn failures(
         ));
         Ok(())
     })?;
+    if request.selected_history.is_some() {
+        validate_failure_history(
+            request,
+            store.workspace_history_identity().as_deref(),
+            workspace,
+        )?;
+        if request.snapshot_id != Some(coverage.snapshot_id) {
+            return Err(SELECTED_HISTORY_CHANGED.into());
+        }
+    }
     Ok(WorkResult::Investigation(Box::new(InvestigationPage {
         rows,
         history_identity: identity,
@@ -97,6 +107,52 @@ pub(crate) fn failures(
         unavailable: 0,
         next_cursor: coverage.next_cursor,
     })))
+}
+
+fn validate_failure_history(
+    request: &InvestigationRead,
+    identity: Option<&str>,
+    workspace: &Path,
+) -> Result<(), String> {
+    let history_matches =
+        request.history_identity.is_none() || request.history_identity.as_deref() == identity;
+    let Some(selection) = &request.selected_history else {
+        return history_matches
+            .then_some(())
+            .ok_or_else(|| HISTORY_CHANGED.into());
+    };
+    if !history_matches {
+        return Err(SELECTED_HISTORY_CHANGED.into());
+    }
+    // Persisted selections carry a durable history identity and a pinned
+    // snapshot/incarnation, so live collector writes stay valid under that
+    // fence and must not be rejected merely because the file changed.
+    let persisted = request.history_identity.is_some()
+        || request
+            .snapshot_id
+            .is_some_and(|snapshot| snapshot.incarnation().is_some());
+    if let Some(file) = selection.local_file {
+        let current = crate::roster_refresh::database_stamp(workspace)
+            .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
+            .is_some_and(|current| {
+                current.identity == file.identity
+                    // Atomic replacement changes the file identity. Legacy
+                    // archives have no persisted identity or incarnation to
+                    // revalidate, so also require an unchanged file version
+                    // (length + ctime) to catch a same-inode in-place rewrite;
+                    // such archives cannot distinguish that rewrite from an
+                    // ordinary live write.
+                    && (persisted || current.version == file.version)
+            });
+        if !current {
+            return Err(SELECTED_HISTORY_CHANGED.into());
+        }
+    } else if !persisted {
+        return Err(
+            "The reader cannot verify the selected history. Refresh Agents and try again.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn search(
@@ -281,7 +337,7 @@ fn private_command(
 mod tests {
     use super::*;
     use agenturm_kernel::ObservationIdentity;
-    use agenturm_ui::{WorkAnchor, WorkCommand};
+    use agenturm_ui::{SelectedHistory, WorkAnchor, WorkCommand};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -342,6 +398,7 @@ mod tests {
             history_identity: Some(original_identity.clone()),
             snapshot_id: Some(selected),
             cursor: None,
+            selected_history: None,
         };
 
         let open = |store: &Store| {
@@ -357,8 +414,23 @@ mod tests {
             Ok(WorkResult::Investigation(_))
         ));
         assert!(matches!(open(&replacement_writer), Err(error) if error == HISTORY_CHANGED));
+        let mut strict = request(InvestigationKind::Failures);
+        strict.history_identity = None;
+        strict.selected_history = Some(SelectedHistory { local_file: None });
+        assert!(matches!(failures(&strict, &original_writer, &original),
+            Err(error) if error.contains("cannot verify the selected history")));
+        strict.selected_history = Some(SelectedHistory {
+            local_file: crate::roster_refresh::database_stamp(&original)
+                .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding),
+        });
+        assert!(matches!(
+            failures(&strict, &original_writer, &original),
+            Ok(WorkResult::Investigation(_))
+        ));
         drop(replacement_writer);
         std::fs::rename(&replacement, &original).unwrap();
+        assert!(matches!(failures(&strict, &original_writer, &original),
+            Err(error) if error == SELECTED_HISTORY_CHANGED));
         assert!(matches!(open(&original_writer), Err(error) if error == HISTORY_CHANGED));
         let WorkResult::Investigation(page) = failures(
             &request(InvestigationKind::Failures),
@@ -380,6 +452,193 @@ mod tests {
             reference.history_sha256,
             bind_history(&original, Some(&replacement_identity)).unwrap()
         );
+        drop(original_writer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_selected_history_tolerates_live_writes_but_rejects_identity_change() {
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-persisted-in-place-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let original = directory.join("history.sqlite");
+        let replacement = directory.join("replacement.sqlite");
+        let mut original_writer = Store::open_collector(&original).unwrap();
+        let mut replacement_writer = Store::open_collector(&replacement).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut identity = ObservationIdentity::session("shared-session");
+        identity.turn_id = Some("turn".into());
+        identity.operation_id = Some("call".into());
+        let row = Observation {
+            harness_id: source.clone(),
+            event_id: "codex:shared-session:turn:call:tool".into(),
+            identity,
+            revision: 0,
+            observed_at_unix_ns: 100,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            },
+        };
+        for writer in [&mut original_writer, &mut replacement_writer] {
+            writer
+                .commit(source.as_str(), None, "receipt", std::slice::from_ref(&row))
+                .unwrap();
+        }
+        let original_identity = original_writer.history_identity().unwrap();
+        let replacement_identity = replacement_writer.history_identity().unwrap();
+        assert_ne!(original_identity, replacement_identity);
+        let selected = original_writer
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let binding = crate::roster_refresh::database_stamp(&original)
+            .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
+            .unwrap();
+        let request = InvestigationRead {
+            kind: InvestigationKind::Failures,
+            query: String::new(),
+            owner: Some(WorkAnchor {
+                source: source.as_str().into(),
+                session: "shared-session".into(),
+                turn: None,
+                worker: None,
+            }),
+            history_identity: Some(original_identity.clone()),
+            snapshot_id: Some(selected),
+            cursor: None,
+            selected_history: Some(SelectedHistory {
+                local_file: Some(binding),
+            }),
+        };
+        assert!(matches!(
+            failures(&request, &original_writer, &original),
+            Ok(WorkResult::Investigation(_))
+        ));
+
+        let mut later = row.clone();
+        later.event_id = "codex:shared-session:turn:call2:tool".into();
+        original_writer
+            .commit(
+                source.as_str(),
+                Some("receipt"),
+                "later",
+                std::slice::from_ref(&later),
+            )
+            .unwrap();
+        drop(original_writer);
+        let reader = Store::open_read_only(&original).unwrap();
+        let after_live_write = crate::roster_refresh::database_stamp(&original)
+            .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
+            .unwrap();
+        assert_eq!(after_live_write.identity, binding.identity);
+        assert_ne!(after_live_write.version, binding.version);
+        assert_eq!(Store::history_identity(&reader).unwrap(), original_identity);
+        assert!(
+            matches!(
+                failures(&request, &reader, &original),
+                Ok(WorkResult::Investigation(_))
+            ),
+            "persisted selections stay valid under live writes"
+        );
+
+        drop(reader);
+        drop(replacement_writer);
+        std::fs::copy(&replacement, &original).unwrap();
+        let reader = Store::open_read_only(&original).unwrap();
+        assert_eq!(
+            Store::history_identity(&reader).unwrap(),
+            replacement_identity
+        );
+        assert!(matches!(
+            failures(&request, &reader, &original),
+            Err(error) if error == SELECTED_HISTORY_CHANGED
+        ));
+        drop(reader);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_selected_history_rejects_an_in_place_overwrite() {
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-legacy-in-place-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let original = directory.join("history.sqlite");
+        let replacement = directory.join("replacement.sqlite");
+        let mut original_writer = Store::open_collector(&original).unwrap();
+        let mut replacement_writer = Store::open_collector(&replacement).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut identity = ObservationIdentity::session("shared-session");
+        identity.turn_id = Some("turn".into());
+        identity.operation_id = Some("call".into());
+        let row = Observation {
+            harness_id: source.clone(),
+            event_id: "codex:shared-session:turn:call:tool".into(),
+            identity,
+            revision: 0,
+            observed_at_unix_ns: 100,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            },
+        };
+        for writer in [&mut original_writer, &mut replacement_writer] {
+            writer
+                .commit(source.as_str(), None, "receipt", std::slice::from_ref(&row))
+                .unwrap();
+        }
+        let selected = original_writer
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let request = InvestigationRead {
+            kind: InvestigationKind::Failures,
+            query: String::new(),
+            owner: Some(WorkAnchor {
+                source: source.as_str().into(),
+                session: "shared-session".into(),
+                turn: None,
+                worker: None,
+            }),
+            history_identity: None,
+            snapshot_id: Some(selected),
+            cursor: None,
+            selected_history: Some(SelectedHistory {
+                local_file: crate::roster_refresh::database_stamp(&original)
+                    .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding),
+            }),
+        };
+        assert!(matches!(
+            failures(&request, &original_writer, &original),
+            Ok(WorkResult::Investigation(_))
+        ));
+
+        drop(replacement_writer);
+        std::fs::copy(&replacement, &original).unwrap();
+        let mut overwritten = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&original)
+            .unwrap();
+        std::io::Write::write_all(&mut overwritten, b"x").unwrap();
+        drop(overwritten);
+        assert!(matches!(
+            failures(&request, &original_writer, &original),
+            Err(error) if error == SELECTED_HISTORY_CHANGED
+        ));
         drop(original_writer);
         std::fs::remove_dir_all(directory).unwrap();
     }

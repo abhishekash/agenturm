@@ -93,6 +93,17 @@ The session inspector's **Work log** (key **s**, or **2** for all authorized sou
 
 The log uses retained evidence only. Where metadata did not capture a path, command, directory, exit code or arguments, the row says so instead of guessing, and no usage, cost, metric, host or trace rows appear (those keep their own views). Press **Enter** for the selected operation's recorded detail, **/** to filter the loaded actions, **f** to cycle Files, Commands, Checks, MCP and Errors, **W** to scope to the main agent or one worker derived from the loaded page, and **#** to show technical references. Private command, edit and MCP payloads still load only through the existing grant reveal (**C**/**e**/**M**) for the exact selected operation; the work-log page itself is filtered to work evidence before its limit, so telemetry cannot crowd it out.
 
+## Recorded failures
+
+Select a row in **Agents** and press **N** or choose **Recorded failures** in
+the command palette to start a search of the selected run's retained failure
+metadata. Press **Esc** to return to the same row and filters. An empty results
+page can still have more history to scan.
+
+**E Failed/interrupted runs** filters the Agents roster. A run can complete after
+a failed check and passing retry and still have recorded failures. To filter the
+work log's loaded actions, use its separate **f → Errors** filter.
+
 ## Prompt history
 
 Press **P** from the agent list or choose **Prompts** in the inspector.

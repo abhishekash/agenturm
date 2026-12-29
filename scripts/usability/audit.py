@@ -47,10 +47,12 @@ def require(condition, reason):
 
 
 @contextmanager
-def terminal(f, width, height, *, live=False):
+def terminal(f, width, height, *, live=False, monochrome=False):
     args = [sys.executable, DRIVER, f.bin / "agenturm", f.home, str(width), str(height)]
     if not live:
         args.append(f.db)
+    if monochrome:
+        args.append("--monochrome")
     with subprocess.Popen(
         args,
         stdin=subprocess.PIPE,
