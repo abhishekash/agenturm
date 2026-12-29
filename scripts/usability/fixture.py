@@ -73,7 +73,40 @@ def empty_archive(root, binaries):
     return f
 
 
-def seed(root, binaries):
+def configured_harnesses(f, inputs):
+    """Write a pinned catalog and configuration for synthetic JSONL sources."""
+    catalogs, sources = {}, []
+    for provider, label, source_id, rows in inputs:
+        path = f.home / (label + ".jsonl")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        plugin = f"example.rust-{provider}-harness"
+        binary = f.bin / f"agenturm-{provider}-harness"
+        if plugin not in catalogs:
+            catalogs[plugin] = {
+                "plugin_id": plugin,
+                "adapter": str(binary),
+                "protocol": 1,
+                "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+            }
+        sources.append({"plugin_id": plugin, "source_root": str(path), "source_id": source_id})
+    (f.home / "catalog.json").write_text(json.dumps({"version": 1, "plugins": list(catalogs.values())}))
+    config = f.home / "sources.json"
+    config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugin_host": str(f.bin / "agenturm-plugin-host"),
+                "plugin_catalog": "catalog.json",
+                "sources": sources,
+            }
+        )
+    )
+    return config
+
+
+def seed(root, binaries, *, newer_log_owner=None):
     f = Fixture(root, binaries)
     now = datetime.now(UTC)
     start = now - timedelta(minutes=3)
@@ -103,22 +136,10 @@ def seed(root, binaries):
             "message": kwargs,
         }
 
-    catalogs, sources = {}, []
+    sources = []
 
     def source(provider, label, source_id, rows):
-        path = f.home / (label + ".jsonl")
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        plugin = f"example.rust-{provider}-harness"
-        binary = f.bin / f"agenturm-{provider}-harness"
-        catalogs[plugin] = {
-            "plugin_id": plugin,
-            "adapter": str(binary),
-            "protocol": 1,
-            "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "features": ["source-adapter/1", "configured-root/1"],
-            "observation_format": "agenturm-observations/1",
-        }
-        sources.append({"plugin_id": plugin, "source_root": str(path), "source_id": source_id})
+        sources.append((provider, label, source_id, rows))
 
     source(
         "pi",
@@ -184,19 +205,7 @@ def seed(root, binaries):
     source("pi", "no-name", "harness.pi.sparse", [header(sparse, -70)])
     artifact = "7db86c4e-0bb0-4da9-a9cd-d173f1390ddf"
     source("pi", "bad-title", "harness.pi.artifact", [header(artifact, -60)])
-    (f.home / "catalog.json").write_text(json.dumps({"version": 1, "plugins": list(catalogs.values())}))
-    config = f.home / "sources.json"
-    config.write_text(
-        json.dumps(
-            {
-                "version": 2,
-                "plugin_host": str(f.bin / "agenturm-plugin-host"),
-                "plugin_catalog": "catalog.json",
-                "sources": sources,
-            }
-        )
-    )
-    f.cli("collect", "--config", config)
+    f.cli("collect", "--config", configured_harnesses(f, sources))
     for title, src, session, project in [
         (TITLE, PI, SESSION, "payments-web"),
         (TITLE, CLAUDE, SESSION, "payments-api"),
@@ -217,17 +226,31 @@ def seed(root, binaries):
                 "Check the final edit before release",
             )
             f.cli("task", "decide", task, "--kind", "accepted", "--text", "Keep the validation step")
-    telemetry(f, int(start.timestamp()) * 10**9)
+    telemetry(f, int(start.timestamp()) * 10**9, newer_log_owner=newer_log_owner)
     return f
 
 
-def telemetry(f, at):
+def telemetry(f, at, *, newer_log_owner=None):
     """Bind a fresh loopback port; send only known synthetic OTLP; reap the receiver."""
 
     def attr(key, value):
         return {"key": key, "value": {"stringValue": value}}
 
     owner = [attr("session.id", SESSION)]
+
+    def error_log(session, observed, record_id):
+        return {
+            "severityNumber": 17,
+            "timeUnixNano": str(observed),
+            "body": {"stringValue": CANARY},
+            "attributes": [attr("session.id", session), attr("observatory.record_id", record_id)],
+        }
+
+    logs = [error_log(SESSION, at, "checkout-error")]
+    if newer_log_owner is None:
+        logs[0]["eventName"] = "agent.activity"
+    else:
+        logs.append(error_log(newer_log_owner, at + 1_000_000, "newer-checkout-error"))
     spans = [
         {
             "traceId": TRACE,
@@ -260,25 +283,7 @@ def telemetry(f, at):
                 }
             ]
         },
-        "logs": {
-            "resourceLogs": [
-                {
-                    "scopeLogs": [
-                        {
-                            "logRecords": [
-                                {
-                                    "eventName": "agent.activity",
-                                    "severityNumber": 17,
-                                    "timeUnixNano": str(at),
-                                    "body": {"stringValue": CANARY},
-                                    "attributes": [*owner, attr("observatory.record_id", "checkout-error")],
-                                }
-                            ]
-                        }
-                    ]
-                }
-            ]
-        },
+        "logs": {"resourceLogs": [{"scopeLogs": [{"logRecords": logs}]}]},
     }
     p = subprocess.Popen(
         [f.bin / "agenturm", "serve-traces", "--listen", "127.0.0.1:0", "--db", f.db, "--source-id", OTLP],

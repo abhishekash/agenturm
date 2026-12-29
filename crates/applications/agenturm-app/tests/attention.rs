@@ -847,7 +847,7 @@ mod observability_demo {
                 "Input requested",
                 "Changelog",
                 "For review",
-                "edit recorded after the test passed",
+                "Reported change after the test passed",
                 "Route cleanup",
                 "Working",
                 "Install guide",
@@ -1229,7 +1229,11 @@ mod observability_demo {
         let mut cockpit = open_cockpit_home(&scratch);
         cockpit.key("E");
         cockpit.wait(
-            &["Errors only", "Lifecycle failure", "Lifecycle abort"],
+            &[
+                "E Failed/interrupted runs",
+                "Lifecycle failure",
+                "Lifecycle abort",
+            ],
             &[],
         );
         cockpit.key("q");

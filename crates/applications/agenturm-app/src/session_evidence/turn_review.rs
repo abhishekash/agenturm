@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 
 use agenturm_kernel::{MetricRow, Observation, ObservationKind};
 
-use super::{describe_observation, metric, observation_order, timestamp, turn_end};
+use super::{describe_observation, lifecycle, metric, observation_order, timestamp, turn_end};
 
 pub(crate) struct Review {
     pub summary: String,
     pub entries: Vec<ReviewEntry>,
     pub selected: Option<usize>,
+    pub reported_state: Option<String>,
 }
 
 pub(crate) struct ReviewEntry {
@@ -18,8 +19,40 @@ pub(crate) struct ReviewEntry {
     pub metadata: Vec<MetricRow>,
 }
 
-/// The caller supplies admitted observations for one exact turn and its owner.
-pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
+#[derive(Clone, Copy)]
+pub(crate) enum Coverage {
+    Complete,
+    Partial,
+    Historical,
+}
+
+impl Coverage {
+    pub(crate) fn for_page(current_revisions: bool, partial: bool) -> Self {
+        match (current_revisions, partial) {
+            (false, _) => Self::Historical,
+            (true, true) => Self::Partial,
+            (true, false) => Self::Complete,
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    pub(super) fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::Partial => Some("Partial history · other records are outside this page"),
+            Self::Historical => {
+                Some("Historical records · revisions on this page may be superseded")
+            }
+        }
+    }
+}
+
+/// Resolve revisions visible on this page before sorting. On a partial raw
+/// read, a superseding revision may be on a different page.
+pub(super) fn chronological<'a>(evidence: &[&'a Observation]) -> Vec<&'a Observation> {
     let mut latest = BTreeMap::new();
     for &row in evidence {
         let current = latest
@@ -31,38 +64,34 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     }
     let mut ordered: Vec<_> = latest.into_values().collect();
     ordered.sort_unstable_by_key(|&row| observation_order(row));
+    ordered
+}
 
+/// The caller supplies admitted observations for one exact turn and its owner.
+pub(crate) fn project(evidence: &[&Observation], coverage: Coverage) -> Review {
+    let partial = !coverage.is_complete();
     let mut entries = Vec::new();
     let mut failures = BTreeMap::<_, Vec<&Observation>>::new();
-    let (mut latest_check, mut latest_pass, mut latest_edit, mut terminal) =
-        (None, None, None, None);
-    let mut edits = Vec::new();
-    for row in ordered {
+    let mut chronology = CheckChronology::default();
+    let (mut latest_check, mut latest_edit, mut terminal) = (None, None, None);
+    for row in chronological(evidence) {
         let index = entries.len();
         match &row.kind {
             ObservationKind::Check { category, result } => {
+                chronology.check(row.observed_at_unix_ns);
                 latest_check = Some((index, category.as_str(), result.as_str()));
-                let pending = failures.entry(category.as_str()).or_default();
-                match result.as_str() {
-                    "failed" => pending.push(row),
-                    "passed" => {
-                        latest_pass = Some((row.observed_at_unix_ns, category.as_str()));
-                        resolve_retry(row, pending);
+                if !partial {
+                    let pending = failures.entry(category.as_str()).or_default();
+                    match result.as_str() {
+                        "failed" => pending.push(row),
+                        "passed" => resolve_retry(row, pending),
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-            ObservationKind::FileChange(change) => {
+            ObservationKind::FileChange(_) | ObservationKind::FileEdit(_) => {
+                chronology.change(row.observed_at_unix_ns);
                 latest_edit = Some(index);
-                edits.push((row.observed_at_unix_ns, u32::from(change.files)));
-            }
-            ObservationKind::FileEdit(edit) => {
-                latest_edit = Some(index);
-                let count = [edit.added, edit.updated, edit.deleted, edit.moved]
-                    .into_iter()
-                    .map(u32::from)
-                    .sum();
-                edits.push((row.observed_at_unix_ns, count));
             }
             ObservationKind::Lifecycle { .. } if turn_end(row).is_some() => {
                 terminal = turn_end(row).map(|(_, state, reason)| (index, state, reason));
@@ -73,7 +102,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
             ObservationKind::Diagnostic { severity, .. } if severity == "error" => {}
             _ => continue,
         }
-        let (kind, label) = describe_observation(row);
+        let (kind, label) = describe_review_observation(row);
         entries.push(ReviewEntry {
             event_id: row.event_id.clone(),
             revision: row.revision,
@@ -86,33 +115,40 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         });
     }
 
-    let after_pass = latest_pass.and_then(|(passed_at, category)| {
-        let later = &edits[edits.partition_point(|&(edited_at, _)| edited_at <= passed_at)..];
-        (!later.is_empty()).then_some((later, category))
-    });
+    let timing = chronology.timing();
     let mut remaining_failures = failures.values().map(Vec::len).sum::<usize>();
     // The reported turn outcome is a separate detail, never a check result.
-    let mut summary = if let Some((later, category)) = after_pass {
-        format!("{} after the {category} passed", changes(later))
-    } else if let Some((_, category, result)) = latest_check {
-        match result {
-            "failed" => {
-                remaining_failures -= 1; // Already named in the summary.
-                format!("{category} failed")
-            }
-            "passed" => format!("{category} passed"),
-            _ => format!("{category} result unknown"),
+    let mut summary = match (timing, latest_check) {
+        (_, Some(_)) if partial => "Check records on this page".into(),
+        (_, Some(_)) if !chronology.has_unique_latest_check() => "Check results recorded".into(),
+        (Some(CheckTiming::NoLaterCheck), Some((_, category, "passed"))) => {
+            format!("Reported change after the {category} passed")
         }
-    } else if edits.is_empty() {
-        "No check recorded".into()
-    } else {
-        format!("{} · no check recorded", changes(&edits))
+        (_, Some((_, category, "failed"))) => {
+            remaining_failures -= 1; // Already named in the summary.
+            format!("{category} failed")
+        }
+        (_, Some((_, category, "passed"))) => format!("{category} passed"),
+        (_, Some((_, category, _))) => format!("{category} result unknown"),
+        (Some(CheckTiming::NoCheck), None) => String::new(),
+        (_, None) if partial => "No check recorded on this page.".into(),
+        (_, None) => "No check recorded".into(),
     };
-    if let Some((_, state, reason)) = terminal {
+    if let Some(note) = timing.and_then(|timing| timing.note(partial)) {
+        if !summary.is_empty() {
+            summary.push_str(" · ");
+        }
+        summary.push_str(note);
+    }
+    if let Some((_, state, reason)) = terminal
+        && !matches!(coverage, Coverage::Historical)
+    {
         let prefix = match state {
             "failed" => Some("Turn failed"),
             "interrupted" => Some("Turn interrupted"),
-            "completed" if latest_check.is_none() && edits.is_empty() => Some("Turn completed"),
+            "completed" if latest_check.is_none() && latest_edit.is_none() => {
+                Some("Turn completed")
+            }
             _ => None,
         };
         if state == "failed"
@@ -132,35 +168,115 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
         };
         summary.push_str(&format!(" · {remaining_failures} failed {noun}"));
     }
-    if partial {
-        summary.push_str(" · partial evidence");
+    match coverage {
+        Coverage::Complete => {}
+        Coverage::Partial => summary.push_str(" · partial evidence"),
+        Coverage::Historical => summary.push_str(" · historical evidence"),
     }
-    let selected = if after_pass.is_some() {
-        latest_edit
-    } else {
-        latest_edit.max(latest_check.map(|(index, _, _)| index))
-    }
-    .or(terminal.map(|(index, ..)| index))
-    .or_else(|| entries.len().checked_sub(1));
+    let selected = latest_edit
+        .max(latest_check.map(|(index, ..)| index))
+        .or(terminal.map(|(index, ..)| index))
+        .or_else(|| entries.len().checked_sub(1));
 
     Review {
         summary,
         entries,
         selected,
+        reported_state: terminal.map(|(_, state, reason)| lifecycle(state, reason)),
     }
 }
 
-fn changes(edits: &[(u64, u32)]) -> String {
-    match edits {
-        [(_, 1)] => "1 file edit recorded".into(),
-        [(_, count)] => format!("{count} file edits recorded"),
-        // The same private path can be present in more than one record.
-        _ => format!("{} file edit records", edits.len()),
+#[derive(Default)]
+pub(super) struct CheckChronology {
+    latest_check: Option<u64>,
+    latest_change: Option<u64>,
+    undated_check: bool,
+    undated_change: bool,
+    latest_check_tied: bool,
+}
+
+impl CheckChronology {
+    pub(super) fn check(&mut self, time: u64) {
+        self.undated_check |= time == 0;
+        if self.latest_check.is_none_or(|latest| latest <= time) {
+            self.latest_check_tied = self.latest_check == Some(time);
+            self.latest_check = Some(time);
+        }
+    }
+
+    pub(super) fn change(&mut self, time: u64) {
+        self.undated_change |= time == 0;
+        self.latest_change = self.latest_change.max(Some(time));
+    }
+
+    fn has_unique_latest_check(&self) -> bool {
+        !self.undated_check && !self.latest_check_tied
+    }
+
+    fn timing(&self) -> Option<CheckTiming> {
+        let change = self.latest_change?;
+        Some(match self.latest_check {
+            None => CheckTiming::NoCheck,
+            Some(check) if self.undated_check || self.undated_change || check == change => {
+                CheckTiming::OrderUnknown
+            }
+            Some(check) if check < change => CheckTiming::NoLaterCheck,
+            Some(_) => CheckTiming::LaterCheck,
+        })
+    }
+
+    pub(super) fn note(&self, coverage: Coverage) -> Option<&'static str> {
+        self.timing()
+            .and_then(|timing| timing.note(!coverage.is_complete()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CheckTiming {
+    NoCheck,
+    NoLaterCheck,
+    OrderUnknown,
+    LaterCheck,
+}
+
+impl CheckTiming {
+    fn note(self, partial: bool) -> Option<&'static str> {
+        match (self, partial) {
+            (Self::NoCheck, false) => Some("No check recorded in this scope."),
+            (Self::NoCheck, true) => Some("No check recorded on this page."),
+            (Self::NoLaterCheck, false) => Some("No later check recorded in this scope."),
+            (Self::NoLaterCheck, true) => Some("No later check recorded on this page."),
+            (Self::OrderUnknown, _) => Some("Check/change order unknown from recorded times."),
+            (Self::LaterCheck, _) => None,
+        }
+    }
+}
+
+pub(super) fn describe_review_observation(row: &Observation) -> (&'static str, String) {
+    match &row.kind {
+        ObservationKind::FileChange(change) => {
+            let noun = if change.files == 1 {
+                "target"
+            } else {
+                "targets"
+            };
+            (
+                "File change",
+                format!("{} reported {noun} · write unverified", change.files),
+            )
+        }
+        ObservationKind::FileEdit(_) => {
+            let (_, details) = describe_observation(row);
+            ("Reported edit", details)
+        }
+        _ => describe_observation(row),
     }
 }
 
 fn resolve_retry(pass: &Observation, failures: &mut Vec<&Observation>) {
-    let later = |failure: &Observation| failure.observed_at_unix_ns < pass.observed_at_unix_ns;
+    let later = |failure: &Observation| {
+        failure.observed_at_unix_ns != 0 && failure.observed_at_unix_ns < pass.observed_at_unix_ns
+    };
     if let Some(operation) = pass.identity.operation_id.as_deref() {
         let before = failures.len();
         failures.retain(|failure| {

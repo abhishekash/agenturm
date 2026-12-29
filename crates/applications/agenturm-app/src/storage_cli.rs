@@ -331,7 +331,8 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 if let Some(token) = batch.preview {
                     let _ = writeln!(
                         text,
-                        "Preview only. To delete this batch within 15 minutes, run storage cleanup --apply --use-saved --preview {token} --db <path>"
+                        "Preview only. To delete this batch within 15 minutes, replace <path> with the path of the database you previewed:\n  \
+                         agenturm storage cleanup --apply --use-saved --preview {token} --db <path>"
                     );
                 }
                 text.push_str("Logical cleanup does not guarantee disk savings or activate automatic retention.\n");
@@ -470,7 +471,18 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
                 "Active policy above is independent of saved preferences."
             );
             if pressure.overage_bytes.is_some_and(|bytes| bytes > 0) {
-                text.push_str("Over budget: preview free-page reclamation with storage compact --if-over-budget --dry-run, or inspect expiry with storage cleanup --dry-run --use-saved.\n");
+                text.push_str("Over budget: preview free-page reclamation or inspect expiry.\n");
+                let db_flag = if options.db.is_some() {
+                    text.push_str("For either preview, replace <path> with the same value you passed to storage status --db.\n");
+                    " --db <path>"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    text,
+                    "  agenturm storage compact --if-over-budget --dry-run{db_flag}\n  \
+                     agenturm storage cleanup --dry-run --use-saved{db_flag}"
+                );
             }
         } else {
             let _ = writeln!(

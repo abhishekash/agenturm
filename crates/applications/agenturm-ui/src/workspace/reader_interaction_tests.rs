@@ -7,6 +7,134 @@ use std::io::Write;
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
+fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
+    let (entered, started) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let failure_page = |read: &InvestigationRead, label| {
+            let owner = read.owner.as_ref().unwrap();
+            let snapshot_id = read.snapshot_id.unwrap();
+            WorkspaceResponse::Work(WorkResult::Investigation(Box::new(InvestigationPage {
+                rows: vec![InvestigationMatch {
+                    position: ObservationPosition {
+                        observed_at_unix_ns: 10,
+                        harness_id: owner.source.clone(),
+                        event_id: "fixture-failure".into(),
+                        revision: 1,
+                        snapshot_id,
+                    },
+                    session: Some(owner.session.clone()),
+                    turn: None,
+                    worker: None,
+                    operation: None,
+                    label,
+                    action: None,
+                    source_reference: None,
+                }],
+                history_identity: read.history_identity.clone(),
+                snapshot_id,
+                inspected: 1,
+                verified: None,
+                unavailable: 0,
+                next_cursor: None,
+                failure_mode: None,
+            })))
+        };
+        let mut workspace = with_readers(
+            scope,
+            move |request, cancel| {
+                let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = request else {
+                    panic!("expected metadata search");
+                };
+                let owner = read.owner.as_ref().unwrap();
+                assert_eq!(read.kind, InvestigationKind::Failures);
+                assert_eq!(owner.session, "same-session");
+                assert!(owner.worker.is_none() && owner.turn.is_none());
+                assert!(read.query.is_empty() && read.cursor.is_none());
+                match owner.source.as_str() {
+                    "harness.pi.first" => {
+                        assert_eq!(read.snapshot_id, Some(11.into()));
+                        assert_eq!(read.history_identity.as_deref(), Some("old-history"));
+                        let completion = reader::Completion {
+                            finished: true,
+                            cancelled: Arc::clone(&cancel),
+                            result: Ok(failure_page(&read, "STALE FAILURE")),
+                        };
+                        entered.send(completion).unwrap();
+                        let deadline = Instant::now() + TEST_TIMEOUT;
+                        while !cancel.load(Ordering::Acquire) {
+                            assert!(Instant::now() < deadline, "closing A must cancel its read");
+                            std::thread::park_timeout(Duration::from_millis(1));
+                        }
+                        Err("Cancelled failure read".into())
+                    }
+                    "harness.pi.second" => {
+                        assert_eq!(read.snapshot_id, Some(22.into()));
+                        assert_eq!(read.history_identity.as_deref(), Some("new-history"));
+                        Ok(failure_page(&read, "CURRENT FAILURE"))
+                    }
+                    _ => panic!("search escaped the selected source"),
+                }
+            },
+            |_, _| panic!("no roster refresh"),
+        );
+        let mut first = session("harness.pi.first", "same-session", "completed", None);
+        first.task_title = Some("Same task title".into());
+        first.turn_id = Some("last-lifecycle-turn".into());
+        first.updated_at_unix_ns += 1;
+        first.snapshot_id = 11.into();
+        first.history_identity = Some("old-history".into());
+        let mut second = first.clone();
+        second.harness_id = "harness.pi.second".into();
+        second.updated_at_unix_ns -= 1;
+        second.snapshot_id = 22.into();
+        second.history_identity = Some("new-history".into());
+        workspace
+            .agents
+            .update(catalog(vec![first.clone(), second.clone()]));
+        workspace.agents.search = "task title".into();
+        workspace.agents.apply_filters(Some(&session_key(&first)));
+        workspace.agents.display_offset = 1;
+        workspace.agents.wheel_scrolling = true;
+        let (sender, commands) = mpsc::channel();
+
+        press(
+            &mut workspace,
+            &sender,
+            KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
+        );
+        let late = started.recv_timeout(TEST_TIMEOUT).unwrap();
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert!(late.cancelled.load(Ordering::Acquire));
+        assert!(workspace.pending.is_none() && workspace.investigation.is_none());
+        assert_eq!(workspace.agents.current(), Some(&first));
+        assert_eq!(workspace.agents.search, "task title");
+        assert_eq!(workspace.agents.display_offset, 1);
+        assert!(workspace.agents.wheel_scrolling);
+
+        press(&mut workspace, &sender, KeyCode::Down);
+        assert_eq!(workspace.agents.current(), Some(&second));
+        workspace.run_action(&sender, keymap::id::RECORDED_FAILURES);
+        assert!(!workspace.accept_read(late));
+        assert!(workspace.pending.is_some());
+        let loading = workspace_text(&mut workspace, 60, 18);
+        assert!(
+            loading.contains("Same task title") && loading.contains("Selected session"),
+            "{loading}"
+        );
+        assert!(!loading.contains("harness.pi.second"));
+        assert!(!loading.contains("STALE FAILURE"));
+        finish_read(&mut workspace, &sender);
+        let results = workspace_text(&mut workspace, 60, 18);
+        assert!(results.contains("CURRENT FAILURE"));
+        assert!(!results.contains("STALE FAILURE"));
+        assert!(
+            commands.try_recv().is_err(),
+            "metadata went down the command lane"
+        );
+    });
+}
+
+#[test]
 fn section_navigation_cancels_pending_prompt_text_and_rejects_late_delivery() {
     for pointer in [false, true] {
         let (entered, started) = mpsc::channel();

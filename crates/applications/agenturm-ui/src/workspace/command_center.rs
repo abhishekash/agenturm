@@ -196,12 +196,19 @@ fn owner_key(row: &RecordedSession) -> OwnerKey {
 #[derive(Default)]
 pub(crate) struct CatalogLabels {
     projects: HashMap<String, String>,
+    owner_projects: BTreeMap<OwnerKey, String>,
     names: BTreeMap<OwnerKey, String>,
     providers: HashMap<String, String>,
     // Keep assigned numbers even if a row is temporarily outside the catalog page.
     numbers: BTreeMap<String, BTreeMap<OwnerKey, usize>>,
     history: Option<(Option<String>, Option<agenturm_kernel::ReadIncarnation>)>,
     mixed_providers: bool,
+}
+
+pub(crate) struct CatalogOwner<'a> {
+    pub name: &'a str,
+    pub project: Option<&'a str>,
+    pub runtime: &'a str,
 }
 
 impl CatalogLabels {
@@ -262,6 +269,10 @@ impl CatalogLabels {
             .collect();
 
         let rows: BTreeMap<_, _> = sessions.iter().map(|row| (owner_key(row), row)).collect();
+        self.owner_projects = rows
+            .iter()
+            .filter_map(|(key, row)| Some((key.clone(), self.project_name(row)?.to_owned())))
+            .collect();
         self.names = rows
             .iter()
             .map(|(key, row)| {
@@ -339,6 +350,83 @@ impl CatalogLabels {
             || fallback_name(provider, owner.worker.is_some()),
             |name| format!("{provider} · {name}"),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_owner(
+        &mut self,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        name: &str,
+        project: &str,
+        runtime: &str,
+    ) {
+        let key = (
+            source.to_owned(),
+            session.to_owned(),
+            worker.map(str::to_owned),
+        );
+        self.names.insert(key.clone(), name.to_owned());
+        self.owner_projects.insert(key, project.to_owned());
+        self.providers.insert(source.to_owned(), runtime.to_owned());
+    }
+
+    pub(crate) fn exact_owner(
+        &self,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+    ) -> Option<CatalogOwner<'_>> {
+        let key = (
+            source.to_owned(),
+            session.to_owned(),
+            worker.map(str::to_owned),
+        );
+        Some(CatalogOwner {
+            name: self.names.get(&key)?,
+            project: self.owner_projects.get(&key).map(String::as_str),
+            runtime: self.evidence_runtime(source),
+        })
+    }
+
+    pub(crate) fn evidence_owner(
+        &self,
+        source: &str,
+        session: Option<&str>,
+        worker: Option<&str>,
+    ) -> (&str, std::borrow::Cow<'_, str>) {
+        let provider = self.evidence_runtime(source);
+        let Some(session) = session else {
+            return ("Source-scoped evidence", provider.into());
+        };
+        if let Some(owner) = self.exact_owner(source, session, worker) {
+            let context = match owner.project {
+                Some(project) if !owner.name.split(" · ").any(|part| part == project) => {
+                    format!("{} · {project}", owner.runtime).into()
+                }
+                _ => owner.runtime.into(),
+            };
+            return (owner.name, context);
+        }
+        let fallback = if worker.is_some() {
+            "Worker outside catalog"
+        } else {
+            "Session outside catalog"
+        };
+        (fallback, provider.into())
+    }
+
+    pub(crate) fn evidence_runtime(&self, source: &str) -> &str {
+        match self.providers.get(source).map(String::as_str) {
+            Some(label) if label != "Agent" => label,
+            _ if source.starts_with("otlp.") => "OTLP",
+            Some(label) => label,
+            None => match legacy_provider_label(source) {
+                "Agent" => "Source outside catalog",
+                provider => provider,
+            },
+        }
     }
 }
 
@@ -570,7 +658,7 @@ pub(super) struct FilterCounts {
     today: usize,
     history: usize,
     filters: [usize; Filter::ORDER.len()],
-    errors: usize,
+    failed_runs: usize,
 }
 
 impl FilterCounts {
@@ -586,17 +674,17 @@ impl FilterCounts {
             }
             let today = TimeScope::Today.accepts(row.updated_at_unix_ns, &catalog.local_day);
             let state = agents.filter.accepts(row);
-            let error = errors_only(row);
-            let errors_match = !agents.errors_only || error;
-            if state && errors_match {
+            let failed_run = failed_or_interrupted_run(row);
+            let runs_match = !agents.failed_runs_only || failed_run;
+            if state && runs_match {
                 counts.history += 1;
                 counts.today += usize::from(today);
             }
             if agents.time_scope == TimeScope::Today && !today {
                 continue;
             }
-            counts.errors += usize::from(state && error);
-            if errors_match {
+            counts.failed_runs += usize::from(state && failed_run);
+            if runs_match {
                 for filter in Filter::ORDER {
                     counts.filters[filter as usize] += usize::from(filter.accepts(row));
                 }
@@ -777,6 +865,13 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         &group,
         Target::Key(KeyCode::Char('G')),
     );
+    let tab = Span::styled("Tab filter", theme::muted());
+    pointer.span(
+        area,
+        history_x + history.width() as u16 + 4 + group.width() as u16,
+        &tab,
+        Target::Key(KeyCode::Tab),
+    );
     let time = Line::from(vec![
         Span::raw(" "),
         today,
@@ -784,6 +879,8 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         history,
         Span::raw("  "),
         group,
+        Span::raw("  "),
+        tab,
     ]);
 
     let states = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -817,20 +914,24 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
             )
         })
         .collect::<Vec<_>>();
-    let errors = (counts.errors > 0 || agents.errors_only).then(|| {
+    let failed_runs = (counts.failed_runs > 0 || agents.failed_runs_only).then(|| {
         let mut span = control(
-            &format!("E Errors {}", count(counts.errors)),
-            agents.errors_only,
+            &format!(
+                "E {} {}",
+                keymap::FAILED_RUNS_LABEL,
+                count(counts.failed_runs)
+            ),
+            agents.failed_runs_only,
         );
-        if !agents.errors_only {
+        if !agents.failed_runs_only {
             span.style = theme::status("Error");
         }
         span
     });
     let fits = |chips: &[(Span<'_>, Target)]| {
         7 + chips.iter().map(|(span, _)| span.width()).sum::<usize>()
-            + gap.len() * (chips.len() - usize::from(errors.is_none()))
-            + errors.as_ref().map_or(0, Span::width)
+            + gap.len() * (chips.len() - usize::from(failed_runs.is_none()))
+            + failed_runs.as_ref().map_or(0, Span::width)
             <= usize::from(area.width)
     };
     if !fits(&chips) && agents.filter != Filter::ToReview {
@@ -847,12 +948,8 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
             count(counts.filters[agents.filter as usize])
         );
         add(control(&label, true), Target::Key(KeyCode::Tab));
-        add(
-            Span::styled("Tab change", theme::muted()),
-            Target::Key(KeyCode::Tab),
-        );
     }
-    if let Some(span) = errors {
+    if let Some(span) = failed_runs {
         add(span, Target::Key(KeyCode::Char('E')));
     }
     [time, Line::from(spans)]
@@ -1366,7 +1463,9 @@ fn draw_with_window(
             "No sessions match this search · edit or Enter to keep"
         }
         Some(_) if !agents.search.is_empty() => "No sessions match this search · Esc clears search",
-        Some(_) if agents.errors_only => "No matching failures on this page · E clears errors",
+        Some(_) if agents.failed_runs_only => {
+            "No matching failed/interrupted runs on this page · E clears the run filter"
+        }
         Some(_)
             if agents.time_scope == TimeScope::Today
                 && agents.filter == Filter::All
@@ -1429,6 +1528,7 @@ fn draw_with_window(
             detail_empty,
             agents.show_more_selected,
             &agents.catalog_labels,
+            pointer,
         );
     }
     let loaded = agents
@@ -1456,8 +1556,8 @@ fn draw_with_window(
             scope.push_str(" · partial relationships · ? details");
         }
     }
-    if agents.errors_only {
-        scope.push_str(" · errors only");
+    if agents.failed_runs_only {
+        scope.push_str(" · failed/interrupted runs");
     }
     // The first notice line is a concise, typed collection summary. The full
     // notice and scope provenance remain available in the scrollable help.
@@ -1475,8 +1575,35 @@ fn draw_with_window(
             roster_cell(&brief, area.width.saturating_sub(13))
         )
     });
+    let compact_hints = [
+        ("P", "Prompt history"),
+        ("N", keymap::RECORDED_FAILURES_LABEL),
+        ("Enter", "inspect"),
+        if agents
+            .current()
+            .and_then(super::locatable_request)
+            .is_some()
+        {
+            ("L", "locate terminal")
+        } else {
+            ("/", "search")
+        },
+        ("?", "help"),
+    ];
     let hints: &[(&str, &str)] = if agents.editing {
         &[("Enter / Esc", "keep search"), ("Backspace", "edit")]
+    } else if !show_task_detail && agents.current().is_some() {
+        if agents.search.is_empty() {
+            &compact_hints
+        } else {
+            &[
+                ("P", "Prompt history"),
+                ("N", keymap::RECORDED_FAILURES_LABEL),
+                ("Esc", "clear search"),
+                ("Enter", "inspect"),
+                ("?", "help"),
+            ]
+        }
     } else if agents
         .current()
         .and_then(super::locatable_request)
@@ -1500,16 +1627,24 @@ fn draw_with_window(
             ("↑↓", "select"),
             ("Enter", "inspect"),
             ("/", "search"),
-            ("Tab", "filter"),
             ("M", "permissions"),
             (":", "commands"),
             ("?", "help"),
         ]
     };
+    let hint_area = Rect::new(footer.x, footer.y + 1, footer.width, 1);
+    let hints = crate::components::hints(hint_area, hints, |index, hit| {
+        let key = match hints[index].0 {
+            "P" => KeyCode::Char('P'),
+            "N" => KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
+            _ => return,
+        };
+        pointer.add(hit, Target::Key(key));
+    });
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(roster_cell(&status_line, area.width), theme::muted()),
-            crate::components::hints(footer, hints, |_, _| {}),
+            hints,
         ]),
         footer,
     );
@@ -1720,6 +1855,7 @@ fn draw_task_detail(
     empty_state: Option<&str>,
     show_more: bool,
     labels: &CatalogLabels,
+    pointer: &mut Pointer,
 ) {
     let Some(session) = session else {
         let text = if show_more {
@@ -1745,7 +1881,7 @@ fn draw_task_detail(
     let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, area);
     let [summary, actions] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(inner);
+        Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).areas(inner);
     let session_name = labels.session_name(session);
     let title = visible_text(&session_name);
     let mut lines = preview_lines(&title, summary.width, 2)
@@ -1893,11 +2029,18 @@ fn draw_task_detail(
         }
     }
     frame.render_widget(Paragraph::new(lines), summary);
+    for (offset, key) in [(2, 'P'), (3, keymap::RECORDED_FAILURES_KEY)] {
+        pointer.add(
+            Rect::new(actions.x, actions.y + offset, actions.width, 1),
+            Target::Key(KeyCode::Char(key)),
+        );
+    }
     frame.render_widget(
         Paragraph::new(vec![
             action_hint("M", "Permission history"),
             action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
+            action_hint("N", keymap::RECORDED_FAILURES_LABEL),
             if super::locatable_request(session).is_some() {
                 action_hint("L", "Locate terminal")
             } else {

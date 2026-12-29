@@ -86,10 +86,20 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
     if page.sessions.is_empty() {
         return RosterActivity::default();
     }
-    let Ok(evidence) = store.query_observations(&ObservationQuery {
+    let query = ObservationQuery {
         snapshot_id: Some(page.snapshot_id),
         ..ObservationQuery::latest(ROSTER_EVIDENCE_LIMIT)
-    }) else {
+    };
+    let Ok((evidence, current_revisions)) = store
+        .query_review_history(&query, None, None)
+        .and_then(|page| {
+            if let Some(page) = page {
+                Ok((page, true))
+            } else {
+                store.query_observations(&query).map(|page| (page, false))
+            }
+        })
+    else {
         return RosterActivity::default();
     };
     if evidence.snapshot_id != page.snapshot_id {
@@ -103,7 +113,11 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
     RosterActivity {
         captions: activity_captions(&keys, &evidence.observations),
         permission: recent_decisions(&page.sessions, &evidence.observations),
-        turns: turn_activity(&page.sessions, &evidence.observations, evidence.has_more),
+        turns: turn_activity(
+            &page.sessions,
+            &evidence.observations,
+            turn_review::Coverage::for_page(current_revisions, evidence.has_more),
+        ),
     }
 }
 
@@ -179,7 +193,7 @@ fn recent_decisions(
 fn turn_activity(
     sessions: &[SessionSummary],
     observations: &[Observation],
-    partial: bool,
+    coverage: turn_review::Coverage,
 ) -> BTreeMap<SessionKey, TurnActivity> {
     let mut anchors = BTreeMap::new();
     for row in sessions {
@@ -264,7 +278,7 @@ fn turn_activity(
     }
     for (key, evidence) in review_events {
         turns.entry(key).or_default().summary = Some(
-            turn_review::project(&evidence, partial)
+            turn_review::project(&evidence, coverage)
                 .summary
                 .into_boxed_str(),
         );
@@ -644,7 +658,11 @@ mod tests {
 
     fn home(session: &SessionSummary, events: &[Observation], unreviewed: bool) -> HomeEvidence {
         let activity = RosterActivity {
-            turns: turn_activity(std::slice::from_ref(session), events, false),
+            turns: turn_activity(
+                std::slice::from_ref(session),
+                events,
+                turn_review::Coverage::Complete,
+            ),
             ..Default::default()
         };
         activity.home_evidence(
@@ -750,9 +768,10 @@ mod tests {
             },
             &review.turn,
             Some("Route cleanup"),
+            turn_review::Coverage::Complete,
         );
         let wording = review.summary.as_deref().unwrap();
-        assert!(wording.contains("file edit recorded after"), "{wording}");
+        assert!(wording.contains("Reported change after"), "{wording}");
         assert!(wording.contains("passed"), "{wording}");
         assert!(
             rows.iter()

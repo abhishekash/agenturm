@@ -49,7 +49,8 @@ pub use workbench::evaluation::{
     TraceEvaluationEntry,
 };
 pub use workbench::investigation::{
-    InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead,
+    InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead, LocalHistoryFile,
+    SelectedHistory,
 };
 pub use workbench::storage_settings::{
     STORAGE_PROFILES, StorageAccess, StorageAgeLimit, StorageBudgetPressure, StorageByteLimit,

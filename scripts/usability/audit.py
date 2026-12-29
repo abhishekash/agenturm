@@ -47,10 +47,12 @@ def require(condition, reason):
 
 
 @contextmanager
-def terminal(f, width, height, *, live=False):
+def terminal(f, width, height, *, live=False, monochrome=False):
     args = [sys.executable, DRIVER, f.bin / "agenturm", f.home, str(width), str(height)]
     if not live:
         args.append(f.db)
+    if monochrome:
+        args.append("--monochrome")
     with subprocess.Popen(
         args,
         stdin=subprocess.PIPE,
@@ -88,7 +90,10 @@ FIXED = {
     "Handoff after resize": [],
     "Inspector overview": [],
     "MCP calls": ["search_code"],
+    "MCP inventory": ["Records", "Error records"],
     "MCP detail": ["search_code", "github"],
+    "Finding occurrences": ["Observed", "Checkout review", "Pi"],
+    "Exact occurrence": ["2 for this operation", "Runtime"],
     "Inspector tools": ["File operation", "Shell command", "UTC"],
     "Shell retry detail": ["Shell command", "succeeded"],
     "Shell failure detail": ["Shell command", "failed"],
@@ -187,12 +192,12 @@ def replay(f, width, height, save_cells, check_fixed):
         key("\x1b")
         sample("MCP calls", "3", "Tool / method", "search_code", "failed")
         inventory = sample(
-            "MCP inventory", "i", "Observed", "github", "Counts cover loaded calls",
+            "MCP inventory", "i", "Observed", "github", "Counts are records",
             absent=("Tool / method",),
         )
         require(
             re.search(r"github\s+Observed\b.*\s2\s+1$", inventory, re.MULTILINE),
-            "MCP inventory must show two page calls and one error",
+            "MCP inventory must show two page records and one error record",
         )
         key("i")
         wait("Tool / method", "search_code")
@@ -211,17 +216,20 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Metric points", "\r", "Metric points", "17")
         sample("Metric point detail", "\r", "Metric point ", "Value 17", absent=("newest first",))
         sample("Findings", "7", "occurrences", "test · failed")
-        sample("Finding occurrences", "\r", "occurrences · test", "Revision")
-        sample("Exact occurrence", "\r", "Exact retained occurrence", "Signal", mode="explicit-receipt")
+        sample("Finding occurrences", "\r", "1 occurrence · test", "Observed", "Checkout review", "Pi")
+        sample("Exact occurrence", "\r", "Exact retained occurrence", "Signal", "2 for this operation")
+        sample("Occurrence references", "#", "References", "Revision", mode="explicit-receipt")
         key("\x1b")
-        wait("occurrences · test", absent=("Exact retained occurrence",))
+        wait("Exact retained occurrence")
+        key("\x1b")
+        wait("1 occurrence · test", absent=("Exact retained occurrence",))
         key("\x1b")
         wait("test · failed", "Severity Kind", absent=("Selected event",))
-        sample("Evaluation occurrences", ["j", "j", "j", "j", "\r"], "occurrences · Evaluation did not pass")
+        sample("Evaluation occurrences", ["j", "j", "j", "\r"], "1 occurrence · Evaluation did not pass")
         sample(
             "Evaluation receipt",
-            "\r",
-            "Exact retained occurrence",
+            ["\r", "#"],
+            "References",
             "Evaluation revision",
             mode="explicit-receipt",
         )
