@@ -113,8 +113,7 @@ impl FindingAvailability {
 }
 
 /// Shared notice when a content grant or permission blocks an existing source route.
-pub const FINDING_PERMISSION_REQUIRED: &str =
-    "Permission required for this finding source; use the existing content grant controls";
+pub const FINDING_PERMISSION_REQUIRED: &str = "Permission required for this finding source: it requires approval through the existing content grant controls";
 
 impl FindingOccurrence {
     pub(super) fn inspected_source(&self) -> Option<FindingSource> {
