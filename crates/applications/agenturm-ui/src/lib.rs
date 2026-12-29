@@ -372,10 +372,11 @@ impl UiModel {
                 matcher
                     .as_ref()
                     .is_none_or(|matcher| {
-                        let references = table
-                            .show_references
-                            .then(|| table.reference_rows(index))
-                            .unwrap_or_default();
+                        let references = if table.show_references {
+                            table.reference_rows(index)
+                        } else {
+                            Vec::new()
+                        };
                         matcher.matches(
                             row.cells
                                 .iter()
