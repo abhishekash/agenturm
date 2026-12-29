@@ -108,12 +108,19 @@ pub struct InvestigationPage {
 pub(crate) enum InvestigationInput {
     Close,
     Read(Box<InvestigationRead>),
+    Turns(Box<WorkCommand>),
     Reveal {
         reference: String,
         history_identity: Option<String>,
     },
     Edited,
     Handled,
+}
+
+struct WorkerTurns {
+    turns: Vec<RecordedTurn>,
+    has_more: bool,
+    next_before: Option<ObservationPosition>,
 }
 
 pub(crate) struct Investigation {
@@ -125,7 +132,7 @@ pub(crate) struct Investigation {
     local_history_file: Option<LocalHistoryFile>,
     kind: InvestigationKind,
     query: String,
-    worker_turns: Option<(Vec<RecordedTurn>, bool)>,
+    worker_turns: Option<WorkerTurns>,
     page: Option<InvestigationPage>,
     previous: Vec<InvestigationPage>,
     page_number: usize,
@@ -185,16 +192,29 @@ impl Investigation {
             .is_some_and(|owner| owner.worker.is_some() && owner.turn.is_none())
     }
 
-    pub fn worker_turn_request(&self) -> Option<WorkCommand> {
+    fn worker_turns_command(&self, before: Option<ObservationPosition>) -> Option<WorkCommand> {
         self.needs_worker_turn().then_some(())?;
         Some(WorkCommand::InvestigationTurns {
             owner: self.owner.clone()?,
             snapshot_id: self.snapshot_id?,
             history_identity: self.history_identity.clone(),
+            selected_history: self.recorded_failures.then_some(SelectedHistory {
+                local_file: self.local_history_file,
+            }),
+            before,
         })
     }
 
-    pub fn apply_worker_turns(&mut self, mut turns: Vec<RecordedTurn>, has_more: bool) {
+    pub fn worker_turn_request(&self) -> Option<WorkCommand> {
+        self.worker_turns_command(None)
+    }
+
+    pub fn apply_worker_turns(
+        &mut self,
+        mut turns: Vec<RecordedTurn>,
+        has_more: bool,
+        next_before: Option<ObservationPosition>,
+    ) {
         let Some(owner) = self.owner.as_ref().filter(|_| self.needs_worker_turn()) else {
             return;
         };
@@ -205,8 +225,36 @@ impl Investigation {
                 && turn.worker_id == owner.worker
                 && !turn.turn_id.is_empty()
         });
-        self.selection = ListState::default().with_selected((!turns.is_empty()).then_some(0));
-        self.worker_turns = Some((turns, has_more));
+        let next_before = next_before.filter(|before| {
+            has_more
+                && before.harness_id == owner.source
+                && Some(before.snapshot_id) == self.snapshot_id
+                && !before.event_id.is_empty()
+        });
+        if let Some(state) = &mut self.worker_turns {
+            for turn in turns {
+                if !state
+                    .turns
+                    .iter()
+                    .any(|existing| existing.turn_id == turn.turn_id)
+                {
+                    state.turns.push(turn);
+                }
+            }
+            state.has_more = has_more;
+            state.next_before = next_before;
+            if self.selection.selected().is_none() && !state.turns.is_empty() {
+                self.selection.select(Some(0));
+            }
+        } else {
+            let nonempty = !turns.is_empty();
+            self.selection = ListState::default().with_selected(nonempty.then_some(0));
+            self.worker_turns = Some(WorkerTurns {
+                turns,
+                has_more,
+                next_before,
+            });
+        }
     }
 
     pub fn initial_failure_read(&self) -> Option<Box<InvestigationRead>> {
@@ -277,28 +325,40 @@ impl Investigation {
     }
 
     fn worker_turn_key(&mut self, key: KeyCode) -> InvestigationInput {
-        let Some((turns, _)) = &self.worker_turns else {
+        let Some(state) = &self.worker_turns else {
             return InvestigationInput::Handled;
         };
         match key {
             KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
                 crate::workspace::move_selection(
                     &mut self.selection,
-                    turns.len(),
+                    state.turns.len(),
                     matches!(key, KeyCode::Down | KeyCode::Char('j')),
                 );
             }
-            KeyCode::Enter
-                if let Some(turn) = self.selection.selected().and_then(|i| turns.get(i))
-                    && let Some(owner) = &mut self.owner =>
-            {
-                owner.turn = Some(turn.turn_id.clone());
-                self.selection = ListState::default();
-                return if self.kind.is_private() {
-                    InvestigationInput::Edited
-                } else {
-                    InvestigationInput::Read(self.request(None))
-                };
+            KeyCode::Enter => {
+                let selected = self
+                    .selection
+                    .selected()
+                    .and_then(|index| state.turns.get(index).map(|turn| turn.turn_id.clone()));
+                if let Some(turn_id) = selected
+                    && let Some(owner) = &mut self.owner
+                {
+                    owner.turn = Some(turn_id);
+                    self.selection = ListState::default();
+                    return if self.kind.is_private() {
+                        InvestigationInput::Edited
+                    } else {
+                        InvestigationInput::Read(self.request(None))
+                    };
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(before) = state.next_before.clone()
+                    && let Some(command) = self.worker_turns_command(Some(before))
+                {
+                    return InvestigationInput::Turns(Box::new(command));
+                }
             }
             _ => {}
         }
@@ -463,11 +523,14 @@ impl Investigation {
             "Select a session or turn for private searches".into()
         };
         if self.needs_worker_turn() {
-            let (turns, has_more) = self
+            let (turns, more) = self
                 .worker_turns
                 .as_ref()
-                .map_or((&[][..], false), |(turns, has_more)| {
-                    (turns.as_slice(), *has_more)
+                .map_or((&[][..], false), |state| {
+                    (
+                        state.turns.as_slice(),
+                        state.has_more && state.next_before.is_some(),
+                    )
                 });
             let action = if self.recorded_failures {
                 crate::keymap::RECORDED_FAILURES_LABEL
@@ -494,8 +557,12 @@ impl Investigation {
             );
             crate::render_turn_picker(frame, turns, &mut self.selection, body, " Worker turns ");
             if turns.is_empty() {
-                let message = if loading {
+                let message = if loading && self.worker_turns.is_none() {
                     "Loading recorded worker turns…"
+                } else if loading {
+                    "Loading older worker turns…"
+                } else if self.worker_turns.is_some() && more {
+                    "No recorded turns on this page. PgDn checks older worker evidence."
                 } else if self.worker_turns.is_some() {
                     "No recorded turns in this worker's evidence page."
                 } else {
@@ -506,15 +573,29 @@ impl Investigation {
                     panel(" Worker turns ").inner(body),
                 );
             }
-            let coverage = if has_more {
-                "Only recent worker evidence was checked for turns."
+            let coverage = if more {
+                "Only recent worker evidence was checked for turns. PgDn loads older turns."
             } else {
                 "Worker records without a turn are outside this search."
             };
-            let keys = if turns.is_empty() || loading {
-                "Esc back"
+            let keys = if loading {
+                "Esc back".to_owned()
             } else {
-                "↑↓ select · Enter choose turn · Esc back"
+                let mut keys = String::new();
+                if !turns.is_empty() {
+                    keys.push_str("↑↓ select · Enter choose turn");
+                }
+                if more {
+                    if !keys.is_empty() {
+                        keys.push_str(" · ");
+                    }
+                    keys.push_str("PgDn older turns");
+                }
+                if !keys.is_empty() {
+                    keys.push_str(" · ");
+                }
+                keys.push_str("Esc back");
+                keys
             };
             frame.render_widget(
                 Paragraph::new(vec![
@@ -522,7 +603,7 @@ impl Investigation {
                         status.map_or_else(|| coverage.into(), visible_text),
                         theme::muted(),
                     ),
-                    crate::components::legend(keys, footer),
+                    crate::components::legend(&keys, footer),
                 ])
                 .wrap(Wrap { trim: true }),
                 footer,
@@ -905,6 +986,10 @@ mod tests {
 
     #[test]
     fn worker_turn_chooser_isolates_turns_until_a_turn_is_chosen() {
+        let binding = LocalHistoryFile {
+            identity: [9; 32],
+            version: [4; 32],
+        };
         let mut investigation = Investigation::recorded_failures(
             WorkAnchor {
                 source: "harness.pi".into(),
@@ -914,14 +999,23 @@ mod tests {
             },
             Some("history".into()),
             0.into(),
-            None,
+            Some(binding),
         );
         assert!(investigation.initial_failure_read().is_none());
-        assert!(matches!(
-            investigation.worker_turn_request(),
-            Some(WorkCommand::InvestigationTurns { owner, .. })
-                if owner.worker.as_deref() == Some("worker-1")
-        ));
+        let Some(WorkCommand::InvestigationTurns {
+            owner,
+            selected_history,
+            before,
+            ..
+        }) = investigation.worker_turn_request()
+        else {
+            panic!("worker turn chooser request missing");
+        };
+        assert_eq!(owner.worker.as_deref(), Some("worker-1"));
+        assert_eq!(before, None);
+        assert!(
+            matches!(selected_history, Some(SelectedHistory { local_file: Some(file) }) if file == binding)
+        );
         for (width, height) in [(60, 18), (80, 24)] {
             let text = screen(&mut investigation, width, height);
             assert!(
@@ -945,19 +1039,46 @@ mod tests {
             snapshot_id: 0.into(),
             lifecycle: None,
         };
-        investigation.apply_worker_turns(vec![turn("worker-2", "sibling-turn")], true);
+        let older = ObservationPosition {
+            observed_at_unix_ns: 1,
+            harness_id: "harness.pi".into(),
+            event_id: "oldest-row".into(),
+            revision: 0,
+            snapshot_id: 0.into(),
+        };
+        investigation.apply_worker_turns(
+            vec![turn("worker-2", "sibling-turn")],
+            true,
+            Some(older.clone()),
+        );
         let text = screen(&mut investigation, 60, 18);
         assert!(
-            text.contains("No recorded turns in this worker's evidence page."),
+            text.contains("No recorded turns on this page.")
+                && text.contains("PgDn checks older worker"),
             "{text}"
         );
-        assert!(text.contains("Only recent worker evidence was checked for turns."));
+        assert!(
+            text.contains("Only recent worker evidence") && text.contains("loads older turns."),
+            "{text}"
+        );
         assert!(!text.contains("sibling-turn"));
         assert!(matches!(
             investigation.key(key(KeyCode::Enter), false),
             InvestigationInput::Handled
         ));
-        investigation.apply_worker_turns(vec![turn("worker-1", "chosen-turn")], false);
+        let InvestigationInput::Turns(command) = investigation.key(key(KeyCode::PageDown), false)
+        else {
+            panic!("PageDown should request older worker turns");
+        };
+        assert!(matches!(
+            *command,
+            WorkCommand::InvestigationTurns {
+                before: Some(cursor),
+                selected_history: Some(SelectedHistory { local_file: Some(file) }),
+                ..
+            } if cursor == older && file == binding
+        ));
+        investigation.apply_worker_turns(vec![turn("worker-1", "chosen-turn")], false, None);
         assert!(matches!(
             investigation.key(key(KeyCode::Enter), false),
             InvestigationInput::Read(request)
@@ -968,7 +1089,65 @@ mod tests {
                         turn: Some("chosen-turn".into()),
                         worker: Some("worker-1".into()),
                     })
+                    && request.selected_history.as_ref().and_then(|selected| selected.local_file)
+                        == Some(binding)
         ));
+    }
+
+    #[test]
+    fn worker_turn_chooser_appends_older_pages_without_duplicates() {
+        let mut investigation = Investigation::recorded_failures(
+            WorkAnchor {
+                source: "harness.pi".into(),
+                session: "worker-session".into(),
+                turn: None,
+                worker: Some("worker-1".into()),
+            },
+            Some("history".into()),
+            0.into(),
+            None,
+        );
+        let turn = |id: &str| RecordedTurn {
+            harness_id: "harness.pi".into(),
+            session_id: "worker-session".into(),
+            turn_id: id.into(),
+            worker_id: Some("worker-1".into()),
+            snapshot_id: 0.into(),
+            lifecycle: None,
+        };
+        let older = ObservationPosition {
+            observed_at_unix_ns: 1,
+            harness_id: "harness.pi".into(),
+            event_id: "oldest-row".into(),
+            revision: 0,
+            snapshot_id: 0.into(),
+        };
+        investigation.apply_worker_turns(vec![turn("turn-new")], true, Some(older));
+        assert!(screen(&mut investigation, 80, 24).contains("PgDn older turns"));
+        investigation.apply_worker_turns(vec![turn("turn-new"), turn("turn-old")], false, None);
+        let state = investigation.worker_turns.as_ref().unwrap();
+        assert_eq!(
+            state
+                .turns
+                .iter()
+                .map(|turn| turn.turn_id.as_str())
+                .collect::<Vec<_>>(),
+            ["turn-new", "turn-old"]
+        );
+        assert!(!state.has_more && state.next_before.is_none());
+        let text = screen(&mut investigation, 80, 24);
+        assert!(
+            text.contains("turn-new") && text.contains("turn-old"),
+            "{text}"
+        );
+        assert!(!text.contains("PgDn older turns"), "{text}");
+        assert!(text.contains("Worker records without a turn are outside this search."));
+        assert!(matches!(
+            investigation.key(key(KeyCode::PageDown), false),
+            InvestigationInput::Handled
+        ));
+        investigation.apply_worker_turns(vec![], false, None);
+        assert_eq!(investigation.worker_turns.as_ref().unwrap().turns.len(), 2);
     }
 
     #[test]

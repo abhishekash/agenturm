@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod failures;
+mod history;
 pub(super) mod worker_turns;
 
 pub(super) const USAGE: &str = concat!(

@@ -454,6 +454,8 @@ pub enum WorkCommand {
         owner: WorkAnchor,
         snapshot_id: ReadSnapshot,
         history_identity: Option<String>,
+        selected_history: Option<investigation::SelectedHistory>,
+        before: Option<agenturm_kernel::ObservationPosition>,
     },
     RevealInvestigation {
         reference: String,
@@ -651,6 +653,7 @@ pub enum WorkResult {
     InvestigationTurns {
         turns: Vec<RecordedTurn>,
         has_more: bool,
+        next_before: Option<agenturm_kernel::ObservationPosition>,
     },
     Evaluations(Box<evaluation::EvaluationPage>),
     HostHistory(agenturm_kernel::ObservationPage),

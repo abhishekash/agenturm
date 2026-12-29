@@ -2015,10 +2015,14 @@ impl Workspace {
             }
             (
                 Change::InvestigationMetadata { .. },
-                Ok(WorkspaceResponse::Work(WorkResult::InvestigationTurns { turns, has_more })),
+                Ok(WorkspaceResponse::Work(WorkResult::InvestigationTurns {
+                    turns,
+                    has_more,
+                    next_before,
+                })),
             ) => {
                 if let Some(investigation) = &mut self.investigation {
-                    investigation.apply_worker_turns(turns, has_more);
+                    investigation.apply_worker_turns(turns, has_more, next_before);
                 }
             }
             (
@@ -3548,6 +3552,9 @@ impl Workspace {
             match investigation.key(key, self.pending.is_some()) {
                 InvestigationInput::Close => self.close_investigation(),
                 InvestigationInput::Read(request) => self.read_investigation(sender, request),
+                InvestigationInput::Turns(command) => {
+                    self.read_investigation_turns(sender, *command);
+                }
                 InvestigationInput::Reveal {
                     reference,
                     history_identity,
@@ -4556,6 +4563,19 @@ impl Workspace {
             sender,
             WorkspaceRequest::Work(WorkCommand::Investigate(request)),
             change,
+        );
+    }
+
+    fn read_investigation_turns(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        command: WorkCommand,
+    ) {
+        self.message = None;
+        self.request(
+            sender,
+            WorkspaceRequest::Work(command),
+            Change::InvestigationMetadata { cancelled: false },
         );
     }
 
@@ -9135,11 +9155,22 @@ mod tests {
         row.history_identity = Some("worker-history".into());
         let mut other = session("harness.pi.workers", "other-session", "failed", None);
         other.updated_at_unix_ns = row.updated_at_unix_ns.saturating_sub(1);
-        workspace.agents.update(catalog(vec![row.clone(), other]));
+        let binding = LocalHistoryFile {
+            identity: [5; 32],
+            version: [8; 32],
+        };
+        let mut page = catalog(vec![row.clone(), other]);
+        page.local_history_file = Some(binding);
+        workspace.agents.update(page);
+        workspace.agents.filter = Filter::Attention;
+        workspace.agents.time_scope = TimeScope::History;
+        workspace.agents.failed_runs_only = true;
+        workspace.agents.session_scope = Some(session_key(&row));
         workspace.agents.search = "session".into();
         workspace.agents.apply_filters(Some(&session_key(&row)));
         workspace.agents.display_offset = 1;
         workspace.agents.wheel_scrolling = true;
+        assert_eq!(workspace.agents.current(), Some(&row));
         let (sender, requests) = mpsc::channel();
         let turn = RecordedTurn {
             harness_id: row.harness_id.clone(),
@@ -9154,6 +9185,13 @@ mod tests {
         let mut stale = turn.clone();
         stale.turn_id = "stale-turn".into();
         stale.snapshot_id = 1.into();
+        let older = ObservationPosition {
+            observed_at_unix_ns: 1,
+            harness_id: row.harness_id.clone(),
+            event_id: "oldest-worker-row".into(),
+            revision: 0,
+            snapshot_id: row.snapshot_id,
+        };
 
         for action in [
             keymap::id::RECORDED_FAILURES,
@@ -9165,6 +9203,8 @@ mod tests {
                 owner,
                 snapshot_id,
                 history_identity,
+                selected_history,
+                before,
             }) = requests.try_recv().unwrap()
             else {
                 panic!("expected turn chooser read");
@@ -9172,10 +9212,20 @@ mod tests {
             assert_eq!(owner, WorkAnchor::from(&row));
             assert_eq!(snapshot_id, row.snapshot_id);
             assert_eq!(history_identity, row.history_identity);
+            assert_eq!(before, None);
+            if action == keymap::id::RECORDED_FAILURES {
+                assert_eq!(
+                    selected_history.and_then(|selected| selected.local_file),
+                    Some(binding)
+                );
+            } else {
+                assert!(selected_history.is_none());
+            }
             workspace.finish(Ok(WorkspaceResponse::Work(
                 WorkResult::InvestigationTurns {
                     turns: vec![sibling.clone(), stale.clone(), turn.clone()],
                     has_more: true,
+                    next_before: Some(older.clone()),
                 },
             )));
             for (width, height) in [(60, 18), (80, 24)] {
@@ -9224,11 +9274,25 @@ mod tests {
                     ..WorkAnchor::from(&row)
                 })
             );
+            if action == keymap::id::RECORDED_FAILURES {
+                assert_eq!(
+                    read.selected_history
+                        .as_ref()
+                        .and_then(|selected| selected.local_file),
+                    Some(binding)
+                );
+            } else {
+                assert!(read.selected_history.is_none());
+            }
             press(&mut workspace, &sender, KeyCode::Esc);
             workspace.finish(Err("late investigation result".into()));
             assert!(workspace.message.is_none());
             assert_eq!(workspace.agents.current(), Some(&row));
             assert_eq!(workspace.agents.search, "session");
+            assert_eq!(workspace.agents.filter, Filter::Attention);
+            assert_eq!(workspace.agents.time_scope, TimeScope::History);
+            assert!(workspace.agents.failed_runs_only);
+            assert_eq!(workspace.agents.session_scope, Some(session_key(&row)));
             assert_eq!(workspace.agents.display_offset, 1);
             assert!(workspace.agents.wheel_scrolling);
         }
@@ -9238,16 +9302,24 @@ mod tests {
             &sender,
             KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
         );
-        assert!(matches!(
-            requests.try_recv(),
-            Ok(WorkspaceRequest::Work(
-                WorkCommand::InvestigationTurns { .. }
-            ))
-        ));
+        let WorkspaceRequest::Work(WorkCommand::InvestigationTurns {
+            selected_history,
+            before,
+            ..
+        }) = requests.try_recv().unwrap()
+        else {
+            panic!("expected worker turn chooser request");
+        };
+        assert_eq!(before, None);
+        assert_eq!(
+            selected_history.and_then(|selected| selected.local_file),
+            Some(binding)
+        );
         workspace.finish(Ok(WorkspaceResponse::Work(
             WorkResult::InvestigationTurns {
                 turns: vec![],
                 has_more: false,
+                next_before: None,
             },
         )));
         let screen = workspace_text(&mut workspace, 60, 18);
@@ -9259,6 +9331,181 @@ mod tests {
         assert!(requests.try_recv().is_err());
         press(&mut workspace, &sender, KeyCode::Esc);
         assert_eq!(workspace.agents.current(), Some(&row));
+        assert_eq!(workspace.agents.search, "session");
+        assert_eq!(workspace.agents.filter, Filter::Attention);
+        assert_eq!(workspace.agents.time_scope, TimeScope::History);
+        assert!(workspace.agents.failed_runs_only);
+        assert_eq!(workspace.agents.session_scope, Some(session_key(&row)));
+        assert_eq!(workspace.agents.display_offset, 1);
+        assert!(workspace.agents.wheel_scrolling);
+    }
+
+    #[test]
+    fn worker_turn_chooser_continuation_preserves_exact_binding() {
+        let mut workspace = Workspace::new();
+        let mut row = session("harness.pi.workers", "session", "failed", None);
+        row.worker_id = Some("selected-worker".into());
+        row.snapshot_id = 17.into();
+        row.history_identity = Some("worker-history".into());
+        let binding = LocalHistoryFile {
+            identity: [2; 32],
+            version: [6; 32],
+        };
+        let mut page = catalog(vec![row.clone()]);
+        page.local_history_file = Some(binding);
+        workspace.agents.update(page);
+        let (sender, requests) = mpsc::channel();
+        let turn = |id: &str| RecordedTurn {
+            harness_id: row.harness_id.clone(),
+            session_id: row.session_id.clone(),
+            worker_id: row.worker_id.clone(),
+            turn_id: id.into(),
+            snapshot_id: row.snapshot_id,
+            lifecycle: None,
+        };
+        let older = ObservationPosition {
+            observed_at_unix_ns: 1,
+            harness_id: row.harness_id.clone(),
+            event_id: "oldest-worker-row".into(),
+            revision: 0,
+            snapshot_id: row.snapshot_id,
+        };
+        workspace.run_action(&sender, keymap::id::RECORDED_FAILURES);
+        let WorkspaceRequest::Work(WorkCommand::InvestigationTurns {
+            owner,
+            snapshot_id,
+            history_identity,
+            selected_history,
+            before,
+        }) = requests.try_recv().unwrap()
+        else {
+            panic!("expected initial worker turn request");
+        };
+        assert_eq!(owner, WorkAnchor::from(&row));
+        assert_eq!(snapshot_id, row.snapshot_id);
+        assert_eq!(history_identity, row.history_identity);
+        assert_eq!(before, None);
+        assert_eq!(
+            selected_history.and_then(|selected| selected.local_file),
+            Some(binding)
+        );
+        workspace.finish(Ok(WorkspaceResponse::Work(
+            WorkResult::InvestigationTurns {
+                turns: vec![turn("newest-turn")],
+                has_more: true,
+                next_before: Some(older.clone()),
+            },
+        )));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(screen.contains("newest-turn"), "{screen}");
+        assert!(screen.contains("PgDn older turns"), "{screen}");
+        assert!(screen.contains("Only recent worker evidence"), "{screen}");
+        press(&mut workspace, &sender, KeyCode::PageDown);
+        let WorkspaceRequest::Work(WorkCommand::InvestigationTurns {
+            owner,
+            snapshot_id,
+            history_identity,
+            selected_history,
+            before,
+        }) = requests.try_recv().unwrap()
+        else {
+            panic!("expected older worker turn request");
+        };
+        assert_eq!(owner, WorkAnchor::from(&row));
+        assert_eq!(snapshot_id, row.snapshot_id);
+        assert_eq!(history_identity, row.history_identity);
+        assert_eq!(before, Some(older));
+        assert_eq!(
+            selected_history.and_then(|selected| selected.local_file),
+            Some(binding)
+        );
+        workspace.finish(Ok(WorkspaceResponse::Work(
+            WorkResult::InvestigationTurns {
+                turns: vec![turn("newest-turn"), turn("older-turn")],
+                has_more: false,
+                next_before: None,
+            },
+        )));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(
+            screen.contains("newest-turn") && screen.contains("older-turn"),
+            "{screen}"
+        );
+        assert!(!screen.contains("PgDn older turns"), "{screen}");
+        assert!(
+            screen.contains("Worker records without a turn are outside this search."),
+            "{screen}"
+        );
+        press(&mut workspace, &sender, KeyCode::PageDown);
+        assert!(requests.try_recv().is_err());
+        press(&mut workspace, &sender, KeyCode::Down);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = requests.try_recv().unwrap()
+        else {
+            panic!("expected exact turn investigation");
+        };
+        assert_eq!(
+            read.owner.as_ref().and_then(|owner| owner.turn.as_deref()),
+            Some("older-turn")
+        );
+        assert_eq!(
+            read.selected_history
+                .as_ref()
+                .and_then(|selected| selected.local_file),
+            Some(binding)
+        );
+    }
+
+    #[test]
+    fn worker_turn_reader_limitation_fails_closed_in_chooser() {
+        let mut workspace = Workspace::new();
+        let mut row = session("harness.pi.workers", "session", "failed", None);
+        row.worker_id = Some("selected-worker".into());
+        row.snapshot_id = 17.into();
+        row.history_identity = Some("worker-history".into());
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let (sender, requests) = mpsc::channel();
+        workspace.run_action(&sender, keymap::id::RECORDED_FAILURES);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::InvestigationTurns {
+                owner,
+                snapshot_id,
+                history_identity,
+                before: None,
+                ..
+            })) if owner.worker.as_deref() == Some("selected-worker")
+                && snapshot_id == row.snapshot_id
+                && history_identity == row.history_identity
+        ));
+        workspace.finish(Err(
+            "Could not read exact worker turns: observation store does not support exact worker history queries"
+                .into(),
+        ));
+        let screen = workspace_text(&mut workspace, 120, 30);
+        let compact: String = screen.split_whitespace().collect();
+        for label in [
+            "Choose a recorded turn",
+            "Worker: selected-worker",
+            "Recorded turns could not be loaded for this worker.",
+            "Could not read exact worker turns",
+            "observation store does not support exact worker history queries",
+        ] {
+            assert!(
+                compact.contains(&label.replace(' ', "")),
+                "missing {label}:\n{screen}"
+            );
+        }
+        assert!(!screen.contains("All authorized sources"));
+        assert!(!screen.contains("Investigate retained history"));
+        assert!(!screen.contains("s scope"));
+        for key in [KeyCode::Down, KeyCode::Enter, KeyCode::Char('s')] {
+            press(&mut workspace, &sender, key);
+        }
+        assert!(requests.try_recv().is_err());
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(workspace.agents.current(), Some(&row));
+        assert!(workspace.investigation.is_none());
     }
 
     #[test]
@@ -9289,6 +9536,7 @@ mod tests {
                     lifecycle: None,
                 }],
                 has_more: false,
+                next_before: None,
             },
         )));
         let (request, change) = workspace.deferred_request.take().unwrap();
@@ -9303,6 +9551,7 @@ mod tests {
             WorkResult::InvestigationTurns {
                 turns: vec![],
                 has_more: false,
+                next_before: None,
             },
         )));
         let screen = workspace_text(&mut workspace, 60, 18);
