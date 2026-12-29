@@ -600,20 +600,20 @@ fn collection_notice(report: &CollectionReport) -> Option<String> {
             ));
         }
         return Some(format!(
-            "{}\nShowing available history.\n{}",
+            "{} · showing saved history\n{}\nSource errors are separate from recorded agent failures.",
             failures.join(" · "),
             report.summary.trim_end()
         ));
     }
     report.discovery.map(|discovery| {
         let summary = if discovery.scan_partial || discovery.handles_partial {
-            "Discovery incomplete · history available".into()
+            "Discovery incomplete · showing saved history".into()
         } else {
             let queued = discovery.eligible.saturating_sub(discovery.selected);
             if queued > 0 {
-                format!("Discovering sessions · {queued} queued")
+                format!("Discovering sessions · {queued} queued · showing saved history")
             } else {
-                "Collection complete".into()
+                "Collection complete · showing saved history".into()
             }
         };
         format!("{summary}\n{}", discovery.notice())
@@ -640,6 +640,7 @@ pub(super) fn state_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn cockpit_uses_xdg_state_home_or_the_standard_home_directory() {
@@ -809,5 +810,53 @@ mod tests {
         assert!(startup.prompt_content.load(&db).is_err());
         drop(startup);
         fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn collection_notice_names_source_failure_coverage_and_saved_history() {
+        let good = agenturm_kernel::ExtensionId::parse("harness.pi.qa").unwrap();
+        let broken = agenturm_kernel::ExtensionId::parse("harness.pi.broken").unwrap();
+        let mut snapshot = agenturm_kernel::Snapshot::default();
+        snapshot.failures.push(agenturm_kernel::ExtensionFailure {
+            extension_id: broken.clone(),
+            stage: agenturm_kernel::ExtensionStage::AdmissionPoll,
+            message: "Pi source must start with a session header".into(),
+        });
+        snapshot.admissions.insert(
+            good.clone(),
+            agenturm_kernel::AdmissionStatus {
+                inserted: 2,
+                replay: false,
+                skipped_unprojected_facts: 0,
+                source_ack_sent: true,
+            },
+        );
+        let report = super::super::build_collection_report(
+            &[good, broken],
+            &BTreeMap::new(),
+            &snapshot,
+            false,
+        );
+        let notice = collection_notice(&report).expect("failure notice");
+        let lines: Vec<_> = notice.lines().collect();
+        assert_eq!(lines[0], "1 source failure(s) · showing saved history");
+        assert!(
+            notice.contains(
+                "harness.pi.broken: AdmissionPoll: Pi source must start with a session header"
+            ),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("2 sources checked; 1 source failure"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("harness.pi.qa: committed 2 observation(s)"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Source errors are separate from recorded agent failures."),
+            "{notice}"
+        );
+        assert!(!notice.contains("Showing available history"), "{notice}");
     }
 }

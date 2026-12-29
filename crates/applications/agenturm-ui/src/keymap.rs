@@ -325,8 +325,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::GO_FINDINGS,
         "7",
-        "Findings",
-        "Grouped findings and recorded diagnostics",
+        "Recorded findings",
+        "Grouped recorded failure metadata across authorized sources; not collection health",
         Group::Navigate,
         GO_CONTEXTS,
     ),
@@ -445,8 +445,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::DIAGNOSTICS,
         "d",
-        "Open diagnostics",
-        "Recorded findings and collection health",
+        "Collection diagnostics",
+        "Source read errors, saved-history state, freshness/coverage and recent backfill limits",
         Group::Live,
         Context::every(),
     ),

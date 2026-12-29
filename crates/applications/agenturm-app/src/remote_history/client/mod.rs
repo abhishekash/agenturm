@@ -429,6 +429,10 @@ impl HistoryReader for RemoteStore {
         false
     }
 
+    fn finding_capture_access(&self) -> crate::findings::FindingCaptureAccess {
+        crate::findings::FindingCaptureAccess::RecordedMetadataOnly
+    }
+
     fn local_host_data(&self) -> bool {
         false
     }

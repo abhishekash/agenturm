@@ -52,6 +52,8 @@ pub struct FindingOccurrence {
     pub related_signals: Vec<(String, ObservationPosition)>,
     /// A body-free selector for the existing protected source viewer.
     pub source: Option<FindingSource>,
+    /// Reader-established capture/reveal availability for this occurrence.
+    pub availability: FindingAvailability,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +72,44 @@ pub enum FindingSource {
     Telemetry(Box<crate::TelemetrySpanEntry>),
     Log(Box<crate::TelemetryLogEntry>),
     Evaluation(Box<crate::EvaluationDetailEntry>),
+}
+
+/// Why a finding can or cannot offer the existing private source route.
+///
+/// The app sets a specific state only from its typed evidence/projection
+/// contract. `Unavailable` is the truthful fallback when no specific reason is
+/// established; the UI never infers capture from a missing route.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FindingAvailability {
+    /// An actionable source selector is present and passes exact pinning.
+    Available,
+    /// Only recorded metadata exists for this typed evidence or metadata-only reader.
+    RecordedMetadataOnly,
+    /// A supported route exists, but this exact occurrence lacks captured source data.
+    NotCaptured,
+    /// No private source reader exists for this evidence.
+    Unsupported,
+    /// A route exists, but its source or history binding is unavailable.
+    SourceUnavailable,
+    /// A route exists, but current reader access does not permit it.
+    PermissionRequired,
+    /// No private source route is offered; no narrower reason is established.
+    #[default]
+    Unavailable,
+}
+
+impl FindingAvailability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Source route available",
+            Self::RecordedMetadataOnly => "Recorded metadata only",
+            Self::NotCaptured => "Not captured",
+            Self::Unsupported => "Unsupported for this evidence",
+            Self::SourceUnavailable => "Source unavailable",
+            Self::PermissionRequired => "Permission required",
+            Self::Unavailable => "Unavailable for this occurrence",
+        }
+    }
 }
 
 impl FindingOccurrence {
@@ -658,10 +698,9 @@ impl Browser {
                         .map(|(label, _)| field("Also recorded", label)),
                 );
             }
-            fields.push(field(
-                "Source route",
-                source_route(row.inspected_source().as_ref()),
-            ));
+            let source = row.inspected_source();
+            fields.push(field("Source route", source_route(row, source.as_ref())));
+            fields.push(field("Next action", next_action(row, source.as_ref())));
             (fields, " Exact retained occurrence ")
         };
         let width = area.width.saturating_sub(2).max(1);
@@ -794,7 +833,7 @@ fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
     fields
 }
 
-fn source_route(source: Option<&FindingSource>) -> String {
+fn source_route(row: &FindingOccurrence, source: Option<&FindingSource>) -> String {
     match source {
         Some(FindingSource::Command(_)) => "s · command source (capture unverified)".into(),
         Some(FindingSource::CompanionCommand { .. }) => {
@@ -805,7 +844,41 @@ fn source_route(source: Option<&FindingSource>) -> String {
         Some(FindingSource::Evaluation(_)) => {
             "s · grant-checked evaluation detail for the current revision".into()
         }
-        None => "Unavailable for this occurrence".into(),
+        None if row.availability == FindingAvailability::Available => {
+            FindingAvailability::Unavailable.label().into()
+        }
+        None => row.availability.label().into(),
+    }
+}
+
+fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'static str {
+    match source {
+        Some(FindingSource::Command(_) | FindingSource::CompanionCommand { .. }) => {
+            "Press s; an existing content grant may be required"
+        }
+        Some(
+            FindingSource::Telemetry(_) | FindingSource::Log(_) | FindingSource::Evaluation(_),
+        ) => "Press s to request the existing grant-checked source",
+        None => match row.availability {
+            FindingAvailability::RecordedMetadataOnly | FindingAvailability::Unavailable => {
+                "Check the owning agent or configured exporter for raw output"
+            }
+            FindingAvailability::NotCaptured => {
+                "Check the owning agent output; raw output was not captured"
+            }
+            FindingAvailability::Unsupported => {
+                "Use the owning agent terminal or configured exporter for raw output"
+            }
+            FindingAvailability::SourceUnavailable => {
+                "Check the source configuration or reconnect; saved history stays readable"
+            }
+            FindingAvailability::PermissionRequired => {
+                "Request access through the existing content grant controls; capture stays unchanged"
+            }
+            FindingAvailability::Available => {
+                "Check the owning agent or configured exporter for raw output"
+            }
+        },
     }
 }
 
@@ -869,6 +942,7 @@ mod tests {
             source: Some(FindingSource::Telemetry(Box::new(entry.clone()))),
             details: Vec::new(),
             related_signals: Vec::new(),
+            availability: FindingAvailability::Available,
         };
         assert_eq!(
             row.inspected_source(),
@@ -908,6 +982,7 @@ mod tests {
                 }],
                 source: Some(FindingSource::Command(event.into())),
                 related_signals: Vec::new(),
+                availability: FindingAvailability::Available,
             }
         };
         let page = FindingsPage {
@@ -1112,6 +1187,7 @@ mod tests {
             details: Vec::new(),
             source: None,
             related_signals: Vec::new(),
+            availability: FindingAvailability::RecordedMetadataOnly,
         };
         let page = FindingsPage {
             groups: vec![FindingGroup {
@@ -1200,5 +1276,171 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(screen.contains("No findings on this page."));
+    }
+    #[test]
+    fn finding_availability_states_are_explicit_and_never_infer_a_source() {
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        for (availability, label, action) in [
+            (
+                FindingAvailability::RecordedMetadataOnly,
+                "Recorded metadata only",
+                "Check the owning agent or configured exporter for raw output",
+            ),
+            (
+                FindingAvailability::NotCaptured,
+                "Not captured",
+                "Check the owning agent output; raw output was not captured",
+            ),
+            (
+                FindingAvailability::Unsupported,
+                "Unsupported for this evidence",
+                "Use the owning agent terminal or configured exporter for raw output",
+            ),
+            (
+                FindingAvailability::SourceUnavailable,
+                "Source unavailable",
+                "Check the source configuration or reconnect; saved history stays readable",
+            ),
+            (
+                FindingAvailability::PermissionRequired,
+                "Permission required",
+                "Request access through the existing content grant controls; capture stays unchanged",
+            ),
+            (
+                FindingAvailability::Unavailable,
+                "Unavailable for this occurrence",
+                "Check the owning agent or configured exporter for raw output",
+            ),
+        ] {
+            let page = FindingsPage {
+                groups: vec![FindingGroup {
+                    source_id: source.clone(),
+                    kind: "Check",
+                    severity: "error".into(),
+                    signal: "test · failed".into(),
+                    occurrences: vec![FindingOccurrence {
+                        position: ObservationPosition {
+                            observed_at_unix_ns: 12,
+                            harness_id: source.as_str().to_owned(),
+                            event_id: "fixture-event".into(),
+                            revision: 0,
+                            snapshot_id: 88.into(),
+                        },
+                        identity: ObservationIdentity::session("fixture-session"),
+                        evaluation: None,
+                        details: Vec::new(),
+                        source: None,
+                        related_signals: Vec::new(),
+                        availability,
+                    }],
+                }],
+                snapshot_id: 88.into(),
+                scanned: 1,
+                has_older: false,
+                evaluation_partial: false,
+                retained_mode: RetainedFindingMode::Projected,
+            };
+            let mut browser = Browser::new(page);
+            let labels = CatalogLabels::default();
+            let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
+            let render = |browser: &mut Browser, terminal: &mut Terminal<TestBackend>| {
+                terminal
+                    .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                    .unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+            render(&mut browser, &mut terminal);
+            assert!(browser.key(KeyCode::Enter, &labels));
+            assert!(browser.key(KeyCode::Enter, &labels));
+            let screen = render(&mut browser, &mut terminal);
+            assert!(
+                screen.contains(&format!("Source route  {label}")),
+                "{screen}"
+            );
+            assert!(
+                screen.contains(&format!("Next action  {action}")),
+                "{screen}"
+            );
+            assert!(!screen.contains("s source"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn stale_or_invalid_source_selector_falls_back_to_the_generic_state() {
+        let source = ExtensionId::parse("otlp.fixture").unwrap();
+        let entry = crate::TelemetrySpanEntry {
+            history_identity: "retained-history".into(),
+            source_id: source.clone(),
+            native_source_id: None,
+            trace_id: "1".repeat(32),
+            span_id: "2".repeat(16),
+            session_id: "session".into(),
+            turn_id: None,
+            worker_id: None,
+            snapshot_id: 10.into(),
+        };
+        let row = FindingOccurrence {
+            position: ObservationPosition {
+                observed_at_unix_ns: 20,
+                harness_id: source.as_str().to_owned(),
+                event_id: format!("otlp:{}:{}", entry.trace_id, entry.span_id),
+                revision: 0,
+                snapshot_id: 11.into(),
+            },
+            identity: ObservationIdentity::session("session"),
+            evaluation: None,
+            details: Vec::new(),
+            related_signals: Vec::new(),
+            availability: FindingAvailability::Available,
+            source: Some(FindingSource::Telemetry(Box::new(entry))),
+        };
+        let page = FindingsPage {
+            groups: vec![FindingGroup {
+                source_id: source,
+                kind: "Trace",
+                severity: "error".into(),
+                signal: "Reported span error".into(),
+                occurrences: vec![row],
+            }],
+            snapshot_id: 11.into(),
+            scanned: 1,
+            has_older: false,
+            evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
+        };
+        let labels = CatalogLabels::default();
+        let mut browser = Browser::new(page);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let render = |browser: &mut Browser, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        render(&mut browser, &mut terminal);
+        assert!(browser.key(KeyCode::Enter, &labels));
+        assert!(browser.key(KeyCode::Enter, &labels));
+        let screen = render(&mut browser, &mut terminal);
+        assert!(
+            screen.contains("Source route  Unavailable for this occurrence"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Next action  Check the owning agent"),
+            "{screen}"
+        );
+        assert!(!screen.contains("s source"), "{screen}");
     }
 }

@@ -2956,6 +2956,13 @@ trait HistoryReader: ObservationStore {
     fn allows_private_capture(&self) -> bool {
         cfg!(any(target_os = "linux", target_os = "macos"))
     }
+    fn finding_capture_access(&self) -> findings::FindingCaptureAccess {
+        if self.allows_private_capture() {
+            findings::FindingCaptureAccess::Allowed
+        } else {
+            findings::FindingCaptureAccess::PermissionRequired
+        }
+    }
     fn private_telemetry_history(&self) -> Option<String> {
         None
     }
@@ -3713,28 +3720,35 @@ fn load_workspace_history(
                 )?));
             }
             let history_identity = store.workspace_history_identity();
-            let mut findings = findings::project(&page.snapshot, |row, snapshot_id| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if store.allows_private_capture() {
-                    if let Some(reference) = investigate_cli::cockpit::finding_reference(
-                        row,
-                        snapshot_id,
-                        db,
-                        history_identity.as_deref(),
-                    )
-                    .ok()
-                    .flatten()
-                    {
-                        return Some(agenturm_ui::FindingSource::Command(reference));
-                    }
-                    if let Some(identity) = store.private_telemetry_history() {
-                        return findings::telemetry_source(row, snapshot_id, &identity)
-                            .or_else(|| findings::log_source(row, snapshot_id, &identity));
-                    }
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let _ = (row, snapshot_id, &history_identity);
-                None
+            let capture_access = store.finding_capture_access();
+            let telemetry_history = store.private_telemetry_history();
+            let mut findings = findings::project_evidence(&page.snapshot, |row, snapshot_id| {
+                findings::resolve_evidence(
+                    row,
+                    snapshot_id,
+                    capture_access,
+                    telemetry_history.as_deref(),
+                    |candidate, pinned| {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        {
+                            if capture_access != findings::FindingCaptureAccess::Allowed {
+                                findings::CommandReferenceOutcome::Unsupported
+                            } else {
+                                investigate_cli::cockpit::finding_reference(
+                                    candidate,
+                                    pinned,
+                                    db,
+                                    history_identity.as_deref(),
+                                )
+                            }
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        {
+                            let _ = (candidate, pinned, &history_identity);
+                            findings::CommandReferenceOutcome::Unsupported
+                        }
+                    },
+                )
             });
             if view == WorkspaceView::Findings {
                 findings.retained_mode = retained_mode;
@@ -3742,7 +3756,8 @@ fn load_workspace_history(
                 findings::include_failed_evaluations(
                     &mut findings,
                     &page.snapshot,
-                    store.allows_private_capture() && history_identity.is_some(),
+                    capture_access,
+                    history_identity.is_some(),
                     |source, query| store.query_selected_evals(source, query),
                 );
             }
