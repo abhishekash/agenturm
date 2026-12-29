@@ -6,7 +6,8 @@ retained fixture evidence and fixed cockpit paths. Add --baseline to replay
 the known dcb8ab46 behavior instead of the corresponding fixed paths.
 
 Stories: recovered (QA-01), older-page (QA-02), owner-match (QA-03/06),
-workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
+workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09),
+collection-diagnostics (QA-05/QA-08).
 
     uv run --no-project --with pyte==0.8.2 python -B \
       scripts/usability/failure_stories.py --bin-dir target/debug --story recovered --baseline
@@ -31,6 +32,9 @@ PROMPT = "Inspect the synthetic failed checkout check"
 NEWER_OWNER = "newer-owner"
 NEWER_OBSERVATIONS = 510
 SIZES = [(60, 18), (80, 24), (120, 30)]
+DIAGNOSTICS_SOURCE = "harness.pi.qa"
+DIAGNOSTICS_SESSION = "qa-provider-failed"
+BROKEN_SOURCE = "harness.pi.broken"
 
 
 def private_free(text):
@@ -581,6 +585,54 @@ def workers(root, binaries, baseline):
             assert_reference(screen, "Event", candidates[0]["position"]["event_id"])
 
 
+def diagnostics_fixture(root, binaries):
+    """Agent failure, metadata-only check, separate source read error and saved history."""
+    f = Fixture(root, binaries)
+    start = datetime.now(UTC) - timedelta(minutes=1)
+
+    def stamp(offset):
+        return (start + timedelta(milliseconds=offset)).isoformat(timespec="milliseconds")
+
+    def message(offset, event, role, **data):
+        return {"type": "message", "id": event, "timestamp": stamp(offset),
+                "message": {"role": role, **data}}
+
+    rows = [
+        {"type": "session", "id": DIAGNOSTICS_SESSION, "timestamp": stamp(0)},
+        message(1, "diagnostics-request", "user", content="Inspect the provider failure fixture"),
+        message(2, "diagnostics-failed-check", "bashExecution", command="cargo test -p checkout",
+                exitCode=1, cancelled=False, output=CANARY),
+        message(3, "diagnostics-provider-stop", "assistant", stopReason="error",
+                content=[{"type": "text", "text": CANARY}]),
+    ]
+    config = configured_harnesses(f, [("pi", "diagnostics", DIAGNOSTICS_SOURCE, rows)])
+    f.cli("collect", "--config", config)
+    workspace = f.home / "payments-web"
+    workspace.mkdir()
+    task = str(f.data("task", "add", "--title", "Provider failure fixture",
+                      "--workspace", workspace)["id"])
+    f.cli("task", "link", task, "--source-id", DIAGNOSTICS_SOURCE, "--session-id", DIAGNOSTICS_SESSION)
+    broken = f.home / "broken.jsonl"
+    broken.write_text(json.dumps({
+        "type": "message", "id": "not-a-session-header", "timestamp": stamp(0),
+        "message": {"role": "user", "content": CANARY},
+    }) + "\n")
+    live = json.loads(Path(config).read_text())
+    live["plugin_catalog"] = str((f.home / "catalog.json").resolve())
+    live["sources"].append({
+        "plugin_id": "example.rust-pi-harness",
+        "source_root": str(broken.resolve()),
+        "source_id": BROKEN_SOURCE,
+    })
+    state = f.home / ".local" / "state" / "agenturm-rust"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (state / "live-sources.json").write_text(json.dumps(live))
+    with closing(sqlite3.connect(f.db)) as archive, closing(sqlite3.connect(state / "history.sqlite")) as collector:
+        archive.backup(collector)
+    (state / "history.sqlite").chmod(0o600)
+    return f
+
+
 def metadata_only(root, binaries, baseline):
     """QA-05: error metadata is retained independently of private payload text."""
     f = recovered_fixture(root, binaries)
@@ -601,6 +653,86 @@ def metadata_only(root, binaries, baseline):
             key("\r\r")
             wait("Exact retained occurrence", "Source route", "Unavailable for this occurrence",
                  "no private source is retained", absent=("s source",))
+        return
+    for size in [(80, 24), (60, 18)]:
+        with cockpit(f, size) as (key, wait, _):
+            wait("Pi session")
+            key("7")
+            wait("test · failed")
+            key("\r\r")
+            screen = wait("Exact retained occurrence", "Source route", "Recorded metadata only",
+                          absent=("s source",))
+            private_free(screen)
+            if size[1] == 18:
+                key("jjjjj")
+            wait("Next action", "Check the owning agent")
+            require("Unavailable for this occurrence" not in screen,
+                    "metadata-only finding fell back to the generic unavailable state")
+    with closing(sqlite3.connect(f.db)) as database:
+        grants = database.execute("SELECT COUNT(*) FROM agenturm_content_grants").fetchone()[0]
+    require(grants == 0, "opening a metadata-only finding created a content grant")
+
+
+def collection_diagnostics(root, binaries, baseline):
+    """QA-08: source read errors stay separate from a recorded agent failure."""
+    f = diagnostics_fixture(root, binaries)
+    records = retained(f, DIAGNOSTICS_SOURCE, DIAGNOSTICS_SESSION)
+    kinds = {(row["observation"]["kind"], row["observation"].get("state"), row["observation"].get("result"))
+             for row in records}
+    require(("lifecycle", "failed", None) in kinds, "fixture lacks a provider lifecycle failure")
+    require(("check", None, "failed") in kinds, "fixture lacks metadata-only failed check evidence")
+    if baseline:
+        return
+    for size in [(80, 24), (60, 18)]:
+        with cockpit(f, size, live=True) as (key, wait, _):
+            wait("source failure(s)", "showing saved history", "Enable local OpenTelemetry tracing")
+            key("\x1b")
+            first = wait("Pi session", "Failed", "source failure(s)", "showing saved history",
+                         absent=("Enable local OpenTelemetry tracing",))
+            private_free(first)
+            key("d")
+            if size[1] == 18:
+                top = wait("Collection diagnostics", "COLLECTION STATUS", BROKEN_SOURCE,
+                           "source failure(s)", "showing saved history", "Freshness")
+                private_free(top)
+                require("Source errors are separate from recorded agent failures" in top,
+                        f"source errors and agent failures are not separated:\n{top}")
+                key("\x1b[6~")
+                diagnostics = wait("RECORDED AGENT FAILURES", "Pi session · Pi · failed",
+                                   "Opening saved history does not start collection",
+                                   "Recorded findings are separate from collection health")
+            else:
+                diagnostics = wait("Collection diagnostics", "COLLECTION STATUS",
+                                   "RECORDED AGENT FAILURES", "Pi session · Pi · failed",
+                                   BROKEN_SOURCE, "source failure(s)", "showing saved history",
+                                   "Freshness", "Coverage",
+                                   "Opening saved history does not start collection",
+                                   "Recorded findings are separate from collection health")
+                require("Source errors are separate from recorded agent failures" in diagnostics,
+                        f"source errors and agent failures are not separated:\n{diagnostics}")
+            private_free(diagnostics)
+            require("latest 10 sessions" in diagnostics.replace("\n", " ")
+                    or (size[1] == 18 and "latest 10 sessions" in top.replace("\n", " ")),
+                    f"backfill limit is not explained:\n{diagnostics}")
+            detail = diagnostics
+            key("\x1b")
+            wait("Pi session", "Failed", "source failure(s)", "showing saved history")
+            key("7")
+            findings = wait("test · failed", "pi_stop_error")
+            private_free(findings)
+            key("\r\r")
+            receipt = wait("Exact retained occurrence", "Source route", "Recorded metadata only",
+                           "Next action", absent=("s source",))
+            private_free(receipt)
+            key("\x1b")
+            key("\x1b")
+            key("\x1b")
+            wait("Pi session", "Failed", "source failure(s)", "showing saved history")
+    state = f.home / ".local" / "state" / "agenturm-rust" / "history.sqlite"
+    for database_path in [f.db, state]:
+        with closing(sqlite3.connect(database_path)) as database:
+            grants = database.execute("SELECT COUNT(*) FROM agenturm_content_grants").fetchone()[0]
+        require(grants == 0, f"diagnostics story created a content grant in {database_path.name}")
 
 
 def review(root, binaries, baseline):
@@ -712,6 +844,7 @@ STORIES = {
     "metadata-only": metadata_only,
     "review": review,
     "mcp-count": mcp_count,
+    "collection-diagnostics": collection_diagnostics,
 }
 
 

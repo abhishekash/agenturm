@@ -38,6 +38,12 @@ Agenturm backfills up to the 10 most recently updated native sessions per runtim
 
 Open **2 Work log** for backfill state and the current phase. Press **C** while the Work log table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.
 
+## Recorded findings and collection diagnostics
+
+**7 Recorded findings** shows grouped recorded failure metadata across authorized sources. It is not live collector health. On an exact occurrence, press **s** only when the receipt offers a source route; the existing proof and content-grant checks still apply and no capture is enabled by opening a receipt. Where no route is offered, the receipt states only what the reader can establish: **Recorded metadata only**, **Not captured**, **Unsupported for this evidence**, **Source unavailable** or **Permission required**; otherwise it gives one truthful generic state and one safe next action to check the owning agent or configured exporter.
+
+**d Collection diagnostics** opens the collection-status report: source read errors, saved-history state, freshness/coverage and the recent-backfill limit. A source collection error is shown separately from recorded agent failures, and source errors stay visible alongside the failed session. Opening saved history, or this report, does not start collection or change collection scope.
+
 ## Storage budget preferences
 
 Use the storage commands to inspect a history, save a budget preference, and

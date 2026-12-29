@@ -2923,6 +2923,14 @@ fn enrich_session_catalog(
     }
 }
 
+fn default_finding_capture_access(allows_private_capture: bool) -> findings::FindingCaptureAccess {
+    if allows_private_capture {
+        findings::FindingCaptureAccess::Allowed
+    } else {
+        findings::FindingCaptureAccess::Unavailable
+    }
+}
+
 trait HistoryReader: ObservationStore {
     /// Optional bounded current-revision read. Older readers still expose
     /// review records as history, without asserting a current verdict.
@@ -2955,6 +2963,9 @@ trait HistoryReader: ObservationStore {
     ) -> Result<Option<agenturm_store::SelectedEvalPage>, String>;
     fn allows_private_capture(&self) -> bool {
         cfg!(any(target_os = "linux", target_os = "macos"))
+    }
+    fn finding_capture_access(&self) -> findings::FindingCaptureAccess {
+        default_finding_capture_access(self.allows_private_capture())
     }
     fn private_telemetry_history(&self) -> Option<String> {
         None
@@ -3713,28 +3724,35 @@ fn load_workspace_history(
                 )?));
             }
             let history_identity = store.workspace_history_identity();
-            let mut findings = findings::project(&page.snapshot, |row, snapshot_id| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if store.allows_private_capture() {
-                    if let Some(reference) = investigate_cli::cockpit::finding_reference(
-                        row,
-                        snapshot_id,
-                        db,
-                        history_identity.as_deref(),
-                    )
-                    .ok()
-                    .flatten()
-                    {
-                        return Some(agenturm_ui::FindingSource::Command(reference));
-                    }
-                    if let Some(identity) = store.private_telemetry_history() {
-                        return findings::telemetry_source(row, snapshot_id, &identity)
-                            .or_else(|| findings::log_source(row, snapshot_id, &identity));
-                    }
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let _ = (row, snapshot_id, &history_identity);
-                None
+            let capture_access = store.finding_capture_access();
+            let telemetry_history = store.private_telemetry_history();
+            let mut findings = findings::project_evidence(&page.snapshot, |row, snapshot_id| {
+                findings::resolve_evidence(
+                    row,
+                    snapshot_id,
+                    capture_access,
+                    telemetry_history.as_deref(),
+                    |candidate, pinned| {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        {
+                            if capture_access != findings::FindingCaptureAccess::Allowed {
+                                findings::CommandReferenceOutcome::Unsupported
+                            } else {
+                                investigate_cli::cockpit::finding_reference(
+                                    candidate,
+                                    pinned,
+                                    db,
+                                    history_identity.as_deref(),
+                                )
+                            }
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        {
+                            let _ = (candidate, pinned, &history_identity);
+                            findings::CommandReferenceOutcome::Unsupported
+                        }
+                    },
+                )
             });
             if view == WorkspaceView::Findings {
                 findings.retained_mode = retained_mode;
@@ -3742,7 +3760,8 @@ fn load_workspace_history(
                 findings::include_failed_evaluations(
                     &mut findings,
                     &page.snapshot,
-                    store.allows_private_capture() && history_identity.is_some(),
+                    capture_access,
+                    history_identity.is_some(),
                     |source, query| store.query_selected_evals(source, query),
                 );
             }
@@ -8661,6 +8680,18 @@ mod tests {
         assert_eq!(
             snapshot.panes[&ExtensionId::parse("pane.activity").unwrap()].rows[0].value,
             "1"
+        );
+    }
+
+    #[test]
+    fn default_finding_capture_access_reports_unavailable_not_permission_denied() {
+        assert_eq!(
+            default_finding_capture_access(true),
+            findings::FindingCaptureAccess::Allowed
+        );
+        assert_eq!(
+            default_finding_capture_access(false),
+            findings::FindingCaptureAccess::Unavailable
         );
     }
 

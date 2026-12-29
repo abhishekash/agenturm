@@ -10,12 +10,136 @@ use agenturm_store::{
     TelemetryLogTextSelection,
 };
 use agenturm_ui::{
-    EvaluationDetailEntry, FindingEvaluation, FindingGroup, FindingOccurrence, FindingSource,
-    FindingsPage, PromptDelivery, TelemetryLogEntry, TelemetrySpanEntry,
+    EvaluationDetailEntry, FindingAvailability, FindingEvaluation, FindingGroup, FindingOccurrence,
+    FindingSource, FindingsPage, PromptDelivery, TelemetryLogEntry, TelemetrySpanEntry,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+
+/// Reader-level private capture availability for findings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FindingCaptureAccess {
+    Allowed,
+    RecordedMetadataOnly,
+    /// The reader has no private capture capability; this is not a permission denial.
+    Unavailable,
+}
+
+impl FindingCaptureAccess {
+    fn denied(self) -> FindingAvailability {
+        match self {
+            Self::Allowed => FindingAvailability::Unavailable,
+            Self::RecordedMetadataOnly => FindingAvailability::RecordedMetadataOnly,
+            Self::Unavailable => FindingAvailability::Unavailable,
+        }
+    }
+}
+
+/// Outcome of the existing command-source reader for one exact occurrence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum CommandReferenceOutcome {
+    Available(String),
+    Unsupported,
+    Unavailable,
+    SourceUnavailable,
+}
+
+/// One occurrence's source selector and the typed availability established by
+/// the reader. Absence of a selector is never used alone to infer a reason.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct FindingEvidence {
+    pub source: Option<FindingSource>,
+    pub availability: FindingAvailability,
+}
+
+impl FindingEvidence {
+    pub(super) fn available(source: FindingSource) -> Self {
+        Self {
+            source: Some(source),
+            availability: FindingAvailability::Available,
+        }
+    }
+
+    pub(super) fn unavailable(availability: FindingAvailability) -> Self {
+        Self {
+            source: None,
+            availability,
+        }
+    }
+}
+
+/// Classify source availability from the closed typed observation contract and
+/// the reader's own capture capability. Provider adapters remain responsible
+/// for emitting the evidence they support.
+pub(super) fn resolve_evidence(
+    row: &Observation,
+    snapshot_id: ReadSnapshot,
+    access: FindingCaptureAccess,
+    telemetry_history: Option<&str>,
+    command: impl FnOnce(&Observation, ReadSnapshot) -> CommandReferenceOutcome,
+) -> FindingEvidence {
+    use ObservationKind as Kind;
+    match &row.kind {
+        Kind::Tool { category, result } if category == "shell" && failure(result) => {
+            if access != FindingCaptureAccess::Allowed {
+                return FindingEvidence::unavailable(access.denied());
+            }
+            match command(row, snapshot_id) {
+                CommandReferenceOutcome::Available(reference) => {
+                    FindingEvidence::available(FindingSource::Command(reference))
+                }
+                CommandReferenceOutcome::Unsupported => {
+                    FindingEvidence::unavailable(FindingAvailability::Unsupported)
+                }
+                CommandReferenceOutcome::Unavailable => {
+                    FindingEvidence::unavailable(FindingAvailability::Unavailable)
+                }
+                CommandReferenceOutcome::SourceUnavailable => {
+                    FindingEvidence::unavailable(FindingAvailability::SourceUnavailable)
+                }
+            }
+        }
+        Kind::Tool { .. } | Kind::McpCall { .. } => {
+            FindingEvidence::unavailable(FindingAvailability::Unsupported)
+        }
+        Kind::TraceSpan(span) if span.status == TraceStatus::Error => {
+            if access != FindingCaptureAccess::Allowed {
+                return FindingEvidence::unavailable(access.denied());
+            }
+            let Some(identity) = telemetry_history else {
+                return FindingEvidence::unavailable(FindingAvailability::SourceUnavailable);
+            };
+            match telemetry_source(row, snapshot_id, identity) {
+                Some(source) => FindingEvidence::available(source),
+                None => FindingEvidence::unavailable(FindingAvailability::Unavailable),
+            }
+        }
+        Kind::OtlpErrorLog(_) => {
+            if access != FindingCaptureAccess::Allowed {
+                return FindingEvidence::unavailable(access.denied());
+            }
+            let Some(identity) = telemetry_history else {
+                return FindingEvidence::unavailable(FindingAvailability::SourceUnavailable);
+            };
+            match log_source(row, snapshot_id, identity) {
+                Some(source) => FindingEvidence::available(source),
+                None => FindingEvidence::unavailable(FindingAvailability::Unavailable),
+            }
+        }
+        Kind::OtlpActivityLog(_) => {
+            FindingEvidence::unavailable(FindingAvailability::RecordedMetadataOnly)
+        }
+        Kind::Check { .. }
+        | Kind::Lifecycle { .. }
+        | Kind::Diagnostic { .. }
+        | Kind::NativeRequest(_)
+        | Kind::InternalReview(_) => {
+            FindingEvidence::unavailable(FindingAvailability::RecordedMetadataOnly)
+        }
+        _ => FindingEvidence::unavailable(FindingAvailability::Unavailable),
+    }
+}
 
 // A producer event ID has meaning only within that source and native scope.
 // Keep corrections pinned to the same complete scope even if other providers
@@ -41,9 +165,34 @@ fn anchor(row: &Observation) -> Anchor<'_> {
     )
 }
 
+#[cfg(test)]
 pub(super) fn project(
     snapshot: &Snapshot,
     source: impl Fn(&Observation, ReadSnapshot) -> Option<FindingSource>,
+) -> FindingsPage {
+    project_impl(
+        snapshot,
+        |row, snapshot_id| match source(row, snapshot_id) {
+            Some(source) => FindingEvidence::available(source),
+            None => FindingEvidence::unavailable(FindingAvailability::Unavailable),
+        },
+        |_, _| FindingAvailability::Unavailable,
+    )
+}
+
+pub(super) fn project_evidence(
+    snapshot: &Snapshot,
+    evidence: impl Fn(&Observation, ReadSnapshot) -> FindingEvidence,
+) -> FindingsPage {
+    project_impl(snapshot, &evidence, |row, snapshot_id| {
+        evidence(row, snapshot_id).availability
+    })
+}
+
+fn project_impl(
+    snapshot: &Snapshot,
+    evidence: impl Fn(&Observation, ReadSnapshot) -> FindingEvidence,
+    unpaired_availability: impl Fn(&Observation, ReadSnapshot) -> FindingAvailability,
 ) -> FindingsPage {
     let mut latest = BTreeMap::new();
     for row in &snapshot.observations {
@@ -94,6 +243,32 @@ pub(super) fn project(
                 .copied()
                 .find(|row| codex_failed_command(row))
         };
+        let resolved = match protected_source {
+            Some(candidate) => {
+                let resolved = evidence(candidate, snapshot.history_snapshot_id);
+                let source = resolved.source.map(|selector| match selector {
+                    FindingSource::Command(reference) if candidate.event_id != row.event_id => {
+                        FindingSource::CompanionCommand {
+                            reference,
+                            position: position(candidate, snapshot.history_snapshot_id),
+                        }
+                    }
+                    selector => selector,
+                });
+                let availability = if source.is_some() {
+                    FindingAvailability::Available
+                } else if resolved.availability == FindingAvailability::Available {
+                    FindingAvailability::Unavailable
+                } else {
+                    resolved.availability
+                };
+                (source, availability)
+            }
+            None => (
+                None,
+                unpaired_availability(row, snapshot.history_snapshot_id),
+            ),
+        };
         let occurrence = FindingOccurrence {
             position: position(row, snapshot.history_snapshot_id),
             identity: row.identity.clone(),
@@ -109,18 +284,8 @@ pub(super) fn project(
                     ))
                 })
                 .collect(),
-            source: protected_source.and_then(|candidate| {
-                let selector = source(candidate, snapshot.history_snapshot_id)?;
-                match selector {
-                    FindingSource::Command(reference) if candidate.event_id != row.event_id => {
-                        Some(FindingSource::CompanionCommand {
-                            reference,
-                            position: position(candidate, snapshot.history_snapshot_id),
-                        })
-                    }
-                    selector => Some(selector),
-                }
-            }),
+            source: resolved.0,
+            availability: resolved.1,
         };
         groups.entry(key).or_insert_with(Vec::new).push(occurrence);
     }
@@ -189,9 +354,11 @@ fn sort_groups(groups: &mut [FindingGroup]) {
 pub(super) fn include_failed_evaluations(
     page: &mut FindingsPage,
     snapshot: &Snapshot,
-    private: bool,
+    access: FindingCaptureAccess,
+    history_bound: bool,
     read: impl Fn(&ExtensionId, &SelectedEvalQuery) -> Result<Option<SelectedEvalPage>, String>,
 ) {
+    let private = access == FindingCaptureAccess::Allowed && history_bound;
     const MAX_EVAL_TRACES: usize = 12;
     let mut traces = BTreeSet::new();
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -242,25 +409,39 @@ pub(super) fn include_failed_evaluations(
         if result.outcome.passed {
             continue;
         }
-        let source = result
-            .detail_selection
-            .filter(|_| private)
-            .filter(|detail| {
-                detail.trace_source_id == row.harness_id
-                    && detail.trace_id == span.trace_id
-                    && detail.revision == result.revision
-                    && detail.snapshot_id.incarnation() == page.snapshot_id.incarnation()
-                    && detail.snapshot_id.watermark() >= page.snapshot_id.watermark()
-            })
-            .map(|detail| {
-                FindingSource::Evaluation(Box::new(EvaluationDetailEntry {
-                    source: detail.trace_source_id,
-                    trace_id: detail.trace_id,
-                    revision: detail.revision,
-                    receipt_id: detail.receipt_id,
-                    snapshot_id: detail.snapshot_id,
-                }))
-            });
+        let (source, availability) = if !private {
+            (
+                None,
+                if access == FindingCaptureAccess::Allowed {
+                    FindingAvailability::SourceUnavailable
+                } else {
+                    access.denied()
+                },
+            )
+        } else {
+            match result.detail_selection {
+                None => (None, FindingAvailability::NotCaptured),
+                Some(detail)
+                    if detail.trace_source_id == row.harness_id
+                        && detail.trace_id == span.trace_id
+                        && detail.revision == result.revision
+                        && detail.snapshot_id.incarnation() == page.snapshot_id.incarnation()
+                        && detail.snapshot_id.watermark() >= page.snapshot_id.watermark() =>
+                {
+                    (
+                        Some(FindingSource::Evaluation(Box::new(EvaluationDetailEntry {
+                            source: detail.trace_source_id,
+                            trace_id: detail.trace_id,
+                            revision: detail.revision,
+                            receipt_id: detail.receipt_id,
+                            snapshot_id: detail.snapshot_id,
+                        }))),
+                        FindingAvailability::Available,
+                    )
+                }
+                Some(_) => (None, FindingAvailability::Unavailable),
+            }
+        };
         let occurrence = FindingOccurrence {
             position: position(row, page.snapshot_id),
             identity: agenturm_kernel::ObservationIdentity::source(),
@@ -271,6 +452,7 @@ pub(super) fn include_failed_evaluations(
             details: vec![metric("Verdict", "Failed")],
             related_signals: Vec::new(),
             source,
+            availability,
         };
         groups
             .entry(row.harness_id.clone())
@@ -754,37 +936,43 @@ mod tests {
         assert!(page.groups.is_empty());
         let reads = std::cell::Cell::new(0);
         let revision = u64::from(u32::MAX) + 1;
-        include_failed_evaluations(&mut page, &snapshot, true, |source, query| {
-            reads.set(reads.get() + 1);
-            assert_eq!(query.trace_id, trace_id);
-            assert_eq!(query.evidence_snapshot, 14.into());
-            let passed = source.as_str() == "otlp.passed";
-            Ok(Some(SelectedEvalPage {
-                current_revision: Some(revision),
-                page: EvalPage {
-                    outcomes: vec![RetainedEvalOutcome {
-                        trace_source_id: source.clone(),
-                        revision,
-                        outcome: EvalOutcome {
-                            trace_id: trace_id.clone(),
-                            passed,
-                            task_id: None,
-                            provider_model: None,
-                            scores: Vec::new(),
-                        },
-                        detail_selection: Some(EvalDetailSelection {
+        include_failed_evaluations(
+            &mut page,
+            &snapshot,
+            FindingCaptureAccess::Allowed,
+            true,
+            |source, query| {
+                reads.set(reads.get() + 1);
+                assert_eq!(query.trace_id, trace_id);
+                assert_eq!(query.evidence_snapshot, 14.into());
+                let passed = source.as_str() == "otlp.passed";
+                Ok(Some(SelectedEvalPage {
+                    current_revision: Some(revision),
+                    page: EvalPage {
+                        outcomes: vec![RetainedEvalOutcome {
                             trace_source_id: source.clone(),
-                            trace_id: trace_id.clone(),
                             revision,
-                            receipt_id: "d".repeat(32),
-                            snapshot_id: 15.into(),
-                        }),
-                    }],
-                    next_trace_id: None,
-                    next_before_revision: None,
-                },
-            }))
-        });
+                            outcome: EvalOutcome {
+                                trace_id: trace_id.clone(),
+                                passed,
+                                task_id: None,
+                                provider_model: None,
+                                scores: Vec::new(),
+                            },
+                            detail_selection: Some(EvalDetailSelection {
+                                trace_source_id: source.clone(),
+                                trace_id: trace_id.clone(),
+                                revision,
+                                receipt_id: "d".repeat(32),
+                                snapshot_id: 15.into(),
+                            }),
+                        }],
+                        next_trace_id: None,
+                        next_before_revision: None,
+                    },
+                }))
+            },
+        );
         assert_eq!(reads.get(), 2);
         assert!(!page.evaluation_partial);
         assert_eq!(page.groups.len(), 1);
@@ -1378,5 +1566,478 @@ mod tests {
             assert_eq!(event.position.snapshot_id, 42.into());
             assert_eq!(event.identity.worker_id.as_deref(), Some("exact-worker"));
         }
+    }
+
+    #[test]
+    fn availability_uses_typed_evidence_and_reader_capability_only() {
+        let snapshot = 71.into();
+        let check = row(
+            "harness.pi.fixture",
+            "pi:fixture:check",
+            "worker-a",
+            0,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "failed".into(),
+            },
+        );
+        let evidence = resolve_evidence(
+            &check,
+            snapshot,
+            FindingCaptureAccess::Allowed,
+            Some("history"),
+            |_, _| panic!("check has no command route"),
+        );
+        assert_eq!(evidence.source, None);
+        assert_eq!(
+            evidence.availability,
+            FindingAvailability::RecordedMetadataOnly
+        );
+
+        let lifecycle = row(
+            "harness.pi.fixture",
+            "pi:fixture:lifecycle",
+            "worker-a",
+            0,
+            ObservationKind::Lifecycle {
+                state: "failed".into(),
+                reason_code: Some("pi_stop_error".into()),
+            },
+        );
+        assert_eq!(
+            resolve_evidence(
+                &lifecycle,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::RecordedMetadataOnly
+        );
+
+        let mcp = row(
+            "harness.claude.fixture",
+            "claude:fixture:mcp",
+            "worker-a",
+            0,
+            ObservationKind::McpCall {
+                server: Some("github".into()),
+                tool: Some("search_code".into()),
+                method: agenturm_kernel::McpMethod::ToolsCall,
+                duration_ns: None,
+                result: "failed".into(),
+            },
+        );
+        assert_eq!(
+            resolve_evidence(
+                &mcp,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unsupported
+        );
+
+        let shell = row(
+            "harness.codex.fixture",
+            "codex:fixture:tool",
+            "worker-a",
+            0,
+            tool("shell", "failed"),
+        );
+        for (outcome, expected) in [
+            (
+                CommandReferenceOutcome::Unsupported,
+                FindingAvailability::Unsupported,
+            ),
+            (
+                CommandReferenceOutcome::Unavailable,
+                FindingAvailability::Unavailable,
+            ),
+            (
+                CommandReferenceOutcome::SourceUnavailable,
+                FindingAvailability::SourceUnavailable,
+            ),
+        ] {
+            let evidence = resolve_evidence(
+                &shell,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                move |_, _| outcome.clone(),
+            );
+            assert_eq!(evidence.source, None);
+            assert_eq!(evidence.availability, expected);
+        }
+        let available = resolve_evidence(
+            &shell,
+            snapshot,
+            FindingCaptureAccess::Allowed,
+            Some("history"),
+            |_, _| CommandReferenceOutcome::Available("opaque".into()),
+        );
+        assert_eq!(
+            available.source,
+            Some(FindingSource::Command("opaque".into()))
+        );
+        assert_eq!(available.availability, FindingAvailability::Available);
+
+        for (access, expected) in [
+            (
+                FindingCaptureAccess::RecordedMetadataOnly,
+                FindingAvailability::RecordedMetadataOnly,
+            ),
+            (
+                FindingCaptureAccess::Unavailable,
+                FindingAvailability::Unavailable,
+            ),
+        ] {
+            let evidence = resolve_evidence(&shell, snapshot, access, Some("history"), |_, _| {
+                panic!("denied access must not call the source reader")
+            });
+            assert_eq!(evidence.source, None);
+            assert_eq!(evidence.availability, expected);
+        }
+
+        let mut span = row(
+            "otlp.fixture",
+            &format!("otlp:{}:{}", "a".repeat(32), "b".repeat(16)),
+            "worker-a",
+            0,
+            ObservationKind::TraceSpan(agenturm_kernel::TraceSpan {
+                trace_id: "a".repeat(32),
+                span_id: "b".repeat(16),
+                parent_span_id: None,
+                target_source_id: None,
+                target_operation_id: None,
+                started_at_unix_ns: 1,
+                status: TraceStatus::Error,
+            }),
+        );
+        span.identity.operation_id = None;
+        assert_eq!(
+            resolve_evidence(
+                &span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                None,
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::SourceUnavailable
+        );
+        let mut unbound_span = span.clone();
+        unbound_span.identity.session_id = None;
+        assert_eq!(
+            resolve_evidence(
+                &unbound_span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        let mut corrected_span = span.clone();
+        corrected_span.revision = 1;
+        assert_eq!(
+            resolve_evidence(
+                &corrected_span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        let mut operation_span = span.clone();
+        operation_span.identity.operation_id = Some("op".into());
+        assert_eq!(
+            resolve_evidence(
+                &operation_span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        assert_eq!(
+            resolve_evidence(
+                &span,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Available
+        );
+
+        let mut log = row(
+            "otlp.fixture",
+            &format!("otlp-error-log:{}", "c".repeat(64)),
+            "worker-a",
+            0,
+            ObservationKind::OtlpErrorLog(agenturm_kernel::telemetry_summary::OtlpErrorLog {
+                severity_number: 17,
+                source_time_unix_ns: None,
+                observed_time_unix_ns: None,
+                trace_id: None,
+                span_id: None,
+                target_source_id: None,
+            }),
+        );
+        log.identity.operation_id = None;
+        log.observed_at_unix_ns = 0;
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Available
+        );
+        log.revision = 1;
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+        log.revision = 0;
+        log.identity.operation_id = Some("op".into());
+        assert_eq!(
+            resolve_evidence(
+                &log,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+
+        let activity = row(
+            "otlp.fixture",
+            "otlp-log:fixture",
+            "worker-a",
+            0,
+            ObservationKind::OtlpActivityLog(agenturm_kernel::telemetry_summary::OtlpActivityLog {
+                reported_error: true,
+                target_source_id: None,
+                usage: None,
+                cost: None,
+            }),
+        );
+        assert_eq!(
+            resolve_evidence(
+                &activity,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::RecordedMetadataOnly
+        );
+
+        let fallback = row(
+            "harness.codex.fixture",
+            "message",
+            "worker-a",
+            0,
+            ObservationKind::Message {
+                role: "user".into(),
+            },
+        );
+        assert_eq!(
+            resolve_evidence(
+                &fallback,
+                snapshot,
+                FindingCaptureAccess::Allowed,
+                Some("history"),
+                |_, _| unreachable!(),
+            )
+            .availability,
+            FindingAvailability::Unavailable
+        );
+    }
+
+    #[test]
+    fn evaluation_findings_separate_mismatched_detail_pins_from_missing_capture() {
+        use agenturm_kernel::TraceStatus;
+        use agenturm_store::{EvalOutcome, EvalPage, RetainedEvalOutcome};
+        let trace_id = "a".repeat(32);
+        let span = row(
+            "otlp.fixture",
+            &format!("otlp:{trace_id}:{}", "b".repeat(16)),
+            "worker-a",
+            0,
+            ObservationKind::TraceSpan(agenturm_kernel::TraceSpan {
+                trace_id: trace_id.clone(),
+                span_id: "b".repeat(16),
+                parent_span_id: None,
+                target_source_id: None,
+                target_operation_id: None,
+                started_at_unix_ns: 1,
+                status: TraceStatus::Ok,
+            }),
+        );
+        let snapshot = Snapshot {
+            observations: vec![span],
+            history_snapshot_id: 19.into(),
+            ..Snapshot::default()
+        };
+        let read = |_source: &ExtensionId, _query: &SelectedEvalQuery| {
+            Ok(Some(SelectedEvalPage {
+                current_revision: Some(1),
+                page: EvalPage {
+                    outcomes: vec![RetainedEvalOutcome {
+                        trace_source_id: ExtensionId::parse("otlp.fixture").unwrap(),
+                        revision: 1,
+                        outcome: EvalOutcome {
+                            trace_id: trace_id.clone(),
+                            passed: false,
+                            task_id: None,
+                            provider_model: None,
+                            scores: Vec::new(),
+                        },
+                        detail_selection: None,
+                    }],
+                    next_trace_id: None,
+                    next_before_revision: None,
+                },
+            }))
+        };
+        let mut page = project(&snapshot);
+        include_failed_evaluations(
+            &mut page,
+            &snapshot,
+            FindingCaptureAccess::RecordedMetadataOnly,
+            true,
+            read,
+        );
+        assert_eq!(
+            page.groups[0].occurrences[0].availability,
+            FindingAvailability::RecordedMetadataOnly
+        );
+        let mut page = project(&snapshot);
+        include_failed_evaluations(
+            &mut page,
+            &snapshot,
+            FindingCaptureAccess::Allowed,
+            true,
+            read,
+        );
+        assert_eq!(
+            page.groups[0].occurrences[0].availability,
+            FindingAvailability::NotCaptured
+        );
+        let mut page = project(&snapshot);
+        include_failed_evaluations(
+            &mut page,
+            &snapshot,
+            FindingCaptureAccess::Allowed,
+            false,
+            read,
+        );
+        assert_eq!(
+            page.groups[0].occurrences[0].availability,
+            FindingAvailability::SourceUnavailable
+        );
+        let check_detail = |detail: agenturm_store::EvalDetailSelection,
+                            expected: FindingAvailability| {
+            let expected_trace = trace_id.clone();
+            let read = |_source: &ExtensionId, _query: &SelectedEvalQuery| {
+                Ok(Some(SelectedEvalPage {
+                    current_revision: Some(1),
+                    page: EvalPage {
+                        outcomes: vec![RetainedEvalOutcome {
+                            trace_source_id: ExtensionId::parse("otlp.fixture").unwrap(),
+                            revision: 1,
+                            outcome: EvalOutcome {
+                                trace_id: expected_trace.clone(),
+                                passed: false,
+                                task_id: None,
+                                provider_model: None,
+                                scores: Vec::new(),
+                            },
+                            detail_selection: Some(detail.clone()),
+                        }],
+                        next_trace_id: None,
+                        next_before_revision: None,
+                    },
+                }))
+            };
+            let mut page = project(&snapshot);
+            include_failed_evaluations(
+                &mut page,
+                &snapshot,
+                FindingCaptureAccess::Allowed,
+                true,
+                read,
+            );
+            let occurrence = &page.groups[0].occurrences[0];
+            assert_eq!(
+                occurrence.source.is_some(),
+                expected == FindingAvailability::Available
+            );
+            assert_eq!(occurrence.availability, expected);
+        };
+        let detail = agenturm_store::EvalDetailSelection {
+            trace_source_id: ExtensionId::parse("otlp.fixture").unwrap(),
+            trace_id: trace_id.clone(),
+            revision: 1,
+            receipt_id: "d".repeat(32),
+            snapshot_id: 19.into(),
+        };
+        check_detail(detail.clone(), FindingAvailability::Available);
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                revision: 2,
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                snapshot_id: 18.into(),
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                snapshot_id: ReadSnapshot::new(
+                    19,
+                    Some("0123456789abcdef0123456789abcdef".parse().unwrap()),
+                ),
+                ..detail.clone()
+            },
+            FindingAvailability::Unavailable,
+        );
+        check_detail(
+            agenturm_store::EvalDetailSelection {
+                trace_source_id: ExtensionId::parse("otlp.other").unwrap(),
+                ..detail
+            },
+            FindingAvailability::Unavailable,
+        );
     }
 }

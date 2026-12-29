@@ -31,7 +31,8 @@ mod workspace;
 pub use display_title::human_task_title;
 pub use evidence_view::{EvidenceRow, EvidenceSpec, EvidenceTable, EvidenceTables};
 pub use findings::{
-    FindingEvaluation, FindingGroup, FindingOccurrence, FindingSource, FindingsPage,
+    FINDING_PERMISSION_REQUIRED, FindingAvailability, FindingEvaluation, FindingGroup,
+    FindingOccurrence, FindingSource, FindingsPage,
 };
 pub use operation_table::{ConfiguredMcpServer, McpInventory, OperationRow, OperationTables};
 pub use operation_table::{OperationIdentity, TraceOperationTarget};
