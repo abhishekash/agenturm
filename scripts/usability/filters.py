@@ -49,6 +49,7 @@ def dated_roster(root, binaries):
 
 
 def replay_roster(fixture, size):
+    failed_runs = "E Failed/interrupted runs"
     with terminal(fixture, *size) as send:
         def frame(*tokens, absent=()):
             return send("wait", present=tokens, absent=absent)
@@ -76,7 +77,7 @@ def replay_roster(fixture, size):
             ready = frame("[Ready 1]", "Ship fix", absent=["New worker", "Retry bill"])
             click(ready, "All 3")
         else:
-            click(today, "Tab change")
+            click(today, "Tab filter")
             frame("[Attention 1]", "Retry bill", absent=["New worker", "Ship fix"])
             key("\x1b[Z")
         frame("[All 3]", "3 shown")
@@ -88,20 +89,20 @@ def replay_roster(fixture, size):
         frame("[To review 2]", "Ship fix", "Retry bill", absent=["New worker", "Old stop"])
         key("a")
         history = frame("[All 6]", "[O History 6]")
-        click(history, "E Errors")
-        narrowed = frame("[E Errors 2]", "T Today 1", "[O History 2]", "Old stop", "Retry bill",
+        click(history, failed_runs)
+        narrowed = frame(f"[{failed_runs} 2]", "T Today 1", "[O History 2]", "Old stop", "Retry bill",
                          absent=["Ship fix", "New worker", "Old worker"])
         click(narrowed, "T Today")
-        only = frame("[T Today 1]", "[E Errors 1]", "1 shown", "Retry bill", absent=["Old stop"])
+        only = frame("[T Today 1]", f"[{failed_runs} 1]", "1 shown", "Retry bill", absent=["Old stop"])
         require(any("›" in row and "Retry bill" in row for row in only.splitlines()), "wrong highlighted task")
         if size[0] >= 118:
             require(only.count("Retry bill") == 2 and "Selected task" in only, "stale selected task")
         key("R")
-        frame("[T Today 1]", "[E Errors 1]", "Retry bill", absent=["Old stop", "Loading session evidence"])
+        frame("[T Today 1]", f"[{failed_runs} 1]", "Retry bill", absent=["Old stop", "Loading session evidence"])
         key("/unmatched-text\r")
         frame("0 shown", "No sessions match", absent=["Retry bill", "Selected task"])
         key("\x1b")
-        frame("1 shown", "[E Errors 1]", "Retry bill")
+        frame("1 shown", f"[{failed_runs} 1]", "Retry bill")
         key("a")
         frame("[O History 6]", "[All 6]", "6 shown")
         key("!")
@@ -115,7 +116,7 @@ def replay_roster(fixture, size):
                 absent=["Turn started", "Turn interrupted"],
             )
         require("[All 3]" in today, "time chip did not change the All count")
-    print(f"{size[0]}×{size[1]}: Today/History by click and key; all six state filters; errors, refresh, search, reset")
+    print(f"{size[0]}×{size[1]}: Today/History by click and key; all six state filters; failed/interrupted runs, refresh, search, reset")
 
 
 def replay_evidence(fixture):

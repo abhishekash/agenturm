@@ -398,6 +398,7 @@ fn older_history_reader_scans_failures_through_unchanged_exact_turn_requests() {
         history_identity: Some(identity.clone()),
         snapshot_id: Some(snapshot),
         cursor: None,
+        selected_history: None,
     };
     let search = |request: &InvestigationRead| {
         crate::investigate_cli::cockpit::failures(request, &store, &marker)

@@ -691,6 +691,7 @@ mod tests {
             sessions: Vec::new(),
             older: None,
             request_continuation: None,
+            local_history_file: None,
             notice: None,
             local_day: 0..u64::MAX,
         });
@@ -719,6 +720,7 @@ mod tests {
             sessions: Vec::new(),
             older: None,
             request_continuation: None,
+            local_history_file: None,
             notice: None,
             local_day: 0..u64::MAX,
         });

@@ -334,6 +334,7 @@ impl Builder {
                 sessions: self.rows,
                 older: None,
                 request_continuation: None,
+                local_history_file: None,
                 notice: self.notice,
                 local_day: synthetic_day_bounds(now),
             },
@@ -2407,6 +2408,7 @@ mod tests {
             sessions: Vec::new(),
             older: None,
             request_continuation: None,
+            local_history_file: None,
             notice: None,
             local_day: synthetic_day_bounds(now),
         };
