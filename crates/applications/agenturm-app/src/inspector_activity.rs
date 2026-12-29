@@ -1,13 +1,33 @@
-use agenturm_kernel::{MetricRow, Observation, ObservationKind, ObservationQuery, Snapshot};
+use agenturm_kernel::{
+    MetricRow, Observation, ObservationKind, ObservationQuery, ReadSnapshot, Snapshot,
+};
 use agenturm_ui::{
     HistoryPage, OperationDetailEntry, OperationDetailKind, RecordedSession, RecordedTurn,
 };
 use std::collections::HashMap;
 
 pub(super) fn overview_page(snapshot: Snapshot) -> HistoryPage {
+    HistoryPage {
+        features: Default::default(),
+        history_identity: None,
+        operation_details: operation_details(&snapshot),
+        private_telemetry_history: None,
+        operation_tables: Default::default(),
+        evidence_tables: Default::default(),
+        turns: recorded_turns(&snapshot.observations, snapshot.history_snapshot_id),
+        snapshot,
+        initial_pane: None,
+        review_pane: None,
+    }
+}
+
+pub(super) fn recorded_turns(
+    observations: &[Observation],
+    snapshot_id: ReadSnapshot,
+) -> Vec<RecordedTurn> {
     let mut turns = Vec::<RecordedTurn>::new();
     let mut positions = HashMap::new();
-    for row in snapshot.observations.iter().rev() {
+    for row in observations.iter().rev() {
         let (Some(session_id), Some(turn_id)) = (&row.identity.session_id, &row.identity.turn_id)
         else {
             continue;
@@ -26,7 +46,7 @@ pub(super) fn overview_page(snapshot: Snapshot) -> HistoryPage {
                     session_id: session_id.clone(),
                     turn_id: turn_id.clone(),
                     worker_id: row.identity.worker_id.clone(),
-                    snapshot_id: snapshot.history_snapshot_id,
+                    snapshot_id,
                     lifecycle: None,
                 });
                 position
@@ -41,18 +61,7 @@ pub(super) fn overview_page(snapshot: Snapshot) -> HistoryPage {
             turn.lifecycle = Some((state.clone(), reason_code.clone()));
         }
     }
-    HistoryPage {
-        features: Default::default(),
-        history_identity: None,
-        operation_details: operation_details(&snapshot),
-        private_telemetry_history: None,
-        operation_tables: Default::default(),
-        evidence_tables: Default::default(),
-        snapshot,
-        turns,
-        initial_pane: None,
-        review_pane: None,
-    }
+    turns
 }
 
 fn operation_details(snapshot: &Snapshot) -> Vec<OperationDetailEntry> {

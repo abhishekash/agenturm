@@ -1405,7 +1405,7 @@ fn draw_at(
 
     let picking_turn = turn_picker.is_some();
     if let Some((turns, state)) = turn_picker {
-        render_turn_picker(frame, turns, state, rows[1]);
+        render_turn_picker(frame, turns, state, rows[1], "Turns on this page");
     } else if model.panes.is_empty() {
         frame.render_widget(
             Paragraph::new("No panes are registered yet.\nAdd a UI contribution to inspect data.")
@@ -1447,6 +1447,7 @@ fn render_turn_picker(
     turns: &[RecordedTurn],
     state: &mut ListState,
     area: Rect,
+    title: &'static str,
 ) {
     let items = turns.iter().map(|turn| {
         let (status, reason) = turn
@@ -1471,7 +1472,7 @@ fn render_turn_picker(
         ListItem::new(Text::from(vec![Line::from(summary), Line::from(source)]))
     });
     let list = List::new(items)
-        .block(panel("Turns on this page"))
+        .block(panel(title))
         .highlight_style(selection_style())
         .highlight_symbol("› ");
     frame.render_stateful_widget(list, area, state);

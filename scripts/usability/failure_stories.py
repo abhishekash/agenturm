@@ -547,7 +547,35 @@ def workers(root, binaries, baseline):
                       content=[{"type": "text", "text": CANARY}]),
             "agentId": worker,
         })
-    f.cli("collect", "--config", configured_harnesses(f, [("claude", "workers", source, rows)]))
+    worker_session = "worker-pty-session"
+
+    def worker_rows(worker, turn):
+        def stamp(seconds):
+            return (now + timedelta(seconds=10 + seconds)).isoformat(timespec="milliseconds")
+
+        return [
+            {"type": "session", "id": worker + "-origin", "sessionId": worker_session,
+             "agentId": worker, "parentSessionId": "worker-pty-parent",
+             "timestamp": stamp(0), "cwd": "/work/worker"},
+            {"type": "message", "id": turn, "timestamp": stamp(1),
+             "message": {"role": "user", "content": "Inspect independent worker failure"}},
+            {"type": "message", "id": turn + "-result", "timestamp": stamp(2),
+             "message": {"role": "assistant", "stopReason": "error",
+                         "content": [{"type": "text", "text": CANARY}]}},
+        ]
+
+    amber_source, blue_source = "harness.pi.qa-worker-amber", "harness.pi.qa-worker-blue"
+    inputs = [("claude", "workers", source, rows)]
+    if not baseline:
+        inputs.extend([
+            ("pi", "worker-amber", amber_source, worker_rows("worker-amber", "amber-recorded-turn")),
+            ("pi", "worker-blue", blue_source, worker_rows("worker-blue", "blue-sibling-turn")),
+        ])
+    f.cli("collect", "--config", configured_harnesses(f, inputs))
+    if not baseline:
+        for title, worker_source in [("Amber worker task", amber_source), ("Blue worker task", blue_source)]:
+            task = str(f.data("task", "add", "--title", title)["id"])
+            f.cli("task", "link", task, "--source-id", worker_source, "--session-id", worker_session)
     candidates, coverage = failure_page(f, source, session, "--kind", "lifecycle")
     turns = {row["identity"]["turn_id"] for row in candidates}
     require(len(turns) == 1 and None not in turns, "workers did not retain the same turn ID")
@@ -583,6 +611,47 @@ def workers(root, binaries, baseline):
             key("\r")
             screen = wait("Exact retained occurrence", f"Worker  {owners[1]}")
             assert_reference(screen, "Event", candidates[0]["position"]["event_id"])
+    else:
+        # Worker-only Agents rows route to an exact-worker turn chooser instead
+        # of rejecting the worker anchor or widening to the session.
+        scope = "Amber worker task · Pi · worker · Selected worker"
+        missing_turn = "Worker records without a turn are outside this search."
+        for size in SIZES[:2]:
+            with cockpit(f, size) as (key, wait, _):
+                wait("Amber worker task", "Blue worker task")
+                key("/Amber\r")
+                selected = wait("Amber worker task", "1 shown", "Esc clear search")
+                for path in ("recorded", "ctrl-f"):
+                    if path == "ctrl-f":
+                        key("\x06")
+                        action = "Failures"
+                    else:
+                        key("N")
+                        action = "Recorded failures"
+                    chooser = wait("Choose a recorded turn", "Worker: worker-amber",
+                                   "amber-recorded-turn", action, "Esc back",
+                                   absent=("blue-sibling-turn", "worker-blue",
+                                           "All authorized sources", "s scope"))
+                    flat = " ".join(chooser.split())
+                    require(scope in flat, f"worker scope missing from chooser:\n{chooser}")
+                    require(missing_turn in flat,
+                            f"worker without a turn was not explained:\n{chooser}")
+                    key("s")
+                    wait("Choose a recorded turn", "Worker: worker-amber", "amber-recorded-turn",
+                         absent=("All authorized sources", "s scope"))
+                    if path == "recorded":
+                        key("\r")
+                        wait("Recorded failures", "Lifecycle failed", "1 recorded matches",
+                             absent=("All authorized sources", "s scope"))
+                        key("s")
+                        wait("Recorded failures", "Lifecycle failed", "1 recorded matches",
+                             absent=("All authorized sources", "s scope"))
+                    key("\x1b")
+                    restored = wait("Amber worker task", "1 shown", "Esc clear search",
+                                    absent=("Choose a recorded turn",))
+                    require(restored.splitlines()[-4:] == selected.splitlines()[-4:],
+                            f"worker selection changed after Esc at {size}:\n{restored}")
+                key("q")
 
 
 def diagnostics_fixture(root, binaries):
