@@ -5084,7 +5084,7 @@ impl Workspace {
         }
         let backfill = match self.backfill {
             Some(progress) => format!(
-                "Recent backfill · {} · phase {} · {} selected session(s)",
+                "Recent backfill · {} · phase {} · {} selected",
                 match progress.state {
                     BackfillState::Idle => "Idle",
                     BackfillState::Running => "Running",
@@ -5111,7 +5111,7 @@ impl Workspace {
                 .into(),
         );
         collection.push(
-            "Coverage · recent backfill covers the latest 10 sessions per runtime updated within 48 hours; older or out-of-cap sessions remain readable only where already retained; there is no older-backfill override."
+            "Coverage · recent backfill covers the latest 10 sessions per runtime within 48 hours; older data readable if retained; no older-backfill override."
                 .into(),
         );
         collection.push(
@@ -5164,14 +5164,17 @@ impl Workspace {
             "Recorded findings are separate from collection health: press 7 for grouped recorded failure metadata; press s on an exact occurrence for its source route and availability."
                 .into(),
         );
-        let mut sections = Vec::new();
         let actions = self.help_actions(keymap::Context::CommandCenter);
         if !actions.is_empty() {
-            sections.push(("KEY ACTIONS", vec![actions.join(" · ")]));
+            collection.insert(0, format!("KEY ACTIONS  {}", actions.join(" · ")));
         }
-        sections.push(("COLLECTION STATUS", collection));
-        sections.push(("RECORDED AGENT FAILURES", recorded));
-        self.help.open("Collection diagnostics", sections);
+        self.help.open(
+            "Collection diagnostics",
+            vec![
+                ("COLLECTION STATUS", collection),
+                ("RECORDED AGENT FAILURES", recorded),
+            ],
+        );
     }
 
     fn empty_decisions(&self) -> bool {

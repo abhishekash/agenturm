@@ -856,7 +856,10 @@ def review(root, binaries, baseline):
                         == sorted(screen.index(label) for label in expected),
                         f"review is not chronological at {size}:\n{screen}")
                 key("T")
-                wait("Turns on this page", f"› completed · {TURN}")
+                chooser = wait("Turns on this page", "completed", "Pi · Checkout review")
+                require(TURN not in chooser, f"turn chooser still exposes opaque turn key:\n{chooser}")
+                require(re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ · completed", chooser),
+                        f"turn chooser lacks readable time:\n{chooser}")
                 key("\r")
                 wait("Turn activity")
                 key("\x12")
