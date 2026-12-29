@@ -7,7 +7,7 @@ the known dcb8ab46 behavior instead of the corresponding fixed paths.
 
 Stories: recovered (QA-01), older-page (QA-02), owner-match (QA-03/06),
 workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09),
-collection-diagnostics (QA-05/QA-08).
+collection-diagnostics (QA-05/QA-08), delayed-collector (acceptance).
 
     uv run --no-project --with pyte==0.8.2 python -B \
       scripts/usability/failure_stories.py --bin-dir target/debug --story recovered --baseline
@@ -19,6 +19,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +36,8 @@ SIZES = [(60, 18), (80, 24), (120, 30)]
 DIAGNOSTICS_SOURCE = "harness.pi.qa"
 DIAGNOSTICS_SESSION = "qa-provider-failed"
 BROKEN_SOURCE = "harness.pi.broken"
+DELAYED_SOURCE = "harness.pi.qa"
+DELAYED_SESSION = "qa-delayed"
 
 
 def private_free(text):
@@ -702,6 +705,125 @@ def diagnostics_fixture(root, binaries):
     return f
 
 
+def delayed_fixture(root, binaries):
+    """Saved completed session plus a live collector that has not yet ingested its failure."""
+    f = Fixture(root, binaries)
+    start = datetime.now(UTC) - timedelta(minutes=1)
+
+    def stamp(offset):
+        return (start + timedelta(milliseconds=offset)).isoformat(timespec="milliseconds")
+
+    def message(offset, event, role, **data):
+        return {"type": "message", "id": event, "timestamp": stamp(offset),
+                "message": {"role": role, **data}}
+
+    rows = [
+        {"type": "session", "id": DELAYED_SESSION, "timestamp": stamp(0)},
+        message(1, "delayed-request", "user", content="Inspect the delayed failure fixture"),
+        message(2, "delayed-complete", "assistant", stopReason="stop",
+                content=[{"type": "text", "text": "Initial completed turn"}]),
+    ]
+    config = configured_harnesses(f, [("pi", "delayed", DELAYED_SOURCE, rows)])
+    f.cli("collect", "--config", config)
+    live = json.loads(Path(config).read_text())
+    live["plugin_catalog"] = str((f.home / "catalog.json").resolve())
+    state = f.home / ".local" / "state" / "agenturm-rust"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (state / "live-sources.json").write_text(json.dumps(live))
+    with closing(sqlite3.connect(f.db)) as archive, closing(sqlite3.connect(state / "history.sqlite")) as collector:
+        archive.backup(collector)
+    (state / "history.sqlite").chmod(0o600)
+    return f, f.home / "delayed.jsonl", state / "history.sqlite"
+
+
+def append_delayed_failure(source):
+    now = datetime.now(UTC)
+
+    def stamp(offset):
+        return (now + timedelta(milliseconds=offset)).isoformat(timespec="milliseconds")
+
+    rows = [
+        {"type": "message", "id": "delayed-failed-check", "timestamp": stamp(1),
+         "message": {"role": "bashExecution", "command": "cargo test -p checkout",
+                     "exitCode": 1, "cancelled": False, "output": CANARY}},
+        {"type": "message", "id": "delayed-provider-stop", "timestamp": stamp(2),
+         "message": {"role": "assistant", "stopReason": "error",
+                     "content": [{"type": "text", "text": CANARY}]}},
+    ]
+    with source.open("a", encoding="utf-8") as out:
+        for row in rows:
+            out.write(json.dumps(row) + "\n")
+
+
+def wait_for_collected_failure(database, source_id):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=1)) as db:
+                count = db.execute(
+                    "SELECT COUNT(*) FROM agenturm_observations WHERE source_id=? "
+                    "AND json_extract(kind_json,'$.kind')='lifecycle' "
+                    "AND json_extract(kind_json,'$.state')='failed'",
+                    (source_id,),
+                ).fetchone()[0]
+            if count:
+                return
+        except sqlite3.Error:
+            pass
+        time.sleep(0.2)
+    raise ValueError("delayed collector did not commit the new failure before deadline")
+
+
+def delayed_collector(root, binaries, baseline):
+    """Saved history starts without the failure; the later-collected failure appears distinctly."""
+    if baseline:
+        return
+    for size in [(80, 24), (60, 18)]:
+        sub = Path(root) / f"{size[0]}x{size[1]}"
+        sub.mkdir()
+        f, source, state_db = delayed_fixture(sub, binaries)
+        with cockpit(f, size, live=True) as (key, wait, _):
+            initial = wait("Enable local OpenTelemetry tracing")
+            private_free(initial)
+            require("source failure(s)" not in initial, "delayed fixture unexpectedly had a source error")
+            key("\x1b")
+            wait("Pi session", "Ready", absent=("Enable local OpenTelemetry tracing",))
+            key("7")
+            empty = wait("No findings on this page.", "Collection limit",
+                         "Opening saved history does not start collection")
+            private_free(empty)
+            key("\x1b")
+            wait("Pi session", "Ready")
+            append_delayed_failure(source)
+            wait_for_collected_failure(state_db, DELAYED_SOURCE)
+            key("R")
+            wait("Pi session", "Failed")
+            key("N")
+            failure = wait("Recorded failures", "Check failed", "Tool failed", "Esc back")
+            private_free(failure)
+            key("\x1b")
+            wait("Pi session", "Failed")
+            key("d")
+            if size[1] == 18:
+                top = wait("Collection diagnostics", "COLLECTION STATUS", "Freshness",
+                           "Coverage", "Opening saved history does not start collection",
+                           absent=("source failure(s)",))
+                private_free(top)
+                key("\x1b[6~")
+                diagnostics = wait("RECORDED AGENT FAILURES", "Pi session · Pi · failed",
+                                   "Recorded findings are separate from collection health",
+                                   absent=("source failure(s)",))
+            else:
+                diagnostics = wait("Collection diagnostics", "COLLECTION STATUS", "Freshness",
+                                   "Coverage", "Opening saved history does not start collection",
+                                   "RECORDED AGENT FAILURES", "Pi session · Pi · failed",
+                                   "Recorded findings are separate from collection health",
+                                   absent=("source failure(s)",))
+            private_free(diagnostics)
+            key("\x1b")
+            key("q")
+
+
 def metadata_only(root, binaries, baseline):
     """QA-05: error metadata is retained independently of private payload text."""
     f = recovered_fixture(root, binaries)
@@ -917,6 +1039,7 @@ STORIES = {
     "review": review,
     "mcp-count": mcp_count,
     "collection-diagnostics": collection_diagnostics,
+    "delayed-collector": delayed_collector,
 }
 
 
