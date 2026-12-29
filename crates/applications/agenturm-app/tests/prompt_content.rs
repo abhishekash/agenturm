@@ -227,6 +227,13 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert_eq!(first[2]["read_mode"], "projected");
     assert_eq!(first[2]["scope_exhausted"], false);
     let first_cursor = first[2]["next_cursor"].as_str().unwrap();
+    let mut obsolete: Value = serde_json::from_str(first_cursor).unwrap();
+    obsolete["version"] = json!(1);
+    obsolete.as_object_mut().unwrap().remove("mode");
+    denied(
+        search(&["--cursor", &obsolete.to_string()]),
+        "Restart the search without --cursor",
+    );
     denied(
         search(&["--limit", "2", "--kind", "trace", "--cursor", first_cursor]),
         "another query",
@@ -452,6 +459,170 @@ fn failure_projection_uses_pinned_current_revisions_in_legacy_and_compact_archiv
                 Err(agenturm_store::StoreError::ExpiredHistorySnapshot { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn failure_projection_fences_late_retirements_and_pages_host_diagnostics() {
+    use agenturm_kernel::retained_history::FindingProjection;
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationQuery,
+        ObservationStore,
+    };
+    use agenturm_store::{CompactStore, ObservationBatch, RollupCalendar, Store, StoreError};
+
+    let scratch = Scratch::new();
+    for version in [0, 3, 4] {
+        let db = scratch.0.join(format!("history-{version}.sqlite"));
+        let mut legacy = (version == 0).then(|| Store::open_collector(&db).unwrap());
+        let mut compact = match version {
+            3 => Some(CompactStore::create_fresh_v3(&db).unwrap()),
+            4 => Some(CompactStore::create_fresh_v4(&db).unwrap()),
+            _ => None,
+        };
+        if let Some(writer) = &mut compact {
+            writer
+                .enable_unadvertised_rollup_lifecycle_for_test()
+                .unwrap();
+            writer
+                .configure_rollup_calendar(&RollupCalendar::utc())
+                .unwrap();
+            writer.prune_observations_before(50).unwrap();
+        } else {
+            legacy
+                .as_mut()
+                .unwrap()
+                .prune_observations_before(50)
+                .unwrap();
+        }
+        let mut commit = |source: &str, previous, next, observations: &[Observation]| {
+            if let Some(writer) = &mut compact {
+                writer
+                    .admit_batch(
+                        &ObservationBatch::from_observations(source, previous, next, observations)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            } else {
+                ObservationStore::commit(
+                    legacy.as_mut().unwrap(),
+                    source,
+                    previous,
+                    next,
+                    observations,
+                )
+                .unwrap();
+            }
+        };
+        let host_source = "host.fixture";
+        let diagnostic = |id: &str, time| Observation {
+            harness_id: ExtensionId::parse(host_source).unwrap(),
+            event_id: id.into(),
+            revision: 0,
+            identity: ObservationIdentity::source(),
+            observed_at_unix_ns: time,
+            kind: ObservationKind::Diagnostic {
+                code: "possible_source_gap".into(),
+                severity: "warning".into(),
+            },
+        };
+        commit(
+            host_source,
+            None,
+            "host",
+            &[diagnostic("host-newest", 80), diagnostic("host-next", 75)],
+        );
+        let source = "harness.fixture";
+        let event = |id: &str, revision, time, result: &str| Observation {
+            harness_id: ExtensionId::parse(source).unwrap(),
+            event_id: id.into(),
+            revision,
+            identity: ObservationIdentity::session("session"),
+            observed_at_unix_ns: time,
+            kind: ObservationKind::Check {
+                category: "test".into(),
+                result: result.into(),
+            },
+        };
+        commit(
+            source,
+            None,
+            "original",
+            &[
+                event("anchor", 0, 70, "failed"),
+                event("next", 0, 60, "failed"),
+                event("survivor", 0, 55, "failed"),
+            ],
+        );
+        let reader = Store::open_read_only(&db).unwrap();
+        let find = |query: &ObservationQuery, projection| {
+            reader.query_retained_findings(query, projection, None, None)
+        };
+        let continuation = |page: &agenturm_kernel::ObservationPage| ObservationQuery {
+            snapshot_id: Some(page.snapshot_id),
+            before: Some(page.older_position().unwrap()),
+            ..ObservationQuery::latest(1)
+        };
+        let findings = FindingProjection::Findings {
+            include_reviews: false,
+        };
+        let host_page = find(&ObservationQuery::latest(1), findings).unwrap();
+        assert_eq!(host_page.observations[0].event_id, "host-newest");
+        let host_next = find(&continuation(&host_page), findings).unwrap();
+        assert_eq!(host_next.observations[0].event_id, "host-next");
+
+        let failures = FindingProjection::Failures(None);
+        let first = find(&ObservationQuery::latest(1), failures).unwrap();
+        let pinned = continuation(&first);
+        assert_eq!(pinned.before.as_ref().unwrap().event_id, "anchor");
+        assert_eq!(
+            find(&pinned, failures).unwrap().observations[0].event_id,
+            "next"
+        );
+        commit(
+            source,
+            Some("original"),
+            "retired-next",
+            &[event("next", 1, 49, "passed")],
+        );
+        let new_first = find(&ObservationQuery::latest(1), failures).unwrap();
+        let new_pinned = continuation(&new_first);
+        assert_eq!(
+            find(&new_pinned, failures).unwrap().observations[0].event_id,
+            "survivor"
+        );
+        commit(
+            source,
+            Some("retired-next"),
+            "retired-anchor",
+            &[
+                event("anchor", 1, 48, "passed"),
+                event("next", 2, 47, "passed"),
+            ],
+        );
+        if version == 4 {
+            // Both the original anchor and the old next row stay visible at
+            // the first watermark. The intermediate watermark still hides
+            // the first tombstone after a later one replaces its digest.
+            assert_eq!(
+                find(&pinned, failures).unwrap().observations[0].event_id,
+                "next"
+            );
+            assert_eq!(
+                find(&new_pinned, failures).unwrap().observations[0].event_id,
+                "survivor"
+            );
+        } else {
+            for query in [&pinned, &new_pinned] {
+                assert!(matches!(
+                    find(query, failures),
+                    Err(StoreError::ExpiredHistorySnapshot { .. })
+                ));
+            }
+        }
+        let latest = find(&ObservationQuery::latest(1), failures).unwrap();
+        assert_eq!(latest.observations[0].event_id, "survivor");
+        assert!(!latest.has_more);
     }
 }
 

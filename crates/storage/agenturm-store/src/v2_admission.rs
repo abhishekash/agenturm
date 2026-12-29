@@ -826,7 +826,7 @@ fn apply_host_rollup_observation_in(
     Ok(())
 }
 
-fn table_exists_in(connection: &Connection, name: &str) -> Result<bool, AdmissionError> {
+pub(super) fn table_exists_in(connection: &Connection, name: &str) -> Result<bool, AdmissionError> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
@@ -3129,6 +3129,7 @@ fn admit_compact_batch_in_with_policy(
     let mut request_events = Vec::new();
     let mut affected_summary_events = Vec::new();
     let mut retired_events = Vec::new();
+    let mut unsequenced_retired_correction = false;
     for prepared_index in prepared_order {
         let prepared_observation = &prepared[prepared_index];
         if prepared_observation.duplicate {
@@ -3174,6 +3175,23 @@ fn admit_compact_batch_in_with_policy(
             )?;
         }
         if !prepared_observation.retained {
+            if !features.locator_ledger
+                && !unsequenced_retired_correction
+                && observation.revision > 0
+                && let Some(source_key) = existing_source_key
+            {
+                unsequenced_retired_correction = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agenturm_observations
+                      WHERE source_key=?1 AND event_id=?2 AND revision<?3 AND history_sequence<?4)",
+                    params![
+                        source_key.sql_value(),
+                        observation.event_id,
+                        observation.revision,
+                        sequence.get()
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            }
             if features.locator_ledger {
                 if source_key.is_none() {
                     source_key = Some(
@@ -3286,6 +3304,9 @@ fn admit_compact_batch_in_with_policy(
 
     if features.replay_index && !retired_events.is_empty() {
         replay_index::record_retired_events_in(transaction, &retired_events)?;
+    }
+    if unsequenced_retired_correction {
+        advance_compact_retention_state(transaction, retention, sequence.get(), None)?;
     }
 
     if batch.observations.iter().any(needs_content_proof) {

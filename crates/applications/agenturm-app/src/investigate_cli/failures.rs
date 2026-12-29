@@ -97,10 +97,17 @@ pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOption
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err("Investigation limit must be 1..100".into());
     }
-    let cursor: Option<Cursor> = options.remove("--cursor").map(token).transpose()?;
+    let cursor: Option<Cursor> = options
+        .remove("--cursor")
+        .map(|raw| {
+            token::<Cursor>(raw)
+                .ok()
+                .filter(|cursor| cursor.version == CURSOR_VERSION)
+                .ok_or("Invalid or obsolete failure cursor. Restart the search without --cursor.")
+        })
+        .transpose()?;
     if cursor.as_ref().is_some_and(|cursor| {
-        cursor.version != CURSOR_VERSION
-            || !digest(&cursor.binding_sha256)
+        !digest(&cursor.binding_sha256)
             || !id(&cursor.before.event_id)
             || ExtensionId::parse(&cursor.before.harness_id).is_err()
             || source_id

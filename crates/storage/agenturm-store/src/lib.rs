@@ -2184,6 +2184,7 @@ impl Store {
         )?;
         let mut inserted = 0;
         let mut admitted_new_event = false;
+        let mut retired_correction = false;
         let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
         let mut request_events = Vec::new();
         #[cfg(test)]
@@ -2234,6 +2235,19 @@ impl Store {
                 payload.insert(&transaction, batch, &observation.event_id, retained)?;
             }
             if !retained {
+                if !retired_correction && observation.revision > 0 {
+                    retired_correction = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agenturm_observations
+                          WHERE source_id=?1 AND event_id=?2 AND revision<?3 AND request_id<>?4)",
+                        params![
+                            batch.source_id,
+                            observation.event_id,
+                            observation.revision,
+                            batch.request_id,
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                }
                 insert_retired.execute(params![
                     batch.source_id,
                     observation.event_id,
@@ -2308,6 +2322,11 @@ impl Store {
              VALUES (?1, ?2, ?3)",
             params![sequence, batch.request_id, admitted_at],
         )?;
+        if retired_correction {
+            // Legacy tombstones carry no receipt sequence. Expire prior
+            // snapshots atomically if a tombstone can mask an existing row.
+            retention::advance_retention_state(&transaction, None)?;
+        }
         session_catalog::backfill::add_deltas(
             &transaction,
             session_deltas

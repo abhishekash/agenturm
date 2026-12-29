@@ -275,7 +275,8 @@ pub(super) fn require_cursor(
     let Some(position) = query.before.as_ref() else {
         return Ok(());
     };
-    if agenturm_kernel::is_host_source(&position.harness_id)
+    if matches!(projection, CursorProjection::History(_))
+        && agenturm_kernel::is_host_source(&position.harness_id)
         || query
             .harness_id
             .as_ref()
