@@ -270,8 +270,10 @@ impl Investigation {
     fn can_toggle_scope(&self) -> bool {
         !self.recorded_failures
             && !self.kind.is_private()
-            && self.worker_turns.is_none()
-            && self.owner.is_some()
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.worker.is_none())
     }
 
     fn worker_turn_key(&mut self, key: KeyCode) -> InvestigationInput {
