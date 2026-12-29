@@ -91,6 +91,21 @@ pub(super) fn execute(
             directory,
         } => crate::view_export::export(&document, &directory),
         WorkCommand::Evaluations(request) => crate::eval_import::workspace_evals(store, *request),
+        WorkCommand::InvestigationTurns {
+            owner,
+            snapshot_id,
+            history_identity,
+            selected_history,
+            before,
+        } => crate::investigate_cli::worker_turns::read(
+            store,
+            owner,
+            snapshot_id,
+            history_identity,
+            selected_history,
+            before,
+            db,
+        ),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::Investigate(request) if !request.kind.is_private() => {
             crate::investigate_cli::cockpit::failures(&request, store, db)

@@ -451,6 +451,13 @@ use workflow_resume::WorkflowResume;
 
 pub enum WorkCommand {
     Investigate(Box<investigation::InvestigationRead>),
+    InvestigationTurns {
+        owner: WorkAnchor,
+        snapshot_id: ReadSnapshot,
+        history_identity: Option<String>,
+        selected_history: Option<investigation::SelectedHistory>,
+        before: Option<agenturm_kernel::ObservationPosition>,
+    },
     RevealInvestigation {
         reference: String,
         history_identity: Option<String>,
@@ -644,6 +651,11 @@ pub struct WorkflowAlertInbox {
 
 pub enum WorkResult {
     Investigation(Box<investigation::InvestigationPage>),
+    InvestigationTurns {
+        turns: Vec<RecordedTurn>,
+        has_more: bool,
+        next_before: Option<agenturm_kernel::ObservationPosition>,
+    },
     Evaluations(Box<evaluation::EvaluationPage>),
     HostHistory(agenturm_kernel::ObservationPage),
     HostInventory(agenturm_kernel::ObservationPage),
@@ -1435,6 +1447,7 @@ impl Workbench {
             WorkResult::Prompts(items) => items.len(),
             WorkResult::TelemetrySpans(spans) => spans.len(),
             WorkResult::Investigation(_)
+            | WorkResult::InvestigationTurns { .. }
             | WorkResult::ReviewDocument { .. }
             | WorkResult::ReviewExcerpts { .. }
             | WorkResult::TaskDraft { .. }
@@ -3074,6 +3087,7 @@ impl Workbench {
             | WorkResult::HostInventory(_)
             | WorkResult::HostNow(_)
             | WorkResult::Investigation(_)
+            | WorkResult::InvestigationTurns { .. }
             | WorkResult::ReviewDocument { .. }
             | WorkResult::ReviewExcerpts { .. }
             | WorkResult::TaskDraft { .. }

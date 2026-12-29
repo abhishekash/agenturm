@@ -1,15 +1,11 @@
 //! Body-free cockpit results and explicit, grant-fenced source delivery.
 
+use super::super::history::{HISTORY_CHANGED, SELECTED_HISTORY_CHANGED, validate_failure_history};
 use super::*;
 use agenturm_ui::{
     InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead, PromptDelivery,
     WorkResult,
 };
-
-const HISTORY_CHANGED: &str =
-    "Investigation history changed. Reopen the cockpit and select fresh evidence.";
-const SELECTED_HISTORY_CHANGED: &str =
-    "Selected history changed. Return to Agents and refresh before searching again.";
 
 fn bind_history(workspace: &Path, identity: Option<&str>) -> Result<String, String> {
     hash((
@@ -92,7 +88,13 @@ pub(crate) fn failures(
     workspace: &Path,
 ) -> Result<WorkResult, String> {
     let identity = store.workspace_history_identity();
-    validate_failure_history(request, identity.as_deref(), workspace)?;
+    validate_failure_history(
+        request.history_identity.as_deref(),
+        identity.as_deref(),
+        request.selected_history.as_ref(),
+        request.snapshot_id,
+        workspace,
+    )?;
     let history = bind_history(workspace, identity.as_deref())?;
     let private = identity.is_some() && store.allows_private_capture();
     let search = failures::FailureSearch::for_cockpit(request)?;
@@ -127,8 +129,10 @@ pub(crate) fn failures(
     })?;
     if request.selected_history.is_some() {
         validate_failure_history(
-            request,
+            request.history_identity.as_deref(),
             store.workspace_history_identity().as_deref(),
+            request.selected_history.as_ref(),
+            request.snapshot_id,
             workspace,
         )?;
         if request.snapshot_id != Some(coverage.snapshot_id) {
@@ -145,52 +149,6 @@ pub(crate) fn failures(
         next_cursor: coverage.next_cursor,
         failure_mode: Some(coverage.mode),
     })))
-}
-
-fn validate_failure_history(
-    request: &InvestigationRead,
-    identity: Option<&str>,
-    workspace: &Path,
-) -> Result<(), String> {
-    let history_matches =
-        request.history_identity.is_none() || request.history_identity.as_deref() == identity;
-    let Some(selection) = &request.selected_history else {
-        return history_matches
-            .then_some(())
-            .ok_or_else(|| HISTORY_CHANGED.into());
-    };
-    if !history_matches {
-        return Err(SELECTED_HISTORY_CHANGED.into());
-    }
-    // Persisted selections carry a durable history identity and a pinned
-    // snapshot/incarnation, so live collector writes stay valid under that
-    // fence and must not be rejected merely because the file changed.
-    let persisted = request.history_identity.is_some()
-        || request
-            .snapshot_id
-            .is_some_and(|snapshot| snapshot.incarnation().is_some());
-    if let Some(file) = selection.local_file {
-        let current = crate::roster_refresh::database_stamp(workspace)
-            .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
-            .is_some_and(|current| {
-                current.identity == file.identity
-                    // Atomic replacement changes the file identity. Legacy
-                    // archives have no persisted identity or incarnation to
-                    // revalidate, so also require an unchanged file version
-                    // (length + ctime) to catch a same-inode in-place rewrite;
-                    // such archives cannot distinguish that rewrite from an
-                    // ordinary live write.
-                    && (persisted || current.version == file.version)
-            });
-        if !current {
-            return Err(SELECTED_HISTORY_CHANGED.into());
-        }
-    } else if !persisted {
-        return Err(
-            "The reader cannot verify the selected history. Refresh Agents and try again.".into(),
-        );
-    }
-    Ok(())
 }
 
 fn search(
