@@ -499,7 +499,7 @@ impl LiveView {
         );
         if self.help {
             let mut keys = String::from(
-                "1 Agents · 2 Activity · 4 Traces · w Pending\nEnter Session activity · t Session traces\nv Include/hide internal approval reviews\np Pause/resume · R Refresh · Esc Agents · q Quit",
+                "1 Agents · 2 Activity · 4 Traces · w Pending\nEnter Session activity · t Selected session traces\nv Include/hide internal approval reviews\np Pause/resume · R Refresh · Esc Agents · q Quit",
             );
             if self.review_supported {
                 keys.push_str("\nCtrl+R Review trace · Ctrl+T Review recorded turn");

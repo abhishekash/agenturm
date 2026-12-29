@@ -8,8 +8,49 @@ use crate::{heading_style, surface, theme, visible_text};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::text::Line;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+/// Keep wrap whitespace in the chunks so reflow can still locate a byte
+/// offset in the original display line. The renderer hides trailing gaps.
+fn word_chunks(text: &str, width: usize) -> Vec<String> {
+    let text = visible_text(text);
+    if text.is_empty() {
+        return vec![text];
+    }
+
+    let mut remaining = text.as_str();
+    let mut chunks = Vec::new();
+    while !remaining.is_empty() {
+        let mut offset = 0;
+        let mut cells = 0;
+        let mut word_break = None;
+        let mut has_word = false;
+        for grapheme in Span::raw(remaining).styled_graphemes(Style::default()) {
+            let end = offset + grapheme.symbol.len();
+            let whitespace = grapheme.symbol.chars().all(char::is_whitespace);
+            if whitespace && has_word {
+                word_break = Some(end);
+            }
+            let grapheme_cells = UnicodeWidthStr::width(grapheme.symbol);
+            if cells + grapheme_cells > width {
+                // A long token can wrap at a grapheme boundary. Always
+                // consume the first grapheme, even before the initial draw.
+                offset = word_break.unwrap_or(if offset == 0 { end } else { offset });
+                break;
+            }
+            has_word |= !whitespace;
+            cells += grapheme_cells;
+            offset = end;
+        }
+        let (chunk, rest) = remaining.split_at(offset);
+        chunks.push(chunk.to_owned());
+        remaining = rest;
+    }
+    chunks
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HelpLine {
@@ -104,7 +145,7 @@ impl Help {
     }
 
     fn chunks(&self, line: &HelpLine) -> Vec<String> {
-        theme::wrap_cells(&line.text, self.viewport_width.max(1))
+        word_chunks(&line.text, self.viewport_width.max(1))
     }
 
     fn wrapped_len(&self) -> usize {
@@ -186,7 +227,8 @@ impl Help {
         self.clamp();
         let mut lines = Vec::new();
         for line in &self.lines {
-            for chunk in self.chunks(line) {
+            for mut chunk in self.chunks(line) {
+                chunk.truncate(chunk.trim_end().len());
                 lines.push(if line.heading {
                     Line::styled(chunk, heading_style())
                 } else {
@@ -322,6 +364,21 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert!(!help.is_open());
+    }
+
+    #[test]
+    fn help_wraps_complete_words_and_preserves_bytes_for_reflow() {
+        let text = "remain in History and press Esc";
+        let chunks = word_chunks(text, 12);
+        assert_eq!(chunks.concat(), text);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.trim_end())
+                .collect::<Vec<_>>(),
+            ["remain in", "History and", "press Esc"]
+        );
+        assert_eq!(word_chunks("👩🏽‍💻👩🏽‍💻", 2), ["👩🏽‍💻", "👩🏽‍💻"]);
     }
 
     #[test]

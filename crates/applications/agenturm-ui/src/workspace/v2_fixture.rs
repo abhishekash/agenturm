@@ -837,6 +837,7 @@ fn build_verified_completion(now: u64) -> WorkflowFixture {
             turn_id: row.turn_id.clone().expect("synthetic turn"),
             worker_id: None,
             snapshot_id: row.snapshot_id,
+            observed_at_unix_ns: at,
             lifecycle: Some(("completed".into(), None)),
         },
         changed_at_unix_ns: at,

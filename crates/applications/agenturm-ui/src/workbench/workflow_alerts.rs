@@ -205,9 +205,15 @@ impl Alerts {
                     worker: alert.scope.worker_id.clone(),
                     turn: Some(alert.scope.turn_id.clone()),
                 });
+                let clock = match alert.evidence.clock {
+                    WorkflowAlertClock::SourceReported => "Source reported",
+                    WorkflowAlertClock::ReceiverReceipt => "Receiver receipt",
+                };
+                let time = crate::time_format::timestamp(alert.evidence.observed_at_unix_ns);
                 let mut details = vec![
                     value("Observed owner", &owner),
                     value("Incident", label),
+                    value("Observed", format!("{time} · {clock}")),
                     value(
                         "Coverage",
                         match alert.coverage {
@@ -227,14 +233,6 @@ impl Alerts {
                         ),
                     ));
                 }
-                let clock = match alert.evidence.clock {
-                    WorkflowAlertClock::SourceReported => "Source reported",
-                    WorkflowAlertClock::ReceiverReceipt => "Receiver receipt",
-                };
-                details.push(value(
-                    "Observed Unix ns",
-                    format!("{} · {clock}", alert.evidence.observed_at_unix_ns),
-                ));
                 if alert.quiet {
                     details.push(value("Notification", "Quiet"));
                 }
@@ -254,6 +252,10 @@ impl Alerts {
                             value("Worker", alert.scope.worker_id.as_deref().unwrap_or("Main")),
                             value("Evidence event", &alert.evidence.event_id),
                             value("Evidence revision", alert.evidence.revision.to_string()),
+                            value(
+                                "Observed Unix ns",
+                                alert.evidence.observed_at_unix_ns.to_string(),
+                            ),
                         ],
                     );
                 }
@@ -374,7 +376,7 @@ fn amount(kind: &WorkflowAlertKind, value: u64) -> String {
             "{} USD",
             super::workflow_settings::format_decimal(value, 1_000_000_000)
         ),
-        WorkflowAlertKind::Elapsed => format!("{value} ns"),
+        WorkflowAlertKind::Elapsed => format!("{:?}", std::time::Duration::from_nanos(value)),
         _ => value.to_string(),
     }
 }
@@ -401,6 +403,13 @@ mod tests {
             None,
             &command_center::CatalogLabels::default(),
         );
+    }
+
+    #[test]
+    fn elapsed_alert_amount_uses_readable_durations() {
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 250_000_000), "250ms");
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 1_500_000_000), "1.5s");
+        assert_eq!(amount(&WorkflowAlertKind::Elapsed, 2_000_000_000), "2s");
     }
 
     #[test]
@@ -482,6 +491,11 @@ mod tests {
             terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
             let text = terminal.backend().to_string();
             assert!(text.contains("Observed owner"));
+            assert!(text.contains(&crate::time_format::timestamp(
+                chosen.evidence.observed_at_unix_ns
+            )));
+            assert!(text.contains("Source reported"));
+            assert!(!text.contains("Observed Unix ns"));
             assert!(text.contains("Codex worker"));
             assert!(text.contains("Recorded approval state"));
             assert!(text.contains("d Details"));
@@ -499,6 +513,7 @@ mod tests {
             terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
             let text = terminal.backend().to_string();
             assert!(text.contains("Technical Details"));
+            assert!(text.contains("Observed Unix ns"));
             assert!(text.contains(&chosen.scope.session_id));
             assert!(text.contains(&chosen.evidence.event_id));
             assert!(text.contains("worker-a"));

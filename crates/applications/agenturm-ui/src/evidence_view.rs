@@ -29,6 +29,9 @@ pub struct EvidenceTable {
     /// Typed work-log entries aligned with `rows` for the developer work
     /// log. Empty for every other evidence table.
     pub work_log: Vec<WorkLogEntry>,
+    /// Exact machine references aligned with `rows`, shown only when the
+    /// References toggle is enabled. Ordinary rows stay human-readable.
+    pub references: Vec<Vec<MetricRow>>,
     /// Technical references (`#` toggle) are appended to the selected
     /// detail only when true; ordinary rows never show source ids.
     pub show_references: bool,
@@ -57,6 +60,7 @@ impl EvidenceSpec {
             context: Vec::new(),
             native_request_rows: Default::default(),
             work_log: Vec::new(),
+            references: Vec::new(),
             show_references: false,
         }
     }
@@ -147,6 +151,38 @@ impl EvidenceTable {
         self.spec.title == "Work log" || !self.work_log.is_empty()
     }
 
+    /// All-source and selected-session trace tables keep their scope in the
+    /// title while preserving linked-operation navigation.
+    pub(crate) fn is_traces(&self) -> bool {
+        self.spec.title == "Traces" || self.spec.title.starts_with("Traces · ")
+    }
+
+    pub(crate) fn has_references(&self, selected: usize) -> bool {
+        self.references
+            .get(selected)
+            .is_some_and(|references| !references.is_empty())
+            || self.work_log.get(selected).is_some()
+    }
+
+    /// Exact references attached to one row, shared by the detail view,
+    /// filter matching and selected-row copy/export.
+    pub(crate) fn reference_rows(&self, selected: usize) -> Vec<MetricRow> {
+        let mut lines = Vec::new();
+        if let Some(entry) = self.work_log.get(selected) {
+            lines.extend(entry.reference_lines().into_iter().map(|line| {
+                let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
+                MetricRow {
+                    label: label.to_owned(),
+                    value: value.to_owned(),
+                }
+            }));
+        }
+        if let Some(references) = self.references.get(selected) {
+            lines.extend(references.iter().cloned());
+        }
+        lines
+    }
+
     fn details(&self, selected: usize) -> impl Iterator<Item = &MetricRow> {
         self.context.iter().chain(
             self.rows
@@ -178,20 +214,8 @@ impl EvidenceTable {
         if let Some(row) = self.rows.get(selected) {
             lines.extend(detail_lines(row.details.iter(), width));
         }
-        if self.show_references
-            && let Some(entry) = self.work_log.get(selected)
-        {
-            let references: Vec<MetricRow> = entry
-                .reference_lines()
-                .into_iter()
-                .map(|line| {
-                    let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
-                    MetricRow {
-                        label: label.to_owned(),
-                        value: value.to_owned(),
-                    }
-                })
-                .collect();
+        if self.show_references {
+            let references = self.reference_rows(selected);
             lines.extend(detail_lines(references.iter(), width));
         }
         lines

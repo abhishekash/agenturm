@@ -555,7 +555,14 @@ impl Investigation {
                 .style(surface(theme::palette().surface)),
                 header,
             );
-            crate::render_turn_picker(frame, turns, &mut self.selection, body, " Worker turns ");
+            crate::render_turn_picker(
+                frame,
+                turns,
+                &mut self.selection,
+                None,
+                body,
+                " Worker turns ",
+            );
             if turns.is_empty() {
                 let message = if loading && self.worker_turns.is_none() {
                     "Loading recorded worker turns…"
@@ -1053,6 +1060,7 @@ mod tests {
             turn_id: id.into(),
             worker_id: Some(worker.into()),
             snapshot_id: 0.into(),
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let older = ObservationPosition {
@@ -1129,6 +1137,7 @@ mod tests {
             turn_id: id.into(),
             worker_id: Some("worker-1".into()),
             snapshot_id: 0.into(),
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let older = ObservationPosition {

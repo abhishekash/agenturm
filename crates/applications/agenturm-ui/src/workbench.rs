@@ -42,6 +42,7 @@ pub struct TaskEntry {
     pub title: String,
     pub note: String,
     pub completed: bool,
+    pub workspace_directory: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +50,8 @@ pub struct HandoffEntry {
     pub id: u64,
     pub from: WorkAnchor,
     pub to: WorkAnchor,
+    pub from_project: Option<String>,
+    pub to_project: Option<String>,
     pub note: String,
 }
 
@@ -785,6 +788,8 @@ enum Draft {
         id: Option<u64>,
         from: WorkAnchor,
         to: WorkAnchor,
+        from_project: Option<String>,
+        to_project: Option<String>,
         note: String,
     },
 }
@@ -899,6 +904,9 @@ impl Workbench {
                     if let Some(turn) = &anchor.turn {
                         fields.push(turn.clone());
                     }
+                }
+                if let Some(directory) = &task.workspace_directory {
+                    fields.push(directory.clone());
                 }
                 self.task_search
                     .matches(fields.iter().map(String::as_str))
@@ -1300,6 +1308,15 @@ impl Workbench {
         self.task_decisions.is_some() && self.decision_draft.is_none()
     }
 
+    /// Whether the task Decisions view has no selectable decision version.
+    /// Independent of an open draft so adding the first version cannot
+    /// re-advertise superseding.
+    pub(super) fn decisions_without_version(&self) -> bool {
+        self.task_decisions
+            .as_ref()
+            .is_some_and(|decisions| decisions.items.get(decisions.selected).is_none())
+    }
+
     pub(super) fn handoff_preview_visible(&self) -> bool {
         self.handoff_preview.is_some() && self.handoff_export.is_none()
     }
@@ -1473,6 +1490,26 @@ impl Workbench {
         self.task_indices()
             .get(position)
             .and_then(|index| items.get(*index))
+    }
+
+    fn task_project_for_anchor(&self, anchor: &WorkAnchor) -> Option<String> {
+        let WorkResult::Tasks { items, .. } = &self.data else {
+            return None;
+        };
+        items
+            .iter()
+            .filter(|task| {
+                task.anchor.as_ref().is_some_and(|candidate| {
+                    candidate.source == anchor.source
+                        && candidate.session == anchor.session
+                        && candidate.worker == anchor.worker
+                })
+            })
+            .find_map(|task| {
+                task.workspace_directory
+                    .as_deref()
+                    .and_then(task_project_basename)
+            })
     }
 
     pub(super) fn start_task_search(&mut self) {
@@ -2082,14 +2119,22 @@ impl Workbench {
                 });
             }
             (WorkResult::Tasks { .. }, KeyCode::Char('h'))
-                if let Some(from) = self.task_at(selected).and_then(|task| task.anchor.clone())
+                if let Some(task) = self.task_at(selected)
+                    && let Some(from) = task.anchor.clone()
                     && let Some(to) = self.target.clone()
                     && (from.source != to.source || from.session != to.session) =>
             {
+                let from_project = task
+                    .workspace_directory
+                    .as_deref()
+                    .and_then(task_project_basename);
+                let to_project = self.task_project_for_anchor(&to);
                 self.draft = Some(Draft::Handoff {
                     id: None,
                     from,
                     to,
+                    from_project,
+                    to_project,
                     note: String::new(),
                 });
             }
@@ -2170,6 +2215,8 @@ impl Workbench {
                     id: Some(item.id),
                     from: item.from.clone(),
                     to: item.to.clone(),
+                    from_project: item.from_project.clone(),
+                    to_project: item.to_project.clone(),
                     note: item.note.clone(),
                 });
             }
@@ -2287,14 +2334,14 @@ impl Workbench {
                     title: title.trim().to_owned(),
                     note: note.clone(),
                 }),
-                Draft::Handoff { id, from, to, note } if !note.trim().is_empty() => {
-                    WorkInput::Command(WorkCommand::SaveHandoff {
-                        id: *id,
-                        from: from.clone(),
-                        to: to.clone(),
-                        note: note.clone(),
-                    })
-                }
+                Draft::Handoff {
+                    id, from, to, note, ..
+                } if !note.trim().is_empty() => WorkInput::Command(WorkCommand::SaveHandoff {
+                    id: *id,
+                    from: from.clone(),
+                    to: to.clone(),
+                    note: note.clone(),
+                }),
                 Draft::Capture { id, directory } if !directory.trim().is_empty() => {
                     WorkInput::Command(WorkCommand::CaptureWorkspace {
                         id: *id,
@@ -2644,6 +2691,23 @@ impl Workbench {
                 Paragraph::new(" Agenturm / Task decisions").style(heading_style()),
                 header,
             );
+            if decisions.items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No decisions recorded").block(panel(" Versions ")),
+                    body,
+                );
+                let hints = crate::components::legend("n Add · Esc Back", footer);
+                let notice = status
+                    .or(pending.then_some("Loading…"))
+                    .map_or_else(Line::default, |message| {
+                        Line::styled(visible_text(message), theme::muted())
+                    });
+                frame.render_widget(
+                    Paragraph::new(vec![hints, notice]).style(theme::footer()),
+                    footer,
+                );
+                return;
+            }
             let items = decisions.items.iter().enumerate().map(|(index, item)| {
                 let marker = if index == decisions.selected {
                     "›"
@@ -2878,8 +2942,9 @@ impl Workbench {
                     })
                     .map(|item| {
                         format!(
-                            "{}  {}",
+                            "{} · {} · {}",
                             if item.completed { "Done" } else { "Open" },
+                            task_owner_summary(item, labels),
                             crate::human_task_title(&item.title)
                         )
                     })
@@ -2902,8 +2967,12 @@ impl Workbench {
                         format!(
                             "#{}  {} → {}",
                             item.id,
-                            labels.request_context(&item.from),
-                            labels.request_context(&item.to),
+                            owner_label_with_project(
+                                &item.from,
+                                labels,
+                                item.from_project.as_deref()
+                            ),
+                            owner_label_with_project(&item.to, labels, item.to_project.as_deref()),
                         )
                     })
                     .collect(),
@@ -3143,11 +3212,61 @@ fn draw_footer(frame: &mut Frame, area: Rect, keys: &str, pending: bool, status:
     frame.render_widget(Paragraph::new(lines).style(theme::footer()), area);
 }
 
+fn task_project_basename(path: &str) -> Option<String> {
+    let path = path.trim().trim_end_matches(['/', '\\']);
+    if path.is_empty() {
+        return None;
+    }
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn task_owner_summary(task: &TaskEntry, labels: &command_center::CatalogLabels) -> String {
+    let Some(anchor) = &task.anchor else {
+        return "Unlinked".into();
+    };
+    let runtime = labels.owner_provider(&anchor.source);
+    let project = labels.owner_project(anchor).map(str::to_owned).or_else(|| {
+        task.workspace_directory
+            .as_deref()
+            .and_then(task_project_basename)
+    });
+    match project {
+        Some(project) => format!("{project} · {runtime}"),
+        None => runtime,
+    }
+}
+
+fn owner_label_with_project(
+    owner: &WorkAnchor,
+    labels: &command_center::CatalogLabels,
+    fallback_project: Option<&str>,
+) -> String {
+    let context = labels.owner_context(owner);
+    if labels.owner_project(owner).is_some() {
+        return context;
+    }
+    match fallback_project {
+        Some(project) if !context.ends_with(project) => format!("{context} · {project}"),
+        _ => context,
+    }
+}
+
 fn task_details(task: &TaskEntry, labels: &command_center::CatalogLabels) -> Vec<Line<'static>> {
-    let mut details = task.anchor.as_ref().map_or_else(
-        || vec![Line::from("Unlinked task")],
-        |anchor| anchor_details(anchor, labels),
-    );
+    let mut details = match &task.anchor {
+        Some(anchor) => vec![
+            Line::from("Owner"),
+            Line::from(visible_text(&labels.owner_context(anchor))),
+            Line::from(format!(
+                "Project/runtime  {}",
+                visible_text(&task_owner_summary(task, labels))
+            )),
+        ],
+        None => vec![Line::from("Unlinked task")],
+    };
     details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
     details
 }
@@ -3157,8 +3276,14 @@ fn handoff_details(
     labels: &command_center::CatalogLabels,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!("From  {}", labels.request_context(&handoff.from))),
-        Line::from(format!("To  {}", labels.request_context(&handoff.to))),
+        Line::from(format!(
+            "From  {}",
+            owner_label_with_project(&handoff.from, labels, handoff.from_project.as_deref())
+        )),
+        Line::from(format!(
+            "To    {}",
+            owner_label_with_project(&handoff.to, labels, handoff.to_project.as_deref())
+        )),
     ];
     lines.extend(
         handoff
@@ -3251,10 +3376,23 @@ fn draft_text(
                 vec![Line::from(format!("Delete saved {kind} #{id}?"))],
             )
         }
-        Draft::Handoff { from, to, note, .. } => {
+        Draft::Handoff {
+            from,
+            to,
+            from_project,
+            to_project,
+            note,
+            ..
+        } => {
             let mut lines = vec![
-                Line::from(format!("From  {}", labels.request_context(from))),
-                Line::from(format!("To    {}", labels.request_context(to))),
+                Line::from(format!(
+                    "From  {}",
+                    owner_label_with_project(from, labels, from_project.as_deref())
+                )),
+                Line::from(format!(
+                    "To    {}",
+                    owner_label_with_project(to, labels, to_project.as_deref())
+                )),
                 Line::from("› Handoff notes"),
             ];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
@@ -3302,6 +3440,7 @@ mod tests {
                     title: "Payments API follow-up".into(),
                     note: "check retries".into(),
                     completed: false,
+                    workspace_directory: None,
                 },
                 TaskEntry {
                     id: 2,
@@ -3310,6 +3449,7 @@ mod tests {
                     title: "Agenturm docs".into(),
                     note: String::new(),
                     completed: false,
+                    workspace_directory: None,
                 },
             ],
             older: Some(9),
@@ -3450,6 +3590,71 @@ mod tests {
     }
 
     #[test]
+    fn empty_decisions_offer_add_and_back_without_selection_actions() {
+        let mut work = Workbench::new(tasks(), None);
+        work.apply(WorkResult::TaskDecisions {
+            id: 1,
+            revision: Some(4),
+            items: vec![],
+        });
+        for (width, height) in [(60, 18), (80, 24), (120, 30)] {
+            let frame = render(&mut work, width, height, None);
+            assert!(frame.contains("No decisions recorded"));
+            assert!(frame.contains("n Add"));
+            assert!(frame.contains("Esc Back"));
+            for forbidden in [
+                "supersede",
+                "Supersede",
+                "↑↓ versions",
+                "↑↓ select",
+                "· s ",
+                "s supersede",
+            ] {
+                assert!(!frame.contains(forbidden), "{forbidden} in {frame}");
+            }
+        }
+        let _ = work.key(key(KeyCode::Char('s')));
+        assert!(work.decision_draft.is_none());
+        let _ = work.key(key(KeyCode::Char('n')));
+        assert!(work.decision_draft.is_some());
+        let _ = work.key(key(KeyCode::Esc));
+        let _ = work.key(key(KeyCode::Esc));
+        assert_eq!(work.task_at(0).unwrap().id, 1);
+    }
+
+    #[test]
+    fn task_search_matches_workspace_directory_not_only_title() {
+        let task = |id: u64, workspace: &str| TaskEntry {
+            id,
+            revision: 1,
+            anchor: Some(WorkAnchor {
+                source: "harness.pi.fixture".into(),
+                session: "shared".into(),
+                worker: None,
+                turn: None,
+            }),
+            title: "Checkout review".into(),
+            note: String::new(),
+            completed: false,
+            workspace_directory: Some(workspace.into()),
+        };
+        let mut work = Workbench::new(
+            WorkResult::Tasks {
+                items: vec![task(1, "/work/payments-web"), task(2, "/work/payments-api")],
+                older: None,
+            },
+            None,
+        );
+        let _ = work.key(key(KeyCode::Char('/')));
+        for ch in "payments-api".chars() {
+            let _ = work.key(key(KeyCode::Char(ch)));
+        }
+        let _ = work.key(key(KeyCode::Enter));
+        assert_eq!(work.task_indices(), vec![1]);
+        assert_eq!(work.task_at(0).unwrap().id, 2);
+    }
+
+    #[test]
     fn request_and_prompt_frames_hide_identity_without_changing_the_selected_record() {
         let owner = WorkAnchor {
             source: "harness.codex".into(),
@@ -3524,6 +3729,7 @@ mod tests {
                     title: "Follow up".into(),
                     note: owner.session.clone(),
                     completed: false,
+                    workspace_directory: None,
                 }],
                 older: None,
             },

@@ -533,8 +533,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORK_LOG_REFERENCES,
         "#",
-        "Work log references",
-        "Show or hide technical source, session, turn, event and revision references for the selected operation",
+        "References",
+        "Show or hide technical source, session, trace, turn, event and revision references for the selected evidence row",
         Group::Evidence,
         &[Context::History],
     ),
@@ -573,7 +573,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::PROMPTS,
         "P",
-        "Prompt navigator",
+        "Prompt history",
         "Read recorded requests for the selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
@@ -661,8 +661,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TRACES,
         "t",
-        "Session traces",
-        "Open the exact selected session or turn traces",
+        "Selected session traces",
+        "Open traces explicitly linked to the selected session, or to the selected MCP call",
         Group::Review,
         &[Context::CommandCenter, Context::History],
     ),
@@ -1037,8 +1037,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SESSION_METRICS,
         "K",
-        "Browse metrics",
-        "Open the retained OTLP metric catalog; metrics are not session-linked",
+        "All-source Metrics",
+        "Open the retained OTLP metric catalog across all authorized metric sources",
         Group::Review,
         &[Context::CommandCenter, Context::History],
     ),
@@ -1140,9 +1140,12 @@ pub(crate) fn hint(ids: &[&str]) -> String {
 }
 
 /// One scrollable reference section per action group.
-pub(crate) fn help_sections(context: Context) -> Vec<(&'static str, Vec<String>)> {
+pub(crate) fn help_sections(
+    context: Context,
+    include: impl Fn(&Action) -> bool,
+) -> Vec<(&'static str, Vec<String>)> {
     let mut sections: Vec<(&'static str, Vec<String>)> = Vec::new();
-    for action in actions(context) {
+    for action in actions(context).filter(|action| include(action)) {
         let line = if action.keys.is_empty() {
             format!("{}  ·  {}", action.label, action.detail)
         } else {
@@ -1312,7 +1315,7 @@ mod tests {
             assert!(!action.contexts.is_empty());
         }
         for context in Context::every() {
-            let sections = help_sections(*context);
+            let sections = help_sections(*context, |_| true);
             assert!(!sections.is_empty(), "{context:?} has no help");
             assert!(actions(*context).any(|action| action.id == id::HELP));
             assert!(actions(*context).any(|action| action.id == id::PALETTE));

@@ -65,9 +65,22 @@ pub(super) fn provider(row: &RecordedSession) -> &str {
         .map_or_else(|| legacy_provider_label(&row.harness_id), str::trim)
 }
 
+/// One provider/runtime display label path for both roster rows and app
+/// projections. Configured display names win; OTLP sources keep their
+/// transport label; otherwise use the existing presentation aliases.
+pub(crate) fn provider_label_for_source(source: &str, configured: Option<&str>) -> String {
+    configured
+        .filter(|label| usable_provider_label(source, label))
+        .map(str::trim)
+        .map_or_else(|| legacy_provider_label(source).to_owned(), str::to_owned)
+}
+
 fn legacy_provider_label(source: &str) -> &'static str {
     // These legacy aliases are for presentation only; in particular, they
     // do not establish a configured source binding or grant handoff authority.
+    if source.starts_with("otlp.") {
+        return "OTLP";
+    }
     let source = source_family(source);
     let family = source.strip_prefix("harness.").unwrap_or(source);
     let root = family.split('.').next().unwrap_or(family);
@@ -81,14 +94,18 @@ fn legacy_provider_label(source: &str) -> &'static str {
     }
 }
 
-fn usable_name(row: &RecordedSession, text: &str) -> bool {
+fn usable_provider_label(source: &str, text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
         && !text.chars().any(char::is_control)
         && !(matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
         && !crate::display_title::uuid(text.as_bytes())
+        && text != source
+}
+
+fn usable_name(row: &RecordedSession, text: &str) -> bool {
+    usable_provider_label(&row.harness_id, text)
         && ![
-            Some(row.harness_id.as_str()),
             Some(row.session_id.as_str()),
             row.worker_id.as_deref(),
             row.turn_id.as_deref(),
@@ -96,7 +113,7 @@ fn usable_name(row: &RecordedSession, text: &str) -> bool {
         ]
         .into_iter()
         .flatten()
-        .any(|key| text == key)
+        .any(|key| text.trim() == key)
 }
 
 fn fallback_name(provider: &str, worker: bool) -> String {
@@ -337,19 +354,49 @@ impl CatalogLabels {
     }
 
     pub(crate) fn request_context(&self, owner: &WorkAnchor) -> String {
-        let provider = self
-            .providers
-            .get(&owner.source)
-            .map_or_else(|| legacy_provider_label(&owner.source), String::as_str);
+        let provider = self.owner_provider(&owner.source);
         let key = (
             owner.source.clone(),
             owner.session.clone(),
             owner.worker.clone(),
         );
         self.names.get(&key).map_or_else(
-            || fallback_name(provider, owner.worker.is_some()),
+            || fallback_name(&provider, owner.worker.is_some()),
             |name| format!("{provider} · {name}"),
         )
+    }
+
+    /// Safe provider label for an exact source, including sources outside the
+    /// currently loaded catalog page.
+    pub(crate) fn owner_provider(&self, source: &str) -> String {
+        self.providers
+            .get(source)
+            .map_or_else(|| legacy_provider_label(source).to_owned(), Clone::clone)
+    }
+
+    /// Project label for the exact owner key. Workers and reused session IDs
+    /// never borrow another owner's project.
+    pub(crate) fn owner_project(&self, owner: &WorkAnchor) -> Option<&str> {
+        let key = (
+            owner.source.clone(),
+            owner.session.clone(),
+            owner.worker.clone(),
+        );
+        self.owner_projects.get(&key).map(String::as_str)
+    }
+
+    /// Human owner label that always retains a recorded project when known,
+    /// so handoff From/To and duplicate saved tasks identify the same owner.
+    pub(crate) fn owner_context(&self, owner: &WorkAnchor) -> String {
+        let context = self.request_context(owner);
+        let Some(project) = self.owner_project(owner) else {
+            return context;
+        };
+        if context.ends_with(&format!(" · {project}")) {
+            context
+        } else {
+            format!("{context} · {project}")
+        }
     }
 
     #[cfg(test)]

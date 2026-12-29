@@ -50,10 +50,107 @@ enum ViewScope {
     Session,
 }
 
+/// Safe presentation labels for trace owner/task/provider.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct TraceOwnerContext {
+    pub task: Option<String>,
+    pub owner: Option<String>,
+    pub runtime: Option<String>,
+}
+
+pub(super) fn provider_label(source: &str, configured: Option<&str>) -> String {
+    agenturm_ui::provider_label_for_source(source, configured)
+}
+
+pub(super) fn workspace_provider_labels(
+    snapshot: &Snapshot,
+    sources: Option<&crate::discovery::SourceAuthority>,
+) -> BTreeMap<String, String> {
+    snapshot
+        .observations
+        .iter()
+        .map(|row| row.harness_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|source| {
+            (
+                source.to_owned(),
+                provider_label(
+                    source,
+                    sources.and_then(|sources| sources.provider_display_name(source)),
+                ),
+            )
+        })
+        .collect()
+}
+
+impl TraceOwnerContext {
+    fn for_session(session: &RecordedSession) -> Self {
+        let task = session
+            .task_title
+            .as_deref()
+            .map(agenturm_ui::human_task_title)
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        Self {
+            task,
+            owner: Some(session.display_name().into_owned()),
+            runtime: Some(session.provider_label().to_owned()),
+        }
+    }
+
+    fn context_rows(&self, scope: &str) -> Vec<MetricRow> {
+        let mut rows = Vec::new();
+        if let Some(task) = &self.task {
+            rows.push(metric("Task", task.as_str()));
+        }
+        if let Some(owner) = &self.owner {
+            rows.push(metric("Owner", owner.as_str()));
+        }
+        if let Some(runtime) = &self.runtime {
+            rows.push(metric("Runtime", runtime.as_str()));
+        }
+        rows.push(metric("Scope", scope));
+        rows
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn add_session_trace_pane(
     snapshot: &mut Snapshot,
     source_id: &str,
     session_id: &str,
+) -> (ExtensionId, EvidenceTable) {
+    let runtime = provider_label(source_id, None);
+    add_session_trace_pane_with_owner(
+        snapshot,
+        source_id,
+        session_id,
+        TraceOwnerContext {
+            task: None,
+            owner: Some(format!("{runtime} session")),
+            runtime: Some(runtime),
+        },
+    )
+}
+
+pub(super) fn add_session_trace_pane_for_session(
+    snapshot: &mut Snapshot,
+    session: &RecordedSession,
+) -> (ExtensionId, EvidenceTable) {
+    add_session_trace_pane_with_owner(
+        snapshot,
+        &session.harness_id,
+        &session.session_id,
+        TraceOwnerContext::for_session(session),
+    )
+}
+
+fn add_session_trace_pane_with_owner(
+    snapshot: &mut Snapshot,
+    source_id: &str,
+    session_id: &str,
+    owner: TraceOwnerContext,
 ) -> (ExtensionId, EvidenceTable) {
     let own_trace_source = source_id.starts_with("otlp.");
     let evidence: Vec<_> = snapshot
@@ -74,9 +171,15 @@ pub(super) fn add_session_trace_pane(
                 }
         })
         .collect();
-    let mut rows = vec![metric("Source", source_id), metric("Session", session_id)];
-    let (trace_rows, mut table) = trace_presentation(&evidence, ViewScope::Workspace);
-    table.context = rows.clone();
+    let scope = if own_trace_source {
+        "Selected telemetry session"
+    } else {
+        "Explicit links to the selected session"
+    };
+    let mut rows = owner.context_rows(scope);
+    let (trace_rows, mut table) = trace_presentation(&evidence, ViewScope::Workspace, Some(&owner));
+    table.spec.title = "Traces · Selected session";
+    table.context = owner.context_rows(scope);
     if !own_trace_source {
         table.spec.empty = "No trace evidence explicitly linked to this session.";
     }
@@ -94,7 +197,15 @@ pub(super) fn add_session_trace_pane(
     )
 }
 
+#[cfg(test)]
 pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
+    add_workspace_panes_with_providers(snapshot, &BTreeMap::new())
+}
+
+pub(super) fn add_workspace_panes_with_providers(
+    snapshot: &mut Snapshot,
+    providers: &BTreeMap<String, String>,
+) -> WorkspacePaneIds {
     let mut evidence: Vec<_> = snapshot.observations.iter().collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
     let scope = ViewScope::Workspace;
@@ -117,7 +228,8 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
     let (operations, groups) = operation_rows(&evidence);
     let operations = rows_or_empty(operations, "No recorded operation identities on this page");
     let usage = usage_rows(&evidence, scope);
-    let (traces, trace_table) = trace_presentation(&evidence, scope);
+    let (traces, trace_table) =
+        trace_presentation_with_providers(&evidence, scope, None, providers);
     let traces = rows_or_empty(traces, "No trace evidence on this page");
     let activity_table = work_log::evidence_table(&work_log, false);
     let findings_table = table::findings(&evidence);
@@ -211,9 +323,10 @@ pub(super) fn add_session_panes_for_view(
     let review =
         needs(SessionView::Review).then(|| review_rows(&evidence, session, review_coverage));
     let permissions = needs(SessionView::Permissions).then(|| permission_rows(&evidence, session));
+    let trace_owner = TraceOwnerContext::for_session(session);
     let traces = view
         .is_none()
-        .then(|| trace_presentation(&evidence, ViewScope::Session));
+        .then(|| trace_presentation(&evidence, ViewScope::Session, Some(&trace_owner)));
     // The requested MCP view remains available even if no calls were retained.
     let mcp = mcp.map(|(rows, calls)| {
         let id = insert_pane(snapshot, "app.session-mcp", "MCP", rows);
@@ -358,6 +471,12 @@ pub(super) fn turn_review_rows(
             .reported_state
             .unwrap_or_else(|| "No terminal outcome on this page".into())
     };
+    let observed = evidence
+        .iter()
+        .map(|row| row.observed_at_unix_ns)
+        .max()
+        .unwrap_or(0)
+        .max(turn.observed_at_unix_ns);
     context.extend([
         metric("Reported state", outcome),
         metric("Checks and edits", review.summary),
@@ -367,6 +486,7 @@ pub(super) fn turn_review_rows(
                 .note()
                 .unwrap_or("Recorded turn only · unrecorded work is unknown"),
         ),
+        metric("Turn observed", timestamp_at(observed)),
     ]);
     let spec = EvidenceSpec {
         title: "Review · exact turn",
@@ -1379,6 +1499,16 @@ struct TraceEvidence<'a> {
 fn trace_presentation(
     evidence: &[&Observation],
     scope: ViewScope,
+    owner: Option<&TraceOwnerContext>,
+) -> (Vec<MetricRow>, EvidenceTable) {
+    trace_presentation_with_providers(evidence, scope, owner, &BTreeMap::new())
+}
+
+fn trace_presentation_with_providers(
+    evidence: &[&Observation],
+    scope: ViewScope,
+    owner: Option<&TraceOwnerContext>,
+    providers: &BTreeMap<String, String>,
 ) -> (Vec<MetricRow>, EvidenceTable) {
     let mut traces = BTreeMap::<_, TraceEvidence<'_>>::new();
     for &row in evidence {
@@ -1445,13 +1575,26 @@ fn trace_presentation(
     let mut rows = Vec::new();
     let mut trace_rows = Vec::with_capacity(groups.len());
     let mut trace_targets = Vec::with_capacity(groups.len());
-    for ((source, session, trace), evidence) in groups {
-        let (trace_row, operation_targets) = table::trace(source, session, trace, &evidence);
+    let mut trace_references = Vec::with_capacity(groups.len());
+    for (index, ((source, session, _trace), evidence)) in groups.into_iter().enumerate() {
+        let runtime = owner
+            .and_then(|owner| owner.runtime.clone())
+            .filter(|runtime| !runtime.trim().is_empty())
+            .unwrap_or_else(|| {
+                providers
+                    .get(source)
+                    .cloned()
+                    .unwrap_or_else(|| provider_label(source, None))
+            });
+        let (trace_row, operation_targets, references) =
+            table::trace(source, session, _trace, &evidence, owner, &runtime);
         trace_rows.push(trace_row);
         trace_targets.push(operation_targets);
+        trace_references.push(references);
         let label = match scope {
-            ViewScope::Workspace => format!("{trace} · {source} · session {session}"),
-            ViewScope::Session => trace.to_owned(),
+            ViewScope::Workspace | ViewScope::Session => {
+                format!("Trace {} · {runtime}", index + 1)
+            }
         };
         rows.push(metric("Trace", label));
         for (row, progress) in evidence.progress.into_values() {
@@ -1468,19 +1611,17 @@ fn trace_presentation(
             rows.push(metric(
                 "Span",
                 format!(
-                    "{} · {} · {}{}",
-                    span_description(span),
+                    "Started {} · {} · {}",
                     timestamp_at(span.started_at_unix_ns),
+                    span.status.as_str(),
                     duration_millis(duration),
-                    span.target_source_id
-                        .as_ref()
-                        .map_or_else(String::new, |target| format!(" · target {target}")),
                 ),
             ));
         }
     }
     let mut table = table::TRACES.table(trace_rows);
     table.operation_targets = trace_targets;
+    table.references = trace_references;
     (rows, table)
 }
 
@@ -1490,9 +1631,6 @@ fn progress_description(progress: &TraceProgress) -> String {
         Some(points) if points % 100 == 0 => value.push_str(&format!(" · {}%", points / 100)),
         Some(points) => value.push_str(&format!(" · {}.{:02}%", points / 100, points % 100)),
         None => value.push_str(" · percent unavailable"),
-    }
-    if let Some(target) = &progress.target_source_id {
-        value.push_str(&format!(" · target {target}"));
     }
     value
 }
@@ -1750,14 +1888,6 @@ fn duration_millis(duration: u64) -> String {
     }
     let fraction = format!("{nanos:06}");
     format!("{ms}.{} ms", fraction.trim_end_matches('0'))
-}
-
-fn span_description(span: &TraceSpan) -> String {
-    let status = span.status.as_str();
-    match span.parent_span_id.as_deref() {
-        Some(parent) => format!("{} · {status} · parent {parent}", span.span_id),
-        None => format!("{} · {status}", span.span_id),
-    }
 }
 
 fn lifecycle(state: &str, reason: Option<&str>) -> String {
@@ -2024,7 +2154,8 @@ mod tests {
         let old = progress(1, "worker-one", "first-stage", Some(0));
         let latest = progress(3, "worker-one", "new-stage", None);
         let sibling = progress(2, "worker-two", "sibling-stage", Some(0));
-        let (rows, _) = trace_presentation(&[&latest, &old, &sibling], ViewScope::Workspace);
+        let (rows, table) =
+            trace_presentation(&[&latest, &old, &sibling], ViewScope::Workspace, None);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].label, "Trace");
         assert_eq!(rows[1].label, "Latest progress");
@@ -2034,11 +2165,27 @@ mod tests {
         assert!(rows[2].value.contains("sibling-stage · 0%"));
         assert!(rows[2].value.ends_with(" · Worker"));
         assert!(!rows[2].value.contains("worker-two"));
+        for value in rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .chain(table.rows[0].details.iter().map(|row| row.value.as_str()))
+        {
+            assert!(!value.contains("harness.codex"), "{value}");
+            assert!(!value.contains("otlp.fixture"), "{value}");
+        }
         assert!(
-            activity_row(&old, ViewScope::Session)
-                .value
-                .contains("first-stage · 0%")
+            table.references[0]
+                .iter()
+                .any(|row| row.label == "Progress target" && row.value == "harness.codex")
         );
+        assert!(
+            table.references[0]
+                .iter()
+                .any(|row| row.label == "Source" && row.value == "otlp.fixture")
+        );
+        let activity = activity_row(&old, ViewScope::Session);
+        assert!(activity.value.contains("first-stage · 0%"));
+        assert!(!activity.value.contains("harness.codex"));
     }
 
     #[test]
@@ -2085,16 +2232,333 @@ mod tests {
         let (_, table) = trace_presentation(
             &[&root, &matching, &different_turn, &different_source],
             ViewScope::Workspace,
+            None,
         );
         assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].cells, ["ok", &trace_id, "1", "0 / —"]);
-        let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace);
+        assert_eq!(table.rows[0].cells, ["ok", "00:00:00Z", "1", "0 / —"]);
+        let started = format!("Started {}", timestamp_at(1));
+        assert!(
+            table.rows[0]
+                .details
+                .iter()
+                .any(|detail| { detail.label == "Owner" && detail.value == "Codex session" })
+        );
+        assert!(table.rows[0].details.iter().any(|detail| {
+            detail.label == "Span"
+                && detail.value.starts_with(&started)
+                && detail.value.contains("ok")
+        }));
+        assert!(
+            !table.rows[0].details.iter().any(|detail| {
+                detail.value.contains(&span_id) || detail.value.contains(&trace_id)
+            })
+        );
+        assert!(
+            table.references[0]
+                .iter()
+                .any(|detail| { detail.label == "Span" && detail.value.contains(&span_id) })
+        );
+        assert!(
+            table.references[0]
+                .iter()
+                .any(|detail| { detail.label == "Trace" && detail.value == trace_id })
+        );
+        let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace, None);
         assert_eq!(table.rows[0].cells[3], "Unavailable");
         let duplicate = usage(4, Some("root-turn"), 9999);
-        let (_, table) = trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace);
+        let (_, table) =
+            trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
         assert_eq!(table.rows[0].cells[3], "Unavailable");
     }
 
+    #[test]
+    fn session_trace_pane_leads_with_owner_and_keeps_exact_ids_in_references() {
+        use agenturm_kernel::TraceStatus;
+        let trace_id = "aa".repeat(16);
+        let span_id = "bb".repeat(8);
+        let mut session = recorded_session("harness.pi.fixture", "session-uuid");
+        session.task_title = Some("Checkout review".into());
+        session.provider_display_name = Some("Pi".into());
+        let mut span = observation(
+            2,
+            ObservationKind::TraceSpan(TraceSpan {
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+                parent_span_id: None,
+                target_source_id: Some("harness.pi.fixture".into()),
+                target_operation_id: Some("operation-uuid".into()),
+                started_at_unix_ns: 1,
+                status: TraceStatus::Ok,
+            }),
+            Some("turn-uuid"),
+        );
+        span.harness_id = ExtensionId::parse("otlp.fixture").unwrap();
+        span.identity.session_id = Some("session-uuid".into());
+        span.identity.worker_id = Some("worker-uuid".into());
+        let mut snapshot = Snapshot {
+            observations: vec![span],
+            history_snapshot_id: 4.into(),
+            ..Default::default()
+        };
+        let (pane, table) = add_session_trace_pane_for_session(&mut snapshot, &session);
+        let context = |label: &str| {
+            table
+                .context
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap_or_else(|| panic!("missing context {label}"))
+        };
+        assert_eq!(context("Task").value, "Checkout review");
+        assert_eq!(context("Owner").value, "Checkout review");
+        assert_eq!(context("Runtime").value, "Pi");
+        assert_eq!(
+            context("Scope").value,
+            "Explicit links to the selected session"
+        );
+        for row in &table.context {
+            for raw in [
+                "session-uuid",
+                "harness.pi.fixture",
+                "otlp.fixture",
+                &trace_id,
+                &span_id,
+            ] {
+                assert!(!row.value.contains(raw), "context leaked {raw}: {row:?}");
+            }
+        }
+        let pane_rows = &snapshot.panes[&pane].rows;
+        assert!(
+            pane_rows
+                .iter()
+                .any(|row| row.label == "Owner" && row.value == "Checkout review")
+        );
+        assert!(
+            pane_rows
+                .iter()
+                .any(|row| row.label == "Runtime" && row.value == "Pi")
+        );
+        assert!(!pane_rows.iter().any(|row| {
+            [
+                "session-uuid",
+                "harness.pi.fixture",
+                "otlp.fixture",
+                &trace_id,
+                &span_id,
+            ]
+            .iter()
+            .any(|raw| row.value.contains(raw))
+        }));
+        let details = &table.rows[0].details;
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "Owner" && row.value == "Checkout review")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "Runtime" && row.value == "Pi")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "Task" && row.value == "Checkout review")
+        );
+        for raw in [
+            "session-uuid",
+            "harness.pi.fixture",
+            "otlp.fixture",
+            &trace_id,
+            &span_id,
+            "turn-uuid",
+            "worker-uuid",
+            "operation-uuid",
+        ] {
+            assert!(
+                !details.iter().any(|row| row.value.contains(raw)),
+                "ordinary detail leaked {raw}: {details:?}"
+            );
+        }
+        let references = &table.references[0];
+        for (label, expected) in [
+            ("Trace", trace_id.as_str()),
+            ("Source", "otlp.fixture"),
+            ("Session", "session-uuid"),
+            ("Turn", "turn-uuid"),
+            ("Worker", "worker-uuid"),
+        ] {
+            assert!(
+                references
+                    .iter()
+                    .any(|row| row.label == label && row.value == expected),
+                "missing {label} reference: {references:?}"
+            );
+        }
+        assert!(
+            references
+                .iter()
+                .any(|row| row.label == "Span" && row.value.contains(&span_id))
+        );
+        assert!(
+            references
+                .iter()
+                .any(|row| row.label == "Span" && row.value.contains("operation-uuid"))
+        );
+    }
+
+    #[test]
+    fn trace_owner_context_preserves_configured_names_and_otlp_without_catalog() {
+        let otlp = recorded_session("otlp.fixture", "session-a");
+        let context = TraceOwnerContext::for_session(&otlp);
+        assert_eq!(context.owner.as_deref(), Some("OTLP session"));
+        assert_eq!(context.runtime.as_deref(), Some("OTLP"));
+        let mut configured = recorded_session("harness.reader", "session-b");
+        configured.provider_display_name = Some("Independent Reader".into());
+        let context = TraceOwnerContext::for_session(&configured);
+        assert_eq!(context.owner.as_deref(), Some("Independent Reader session"));
+        assert_eq!(context.runtime.as_deref(), Some("Independent Reader"));
+    }
+
+    #[test]
+    fn workspace_provider_labels_feed_trace_owner_and_runtime_labels() {
+        use agenturm_kernel::TraceStatus;
+        let span = |sequence: u64, source: &str, trace_id: &str, span_id: &str| {
+            let mut row = observation(
+                sequence,
+                ObservationKind::TraceSpan(TraceSpan {
+                    trace_id: trace_id.into(),
+                    span_id: span_id.into(),
+                    parent_span_id: None,
+                    target_source_id: None,
+                    target_operation_id: None,
+                    started_at_unix_ns: sequence,
+                    status: TraceStatus::Ok,
+                }),
+                Some("turn-a"),
+            );
+            row.harness_id = ExtensionId::parse(source).unwrap();
+            row
+        };
+        let mut snapshot = Snapshot {
+            observations: vec![
+                span(1, "harness.reader", &"11".repeat(16), &"aa".repeat(8)),
+                span(2, "otlp.fixture", &"22".repeat(16), &"bb".repeat(8)),
+            ],
+            ..Default::default()
+        };
+        let authority = crate::discovery::SourceAuthority {
+            follow: None,
+            sources: vec![crate::discovery::AuthorizedSource {
+                source_id: "harness.reader".into(),
+                plugin_id: "reader.plugin".into(),
+                source_root: std::path::PathBuf::from("/tmp/reader"),
+            }],
+            codex_home: None,
+            provider_display_names: BTreeMap::from([(
+                "reader.plugin".to_owned(),
+                Box::<str>::from("Independent Reader"),
+            )]),
+            roster_formats: BTreeMap::new(),
+        };
+        let providers = workspace_provider_labels(&snapshot, Some(&authority));
+        assert_eq!(
+            providers.get("harness.reader").map(String::as_str),
+            Some("Independent Reader")
+        );
+        assert_eq!(
+            providers.get("otlp.fixture").map(String::as_str),
+            Some("OTLP")
+        );
+        let mut panes = add_workspace_panes_with_providers(&mut snapshot, &providers);
+        let table = panes.evidence.remove(&panes.traces).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        for (row, references) in table.rows.iter().zip(&table.references) {
+            let source = references
+                .iter()
+                .find(|entry| entry.label == "Source")
+                .unwrap()
+                .value
+                .as_str();
+            let expected = match source {
+                "harness.reader" => "Independent Reader",
+                "otlp.fixture" => "OTLP",
+                other => panic!("unexpected source {other}"),
+            };
+            assert!(
+                row.details
+                    .iter()
+                    .any(|entry| { entry.label == "Runtime" && entry.value == expected }),
+                "{source}: {:?}",
+                row.details
+            );
+            assert!(
+                row.details.iter().any(|entry| {
+                    entry.label == "Owner" && entry.value == format!("{expected} session")
+                }),
+                "{source}: {:?}",
+                row.details
+            );
+            assert!(!row.details.iter().any(|entry| {
+                entry.value.contains("harness.reader") || entry.value.contains("otlp.fixture")
+            }));
+        }
+    }
+
+    #[test]
+    fn turn_review_observed_time_uses_only_the_exact_turn_and_worker() {
+        let turn = agenturm_ui::RecordedTurn {
+            harness_id: "harness.codex".into(),
+            session_id: "session-a".into(),
+            turn_id: "turn-1".into(),
+            worker_id: Some("worker-a".into()),
+            snapshot_id: Default::default(),
+            observed_at_unix_ns: 0,
+            lifecycle: None,
+        };
+        let mut exact = observation(
+            1,
+            ObservationKind::Lifecycle {
+                state: "completed".into(),
+                reason_code: None,
+            },
+            Some("turn-1"),
+        );
+        exact.identity.worker_id = Some("worker-a".into());
+        let future = Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: "future".into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                worker_id: Some("worker-b".into()),
+                ..ObservationIdentity::session("session-a")
+            },
+            observed_at_unix_ns: 99_000_000_000,
+            kind: ObservationKind::SessionStarted,
+        };
+        let other_turn = Observation {
+            identity: ObservationIdentity {
+                turn_id: Some("turn-2".into()),
+                worker_id: Some("worker-a".into()),
+                ..ObservationIdentity::session("session-a")
+            },
+            event_id: "other-turn".into(),
+            observed_at_unix_ns: 50_000_000_000,
+            ..future.clone()
+        };
+        let snapshot = Snapshot {
+            observations: vec![exact, future, other_turn],
+            ..Default::default()
+        };
+        let (rows, _, _) =
+            turn_review_rows(&snapshot, &turn, None, turn_review::Coverage::Complete);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.label == "Turn observed")
+                .unwrap()
+                .value,
+            timestamp_at(1_000_000_000)
+        );
+    }
     fn tool(sequence: u64, category: &str, result: &str, turn: Option<&str>) -> Observation {
         let mut row = observation(
             sequence,
@@ -2763,6 +3227,7 @@ mod tests {
             worker_id: session.worker_id.clone(),
             turn_id: "turn-1".into(),
             snapshot_id: session.snapshot_id,
+            observed_at_unix_ns: 0,
             lifecycle: None,
         };
         let fail = check(1, "test", "failed", Some("turn-1"));
@@ -2972,6 +3437,7 @@ mod tests {
                 worker_id: None,
                 turn_id: turn_id.into(),
                 snapshot_id: session.snapshot_id,
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             Some(before),
@@ -3144,6 +3610,7 @@ mod tests {
                 worker_id: None,
                 turn_id: "turn-1".into(),
                 snapshot_id,
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             None,
@@ -3186,6 +3653,7 @@ mod tests {
                 worker_id: None,
                 turn_id: "turn-1".into(),
                 snapshot_id: agenturm_kernel::ReadSnapshot::from(1),
+                observed_at_unix_ns: 0,
                 lifecycle: None,
             })),
             None,
