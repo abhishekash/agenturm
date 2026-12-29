@@ -2997,6 +2997,138 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn compact_review_falls_back_to_labeled_historical_evidence() {
+        use crate::{AgenturmApp, HistorySelection, Store, load_workspace_history};
+        use agenturm_kernel::ObservationQuery;
+        use agenturm_store::{
+            CompactStore, ObservationBatch, ObservationIdentity as StoredIdentity,
+            ObservationKind as StoredKind, StoredObservation, StoredScope,
+        };
+        use std::path::Path;
+
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = TempRoot(std::env::temp_dir().join(format!(
+            "agenturm-app-compact-review-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let db = root.0.join("compact.sqlite");
+        let check = |revision, at, result: &str| StoredObservation {
+            event_id: "event-check".into(),
+            revision,
+            identity: StoredIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-a".into()),
+                worker_id: None,
+                turn_id: Some("turn-1".into()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: at,
+            kind: StoredKind::Check {
+                category: "test".into(),
+                result: result.into(),
+            },
+        };
+        let first = ObservationBatch::new_deterministic(
+            "harness.codex",
+            None,
+            "cursor-1",
+            vec![check(0, 1, "failed")],
+        )
+        .unwrap();
+        let second = ObservationBatch::new_deterministic(
+            "harness.codex",
+            Some("cursor-1".into()),
+            "cursor-2",
+            vec![check(1, 2, "passed")],
+        )
+        .unwrap();
+        {
+            let mut compact = CompactStore::create_fresh(&db).unwrap();
+            compact.admit_batch(&first).unwrap();
+            compact.admit_batch(&second).unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let snapshot_id = store
+            .query_observations(&ObservationQuery::latest(10))
+            .unwrap()
+            .snapshot_id;
+        let mut app = AgenturmApp::empty_composition();
+        let db_path = Path::new("unused.sqlite");
+        let mut session = recorded_session("harness.codex", "session-a");
+        session.snapshot_id = snapshot_id;
+
+        let session_page = load_workspace_history(
+            &mut app,
+            &store,
+            db_path,
+            HistorySelection::Session(session.clone(), SessionView::Review),
+            None,
+            false,
+        )
+        .unwrap();
+        let pane = session_page.initial_pane.as_ref().unwrap();
+        let rows = &session_page.snapshot.panes[pane].rows;
+        assert!(rows.iter().any(|row| {
+            row.label == "Coverage"
+                && row
+                    .value
+                    .contains("revisions on this page may be superseded")
+        }));
+        assert!(
+            rows.iter()
+                .any(|row| row.label == "Check" && row.value.contains("test · passed"))
+        );
+
+        let turn_page = load_workspace_history(
+            &mut app,
+            &store,
+            db_path,
+            HistorySelection::TurnReview(Box::new(agenturm_ui::RecordedTurn {
+                harness_id: session.harness_id.clone(),
+                session_id: session.session_id.clone(),
+                worker_id: None,
+                turn_id: "turn-1".into(),
+                snapshot_id,
+                lifecycle: None,
+            })),
+            None,
+            false,
+        )
+        .unwrap();
+        let table = &turn_page.evidence_tables[turn_page.initial_pane.as_ref().unwrap()];
+        assert!(table.context.iter().any(|row| {
+            row.label == "Reported state"
+                && row
+                    .value
+                    .contains("Current outcome unavailable from this reader")
+        }));
+        let summary = table
+            .context
+            .iter()
+            .find(|row| row.label == "Checks and edits")
+            .unwrap();
+        assert!(summary.value.contains("historical evidence"));
+        assert!(!summary.value.contains("test passed"));
+        assert!(
+            table
+                .context
+                .iter()
+                .any(|row| { row.label == "Coverage" && row.value.contains("may be superseded") })
+        );
+    }
+
     #[test]
     fn exact_turn_review_reports_read_failure_instead_of_empty_evidence() {
         use crate::{AgenturmApp, HistorySelection, Store, load_workspace_history};

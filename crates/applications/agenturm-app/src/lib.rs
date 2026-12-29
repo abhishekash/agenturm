@@ -3023,7 +3023,6 @@ impl HistoryReader for Store {
         worker: Option<Option<&str>>,
     ) -> Result<Option<agenturm_kernel::ObservationPage>, String> {
         Store::query_review_history(self, query, turn, worker)
-            .map(Some)
             .map_err(|error| format!("History unavailable · {error}"))
     }
 

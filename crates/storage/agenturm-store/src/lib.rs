@@ -6697,20 +6697,104 @@ mod tests {
             writer
                 .query_review_history(query, Some("old-turn"), Some(Some("old-worker")))
                 .unwrap()
+                .expect("the current legacy schema resolves review revisions")
         };
         assert!(exact(&query).observations.is_empty());
-        let session = writer.query_review_history(&query, None, None).unwrap();
+        let session = writer
+            .query_review_history(&query, None, None)
+            .unwrap()
+            .expect("the current legacy schema resolves review revisions");
         assert_eq!(session.observations.len(), 2);
         assert!(session.observations.iter().all(|row| row.revision == 1));
         let worker = writer
             .query_review_history(&query, None, Some(Some("old-worker")))
-            .unwrap();
+            .unwrap()
+            .expect("the current legacy schema resolves review revisions");
         assert_eq!(worker.observations.len(), 1);
         assert_eq!(worker.observations[0].event_id, "moved-turn");
         query.snapshot_id = Some(pin);
         let old = exact(&query);
         assert_eq!(old.observations.len(), 3);
         assert!(old.observations.iter().all(|row| row.revision == 0));
+    }
+
+    #[test]
+    fn review_projection_falls_back_on_schemas_before_the_retirement_ledger() {
+        for version in [8, 9] {
+            let db = TempDb::new();
+            let first = batch(
+                "review-schema",
+                vec![event("review-event", "session-1", 10)],
+            );
+            let mut writer = Store::open(&db.0).unwrap();
+            writer.commit_batch(&first).unwrap();
+            downgrade_fixture_to_v9(&writer.connection);
+            if version == 8 {
+                writer
+                    .connection
+                    .execute_batch(
+                        "DROP TABLE agenturm_content_grants;
+                         UPDATE agenturm_store_meta
+                            SET value='agenturm.observation-store.v8'
+                          WHERE key='format';
+                         PRAGMA user_version=8;",
+                    )
+                    .unwrap();
+            }
+            drop(writer);
+
+            let reader = Store::open_read_only(&db.0).unwrap();
+            let query = ObservationQuery {
+                harness_id: Some(first.source_id.clone()),
+                session_id: Some("session-1".into()),
+                ..ObservationQuery::latest(10)
+            };
+            assert_eq!(
+                reader
+                    .query_review_history(&query, Some("turn-1"), Some(Some("worker-1")))
+                    .unwrap(),
+                None,
+                "schema {version} predates the retirement ledger"
+            );
+            assert_eq!(
+                reader.query_review_history(&query, None, None).unwrap(),
+                None,
+                "schema {version} predates the retirement ledger"
+            );
+            let historical = reader.query_observations(&query).unwrap();
+            assert_eq!(historical.observations.len(), 1);
+            assert_eq!(historical.observations[0].event_id, "review-event");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn compact_review_projection_reports_no_current_revision_projection() {
+        let db = TempDb::new();
+        let first = ObservationBatch::new_deterministic(
+            "harness.codex",
+            None,
+            "cursor-1",
+            vec![event("compact-review", "session-1", 10)],
+        )
+        .unwrap();
+        let mut compact = CompactStore::create_fresh(&db.0).unwrap();
+        compact.admit_batch(&first).unwrap();
+        drop(compact);
+
+        let reader = Store::open(&db.0).unwrap();
+        let query = ObservationQuery {
+            harness_id: Some("harness.codex".into()),
+            session_id: Some("session-1".into()),
+            ..ObservationQuery::latest(10)
+        };
+        assert_eq!(
+            reader.query_review_history(&query, None, None).unwrap(),
+            None
+        );
+        let historical = reader.query_observations(&query).unwrap();
+        assert_eq!(historical.observations.len(), 1);
+        assert_eq!(historical.observations[0].event_id, "compact-review");
     }
 
     #[test]

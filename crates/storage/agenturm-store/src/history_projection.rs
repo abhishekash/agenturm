@@ -6,13 +6,25 @@ use agenturm_kernel::retained_history::HistoryProjection;
 impl Store {
     /// Read current review evidence at the pinned watermark. Corrections can
     /// move an event to a different owner, turn, or part of the timeline.
+    /// `None` means this format only supports the raw historical read.
     pub fn query_review_history(
         &self,
         query: &ObservationQuery,
         turn_id: Option<&str>,
         worker_filter: Option<Option<&str>>,
-    ) -> Result<ObservationPage> {
+    ) -> Result<Option<ObservationPage>> {
+        if self.format == StoreFormat::Compact {
+            return Ok(None);
+        }
         let transaction = self.connection.unchecked_transaction()?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            // These archives predate the retirement ledger used by the projection.
+            8 | 9 => return Ok(None),
+            10..=SCHEMA_VERSION => {}
+            _ => return Err(StoreError::UnsupportedSchema(version)),
+        }
         Self::query_history_in(
             &transaction,
             query,
@@ -22,6 +34,7 @@ impl Store {
             None,
             false,
         )
+        .map(Some)
     }
 
     pub fn query_projected_history(
