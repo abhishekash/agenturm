@@ -2175,7 +2175,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         let (failed_event, failed_reference) = metadata_reference("turn-reported-fail");
         denied(
             command_source(failed_event, failed_reference, db_arg),
-            "source evidence is unavailable",
+            "Permission required",
         );
         assert_eq!(failed_command("cargo check")[0]["matched"], 0);
         grant("codex.command_detail");
@@ -2261,11 +2261,11 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         ]));
         denied(
             command_source(failed_event, failed_reference, db_arg),
-            "source evidence is unavailable",
+            "Permission required",
         );
         denied(
             command_source(event, reference, db_arg),
-            "source evidence is unavailable",
+            "Permission required",
         );
         assert_eq!(find_command("pytest suite", db_arg)[0]["matched"], 0);
         let revoked_summary = records(run(&[
