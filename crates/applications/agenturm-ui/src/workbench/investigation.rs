@@ -70,7 +70,13 @@ pub struct InvestigationRead {
 /// A shortcut must prove its selected history even when an older archive has
 /// no persisted history identity.
 pub struct SelectedHistory {
-    pub local_file: Option<[u8; 32]>,
+    pub local_file: Option<LocalHistoryFile>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalHistoryFile {
+    pub identity: [u8; 32],
+    pub version: [u8; 32],
 }
 
 pub struct InvestigationMatch {
@@ -109,7 +115,7 @@ pub(crate) struct Investigation {
     snapshot_id: Option<ReadSnapshot>,
     all_sources: bool,
     recorded_failures: bool,
-    local_history_file: Option<[u8; 32]>,
+    local_history_file: Option<LocalHistoryFile>,
     kind: usize,
     query: String,
     page: Option<InvestigationPage>,
@@ -148,7 +154,7 @@ impl Investigation {
         owner: WorkAnchor,
         history_identity: Option<String>,
         snapshot_id: ReadSnapshot,
-        local_history_file: Option<[u8; 32]>,
+        local_history_file: Option<LocalHistoryFile>,
     ) -> Self {
         let mut investigation = Self::new(Some(owner), history_identity, Some(snapshot_id));
         investigation.recorded_failures = true;

@@ -124,19 +124,23 @@ fn validate_failure_history(
     if !history_matches {
         return Err(SELECTED_HISTORY_CHANGED.into());
     }
+    let persisted = request.history_identity.is_some()
+        || request
+            .snapshot_id
+            .is_some_and(|snapshot| snapshot.incarnation().is_some());
     if let Some(file) = selection.local_file {
-        if crate::roster_refresh::database_stamp(workspace)
+        let current = crate::roster_refresh::database_stamp(workspace)
             .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding)
-            != Some(file)
-        {
+            .is_some_and(|current| {
+                current.identity == file.identity
+                    // Legacy archives without a persisted binding cannot
+                    // distinguish an in-place replacement from a write.
+                    && (persisted || current.version == file.version)
+            });
+        if !current {
             return Err(SELECTED_HISTORY_CHANGED.into());
         }
-    } else if request.history_identity.is_none()
-        && request
-            .snapshot_id
-            .and_then(|snapshot| snapshot.incarnation())
-            .is_none()
-    {
+    } else if !persisted {
         return Err(
             "The reader cannot verify the selected history. Refresh Agents and try again.".into(),
         );
@@ -441,6 +445,83 @@ mod tests {
             reference.history_sha256,
             bind_history(&original, Some(&replacement_identity)).unwrap()
         );
+        drop(original_writer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_selected_history_rejects_an_in_place_overwrite() {
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-legacy-in-place-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let original = directory.join("history.sqlite");
+        let replacement = directory.join("replacement.sqlite");
+        let mut original_writer = Store::open_collector(&original).unwrap();
+        let mut replacement_writer = Store::open_collector(&replacement).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut identity = ObservationIdentity::session("shared-session");
+        identity.turn_id = Some("turn".into());
+        identity.operation_id = Some("call".into());
+        let row = Observation {
+            harness_id: source.clone(),
+            event_id: "codex:shared-session:turn:call:tool".into(),
+            identity,
+            revision: 0,
+            observed_at_unix_ns: 100,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            },
+        };
+        for writer in [&mut original_writer, &mut replacement_writer] {
+            writer
+                .commit(source.as_str(), None, "receipt", std::slice::from_ref(&row))
+                .unwrap();
+        }
+        let selected = original_writer
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let request = InvestigationRead {
+            kind: InvestigationKind::Failures,
+            query: String::new(),
+            owner: Some(WorkAnchor {
+                source: source.as_str().into(),
+                session: "shared-session".into(),
+                turn: None,
+                worker: None,
+            }),
+            history_identity: None,
+            snapshot_id: Some(selected),
+            cursor: None,
+            selected_history: Some(SelectedHistory {
+                local_file: crate::roster_refresh::database_stamp(&original)
+                    .and_then(crate::roster_refresh::DatabaseStamp::history_file_binding),
+            }),
+        };
+        assert!(matches!(
+            failures(&request, &original_writer, &original),
+            Ok(WorkResult::Investigation(_))
+        ));
+
+        drop(replacement_writer);
+        std::fs::copy(&replacement, &original).unwrap();
+        let mut overwritten = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&original)
+            .unwrap();
+        std::io::Write::write_all(&mut overwritten, b"x").unwrap();
+        drop(overwritten);
+        assert!(matches!(
+            failures(&request, &original_writer, &original),
+            Err(error) if error == SELECTED_HISTORY_CHANGED
+        ));
         drop(original_writer);
         std::fs::remove_dir_all(directory).unwrap();
     }

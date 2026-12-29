@@ -180,7 +180,7 @@ pub struct SessionCatalog {
     pub sessions: Vec<RecordedSession>,
     /// Opaque proof of the local file that supplied the page. Other readers
     /// bind the selection with their history identity or read incarnation.
-    pub local_history_file: Option<[u8; 32]>,
+    pub local_history_file: Option<LocalHistoryFile>,
     pub older: Option<SessionCursor>,
     pub request_continuation: Option<RequestContinuation>,
     pub notice: Option<String>,

@@ -15,6 +15,7 @@ workers (QA-04), metadata-only (QA-05), review (QA-07), mcp-count (QA-09).
 import argparse
 import json
 import re
+import shutil
 import tempfile
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -234,14 +235,23 @@ def recovered(root, binaries, baseline):
             wait("›   Pi session", "Ready", "Esc clear search")
             key("q")
     print("recovered: recorded-failure key/palette, pinned scope, Esc, resize, monochrome and PTY exit")
-    check_replaced_archive(f, binaries, coverage["snapshot_id"])
+    check_replaced_archive(binaries, overwrite=False)
+    check_replaced_archive(binaries, overwrite=True)
 
 
-def check_replaced_archive(original, binaries, snapshot):
+def check_replaced_archive(binaries, *, overwrite):
     with tempfile.TemporaryDirectory(prefix="agenturm-failure-replacement-") as root:
-        replacement = recovered_fixture(root, binaries, replacement=True)
+        original_dir = Path(root) / "original"
+        replacement_dir = Path(root) / "replacement"
+        original_dir.mkdir()
+        replacement_dir.mkdir()
+        original = recovered_fixture(original_dir, binaries)
+        original_rows, original_coverage = failure_page(original, RECOVERED_SOURCE, RECOVERED_SESSION)
+        failed_test(original_rows)
+        replacement = recovered_fixture(replacement_dir, binaries, replacement=True)
         candidates, coverage = failure_page(replacement, RECOVERED_SOURCE, RECOVERED_SESSION)
-        require(coverage["snapshot_id"] == snapshot, "replacement must reuse the numeric snapshot")
+        require(coverage["snapshot_id"] == original_coverage["snapshot_id"],
+                "replacement must reuse the numeric snapshot")
         require([row["kind"] for row in candidates] == ["lifecycle"],
                 "replacement must carry a different failure for the same scope")
         with cockpit(original, (80, 24), verify_exit=True) as (key, wait, _):
@@ -252,7 +262,12 @@ def check_replaced_archive(original, binaries, snapshot):
             wait("Check failed", "Tool failed")
             key("\x1b")
             wait("Paused", "Ready")
-            replacement.db.replace(original.db)
+            if overwrite:
+                inode = original.db.stat().st_ino
+                shutil.copyfile(replacement.db, original.db)
+                require(original.db.stat().st_ino == inode, "in-place control must keep the original inode")
+            else:
+                replacement.db.replace(original.db)
             key("N")
             wait("Selected history changed", absent=("Check failed", "Lifecycle failed"))
             key("\x1b")
@@ -263,7 +278,8 @@ def check_replaced_archive(original, binaries, snapshot):
             wait("Lifecycle failed", absent=("Check failed", "Selected history changed"))
             key("\x1b")
             key("q")
-    print("recovered: same-snapshot archive replacement rejected until roster refresh")
+    mode = "in-place" if overwrite else "atomic"
+    print(f"recovered: {mode} same-snapshot replacement rejected until roster refresh")
 
 
 def older_page(root, binaries, baseline):
