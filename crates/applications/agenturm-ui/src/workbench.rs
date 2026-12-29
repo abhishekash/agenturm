@@ -1288,6 +1288,14 @@ impl Workbench {
         self.task_decisions.is_some() && self.decision_draft.is_none()
     }
 
+    pub(super) fn can_supersede_decision(&self) -> bool {
+        self.decisions_visible()
+            && self
+                .task_decisions
+                .as_ref()
+                .is_some_and(|decisions| decisions.items.get(decisions.selected).is_some())
+    }
+
     pub(super) fn handoff_preview_visible(&self) -> bool {
         self.handoff_preview.is_some() && self.handoff_export.is_none()
     }

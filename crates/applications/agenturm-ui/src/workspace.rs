@@ -4839,7 +4839,10 @@ impl Workspace {
                 keymap::Context::Form => "Export form",
             }
         };
-        let mut sections = keymap::help_sections(context);
+        let empty_decisions = self.empty_decisions();
+        let mut sections = keymap::help_sections(context, |action| {
+            !empty_decisions || action.id != keymap::id::TASK_DECISION_SUPERSEDE
+        });
         let mut current = Vec::new();
         if self.backfill.is_some() {
             current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
@@ -4904,7 +4907,7 @@ impl Workspace {
                         self.inspector_tab().label()
                     ));
                     current.push(
-                        "Overview links: s Activity · Ctrl+R Review · t Traces · u Usage · K Metrics · P Prompts"
+                        "Overview links: s Activity · Ctrl+R Review · t Selected session traces · u Usage · K All-source Metrics · P Prompts"
                             .into(),
                     );
                     current.push(
@@ -5014,6 +5017,10 @@ impl Workspace {
         {
             let status = sections.remove(position);
             sections.insert(0, status);
+        }
+        let actions = self.help_actions(context);
+        if !actions.is_empty() {
+            sections.insert(0, ("KEY ACTIONS", actions));
         }
         self.help.open(title, sections);
     }
@@ -5130,6 +5137,51 @@ impl Workspace {
                 ("RECORDED AGENT FAILURES", recorded),
             ],
         );
+    fn empty_decisions(&self) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| work.decisions_visible() && !work.can_supersede_decision())
+    }
+
+    fn help_actions(&mut self, context: keymap::Context) -> Vec<String> {
+        use keymap::{Context, id};
+
+        if self.palette.is_open() || self.inspect_picker.is_open() {
+            return vec!["↑↓ Move selection".into(), "Esc Back".into()];
+        }
+        let preferred: &[&str] = match context {
+            Context::CommandCenter if self.home.active => {
+                &[id::GO_AGENTS, id::INSPECT, id::PALETTE]
+            }
+            Context::CommandCenter => &[
+                id::RECORDED_FAILURES,
+                id::PROMPTS,
+                id::INSPECT,
+                id::SEARCH,
+                id::PALETTE,
+                id::GO_ACTIVITY,
+            ],
+            Context::History if self.inspector_session().is_some() => {
+                &[id::TRACES, id::SESSION_METRICS, id::BACK]
+            }
+            Context::History => &[id::BACK, id::INSPECT, id::PALETTE],
+            Context::Workbench if self.work.as_ref().is_some_and(Workbench::decisions_visible) => {
+                &[id::TASK_DECISION_ADD, id::TASK_DECISION_SUPERSEDE, id::BACK]
+            }
+            Context::Workbench if self.work.as_ref().is_some_and(Workbench::tasks_visible) => {
+                &[id::TASK_SEARCH, id::TASK_DECISIONS, id::BACK]
+            }
+            Context::Workbench => &[id::INSPECT, id::BACK, id::PALETTE],
+            Context::Investigation => &[id::BACK],
+            Context::Form => &[],
+        };
+        preferred
+            .iter()
+            .copied()
+            .filter(|action| self.action_unavailable(action).is_none())
+            .take(3)
+            .map(|action| keymap::hint(&[action]))
+            .collect()
     }
 
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
@@ -5280,6 +5332,9 @@ impl Workspace {
                 (!self.work.as_ref().is_some_and(Workbench::workflow_visible))
                     .then_some("Open the Workflow inbox first")
             }
+            keymap::id::TASK_DECISION_SUPERSEDE if self.empty_decisions() => {
+                Some("No decision version is selected")
+            }
             keymap::id::TASK_DECISION_ADD | keymap::id::TASK_DECISION_SUPERSEDE => {
                 (!self.work.as_ref().is_some_and(Workbench::decisions_visible))
                     .then_some("Open the task Decisions chooser first")
@@ -5364,9 +5419,12 @@ impl Workspace {
     fn palette_entries(&mut self) -> Vec<palette::Entry> {
         let tracing_available = self.tracing_available;
         let context = self.context();
+        let empty_decisions = self.empty_decisions();
         keymap::actions(context)
             .filter(|action| {
-                action.id != keymap::id::PALETTE && !keymap::PALETTE_EXCLUDED.contains(&action.id)
+                action.id != keymap::id::PALETTE
+                    && !keymap::PALETTE_EXCLUDED.contains(&action.id)
+                    && !(empty_decisions && action.id == keymap::id::TASK_DECISION_SUPERSEDE)
             })
             .map(|action| {
                 let unavailable = self.action_unavailable(action.id);
@@ -11259,11 +11317,10 @@ mod tests {
                 "diagnostics should not crowd the roster"
             );
             press(&mut workspace, &sender, KeyCode::Char('?'));
-            assert_eq!(
-                workspace.help.lines().first().unwrap().text,
-                "COLLECTION STATUS"
-            );
+            assert_eq!(workspace.help.lines().first().unwrap().text, "KEY ACTIONS");
             let help = workspace_text(&mut workspace, width, height);
+            assert!(help.contains("N Recorded failures"), "{help}");
+            assert!(help.contains("Prompt history"), "{help}");
             assert!(help.contains("permission denied"), "{help}");
             assert!(workspace.help.lines().iter().any(|line| {
                 line.text
@@ -11356,7 +11413,7 @@ mod tests {
         // The command center no longer owns a second help body: the shell's
         // scrollable reference is built from keymap::ACTIONS. A direct render
         // still shows a deterministic pointer instead of duplicating text.
-        let inventory = keymap::help_sections(keymap::Context::CommandCenter)
+        let inventory = keymap::help_sections(keymap::Context::CommandCenter, |_| true)
             .into_iter()
             .flat_map(|(heading, lines)| std::iter::once(heading.to_owned()).chain(lines))
             .collect::<Vec<_>>()
@@ -13382,6 +13439,49 @@ mod tests {
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)
         );
     }
+
+    #[test]
+    fn empty_decisions_do_not_advertise_superseding_in_help_or_palette() {
+        let mut workspace = Workspace::new();
+        let mut work = Workbench::new(
+            WorkResult::Tasks {
+                items: vec![],
+                older: None,
+            },
+            None,
+        );
+        work.apply(WorkResult::TaskDecisions {
+            id: 1,
+            revision: Some(4),
+            items: vec![],
+        });
+        workspace.work = Some(work);
+        assert!(workspace.empty_decisions());
+        let entries = workspace.palette_entries();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.key == keymap::id::TASK_DECISION_ADD)
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.key == keymap::id::TASK_DECISION_SUPERSEDE)
+        );
+        workspace.open_help();
+        let help = workspace_text(&mut workspace, 80, 24);
+        assert!(help.contains("KEY ACTIONS"), "{help}");
+        assert!(help.contains("Add decision"), "{help}");
+        assert!(help.contains("Back"), "{help}");
+        assert!(
+            !workspace
+                .help
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("Supersede"))
+        );
+    }
+
     #[test]
     fn prompt_result_polling_stays_bounded_while_prompt_ui_is_active() {
         let result_poll = Duration::from_millis(32);
