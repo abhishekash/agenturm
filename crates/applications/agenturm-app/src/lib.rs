@@ -2101,7 +2101,9 @@ pub fn execute_cockpit_with_extensions(
     let lane = |mut app: AgenturmApp| {
         let mut store: Option<Store> = None;
         let mut database = None;
-        move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
+        move |request: WorkspaceRequest,
+              cancel: Arc<AtomicBool>,
+              publish: &mut dyn FnMut(WorkspaceResponse) -> bool| {
             let startup = open()?;
             if cancel.load(Ordering::Acquire) {
                 return Err("History read cancelled".into());
@@ -2162,6 +2164,7 @@ pub fn execute_cockpit_with_extensions(
                         request,
                         || startup.notice(),
                         native_sources.as_ref(),
+                        publish,
                         &cancel,
                     )
                 })
@@ -2175,8 +2178,8 @@ pub fn execute_cockpit_with_extensions(
     let mut roster_database = archive_database;
     let mut roster_revision = None;
     let mut first_roster = true;
-    let exit = agenturm_ui::run_workspace_with_tracing(
-        |request| commands(request, Arc::clone(&ui_stop)),
+    let exit = agenturm_ui::run_workspace_with_progressive_tracing(
+        |request| commands(request, Arc::clone(&ui_stop), &mut |_| true),
         foreground,
         |request, cancel, publish| {
             let conditional = match request {
@@ -2364,7 +2367,7 @@ fn workspace_response(
     notice: impl FnOnce() -> Option<String>,
     stop: &AtomicBool,
 ) -> Result<WorkspaceResponse, String> {
-    workspace_response_with_sources(app, store, db, request, notice, None, stop)
+    workspace_response_with_sources(app, store, db, request, notice, None, &mut |_| true, stop)
 }
 
 fn workspace_response_with_sources(
@@ -2374,6 +2377,7 @@ fn workspace_response_with_sources(
     request: WorkspaceRequest,
     notice: impl FnOnce() -> Option<String>,
     native_sources: Option<&discovery::SourceAuthority>,
+    publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
     stop: &AtomicBool,
 ) -> Result<WorkspaceResponse, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2473,8 +2477,35 @@ fn workspace_response_with_sources(
             }
             .with_selected_owner(selected)
             .with_filter(filter);
-            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
-                .map_err(|failure| failure.message)?;
+            let page = crate::decision_loader::load_decision_progressively(
+                store,
+                db,
+                &options,
+                stop,
+                &mut |summary| {
+                    let input = crate::decision_page::decision_home_input(&summary);
+                    let selected_owner = summary.selected_owner();
+                    let source_failed = !summary.source_failures.is_empty();
+                    let sessions_loaded = summary.sessions_loaded;
+                    let saved = summary.is_saved();
+                    let notice = crate::decision_page::decision_home_notice(&summary);
+                    publish(WorkspaceResponse::DecisionHome(Box::new(
+                        agenturm_ui::DecisionHomePage {
+                            input,
+                            selected_owner,
+                            health: None,
+                            visits: None,
+                            reviews: Default::default(),
+                            notice,
+                            sessions_loaded,
+                            source_failed,
+                            saved,
+                            progressive: true,
+                        },
+                    )))
+                },
+            )
+            .map_err(|failure| failure.message)?;
             let input = crate::decision_page::decision_home_input(&page);
             let reviews = crate::decision_page::decision_reviews(&page);
             let visits = crate::decision_page::decision_visit_state(&page, db);
