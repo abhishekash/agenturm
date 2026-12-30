@@ -2090,12 +2090,10 @@ pub fn execute_cockpit_with_extensions(
             .map_err(Clone::clone)?;
         // A separate SQLite connection sees commits from either collector.
         // Periodic roster refresh still works if the watcher cannot start.
-        if db.is_none() {
-            history_watch.get_or_init(|| {
-                let signal = Arc::clone(&roster_changed);
-                history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
-            });
-        }
+        history_watch.get_or_init(|| {
+            let signal = Arc::clone(&roster_changed);
+            history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
+        });
         Ok::<_, String>(startup)
     };
     let lane = |mut app: AgenturmApp| {
@@ -2484,6 +2482,7 @@ fn workspace_response_with_sources(
                 stop,
                 &mut |summary| {
                     let input = crate::decision_page::decision_home_input(&summary);
+                    let reviews = crate::decision_page::decision_reviews(&summary);
                     let selected_owner = summary.selected_owner();
                     let source_failed = !summary.source_failures.is_empty();
                     let sessions_loaded = summary.sessions_loaded;
@@ -2495,7 +2494,7 @@ fn workspace_response_with_sources(
                             selected_owner,
                             health: None,
                             visits: None,
-                            reviews: Default::default(),
+                            reviews,
                             notice,
                             sessions_loaded,
                             source_failed,

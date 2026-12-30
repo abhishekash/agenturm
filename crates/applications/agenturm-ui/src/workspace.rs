@@ -6026,7 +6026,6 @@ impl Workspace {
         self.decision_health = health;
         self.decision_visits = visits;
         self.decision_reviews = reviews;
-        self.decision_review = None;
         self.decision_home_notice = notice.clone();
         self.decision_sessions_loaded = sessions_loaded;
         self.decision_source_failed = source_failed;

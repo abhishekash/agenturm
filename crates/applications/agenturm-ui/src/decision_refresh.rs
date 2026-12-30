@@ -96,11 +96,12 @@ impl DecisionRefreshCoordinator {
     /// Decide the one refresh action (if any) to start for this frame.
     ///
     /// Decision Home refreshes for history wakes or explicit manual refreshes
-    /// and never requests a roster load. Saved Archive ignores history wakes
-    /// and periodic time, honoring only explicit manual refreshes. Classic
-    /// Roster keeps its throttled periodic/wake behavior and honors burst
-    /// wakes immediately (as the existing roster signal did), subject to the
-    /// same three-second cadence for periodic and post-refresh polling.
+    /// and never requests a roster load. Saved Archive also refreshes on a
+    /// committed-history wake or explicit manual refresh, but has no periodic
+    /// polling so an unchanged archive stays idle. Classic Roster keeps its
+    /// throttled periodic/wake behavior and honors burst wakes immediately (as
+    /// the existing roster signal did), subject to the same three-second
+    /// cadence for periodic and post-refresh polling.
     pub fn decide(&mut self, context: &RefreshContext) -> RefreshAction {
         if context.manual_due && !self.context_manual_seen {
             self.pending_manual = true;
@@ -118,11 +119,14 @@ impl DecisionRefreshCoordinator {
         let manual = self.pending_manual;
         match context.mode {
             HomeRefreshMode::SavedArchive => {
-                // Archives have no refresh-on-wake or periodic policy. Drop
-                // any recorded wake so an idle archive settles with no work.
-                self.pending_wake = false;
-                if manual {
+                // Saved archives refresh only on an admitted commit or manual
+                // request; no periodic polling means unchanged archives idle.
+                if !manual && context.paused {
+                    return RefreshAction::None;
+                }
+                if manual || self.pending_wake {
                     self.pending_manual = false;
+                    self.pending_wake = false;
                     RefreshAction::RefreshDecisionHome
                 } else {
                     RefreshAction::None
@@ -278,15 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_saved_archive_ignores_wakes_and_time_until_manual_refresh() {
+    fn saved_archive_refreshes_on_wake_but_never_polls_unchanged_time() {
         let mut coordinator = DecisionRefreshCoordinator::new();
         let base = Instant::now();
         let ctx = context(HomeRefreshMode::SavedArchive, base);
 
-        coordinator.note_history_change();
-        assert!(coordinator.has_pending_wake());
-        assert_eq!(coordinator.decide(&ctx), RefreshAction::None);
-        assert!(!coordinator.has_pending_wake());
         for seconds in [1, 3, 60, 86_400] {
             let later = context(
                 HomeRefreshMode::SavedArchive,
@@ -295,10 +295,17 @@ mod tests {
             assert_eq!(coordinator.decide(&later), RefreshAction::None);
         }
 
-        coordinator.note_manual_refresh();
+        coordinator.note_history_change();
+        assert!(coordinator.has_pending_wake());
         assert_eq!(coordinator.decide(&ctx), RefreshAction::RefreshDecisionHome);
+        assert!(!coordinator.has_pending_wake());
         coordinator.request_started(1);
         assert!(coordinator.request_finished(1, true));
+
+        coordinator.note_manual_refresh();
+        assert_eq!(coordinator.decide(&ctx), RefreshAction::RefreshDecisionHome);
+        coordinator.request_started(2);
+        assert!(coordinator.request_finished(2, true));
         assert_eq!(coordinator.decide(&ctx), RefreshAction::None);
     }
 
