@@ -1494,12 +1494,9 @@ fn restricted_permissions_withhold_raw_cause_and_unsupported_remote_routes() {
     assert!(!pending_item.action.kind.is_copy_only());
     assert_eq!(pending_item.action.label, "Read the request");
     assert!(
-        pending_item.route_note.is_none()
-            || !pending_item
-                .route_note
-                .as_deref()
-                .unwrap()
-                .contains(raw_reason)
+        pending_item
+            .route_note
+            .is_none_or(|note| !note.contains(raw_reason))
     );
 
     let failed_item = queue_items
