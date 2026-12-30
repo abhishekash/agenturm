@@ -27,6 +27,7 @@
 //! described by [`InboxEvent::Activate`] (including ER-05's immediate handoff
 //! recheck before presenting a native return or copy fallback).
 
+pub mod decision_copy;
 mod model;
 mod render;
 mod state;
