@@ -9,14 +9,39 @@ running user service.
 
 Workloads
 ---------
-* small: 200 sessions / 20,000 synthetic usage observations / 4 configured sources
-* large: 400 sessions / 1,000,000 synthetic usage observations / 16 configured sources
+Two workload definitions share the same sizes, seed, session/source layout and
+scenario code. Select one with --workload-definition (default: usage-only).
+
+* usage-only (default, stock B8 fixture): every synthetic event is a usage
+  observation (`kind: "usage"`). This workload is kept honest: on a usage-only
+  history the decision-first Home can legitimately render only a
+  capture-attention banner (`Capture attention · N items · existing review
+  view · 0 show all runs`) with no selectable row. The harness detects that
+  terminal state explicitly and reports `status: "no_selectable_rows"` with
+  banner evidence; it never waits for the full timeout, fabricates a row or
+  records a fake timing.
+* decision-bearing: the last `sessions` events of each configured source (one
+  lifecycle `state: "running"` event per synthetic session, placed at the end
+  of the source stream so it stays inside the candidate's 500-observation
+  per-session page window) are emitted as lifecycle observations instead of
+  usage. All other events remain usage observations. Total observation and
+  session counts, sources, seed, adapter protocol, scenario parameters, sample
+  sizes and digest inputs are recorded; baseline and candidate run identical
+  cloned fixtures with the same fixture digest.
+
+Sample sizes (unchanged for both definitions):
+* small: 200 sessions / 20,000 observations / 4 configured sources
+* large: 400 sessions / 1,000,000 observations / 16 configured sources
+* --smoke miniature: small 16 sessions / 120 observations / 2 sources;
+  large 24 sessions / 240 observations / 4 sources.
 
 Every history is deterministic from --seed (default 35035). Fixture setup,
 catalog/request-index backfill and checkpointing are completed before any timed
-interval. The report records binary/repo SHA, hardware, fixture sizes, cache
-conditions, raw samples and sampling noise. Generated measurements must not be
-committed.
+interval. Fixture seeding may take several minutes on the large workload on a
+shared host; --seed-timeout-s defaults to 1200 s and seeding is never inside a
+timed interval. The report records binary/repo SHA, hardware, workload
+definition, fixture sizes/digests, cache conditions, raw samples and sampling
+noise. Generated measurements must not be committed.
 
 Scenarios
 ---------
@@ -34,6 +59,12 @@ Scenarios
 * input_thread_probe: optional strace probe of the cockpit main thread during
   scrolling, checking for non-terminal reads.
 
+When a history renders a legitimate no-selectable-row state (usage-only
+decision-first Home capture-attention banner), scenarios report that state as
+`no_selectable_rows` instead of hanging or inventing rows. Idle measurement of
+the rendered banner state is still valid; scroll, startup timing and the
+scroll input probe report `unmeasured` in gate evaluation.
+
 Pre-registered gates (evaluated only for a non-smoke release build with enough
 samples, and compared against --baseline when supplied)
 -------------------------------------------------------------------------------
@@ -45,17 +76,38 @@ samples, and compared against --baseline when supplied)
   latency and p95 RSS peak, cold uses median over evicted history files. A
   regression above 10% must be explained and resolved.
 
-Usage
------
+Usage and reproducible commands
+-------------------------------
   cargo build --release --locked --bin agenturm --bin agenturm-plugin-host
+
+  # stock usage-only workload (default; honest no-selectable-row state)
   UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
-    scripts/usability/decision_load.py \
-      --binary target/release/agenturm --report /tmp/decision-load-baseline.json \
-      --label baseline
+    scripts/usability/decision_load.py --workload-definition usage-only \
+      --binary target/release/agenturm \
+      --report /tmp/decision-load-usage-only.json --label usage-only-candidate
+
+  # matched decision-bearing workload, identical for baseline and candidate
+  UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+    scripts/usability/decision_load.py --workload-definition decision-bearing \
+      --binary target/release/agenturm \
+      --report /tmp/decision-load-decision-bearing-candidate.json \
+      --label decision-bearing-candidate
+
+  # comparable gate run against a baseline report from the same definition
+  UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+    scripts/usability/decision_load.py --workload-definition decision-bearing \
+      --binary target/release/agenturm \
+      --baseline /tmp/decision-load-decision-bearing-baseline.json \
+      --report /tmp/decision-load-decision-bearing-candidate.json \
+      --label decision-bearing-candidate
 
 Smoke wiring check (miniature workloads; not a release/gate result):
   UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
     scripts/usability/decision_load.py --smoke --binary <path/to/agenturm>
+
+The generated report records both workload definitions, sample sizes and these
+reproducible commands under metadata.workload_definitions and
+metadata.reproducible_commands.
 """
 
 import argparse
@@ -97,6 +149,11 @@ DEFAULT_SEED = 35035
 BASE_TIME_NS = 1_800_000_000_000_000_000
 PLUGIN_ID = "fixture.decision-load-source"
 FIXTURE_ADAPTER_NAME = "decision_load_adapter.py"
+WORKLOAD_DEFINITIONS = ("usage-only", "decision-bearing")
+DEFAULT_WORKLOAD_DEFINITION = "usage-only"
+NO_SELECTABLE_STATUS = "no_selectable_rows"
+NO_SELECTABLE_SETTLE_S = 0.25
+DEFAULT_SEED_TIMEOUT_S = 1200.0
 
 DEFAULT_WORKLOADS = {
     "small": {"observations": 20_000, "sessions": 200, "sources": 4},
@@ -165,6 +222,99 @@ PRE_REGISTERED_GATES = {
         ),
     },
 }
+
+REPRODUCIBLE_COMMANDS = {
+    "usage-only": (
+        "UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B "
+        "scripts/usability/decision_load.py --workload-definition usage-only "
+        "--binary <agenturm-binary> --report /tmp/decision-load-usage-only.json "
+        "--label usage-only-run"
+    ),
+    "decision-bearing": (
+        "UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B "
+        "scripts/usability/decision_load.py --workload-definition decision-bearing "
+        "--binary <agenturm-binary> "
+        "--report /tmp/decision-load-decision-bearing.json "
+        "--label decision-bearing-run"
+    ),
+    "decision-bearing-gate": (
+        "UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B "
+        "scripts/usability/decision_load.py --workload-definition decision-bearing "
+        "--binary <agenturm-binary> "
+        "--baseline /tmp/decision-load-decision-bearing-baseline.json "
+        "--report /tmp/decision-load-decision-bearing-candidate.json "
+        "--label decision-bearing-candidate"
+    ),
+}
+
+
+def workload_definitions_metadata():
+    """Report/help metadata for both workload definitions and sample sizes."""
+    sample_sizes = {
+        "default": {
+            name: {
+                "observations": int(spec["observations"]),
+                "sessions": int(spec["sessions"]),
+                "sources": int(spec["sources"]),
+            }
+            for name, spec in DEFAULT_WORKLOADS.items()
+        },
+        "smoke": {
+            name: {
+                "observations": int(spec["observations"]),
+                "sessions": int(spec["sessions"]),
+                "sources": int(spec["sources"]),
+            }
+            for name, spec in SMOKE_WORKLOADS.items()
+        },
+    }
+    return {
+        "default": DEFAULT_WORKLOAD_DEFINITION,
+        "sample_sizes": sample_sizes,
+        "seed": DEFAULT_SEED,
+        "seed_timeout_s": DEFAULT_SEED_TIMEOUT_S,
+        "definitions": {
+            "usage-only": {
+                "title": "usage-only (default, stock B8 fixture)",
+                "adapter_events": (
+                    "every synthetic event is one usage observation (kind=usage); "
+                    "no lifecycle or decision-bearing events are injected"
+                ),
+                "honesty_note": (
+                    "on a usage-only history the decision-first Home can render only "
+                    "a capture-attention banner with no selectable row; the harness "
+                    "reports status=no_selectable_rows with banner evidence instead "
+                    "of timing out or fabricating a row or timing"
+                ),
+                "baseline_candidate_match": (
+                    "identical adapter, seed, counts and fixture digest for baseline "
+                    "and candidate when both run --workload-definition usage-only"
+                ),
+                "sample_sizes": sample_sizes,
+            },
+            "decision-bearing": {
+                "title": "decision-bearing (matched baseline+candidate workload)",
+                "adapter_events": (
+                    "the last `sessions` events of each source (one lifecycle "
+                    "state=running event per synthetic session, placed at the end "
+                    "of the source stream inside the candidate 500-observation "
+                    "per-session page window) are emitted as lifecycle observations; "
+                    "all remaining events stay usage observations"
+                ),
+                "honesty_note": (
+                    "synthetic lifecycle evidence is added identically to baseline "
+                    "and candidate fixtures; no pre-existing decision branch or "
+                    "fixture outside this harness is modified"
+                ),
+                "baseline_candidate_match": (
+                    "identical adapter, seed, counts and fixture digest for baseline "
+                    "and candidate when both run --workload-definition decision-bearing"
+                ),
+                "sample_sizes": sample_sizes,
+            },
+        },
+    }
+
 
 ADAPTER_SOURCE = '''#!/usr/bin/env python3
 """Generated deterministic synthetic source adapter for decision_load.py."""
@@ -279,6 +429,69 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+
+# Matched decision-bearing adapter: identical to ADAPTER_SOURCE except the last
+# `sessions` events of each source become one lifecycle state=running event per
+# synthetic session. The stock usage-only ADAPTER_SOURCE is left byte-identical.
+_DECISION_BEARING_EVENT_TEMPLATE = """            records = []
+            lifecycle_start = max(cursor + 1, count - sessions + 1)
+            for n in range(cursor + 1, end + 1):
+                session = session_base + ((n - 1) % sessions)
+                is_lifecycle = n >= lifecycle_start
+                records.append(
+                    {
+                        "event_id": f"dl-s{source_index:03d}-{n}",
+                        "revision": 0,
+                        "time_ns": str(
+                            BASE_TIME_NS + n * 1_000_000_000 + source_index * 1_000_000
+                        ),
+                        "identity": {"session_id": f"bench-{session:04d}"},
+                        "kind": "lifecycle" if is_lifecycle else "usage",
+                        "payload": (
+                            {"state": "running"}
+                            if is_lifecycle
+                            else {
+                                "input_tokens": (n * 7) % 1000,
+                                "output_tokens": n % 17,
+                            }
+                        ),
+                    }
+                )
+"""
+
+_USAGE_ONLY_EVENT_TEMPLATE = """            records = []
+            for n in range(cursor + 1, end + 1):
+                session = session_base + ((n - 1) % sessions)
+                records.append(
+                    {
+                        "event_id": f"dl-s{source_index:03d}-{n}",
+                        "revision": 0,
+                        "time_ns": str(
+                            BASE_TIME_NS + n * 1_000_000_000 + source_index * 1_000_000
+                        ),
+                        "identity": {"session_id": f"bench-{session:04d}"},
+                        "kind": "usage",
+                        "payload": {
+                            "input_tokens": (n * 7) % 1000,
+                            "output_tokens": n % 17,
+                        },
+                    }
+                )
+"""
+
+assert ADAPTER_SOURCE.count(_USAGE_ONLY_EVENT_TEMPLATE) == 1
+DECISION_BEARING_ADAPTER_SOURCE = ADAPTER_SOURCE.replace(
+    _USAGE_ONLY_EVENT_TEMPLATE, _DECISION_BEARING_EVENT_TEMPLATE, 1
+)
+assert DECISION_BEARING_ADAPTER_SOURCE != ADAPTER_SOURCE
+
+
+def adapter_source_for(workload_definition):
+    if workload_definition == "usage-only":
+        return ADAPTER_SOURCE
+    if workload_definition == "decision-bearing":
+        return DECISION_BEARING_ADAPTER_SOURCE
+    raise ValueError(f"unknown workload definition: {workload_definition}")
 
 
 def sha256_bytes(data):
@@ -468,9 +681,14 @@ def evict_history_cache(db):
 
 def write_workload_source_files(fixture_root, spec, binary_dir):
     fixture_root = Path(fixture_root)
+    workload_definition = spec.get("workload_definition", DEFAULT_WORKLOAD_DEFINITION)
+    if workload_definition not in WORKLOAD_DEFINITIONS:
+        raise ValueError(f"unknown workload definition: {workload_definition}")
+    if workload_definition == "decision-bearing" and int(spec["observations"]) < int(spec["sessions"]):
+        raise ValueError("decision-bearing workload requires observations >= sessions")
     adapter = fixture_root / "plugin" / FIXTURE_ADAPTER_NAME
     adapter.parent.mkdir(parents=True, exist_ok=True)
-    adapter.write_text(ADAPTER_SOURCE, encoding="utf-8")
+    adapter.write_text(adapter_source_for(workload_definition), encoding="utf-8")
     adapter.chmod(0o755)
     descriptor = {
         "plugin_id": PLUGIN_ID,
@@ -539,6 +757,7 @@ def write_workload_source_files(fixture_root, spec, binary_dir):
         "source_count": source_count,
         "total_sessions": total_sessions,
         "total_observations": total_observations,
+        "workload_definition": workload_definition,
     }
 
 
@@ -568,12 +787,25 @@ def read_fixture_counts(db, timeout=3.0):
                 "SELECT COUNT(*) FROM (SELECT DISTINCT source_id, session_id "
                 "FROM agenturm_observations WHERE scope='session')"
             ).fetchone()[0]
-            return {
+            counts = {
                 "observations_retained": int(observations),
                 "distinct_events": int(distinct_events),
                 "sources_retained": int(sources),
                 "sessions_retained": int(sessions),
             }
+            try:
+                kind_rows = connection.execute(
+                    "SELECT CASE WHEN json_valid(kind_json) THEN "
+                    "json_extract(kind_json, '$.kind') ELSE NULL END AS kind, "
+                    "COUNT(*) FROM agenturm_observations GROUP BY kind ORDER BY kind"
+                ).fetchall()
+                counts["observation_kind_counts"] = {
+                    str(kind if kind is not None else "unknown"): int(count)
+                    for kind, count in kind_rows
+                }
+            except sqlite3.Error:
+                pass
+            return counts
     except sqlite3.Error as error:
         return {"error": str(error)}
 
@@ -630,7 +862,8 @@ def seed_fixture(binary, fixture_root, env, spec, args):
     db = state / "history.sqlite"
     log_path = fixture_root / "seed-collector.log"
     cycles = max(1, math.ceil(max(spec["targets"].values()) / 256.0))
-    timeout = max(60.0, cycles * (args.collector_interval_ms / 1000.0) * 3.0 + 90.0)
+    computed_timeout = max(60.0, cycles * (args.collector_interval_ms / 1000.0) * 3.0 + 90.0)
+    timeout = max(computed_timeout, float(getattr(args, "seed_timeout_s", DEFAULT_SEED_TIMEOUT_S)))
     started = time.monotonic()
     with log_path.open("wb") as log:
         process = subprocess.Popen(
@@ -697,9 +930,20 @@ def seed_fixture(binary, fixture_root, env, spec, args):
     counts = read_fixture_counts(db)
     if counts.get("observations_retained") != spec["total_observations"]:
         raise RuntimeError(f"synthetic fixture count mismatch: {counts}")
+    workload_definition = spec.get("workload_definition", DEFAULT_WORKLOAD_DEFINITION)
+    expected_kinds = counts.get("observation_kind_counts", {})
+    if workload_definition == "usage-only" and set(expected_kinds) - {"usage"}:
+        raise RuntimeError(f"usage-only fixture has unexpected observation kinds: {counts}")
+    if workload_definition == "decision-bearing":
+        if expected_kinds.get("lifecycle") != spec["total_sessions"]:
+            raise RuntimeError(
+                "decision-bearing fixture lifecycle count mismatch: "
+                f"expected {spec['total_sessions']}, got {counts}"
+            )
     db_bytes = db.stat().st_size if db.exists() else None
     manifest = {
         "seed": args.seed,
+        "workload_definition": workload_definition,
         "observations_requested": spec["total_observations"],
         "sessions_requested": spec["total_sessions"],
         "sources_configured": spec["source_count"],
@@ -708,6 +952,7 @@ def seed_fixture(binary, fixture_root, env, spec, args):
             json.dumps(
                 {
                     "seed": args.seed,
+                    "workload_definition": workload_definition,
                     "observations": spec["total_observations"],
                     "sessions": spec["total_sessions"],
                     "sources": spec["source_count"],
@@ -719,6 +964,7 @@ def seed_fixture(binary, fixture_root, env, spec, args):
         ),
         "db_bytes": db_bytes,
         "seed_seconds": round(seed_seconds, 3),
+        "seed_timeout_s": round(timeout, 3),
         "seed_collector_exit_code": exit_code,
         "seed_collector_refresh_cycles": cycles_observed,
         **counts,
@@ -1133,13 +1379,112 @@ def open_cockpit(binary, db, fixture, args, *, wrapper_prefix=None):
     )
 
 
+NO_SELECTABLE_BANNER_RE = re.compile(
+    r"Capture attention\s*·\s*\d+\s+items",
+)
+
+
+class NoSelectableRowsState(RuntimeError):
+    """Raised by wait_roster when the cockpit honestly has no selectable row."""
+
+    def __init__(self, state):
+        self.state = state
+        super().__init__(
+            "cockpit rendered no selectable roster rows: "
+            + str(state.get("banner") or state.get("reason"))
+        )
+
+
+def public_roster_state(state):
+    if not state:
+        return None
+    return {
+        key: value
+        for key, value in state.items()
+        if key not in ("last_chunk_ns",)
+    }
+
+
+def no_selectable_row_state(cockpit):
+    """Classify an explicit legitimate no-selectable-row Home state.
+
+    Only recognized, explicit UI copy counts (currently the decision-first
+    capture-attention banner with no selected row). A blank screen or an
+    unrecognized render is not silently treated as an empty roster.
+    """
+    if cockpit.selected_row_index() is not None:
+        return None
+    for row in cockpit.screen.display:
+        if NO_SELECTABLE_BANNER_RE.search(row):
+            banner = row.strip()
+            return {
+                "state": NO_SELECTABLE_STATUS,
+                "selectable_row": False,
+                "classification": "capture_attention_banner_only",
+                "banner": banner,
+                "reason": (
+                    "capture-attention banner rendered with no selectable roster row; "
+                    "legitimate no-selectable-row state for this history"
+                ),
+            }
+    return None
+
+
+def wait_roster_state(cockpit, timeout, *, settle_s=NO_SELECTABLE_SETTLE_S):
+    """Wait for either a selectable roster row or an explicit empty state.
+
+    Selectable rows keep the original timing boundary: wall time from cockpit
+    spawn to the first decoded selectable row. The capture-attention banner
+    must remain present with no selectable row for settle_s before it is
+    reported as no_selectable_rows; this avoids treating a transient frame or
+    an unrecognized/hung screen as an empty roster.
+    """
+    started_ns = cockpit.started
+    deadline = started_ns + int(timeout * 1_000_000_000)
+    last_chunk_ns = None
+    pending_empty = None
+    while True:
+        index = cockpit.selected_row_index()
+        if index is not None:
+            now = time.monotonic_ns()
+            return {
+                "state": "selectable_row",
+                "selectable_row": True,
+                "classification": "selectable_row",
+                "selected_row_index": index,
+                "selected_row": cockpit.screen.display[index].strip(),
+                "latency_ms": (now - started_ns) / 1_000_000,
+                "last_chunk_ns": last_chunk_ns,
+            }
+        empty = no_selectable_row_state(cockpit)
+        now_ns = time.monotonic_ns()
+        if empty is not None:
+            if pending_empty is None or pending_empty[1].get("banner") != empty.get("banner"):
+                pending_empty = (now_ns, empty)
+            elif now_ns - pending_empty[0] >= int(settle_s * 1_000_000_000):
+                return {
+                    **empty,
+                    "latency_ms": (now_ns - started_ns) / 1_000_000,
+                    "settle_ms": round(settle_s * 1000.0, 3),
+                    "last_chunk_ns": last_chunk_ns,
+                }
+        else:
+            pending_empty = None
+        left = (deadline - time.monotonic_ns()) / 1_000_000_000
+        if left <= 0:
+            raise TimeoutError("timed out waiting for first selectable roster")
+        chunk = cockpit.read(min(left, 0.05))
+        if chunk == b"":
+            raise RuntimeError("cockpit exited while waiting for first selectable roster")
+        if chunk:
+            last_chunk_ns = time.monotonic_ns()
+
+
 def wait_roster(cockpit, timeout):
-    return cockpit.expect(
-        "first selectable roster",
-        lambda: cockpit.selected_row_index() is not None,
-        cockpit.started,
-        timeout=timeout,
-    )
+    state = wait_roster_state(cockpit, timeout)
+    if state["state"] != "selectable_row":
+        raise NoSelectableRowsState(public_roster_state(state))
+    return state["latency_ms"], state["last_chunk_ns"]
 
 
 def quit_cockpit(cockpit, timeout):
@@ -1365,6 +1710,55 @@ def make_live_copy(fixture, destination):
     }
 
 
+def start_cache_descriptor(mode):
+    return {
+        "class": f"{mode}_history",
+        "method": (
+            "posix_fadvise(POSIX_FADV_DONTNEED) before each launch"
+            if mode == "cold"
+            else "warm page-cached history after unmeasured warmup"
+        ),
+        "note": (
+            "Executable/shared libraries remain warm; root drop_caches not used."
+            if mode == "cold"
+            else "No cache purge; measured after unmeasured warm-up launch(es)."
+        ),
+    }
+
+
+def no_selectable_start_result(
+    fixture, args, mode, runs, state, *, samples=None, timings=None, eviction=None, quit=None, warmup=False
+):
+    samples = list(samples or [])
+    evidence_sample = {
+        "index": len(samples),
+        "state": NO_SELECTABLE_STATUS,
+        "roster_state": public_roster_state(state),
+        "observed_no_selectable_ms": round(state.get("latency_ms", 0.0), 6),
+        "cache": eviction,
+        "quit": quit,
+    }
+    return {
+        "scenario": f"start_{mode}",
+        "history": fixture["workload_name"],
+        "status": NO_SELECTABLE_STATUS,
+        "reason": state.get("reason"),
+        "roster_state": public_roster_state(state),
+        "warmup": warmup,
+        "cache": start_cache_descriptor(mode),
+        "parameters": {
+            "runs": runs,
+            "warmup_runs": args.warmup_runs if mode == "warm" else 0,
+            "width": args.width,
+            "height": args.height,
+            "mode": "archive --db",
+        },
+        "timing": summarize_timing(timings or [], metric="first_selectable_roster_ms"),
+        "resources": {},
+        "samples": samples + [evidence_sample],
+    }
+
+
 def run_start_scenario(binary, fixture, args, mode):
     db = fixture["db"]
     cache_mode = mode  # "cold" or "warm"
@@ -1375,7 +1769,12 @@ def run_start_scenario(binary, fixture, args, mode):
         for _ in range(args.warmup_runs):
             cockpit = open_cockpit(binary, db, fixture, args)
             try:
-                wait_roster(cockpit, args.timeout)
+                state = wait_roster_state(cockpit, args.timeout)
+                if state["state"] != "selectable_row":
+                    quit = quit_cockpit(cockpit, args.timeout)
+                    return no_selectable_start_result(
+                        fixture, args, mode, runs, state, warmup=True, quit=quit
+                    )
                 quit_cockpit(cockpit, args.timeout)
             finally:
                 cockpit.close()
@@ -1387,7 +1786,21 @@ def run_start_scenario(binary, fixture, args, mode):
         }
         cockpit = open_cockpit(binary, db, fixture, args)
         try:
-            latency_ms, _ = wait_roster(cockpit, args.timeout)
+            state = wait_roster_state(cockpit, args.timeout)
+            if state["state"] != "selectable_row":
+                quit = quit_cockpit(cockpit, args.timeout)
+                return no_selectable_start_result(
+                    fixture,
+                    args,
+                    mode,
+                    runs,
+                    state,
+                    samples=samples,
+                    timings=timings,
+                    eviction=eviction,
+                    quit=quit,
+                )
+            latency_ms = state["latency_ms"]
             snapshot = ResourceSampler(cockpit.pid).snapshot()
             snapshot["elapsed_s"] = round(latency_ms / 1000.0, 6)
             paint_events = cockpit.paint_chunks
@@ -1474,7 +1887,7 @@ def run_start_scenario(binary, fixture, args, mode):
 def run_idle_scenario(binary, fixture, args, scenario_root):
     cockpit = open_cockpit(binary, fixture["db"], fixture, args)
     try:
-        wait_roster(cockpit, args.timeout)
+        state = wait_roster_state(cockpit, args.timeout)
         cockpit.drain()
         wait_window_and_drain(cockpit, 0.15)
         sampler = ResourceSampler(cockpit.pid)
@@ -1517,6 +1930,7 @@ def run_idle_scenario(binary, fixture, args, scenario_root):
         "scenario": "idle_archive",
         "history": fixture["workload_name"],
         "status": "ok",
+        "roster_state": public_roster_state(state),
         "cache": {
             "class": "warm_history",
             "method": "static archive open after roster ready",
@@ -1643,6 +2057,60 @@ def wait_window_and_drain(cockpit, duration_s):
             raise RuntimeError("cockpit exited during observation window")
 
 
+def no_selectable_scroll_result(fixture, args, mode, roster_state, live, quit):
+    return {
+        "scenario": "scroll_ingest" if mode == "ingest" else "scroll_paused_collector",
+        "history": fixture["workload_name"],
+        "status": NO_SELECTABLE_STATUS,
+        "reason": roster_state.get("reason"),
+        "roster_state": public_roster_state(roster_state),
+        "cache": {
+            "class": "warm_live_copy",
+            "method": "fresh seeded DB copy; separate collect --watch process",
+        },
+        "parameters": {
+            "keys": args.scroll_keys,
+            "scroll_window_s": args.scroll_window_s,
+            "sample_interval_s": args.sample_interval_s,
+            "collector_interval_ms": args.collector_interval_ms,
+            "ingest_rate_per_s": args.ingest_rate if mode == "ingest" else 0.0,
+            "width": args.width,
+            "height": args.height,
+            "mode": "cockpit --db (read-only view) plus separate collector",
+        },
+        "timing": summarize_timing([], metric="key_to_paint_ms"),
+        "samples": [],
+        "resources": {
+            "cockpit": summarize_resources([], 0.0, "cockpit"),
+            "collector": summarize_resources([], 0.0, "collector"),
+        },
+        "resource_samples": {"cockpit": [], "collector": []},
+        "refresh_count": {
+            "collector_cycles": None,
+            "collector_cycles_total_before": None,
+            "ui_paint_events": None,
+            "ui_screen_changes": None,
+            "pty_bytes": None,
+            "note": (
+                "No selectable roster row to scroll; scroll window was not started "
+                "and no timing or paint counters were fabricated."
+            ),
+        },
+        "ingestion": None,
+        "observations_before": None,
+        "observations_after": None,
+        "observations_delta": None,
+        "collector_duration_s": 0.0,
+        "collector_cycles_before_pause": None,
+        "paused_check": None,
+        "quit": quit,
+        "live_copy": {
+            "db_bytes": live["db_bytes"],
+            "copy_seconds": live["copy_seconds"],
+        },
+    }
+
+
 def run_scroll_scenario(binary, fixture, args, mode, scenario_root):
     live = make_live_copy(fixture, scenario_root)
     collector = Collector(
@@ -1665,7 +2133,13 @@ def run_scroll_scenario(binary, fixture, args, mode, scenario_root):
             if state_check != "T":
                 raise RuntimeError(f"collector did not enter stopped state: {state_check}")
         cockpit = open_cockpit(binary, live["db"], fixture, args)
-        wait_roster(cockpit, args.timeout)
+        state = wait_roster_state(cockpit, args.timeout)
+        if state["state"] != "selectable_row":
+            quit = quit_cockpit(cockpit, args.timeout)
+            cockpit = None
+            return no_selectable_scroll_result(
+                fixture, args, mode, state, live, quit
+            )
         cockpit.drain()
         wait_window_and_drain(cockpit, 0.15)
 
@@ -1846,7 +2320,22 @@ def run_input_thread_probe(binary, fixture, args, scenario_root):
         cockpit = open_cockpit(
             binary, fixture["db"], fixture, args, wrapper_prefix=wrapper_prefix
         )
-        wait_roster(cockpit, args.timeout)
+        state = wait_roster_state(cockpit, args.timeout)
+        if state["state"] != "selectable_row":
+            quit = quit_cockpit(cockpit, args.timeout)
+            cockpit = None
+            time.sleep(0.05)
+            return {
+                "scenario": "input_thread_probe",
+                "history": fixture["workload_name"],
+                "status": NO_SELECTABLE_STATUS,
+                "available": False,
+                "reason": (
+                    "no selectable roster row to scroll; input-thread probe not run"
+                ),
+                "roster_state": public_roster_state(state),
+                "quit": quit,
+            }
         cockpit.drain()
         # Let startup tail reads finish outside the input-handling window.
         wait_window_and_drain(cockpit, 0.25)
@@ -1974,6 +2463,7 @@ def run_input_thread_probe(binary, fixture, args, scenario_root):
 def workload_manifest(spec, fixture):
     return {
         "name": spec["name"],
+        "workload_definition": spec.get("workload_definition", DEFAULT_WORKLOAD_DEFINITION),
         "observations_requested": spec["observations"],
         "sessions_requested": spec["sessions"],
         "sources": spec["sources"],
@@ -2014,7 +2504,7 @@ def comparable_baseline(current, baseline):
         current_meta.get("binary", {}).get("profile"),
         baseline_meta.get("binary", {}).get("profile"),
     )
-    for field in ("width", "height", "collector_interval_ms", "seed"):
+    for field in ("width", "height", "collector_interval_ms", "seed", "workload_definition"):
         check(
             f"parameter_{field}",
             current_meta.get("parameters", {}).get(field),
@@ -2023,14 +2513,26 @@ def comparable_baseline(current, baseline):
     current_workloads = {
         item["name"]: {
             key: item.get(key)
-            for key in ("observations_requested", "sessions_requested", "sources", "fixture_digest")
+            for key in (
+                "workload_definition",
+                "observations_requested",
+                "sessions_requested",
+                "sources",
+                "fixture_digest",
+            )
         }
         for item in current.get("workloads", [])
     }
     baseline_workloads = {
         item["name"]: {
             key: item.get(key)
-            for key in ("observations_requested", "sessions_requested", "sources", "fixture_digest")
+            for key in (
+                "workload_definition",
+                "observations_requested",
+                "sessions_requested",
+                "sources",
+                "fixture_digest",
+            )
         }
         for item in baseline.get("workloads", [])
     }
@@ -2068,7 +2570,15 @@ def evaluate_gates(report, baseline):
         timing = scenario.get("timing", {})
         n = timing.get("n", 0)
         p95 = timing.get("p95")
-        if scenario.get("status") != "ok":
+        extra = {}
+        if scenario.get("status") == NO_SELECTABLE_STATUS:
+            decision = "unmeasured"
+            reason = scenario.get("reason") or (
+                "no selectable roster rows for scrolling measurement"
+            )
+            if scenario.get("roster_state"):
+                extra["roster_state"] = scenario["roster_state"]
+        elif scenario.get("status") != "ok":
             decision = "scenario_failed"
             reason = scenario.get("status")
         elif n < gate["minimum_samples"]:
@@ -2094,6 +2604,7 @@ def evaluate_gates(report, baseline):
                 p95_ms=p95,
                 threshold_ms=gate["threshold_ms"],
                 noise=timing.get("noise"),
+                **extra,
             )
         )
     if not any(item.get("gate") == "p95_key_to_paint_ms" for item in evaluations):
@@ -2104,11 +2615,16 @@ def evaluate_gates(report, baseline):
     probe = next((item for item in scenarios if item.get("scenario") == "input_thread_probe"), None)
     input_gate = PRE_REGISTERED_GATES["no_input_thread_reads"]
     if probe is None or not probe.get("available"):
+        extra = {}
+        if probe and probe.get("status") == NO_SELECTABLE_STATUS:
+            if probe.get("roster_state"):
+                extra["roster_state"] = probe["roster_state"]
         evaluations.append(
             base_entry(
                 "no_input_thread_reads",
                 "unmeasured",
                 (probe or {}).get("reason", "input-thread probe was not run"),
+                **extra,
             )
         )
     else:
@@ -2143,6 +2659,23 @@ def evaluate_gates(report, baseline):
     }
     if baseline is None:
         for scenario in current_start.values():
+            if scenario.get("status") == NO_SELECTABLE_STATUS:
+                extra = {}
+                if scenario.get("roster_state"):
+                    extra["roster_state"] = scenario["roster_state"]
+                evaluations.append(
+                    base_entry(
+                        "startup_rss_regression",
+                        "unmeasured",
+                        scenario.get("reason")
+                        or "no selectable roster rows for startup/RSS measurement",
+                        history=scenario.get("history"),
+                        scenario=scenario.get("scenario"),
+                        n=scenario.get("timing", {}).get("n"),
+                        **extra,
+                    )
+                )
+                continue
             evaluations.append(
                 base_entry(
                     "startup_rss_regression",
@@ -2198,6 +2731,32 @@ def evaluate_gates(report, baseline):
                 continue
             mode = "warm" if scenario["scenario"] == "start_warm" else "cold"
             metric_key = "p95" if mode == "warm" else "p50"
+            if scenario.get("status") == NO_SELECTABLE_STATUS or prior.get("status") == NO_SELECTABLE_STATUS:
+                no_selectable_side = (
+                    scenario if scenario.get("status") == NO_SELECTABLE_STATUS else prior
+                )
+                reason = no_selectable_side.get("reason") or (
+                    "no selectable roster rows for startup/RSS measurement"
+                )
+                extra = {}
+                if no_selectable_side.get("roster_state"):
+                    extra["roster_state"] = no_selectable_side["roster_state"]
+                for metric_name in (
+                    f"startup_{mode}_{metric_key}_ms",
+                    f"rss_peak_{mode}_{metric_key}_bytes",
+                ):
+                    evaluations.append(
+                        base_entry(
+                            "startup_rss_regression",
+                            "unmeasured",
+                            reason,
+                            history=scenario.get("history"),
+                            scenario=scenario.get("scenario"),
+                            metric=metric_name,
+                            **extra,
+                        )
+                    )
+                continue
             current_timing = scenario.get("timing", {}).get(metric_key)
             baseline_timing = prior.get("timing", {}).get(metric_key)
             current_rss = scenario.get("resources", {}).get("vmhwm_bytes", {}).get(metric_key)
@@ -2269,6 +2828,27 @@ def build_parser():
     parser.add_argument("--sizes", default="small,large", help="comma-separated workload names")
     parser.add_argument("--scenarios", default=",".join(SCENARIOS), help="comma-separated scenarios")
     parser.add_argument("--smoke", action="store_true", help="miniature wiring smoke only; not gate-eligible")
+    parser.add_argument(
+        "--workload-definition",
+        choices=WORKLOAD_DEFINITIONS,
+        default=DEFAULT_WORKLOAD_DEFINITION,
+        help=(
+            "synthetic fixture workload definition: usage-only (default stock "
+            "usage-only observations; honest no_selectable_rows state when Home "
+            "shows only the capture-attention banner) or decision-bearing "
+            "(usage observations plus one lifecycle state=running per session at "
+            "each source's end, identical for baseline and candidate)"
+        ),
+    )
+    parser.add_argument(
+        "--seed-timeout-s",
+        type=float,
+        default=DEFAULT_SEED_TIMEOUT_S,
+        help=(
+            "maximum fixture seeding timeout in seconds before any timed interval "
+            f"(default {DEFAULT_SEED_TIMEOUT_S:.0f})"
+        ),
+    )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--small-observations", type=int)
     parser.add_argument("--small-sessions", type=int)
@@ -2346,6 +2926,8 @@ def validate_args(args, parser):
         parser.error("--collector-interval-ms must be between 100 and 60000")
     if args.timeout <= 0 or args.idle_duration_s < 0 or args.scroll_window_s < 0:
         parser.error("timeouts and windows must be non-negative/positive")
+    if args.seed_timeout_s <= 0:
+        parser.error("--seed-timeout-s must be positive")
     if args.width < 60 or args.height < 18:
         parser.error("terminal must be at least 60x18")
     if args.cold_runs < 1 or args.warm_runs < 1 or args.warmup_runs < 0:
@@ -2385,8 +2967,22 @@ def build_workloads(args):
             raise ValueError(f"workload sources exceed MAX_CONFIGURED_SOURCES={MAX_CONFIGURED_SOURCES}")
         if sessions < sources:
             raise ValueError("workload sessions must be >= sources")
+        workload_definition = getattr(args, "workload_definition", DEFAULT_WORKLOAD_DEFINITION)
+        if workload_definition not in WORKLOAD_DEFINITIONS:
+            raise ValueError(f"unknown workload definition: {workload_definition}")
+        if workload_definition == "decision-bearing" and observations < sessions:
+            raise ValueError(
+                "decision-bearing workload requires observations >= sessions "
+                "so each session has a lifecycle event"
+            )
         workloads.append(
-            {"name": name, "observations": int(observations), "sessions": int(sessions), "sources": int(sources)}
+            {
+                "name": name,
+                "workload_definition": workload_definition,
+                "observations": int(observations),
+                "sessions": int(sessions),
+                "sources": int(sources),
+            }
         )
     return workloads
 
@@ -2402,9 +2998,11 @@ def print_summary(report):
             "version": report["metadata"]["binary"]["version"],
         },
         "repo_git_sha": report["metadata"]["git"]["repo_git_sha"],
+        "workload_definition": report["metadata"].get("parameters", {}).get("workload_definition"),
         "workloads": [
             {
                 "name": item["name"],
+                "workload_definition": item.get("workload_definition"),
                 "observations": item["observations_retained"],
                 "sessions": item["sessions_retained"],
                 "sources": item["sources"],
@@ -2412,6 +3010,8 @@ def print_summary(report):
             }
             for item in report["workloads"]
         ],
+        "workload_definitions": report["metadata"].get("workload_definitions"),
+        "reproducible_commands": report["metadata"].get("reproducible_commands"),
         "scenarios": [],
         "gates": {
             "overall": report["gates"]["overall"],
@@ -2432,6 +3032,10 @@ def print_summary(report):
             entry["refresh_count"] = scenario["refresh_count"]
         if "resources" in scenario:
             entry["resources"] = scenario["resources"]
+        if "roster_state" in scenario:
+            entry["roster_state"] = scenario["roster_state"]
+        if "reason" in scenario:
+            entry["reason"] = scenario["reason"]
         if scenario.get("scenario") == "input_thread_probe":
             entry.update(
                 {
@@ -2564,6 +3168,8 @@ def main():
                 "runtime": {"python": platform.python_version(), "pyte": pyte_version},
                 "parameters": {
                     "seed": args.seed,
+                    "workload_definition": args.workload_definition,
+                    "seed_timeout_s": args.seed_timeout_s,
                     "sizes": args.size_list,
                     "scenarios": args.scenario_list,
                     "width": args.width,
@@ -2586,7 +3192,21 @@ def main():
                     "ui_paint_events": "number of nonempty PTY reads that changed decoded screen cells",
                     "rss_peak": "max VmHWM (peak RSS) observed for the process in the interval",
                     "io": "/proc/<pid>/io rchar/wchar (logical) and read_bytes/write_bytes (physical) deltas",
+                    "workload_definition": (
+                        "usage-only (default stock fixture: every event is kind=usage) "
+                        "or decision-bearing (last `sessions` events per source become "
+                        "one lifecycle state=running event per synthetic session, "
+                        "placed at the end of each source stream; identical for "
+                        "baseline and candidate)"
+                    ),
+                    "no_selectable_rows": (
+                        "legitimate reported Home state when only a capture-attention "
+                        "banner is rendered and no selectable roster row exists; "
+                        "captured with banner evidence and no fabricated row or timing"
+                    ),
                 },
+                "workload_definitions": workload_definitions_metadata(),
+                "reproducible_commands": REPRODUCIBLE_COMMANDS,
                 "noise_bounds": {
                     "p95_method": "nearest-rank over sorted samples",
                     "bootstrap": "90% percentile bootstrap CI of p95, 400 resamples, seed 35035",
@@ -2605,7 +3225,9 @@ def main():
                     ),
                 },
                 "limitations": [
-                    "Synthetic usage histories only; no private prompt, transcript, operator archive or live service is read.",
+                    "Synthetic usage-only and decision-bearing histories only; no private prompt, transcript, operator archive or live service is read.",
+                    "The usage-only history is kept honest: a decision-first Home may legitimately render only a capture-attention banner with no selectable row; scenarios report no_selectable_rows rather than timing out, inventing rows or fabricating timings.",
+                    "The decision-bearing workload replaces the last `sessions` events of each source with one lifecycle state=running observation per synthetic session (placed at the stream end inside the 500-observation page window); total observations, sessions, sources, seed and fixture digest are recorded and identical for baseline and candidate.",
                     "Cold start evicts history DB/WAL/SHM with posix_fadvise; executable/shared libraries remain warm and root drop_caches is not used.",
                     "PTY key-to-paint measures decoded terminal cell change, not terminal-emulator presentation latency.",
                     "UI paint/refresh counters are PTY decoded changes; internal UI refresh counters are not instrumented by this script.",
