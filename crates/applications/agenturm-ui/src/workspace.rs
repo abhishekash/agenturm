@@ -3577,11 +3577,8 @@ impl Workspace {
             return true;
         }
         if self.help.is_open() {
-            if keymap::plain(key) == Some(KeyCode::Char('q')) && self.prompt.is_none() {
-                return true;
-            }
-            self.help.key(key);
-            return false;
+            let outcome = self.help.key(key);
+            return self.prompt.is_none() && outcome == help::HelpOutcome::Quit;
         }
         if self.palette.is_open() {
             return match self.palette.key(key) {
@@ -5109,10 +5106,13 @@ impl Workspace {
                 keymap::Context::Form => "Export form",
             }
         };
-        let empty_decisions = self.empty_decisions();
-        let mut sections = keymap::help_sections(context, |action| {
-            !empty_decisions || action.id != keymap::id::TASK_DECISION_SUPERSEDE
-        });
+        let mut sections = {
+            let model = decision_commands::CommandModel::new(context, |id| {
+                self.command_state(id)
+            });
+            model.help_sections()
+        };
+        sections.push(decision_commands::decision_routes_section());
         let mut current = Vec::new();
         if self.home.active && self.inbox_state.is_some() {
             current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
@@ -5719,44 +5719,38 @@ impl Workspace {
         }
     }
 
+    fn command_state(&mut self, id: &str) -> decision_commands::CommandState {
+        if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
+            decision_commands::CommandState::Hidden
+        } else if let Some(reason) = self.action_unavailable(id) {
+            decision_commands::CommandState::Disabled(reason)
+        } else {
+            decision_commands::CommandState::Enabled
+        }
+    }
+
     fn palette_entries(&mut self) -> Vec<palette::Entry> {
         let tracing_available = self.tracing_available;
         let context = self.context();
-        let empty_decisions = self.empty_decisions();
-        keymap::actions(context)
-            .filter(|action| {
-                action.id != keymap::id::PALETTE
-                    && !keymap::PALETTE_EXCLUDED.contains(&action.id)
-                    && !(empty_decisions && action.id == keymap::id::TASK_DECISION_SUPERSEDE)
-            })
-            .map(|action| {
-                let unavailable = self.action_unavailable(action.id);
-                let label = if action.id == keymap::id::LIVE_PAUSE && self.agents.paused {
-                    "Resume live updates"
+        let paused = self.agents.paused;
+        let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
+        model.palette_entries_with(
+            |command| {
+                if command.id() == keymap::id::LIVE_PAUSE && paused {
+                    "Resume live updates".to_owned()
                 } else {
-                    action.label
-                };
-                match unavailable {
-                    Some(reason) => {
-                        palette::Entry::unavailable(action.id, label, reason, action.group.label())
-                    }
-                    None => palette::Entry::command(
-                        action.id,
-                        label,
-                        action.detail,
-                        action.group.label(),
-                    ),
+                    command.label().to_owned()
                 }
-            })
-            .chain(tracing_available.then(|| {
+            },
+            tracing_available.then(|| {
                 palette::Entry::command(
                     "manage-local-tracing",
                     "Manage local tracing",
                     "Choose which harnesses export local traces and metrics",
                     "Settings",
                 )
-            }))
-            .collect()
+            }),
+        )
     }
 
     fn open_palette(&mut self) {

@@ -1760,7 +1760,7 @@ fn theme_child_renders_all_categories_and_respects_monochrome() {
         InboxEvent::OpenInspector
     );
     let detail_text = flat(&rendered(&compact, 80, 24));
-    assert!(detail_text.contains("Inspect the failure"), "{detail_text}");
+    assert!(detail_text.contains("Recorded failures"), "{detail_text}");
     assert!(detail_text.contains("2026-12-30 09:05:00"), "{detail_text}");
 }
 

@@ -469,8 +469,7 @@ impl InboxItem {
             ExceptionKind::PendingRequest | ExceptionKind::AgentRunning
         ) {
             self.route_note = route.limitation_note();
-            let worker = self.scope.worker_id.is_some();
-            self.action = build_action(self.kind, &self.scope, &route, &self.evidence, worker);
+            self.action = build_action(self.kind, &self.scope, &route, &self.evidence);
         }
     }
 }
@@ -743,13 +742,7 @@ fn build_item(
     }
     // Ordinary reasons stay bounded to the narrow decision line; capture
     // details remain distinct in notes and in the Capture filter.
-    let action = build_action(
-        candidate.kind,
-        &candidate.scope,
-        &route,
-        &candidate.evidence,
-        resolved.worker_scope,
-    );
+    let action = build_action(candidate.kind, &candidate.scope, &route, &candidate.evidence);
     let mut notes = Vec::new();
     collect_coverage_notes(candidate, &mut notes);
     if let Some(capture) = related_capture {
@@ -956,7 +949,6 @@ fn build_action(
     scope: &ExceptionScope,
     route: &InboxNativeReturn,
     evidence: &[EvidenceReference],
-    worker: bool,
 ) -> InboxAction {
     let scope = scope.clone();
     let target = |kind: InboxActionKind| match kind {
@@ -1008,47 +1000,33 @@ fn build_action(
         ExceptionKind::AgentRunning => {
             if route.offers_verified_live_target() {
                 make(InboxActionKind::VerifiedNativeReturn, "Return to the agent")
-            } else if worker {
-                make(
-                    InboxActionKind::InspectReviewChronology,
-                    "Inspect worker turn",
-                )
             } else {
                 make(
                     InboxActionKind::InspectReviewChronology,
-                    "Inspect current turn",
+                    crate::decision_commands::DecisionRoute::label(
+                        crate::decision_commands::DecisionRoute::ChronologicalReview,
+                    ),
                 )
             }
         }
-        ExceptionKind::RecordedCheckFailed | ExceptionKind::RecordedToolFailed => {
-            if worker {
-                make(
-                    InboxActionKind::InspectRecordedFailure,
-                    "Inspect worker failure",
-                )
-            } else {
-                make(
-                    InboxActionKind::InspectRecordedFailure,
-                    "Inspect the failure",
-                )
-            }
-        }
-        ExceptionKind::AgentFailed | ExceptionKind::AgentInterrupted => {
-            if worker {
-                make(
-                    InboxActionKind::InspectRecordedFailure,
-                    "Inspect worker failure",
-                )
-            } else {
-                make(
-                    InboxActionKind::InspectRecordedFailure,
-                    "Inspect the failure",
-                )
-            }
-        }
-        ExceptionKind::AgentCompleted | ExceptionKind::AgentCompletedWithStaleCheck => {
-            make(InboxActionKind::InspectReviewChronology, "Review the work")
-        }
+        ExceptionKind::RecordedCheckFailed | ExceptionKind::RecordedToolFailed => make(
+            InboxActionKind::InspectRecordedFailure,
+            crate::decision_commands::DecisionRoute::label(
+                crate::decision_commands::DecisionRoute::RecordedFailure,
+            ),
+        ),
+        ExceptionKind::AgentFailed | ExceptionKind::AgentInterrupted => make(
+            InboxActionKind::InspectRecordedFailure,
+            crate::decision_commands::DecisionRoute::label(
+                crate::decision_commands::DecisionRoute::RecordedFailure,
+            ),
+        ),
+        ExceptionKind::AgentCompleted | ExceptionKind::AgentCompletedWithStaleCheck => make(
+            InboxActionKind::InspectReviewChronology,
+            crate::decision_commands::DecisionRoute::label(
+                crate::decision_commands::DecisionRoute::ChronologicalReview,
+            ),
+        ),
         ExceptionKind::IncompleteSummaryCoverage | ExceptionKind::IncompleteCaptureCoverage => {
             make(
                 InboxActionKind::OpenCollectionDiagnostics,
