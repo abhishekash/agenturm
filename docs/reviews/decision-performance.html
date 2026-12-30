@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Decision-first Home candidate responsiveness (E3)</title><style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#18242c;--muted:#4f6170;--line:#b8c6ce;--panel:#f1f5f7;--accent:#075891}
+@media(prefers-color-scheme:dark){:root{--bg:#111a21;--fg:#e7eff4;--muted:#a9bac5;--line:#42535f;--panel:#19262f;--accent:#8fd3ff}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:1rem/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:84rem;margin:0 auto;padding:clamp(1rem,3vw,2.5rem)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2.1rem;padding-top:.7rem;border-top:1px solid var(--line)}
+p,li{max-width:96ch}a{color:var(--accent)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--panel);padding:.08em .25em;border-radius:.25rem;overflow-wrap:anywhere}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:.4rem;padding:.9rem 1rem;overflow-x:auto}
+pre code{background:none;padding:0;white-space:pre}
+.table-wrap{overflow-x:auto;margin:1rem 0;border:1px solid var(--line);border-radius:.4rem;background:var(--bg)}
+table{border-collapse:collapse;width:100%;font-size:.92rem;min-width:44rem}
+th,td{padding:.5rem .6rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{background:var(--panel);white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+blockquote{border-left:.25em solid var(--accent);margin:1rem 0;padding:.1rem 1rem;color:var(--muted)}
+footer{margin-top:2.5rem;border-top:1px solid var(--line);padding-top:1rem;color:var(--muted)}
+@media(max-width:48rem){main{padding:.85rem}h1{font-size:1.6rem}h2{font-size:1.25rem}th,td{padding:.4rem}table{font-size:.85rem;min-width:38rem}}
+@media print{body{background:#fff;color:#000}.table-wrap{overflow:visible}pre{white-space:pre-wrap}}
+</style></head><body><main><h1>Decision-first Home candidate responsiveness (E3)</h1>
+<p><strong>Date:</strong> 2026-12-30<br />
+<strong>Ticket:</strong> <code>agenturm-8gr.29</code> (E3) · <strong>Ownership:</strong> this report only<br />
+<strong>Pinned baseline:</strong> <code>9d65937daff73dcfde59098bef606e9613b1aa3f</code><br />
+<strong>Candidate:</strong> <code>b744c61f91d2d710d8725c60701812af5817dfcd</code><br />
+<strong>Host:</strong> Linux 7.0.0-44-generic x86-64 · Intel Core i7-1165G7 @ 2.80 GHz (8 logical CPUs) · 16,449,536,000 bytes RAM · rustc/cargo 1.100.0 · Python 3.13.5 · pyte 0.8.2<br />
+<strong>Scope:</strong> synthetic, local, release-build PTY measurements only. No operator archive, native transcript, network, live provider, or human timing was used. Automated PTY results are not human results and support no productivity claim.</p>
+<h2>Status</h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Gate or check</th>
+<th>Result</th>
+<th>Measured outcome</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Matched comparable release pair</td>
+<td><strong>MET</strong></td>
+<td>Both release binaries, identical host/kernel/CPU, seed <code>35035</code>, width <code>80</code>, height <code>24</code>, collector interval <code>100 ms</code>, fixture digests matched. <code>decision_load.evaluate_gates</code> reports <code>comparable: true</code>.</td>
+</tr>
+<tr>
+<td>p95 key-to-paint under ingestion and paused collector (&lt; 100 ms)</td>
+<td><strong>MET</strong></td>
+<td>Candidate: small <code>12.44 ms</code> / <code>2.99 ms</code>; large <code>3.22 ms</code> / <code>2.58 ms</code>; n = 40 keys per scenario, 90% bootstrap CI upper bounds <code>12.99 ms</code> / <code>3.31 ms</code> (small) and <code>4.71 ms</code> / <code>3.09 ms</code> (large). Baseline also passed.</td>
+</tr>
+<tr>
+<td>No cockpit input-thread non-terminal reads during scroll probe</td>
+<td><strong>MET</strong></td>
+<td><code>strace -ff -ttt -yy</code> on the main thread: <code>0</code> non-terminal reads for both baseline and candidate (12 terminal/IPC reads; small workload).</td>
+</tr>
+<tr>
+<td>Startup/RSS regression versus baseline (&lt;= 10%)</td>
+<td><strong>OUTSTANDING GATE — FAIL</strong></td>
+<td>All eight pre-registered metrics fail: cold p50 startup <code>+1233.5%</code> (small) / <code>+7896.7%</code> (large); warm p95 startup <code>+739.5%</code> (small) / <code>+1458.8%</code> (large); cold p50 RSS <code>+50.0%</code> / <code>+177.3%</code>; warm p95 RSS <code>+46.9%</code> / <code>+129.3%</code>.</td>
+</tr>
+<tr>
+<td>Paused collector isolation</td>
+<td><strong>MET</strong></td>
+<td>Both builds: collector state <code>T</code>, <code>0</code> refresh cycles, <code>0.0 s</code> collector CPU delta during pause window; <code>observations_delta == 0</code>; paused check <code>passed: true</code>.</td>
+</tr>
+<tr>
+<td>Idle archive / collector budgets (proposed, see below)</td>
+<td><strong>PARTIAL</strong></td>
+<td>Archive idle CPU <code>0.4%</code> / <code>0.6%</code> and <code>0</code> decoded paints (within proposed &lt;=1% CPU and no periodic paint gate), but candidate performs hidden background reads (~1.06 MiB small, ~2.86 MiB large over the 5 s archive window) and holds <code>+2</code> file descriptors; see blockers. Collector idle cycles match 100 ms cadence (46–48 in 5 s); collector CPU <code>0.8%</code> / <code>2.2%</code> versus <code>0.4%</code> / <code>1.8%</code> baseline.</td>
+</tr>
+<tr>
+<td>Release decision</td>
+<td><strong>BLOCKED</strong></td>
+<td>Startup/RSS gate is an explicit outstanding release blocker. Do not waive; the failing path needs resolution before candidate performance claims.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The gate evaluator over the merged full report returns <code>overall: failures_present</code>, <code>run_eligible_for_candidate_claims: true</code>; the failure is confined to the startup/RSS regression gate. No existing threshold was lowered.</p>
+<h2>Builds, binaries, and method</h2>
+<p>Release builds were compiled separately in external target directories, never in existing checkouts:</p>
+<pre><code class="language-sh"># candidate
+CARGO_TARGET_DIR=/tmp/opencode/agenturm-8gr-target-e3-candidate \
+  bash /home/abhishekash/abhi-codes/agentic/agenturm-tools/run-cargo.sh \
+  cargo build --release -p agenturm-app --bin agenturm \
+  -p agenturm-plugin-host --bin agenturm-plugin-host --locked
+
+# pinned baseline (disposable git archive extraction)
+git archive 9d65937daff73dcfde59098bef606e9613b1aa3f | tar -x -C /tmp/opencode/agenturm-8gr-src-e3-baseline
+CARGO_TARGET_DIR=/tmp/opencode/agenturm-8gr-target-e3-baseline \
+  bash /home/abhishekash/abhi-codes/agentic/agenturm-tools/run-cargo.sh \
+  cargo build --release -p agenturm-app --bin agenturm \
+  -p agenturm-plugin-host --bin agenturm-plugin-host --locked
+</code></pre>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Label</th>
+<th>Source commit</th>
+<th>Binary</th>
+<th style="text-align:right">Size</th>
+<th>SHA-256</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>baseline</td>
+<td><code>9d65937daff73dcfde59098bef606e9613b1aa3f</code></td>
+<td><code>agenturm 0.3.32</code> release</td>
+<td style="text-align:right">32,470,688 B</td>
+<td><code>7e4e15c5439b7efae8ec812ebb4e5f30b364e88a0e89571c2215c1dba3a093c9</code></td>
+</tr>
+<tr>
+<td>candidate</td>
+<td><code>b744c61f91d2d710d8725c60701812af5817dfcd</code></td>
+<td><code>agenturm 0.3.32</code> release</td>
+<td style="text-align:right">34,908,248 B</td>
+<td><code>c898c393c07196e31ae2853259729f25c38fa5132b9bfaef0bb878bdf9c0f638</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>Both builds share the same <code>agenturm-plugin-host</code> binary (<code>16c9eb4dd8c5126ffda519673949f5c3047b3243a3918bc80348199b05645155</code>). The B8 harness script was read from the candidate worktree (the pinned base predates it); report <code>metadata.git</code> therefore shows <code>b744c61f</code> for both runs, while <code>metadata.label</code> and the binary SHA identify which build was measured. The pinned A1 baseline artifact was consulted for context only; no release resource claim is drawn from it.</p>
+<h3>Harness adjustments, disclosed in full</h3>
+<p>The stock <code>scripts/usability/decision_load.py</code> CLI could not produce a comparable candidate run on the stock fixture:</p>
+<ul>
+<li>The stock adapter emits only <code>usage</code> observations. With that usage-only history the candidate default decision-first Home rendered only <code>Capture attention · 18 items · existing review view · 0 show all runs</code> and had no <code>› </code> selectable row, so <code>wait_roster</code> timed out (<code>--smoke</code> failure log). Stock baseline <code>--smoke</code> succeeds.</li>
+<li>A stock unmodified full run also hit the harness's 163.6 s fixture-seeding timeout while seeding the 1,000,000-observation large fixture on this shared host. Fixture seeding happens entirely before any timed interval.</li>
+</ul>
+<p>For the actual matched measurements, a disposable wrapper executed the unmodified <code>decision_load.py</code> scenario functions, sampling, report schema and gate evaluator with two disclosed adjustments:</p>
+<ol>
+<li><strong>Fixture seed timeout only:</strong> raised to 1200 s (no timed parameter changed). Observed seed times were <code>3.703 s</code> (small) and <code>340.532 s</code> (large).</li>
+<li><strong>Decision-bearing synthetic adapter:</strong> the last <code>sessions</code> events of each source (one lifecycle <code>state: &quot;running&quot;</code> event per synthetic session, placed at the end so it remains inside the candidate's 500-observation per-session page window) were emitted as <code>lifecycle</code> instead of <code>usage</code>. Total observation counts, session/source counts, seed, protocol, scenario parameters, cache classes, sampling and report schema are unchanged. Both baseline and candidate ran identical cloned fixtures for both sizes.</li>
+</ol>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload</th>
+<th style="text-align:right">Requested/retained</th>
+<th style="text-align:right">Sessions</th>
+<th style="text-align:right">Sources</th>
+<th>Fixture digest</th>
+<th style="text-align:right">DB bytes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>small</td>
+<td style="text-align:right">20,000 / 20,000</td>
+<td style="text-align:right">200</td>
+<td style="text-align:right">4</td>
+<td><code>b60916a0ef9fa942b334603eeb44e8f532c09391bd6b9bdc2da46ff8dc7ccd40</code></td>
+<td style="text-align:right">14,540,800</td>
+</tr>
+<tr>
+<td>large</td>
+<td style="text-align:right">1,000,000 / 1,000,000</td>
+<td style="text-align:right">400</td>
+<td style="text-align:right">16</td>
+<td><code>73e802e49cb0038d9b6aa6f094253bd0ef4e1ed29570d9a2034a62e04dde6068</code></td>
+<td style="text-align:right">705,556,480</td>
+</tr>
+</tbody>
+</table></div>
+<p>Scenario parameters were the harness defaults: <code>80x24</code>, seed <code>35035</code>, <code>5</code> cold runs, <code>20</code> warm runs after <code>1</code> warmup, <code>40</code> Down/Up scroll keys, <code>2.0 s</code> scroll window, <code>5.0 s</code> idle window, <code>0.25 s</code> resource sampling, <code>100 ms</code> collector interval, <code>80/s</code> ingestion target, <code>60 s</code> timeout. Cold evicts only synthetic history DB/WAL/SHM with <code>posix_fadvise(POSIX_FADV_DONTNEED)</code>; executables, shared libraries and filesystem metadata remain warm (this is not root <code>drop_caches</code>).</p>
+<p>Small and large chunks were run separately against fresh clones of the matched fixtures, with paired baseline/candidate order. The shared host ran other build/test jobs concurrently; the one-minute load average recorded at the end of each chunk was <code>3.43</code> (baseline small), <code>3.52</code> (candidate small), <code>7.16</code> (baseline large), <code>5.08</code> (candidate large). Raw JSON reports include raw samples, MAD and deterministic 90% bootstrap CIs for p95; generated measurements are retained outside the repository and are not committed. PTY timings measure decoded terminal cell changes, not terminal-emulator presentation latency; UI paint counters are decoded PTY changes, not internal UI refresh counters.</p>
+<h2>Startup and RSS</h2>
+<p>Gate evaluation uses warm p95 (<code>startup_warm_p95_ms</code>, <code>rss_peak_warm_p95_bytes</code>) and cold median (<code>startup_cold_p50_ms</code>, <code>rss_peak_cold_p50_bytes</code>), each allowed at most a 10% regression versus the comparable baseline. All eight fail.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload / cache</th>
+<th>Metric</th>
+<th style="text-align:right">Baseline</th>
+<th style="text-align:right">Candidate</th>
+<th style="text-align:right">Delta</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>small / cold</td>
+<td>first selectable roster p50</td>
+<td style="text-align:right">15.56 ms</td>
+<td style="text-align:right">207.53 ms</td>
+<td style="text-align:right"><strong>+1233.5%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>small / cold</td>
+<td>first selectable roster p95</td>
+<td style="text-align:right">27.87 ms</td>
+<td style="text-align:right">208.33 ms</td>
+<td style="text-align:right">+647.5%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>small / cold</td>
+<td>RSS peak p50 (VmHWM)</td>
+<td style="text-align:right">15.49 MiB</td>
+<td style="text-align:right">23.23 MiB</td>
+<td style="text-align:right"><strong>+50.0%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>small / cold</td>
+<td>RSS peak p95</td>
+<td style="text-align:right">15.64 MiB</td>
+<td style="text-align:right">23.27 MiB</td>
+<td style="text-align:right">+48.8%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>small / cold</td>
+<td>logical read p50</td>
+<td style="text-align:right">0.35 MiB</td>
+<td style="text-align:right">16.04 MiB</td>
+<td style="text-align:right">+4500.7%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>small / warm</td>
+<td>first selectable roster p50</td>
+<td style="text-align:right">15.03 ms</td>
+<td style="text-align:right">126.55 ms</td>
+<td style="text-align:right">+741.8%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>small / warm</td>
+<td>first selectable roster p95</td>
+<td style="text-align:right">15.38 ms</td>
+<td style="text-align:right">129.10 ms</td>
+<td style="text-align:right"><strong>+739.5%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>small / warm</td>
+<td>RSS peak p50</td>
+<td style="text-align:right">15.68 MiB</td>
+<td style="text-align:right">23.12 MiB</td>
+<td style="text-align:right">+47.5%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>small / warm</td>
+<td>RSS peak p95</td>
+<td style="text-align:right">15.92 MiB</td>
+<td style="text-align:right">23.39 MiB</td>
+<td style="text-align:right"><strong>+46.9%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>small / warm</td>
+<td>logical read p50</td>
+<td style="text-align:right">0.37 MiB</td>
+<td style="text-align:right">16.04 MiB</td>
+<td style="text-align:right">+4256.6%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>first selectable roster p50</td>
+<td style="text-align:right">21.75 ms</td>
+<td style="text-align:right">1739.36 ms</td>
+<td style="text-align:right"><strong>+7896.7%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>first selectable roster p95</td>
+<td style="text-align:right">26.68 ms</td>
+<td style="text-align:right">3099.61 ms</td>
+<td style="text-align:right">+11518.2%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>RSS peak p50</td>
+<td style="text-align:right">14.18 MiB</td>
+<td style="text-align:right">39.32 MiB</td>
+<td style="text-align:right"><strong>+177.3%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>RSS peak p95</td>
+<td style="text-align:right">14.37 MiB</td>
+<td style="text-align:right">39.47 MiB</td>
+<td style="text-align:right">+174.7%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>logical read p50</td>
+<td style="text-align:right">0.24 MiB</td>
+<td style="text-align:right">79.25 MiB</td>
+<td style="text-align:right">+33596.7%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / cold</td>
+<td>physical read p50</td>
+<td style="text-align:right">0.26 MiB</td>
+<td style="text-align:right">45.85 MiB</td>
+<td style="text-align:right">+17417.9%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / warm</td>
+<td>first selectable roster p50</td>
+<td style="text-align:right">16.86 ms</td>
+<td style="text-align:right">209.39 ms</td>
+<td style="text-align:right">+1141.7%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / warm</td>
+<td>first selectable roster p95</td>
+<td style="text-align:right">23.90 ms</td>
+<td style="text-align:right">372.49 ms</td>
+<td style="text-align:right"><strong>+1458.8%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>large / warm</td>
+<td>RSS peak p50</td>
+<td style="text-align:right">16.89 MiB</td>
+<td style="text-align:right">39.46 MiB</td>
+<td style="text-align:right">+133.6%</td>
+<td>observation</td>
+</tr>
+<tr>
+<td>large / warm</td>
+<td>RSS peak p95</td>
+<td style="text-align:right">17.37 MiB</td>
+<td style="text-align:right">39.83 MiB</td>
+<td style="text-align:right"><strong>+129.3%</strong></td>
+<td><strong>FAIL</strong></td>
+</tr>
+<tr>
+<td>large / warm</td>
+<td>logical read p50</td>
+<td style="text-align:right">0.68 MiB</td>
+<td style="text-align:right">79.23 MiB</td>
+<td style="text-align:right">+7605.5%</td>
+<td>observation</td>
+</tr>
+</tbody>
+</table></div>
+<p>Warm p95 bootstrap 90% CIs: small baseline <code>[15.24, 15.85] ms</code>, candidate <code>[127.43, 129.31] ms</code>; large baseline <code>[18.95, 26.79] ms</code>, candidate <code>[210.15, 374.72] ms</code>. Candidate startup CPU at roster rose from ~<code>0.00–0.01 s</code> to <code>0.05–0.07 s</code> (small) and <code>0.18–0.46 s</code> (large). Candidate open FDs were <code>13</code> versus baseline <code>13</code> warm / <code>11</code> cold large (small cold candidate <code>13</code> vs baseline <code>13</code>); no FD leak was observed.</p>
+<h2>Scroll responsiveness, refresh counts, and pressure</h2>
+<p>All scroll gates pass, including paused collector isolation. Latency is key-to-paint from PTY key write to decoded selected-row change.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload / scenario</th>
+<th style="text-align:right">Baseline p50 / p95</th>
+<th style="text-align:right">Candidate p50 / p95</th>
+<th>Candidate p95 90% CI</th>
+<th style="text-align:right">n</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>small / scroll ingest</td>
+<td style="text-align:right">2.41 / 2.46 ms</td>
+<td style="text-align:right">6.20 / 12.44 ms</td>
+<td>[7.27, 12.99] ms</td>
+<td style="text-align:right">40</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>small / scroll paused</td>
+<td style="text-align:right">2.45 / 2.85 ms</td>
+<td style="text-align:right">2.79 / 2.99 ms</td>
+<td>[2.93, 3.31] ms</td>
+<td style="text-align:right">40</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>large / scroll ingest</td>
+<td style="text-align:right">6.52 / 12.58 ms</td>
+<td style="text-align:right">2.46 / 3.22 ms</td>
+<td>[2.62, 4.71] ms</td>
+<td style="text-align:right">40</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>large / scroll paused</td>
+<td style="text-align:right">6.21 / 9.92 ms</td>
+<td style="text-align:right">2.32 / 2.58 ms</td>
+<td>[2.54, 3.09] ms</td>
+<td style="text-align:right">40</td>
+<td><strong>PASS</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>The large baseline scroll tails were noisier on the shared host; both remain far below the 100 ms gate. Paused checks passed on all four runs (<code>collector_process_state: T</code>, <code>collector_refresh_cycles_delta: 0</code>, collector CPU delta <code>0.0 s</code>).</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload / scenario</th>
+<th style="text-align:right">Collector cycles</th>
+<th style="text-align:right">Obs delta (of 160 appended)</th>
+<th style="text-align:right">UI paint events</th>
+<th>Cockpit CPU / RSS</th>
+<th>Collector CPU / logical read</th>
+<th style="text-align:right">Cockpit wakeups/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>small ingest, baseline</td>
+<td style="text-align:right">18</td>
+<td style="text-align:right">160</td>
+<td style="text-align:right">63</td>
+<td>8.37% / 16.33 MiB</td>
+<td>8.84% / 61.1 MiB/s</td>
+<td style="text-align:right">40.45</td>
+</tr>
+<tr>
+<td>small ingest, candidate</td>
+<td style="text-align:right">17</td>
+<td style="text-align:right">160</td>
+<td style="text-align:right">40</td>
+<td>12.09% / 25.82 MiB</td>
+<td>14.42% / 57.8 MiB/s</td>
+<td style="text-align:right">66.03</td>
+</tr>
+<tr>
+<td>small paused, baseline</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">40</td>
+<td>1.50% / 16.42 MiB</td>
+<td>0.00% / 0</td>
+<td style="text-align:right">31.00</td>
+</tr>
+<tr>
+<td>small paused, candidate</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">40</td>
+<td>1.50% / 23.29 MiB</td>
+<td>0.00% / 0</td>
+<td style="text-align:right">30.50</td>
+</tr>
+<tr>
+<td>large ingest, baseline</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">96</td>
+<td style="text-align:right">49</td>
+<td>6.51% / 18.52 MiB</td>
+<td>74.40% / 1.06 GiB/s</td>
+<td style="text-align:right">46.50</td>
+</tr>
+<tr>
+<td>large ingest, candidate</td>
+<td style="text-align:right">4</td>
+<td style="text-align:right">120</td>
+<td style="text-align:right">40</td>
+<td>5.58% / 39.37 MiB</td>
+<td>64.17% / 1.38 GiB/s</td>
+<td style="text-align:right">34.41</td>
+</tr>
+<tr>
+<td>large paused, baseline</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">42</td>
+<td>1.50% / 18.45 MiB</td>
+<td>0.00% / 0</td>
+<td style="text-align:right">52.00</td>
+</tr>
+<tr>
+<td>large paused, candidate</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">40</td>
+<td>2.50% / 39.80 MiB</td>
+<td>0.00% / 0 (cockpit read 60 B/s)</td>
+<td style="text-align:right">32.99</td>
+</tr>
+</tbody>
+</table></div>
+<p>Ingestion achieved <code>80.0/s</code> in both builds (160 events appended over 2 s on one configured source). Candidate UI paint events under ingestion/scroll are exactly the 40 key changes; baseline paints extra background roster updates (63/49). Large collector pressure dominates the ingestion window for both builds: <code>64–74%</code> of one CPU core and <code>~1.0–1.4 GiB/s</code> logical reads, with candidate collector wakeups in that window at <code>2011/s</code> versus baseline <code>215/s</code> on large (small <code>162.7/s</code> vs <code>110.7/s</code>). Cockpit p95 still passes at <code>3.22 ms</code>; this is a reported pressure observation, not a new failed threshold. Observations delta is commit subsetting within the measured window, not lost events (<code>events_appended</code> was 160 for both).</p>
+<h2>Idle cost</h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload / process</th>
+<th>Metric</th>
+<th style="text-align:right">Baseline</th>
+<th style="text-align:right">Candidate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>small / idle archive</td>
+<td>CPU</td>
+<td style="text-align:right">0.0%</td>
+<td style="text-align:right">0.4%</td>
+</tr>
+<tr>
+<td>small / idle archive</td>
+<td>RSS peak / median</td>
+<td style="text-align:right">16.43 / 16.42 MiB</td>
+<td style="text-align:right">25.04 / 22.75 MiB</td>
+</tr>
+<tr>
+<td>small / idle archive</td>
+<td>logical read per s</td>
+<td style="text-align:right">0.0 B/s</td>
+<td style="text-align:right">211,369 B/s</td>
+</tr>
+<tr>
+<td>small / idle archive</td>
+<td>decoded paints / PTY bytes</td>
+<td style="text-align:right">2 / 271 B</td>
+<td style="text-align:right">0 / 42 B</td>
+</tr>
+<tr>
+<td>small / idle archive</td>
+<td>open FDs delta</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">+2</td>
+</tr>
+<tr>
+<td>large / idle archive</td>
+<td>CPU</td>
+<td style="text-align:right">0.2%</td>
+<td style="text-align:right">0.6%</td>
+</tr>
+<tr>
+<td>large / idle archive</td>
+<td>RSS peak / median</td>
+<td style="text-align:right">18.73 / 18.73 MiB</td>
+<td style="text-align:right">39.53 / 34.85 MiB</td>
+</tr>
+<tr>
+<td>large / idle archive</td>
+<td>logical read per s</td>
+<td style="text-align:right">1,638 B/s</td>
+<td style="text-align:right">572,628 B/s</td>
+</tr>
+<tr>
+<td>large / idle archive</td>
+<td>decoded paints / PTY bytes</td>
+<td style="text-align:right">2 / 271 B</td>
+<td style="text-align:right">0 / 56 B</td>
+</tr>
+<tr>
+<td>large / idle archive</td>
+<td>open FDs delta</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">+2</td>
+</tr>
+<tr>
+<td>small / idle collector</td>
+<td>cycles / per s</td>
+<td style="text-align:right">50 / 10.0</td>
+<td style="text-align:right">48 / 9.6</td>
+</tr>
+<tr>
+<td>small / idle collector</td>
+<td>CPU</td>
+<td style="text-align:right">0.4%</td>
+<td style="text-align:right">0.8%</td>
+</tr>
+<tr>
+<td>small / idle collector</td>
+<td>RSS peak / median</td>
+<td style="text-align:right">11.43 / 11.31 MiB</td>
+<td style="text-align:right">11.68 / 11.54 MiB</td>
+</tr>
+<tr>
+<td>small / idle collector</td>
+<td>logical read / write per s</td>
+<td style="text-align:right">4,080 / 15,479 B/s</td>
+<td style="text-align:right">3,915 / 14,853 B/s</td>
+</tr>
+<tr>
+<td>small / idle collector</td>
+<td>wakeups per s</td>
+<td style="text-align:right">79.59</td>
+<td style="text-align:right">84.36</td>
+</tr>
+<tr>
+<td>large / idle collector</td>
+<td>cycles / per s</td>
+<td style="text-align:right">47 / 9.4</td>
+<td style="text-align:right">46 / 9.2</td>
+</tr>
+<tr>
+<td>large / idle collector</td>
+<td>CPU</td>
+<td style="text-align:right">1.8%</td>
+<td style="text-align:right">2.2%</td>
+</tr>
+<tr>
+<td>large / idle collector</td>
+<td>RSS peak / median</td>
+<td style="text-align:right">12.32 / 12.12 MiB</td>
+<td style="text-align:right">11.79 / 11.67 MiB</td>
+</tr>
+<tr>
+<td>large / idle collector</td>
+<td>logical read / write per s</td>
+<td style="text-align:right">15,488 / 53,880 B/s</td>
+<td style="text-align:right">15,161 / 52,741 B/s</td>
+</tr>
+<tr>
+<td>large / idle collector</td>
+<td>wakeups per s</td>
+<td style="text-align:right">269.15</td>
+<td style="text-align:right">183.99</td>
+</tr>
+</tbody>
+</table></div>
+<p>No process exceeded <code>leak_ok</code> thresholds (FDS end &lt;= start + 2). Physical IO per second was unavailable on this host for idle windows (<code>/proc/&lt;pid&gt;/io</code> physical counters returned null); logical <code>rchar/wchar</code> deltas are reported. <code>idle_collector</code> threads peak at 17 for large and 5 for small, matching configured source count plus host threads.</p>
+<h2>Input-thread probe</h2>
+<p>Baseline and candidate small-workload probes both completed (<code>available: true</code>, <code>status: ok</code>, strace <code>-ff -ttt -yy</code> on the main thread; probe window <code>0.333 s</code> / <code>0.331 s</code>, 12 scroll keys). Counts: fixture history reads <code>0</code>, fixture source reads <code>0</code>, fixture other reads <code>0</code>, other file reads <code>0</code>, terminal/IPC reads <code>12</code>, <strong>non-terminal reads <code>0</code></strong> for both. Threshold is <code>0</code>; <strong>PASS</strong>. The harness probes only the first workload (small) by design.</p>
+<h2>Investigation: refresh storms, per-owner reads, stale work, and pressure</h2>
+<h3>1. Startup read amplification and RSS blocker (failing gate)</h3>
+<p>The candidate made decision-first Home the default startup path (<code>crates/applications/agenturm-app/src/lib.rs:2301</code>, <code>decision_home: true</code>; initial request at <code>crates/applications/agenturm-ui/src/workspace.rs:7016</code>, <code>:7062</code>, <code>:7079</code>). The initial <code>WorkspaceRequest::DecisionHome</code> response is built synchronously in the reader lane by <code>load_decision_page</code> (<code>crates/applications/agenturm-app/src/lib.rs:2462-2478</code>, <code>crates/applications/agenturm-app/src/decision_page.rs:427</code>), followed by review/visit projections before any row is painted.</p>
+<p><code>load_decision_page</code> reads up to <code>MAX_INBOX_SESSIONS = 24</code> sessions and, for each session, calls <code>read_session_observations</code> with <code>INBOX_OBSERVATION_LIMIT = 500</code> in a sequential loop (<code>crates/applications/agenturm-app/src/evidence_inbox_page.rs:61-62</code>; <code>crates/applications/agenturm-app/src/decision_page.rs:439-505</code>, <code>:1270-1289</code>, <code>:1298-1316</code>). That is up to 24 bounded per-session observation queries (up to 12,000 observation rows) plus enrichment (<code>enrich_session_catalog</code> at <code>decision_page.rs:482</code>) before the first selectable row. Measured effect: startup logical reads <code>0.35 -&gt; 16.04 MiB</code> (small) and <code>0.24 -&gt; 79.25 MiB</code> (large), cold physical reads <code>0.26 -&gt; 45.85 MiB</code> (large), warm p95 latency <code>15.38 -&gt; 129.10 ms</code> (small) and <code>23.90 -&gt; 372.49 ms</code> (large), and RSS peak <code>15.92 -&gt; 23.39 MiB</code> (small) and <code>17.37 -&gt; 39.83 MiB</code> (large). The pinned baseline's default Agents Home publishes the basic roster preview first via the progressive roster path (<code>crates/applications/agenturm-app/src/lib.rs:2218-2241</code>, <code>:2576</code>), so its first selectable row is not gated on these observation reads.</p>
+<p><strong>Blocker:</strong> default startup path <code>workspace.rs:7079</code> -&gt; <code>lib.rs:2462</code> -&gt; <code>decision_page.rs:427</code> is over the pre-registered 10% startup/RSS gate on every comparable metric. <strong>Required resolution:</strong> restore progressive first-row rendering (publish basic decision rows before observation enrichment/details) and/or replace the 24 sequential per-session observation reads with a bounded summary/index projection or lazy per-owner read; keep startup and RSS within 10% of the comparable baseline, or record a validated exception — no exception exists today.</p>
+<h3>2. Per-owner / per-session read path</h3>
+<p>The decision page bounds the page at 24 sessions and 500 observations per session, but expands rows into up to 128 exact owners in memory (<code>crates/applications/agenturm-app/src/decision_page.rs:96</code> <code>MAX_INBOX_OWNERS</code>, loop around <code>:560-602</code>) and re-filters the session observations per owner (<code>refs_owned</code> filter). The expensive database work is per session, not per owner, and repeats on every refresh request; owner expansion itself does in-memory filtering over the same observation slice. With the measured <code>16.04 MiB</code> / <code>79.25 MiB</code> logical reads per startup, this path is the primary per-owner/per-session read cost to bound alongside startup.</p>
+<h3>3. Background roster refresh storm and stale Decision Home (outstanding blocker)</h3>
+<p>The history watcher polls <code>PRAGMA data_version</code> every 250 ms and raises <code>RosterWakeSignal</code> on every committed change (<code>crates/applications/agenturm-app/src/history_change_watch.rs:9-37</code>). <code>refresh_roster_if_due</code> runs on every frame while decision-first Home is active after its initial request resolves: its guard excludes only <code>browsing_requests</code>, <code>inbox_state</code>, and pending changes, not an active <code>decision_home</code> (<code>crates/applications/agenturm-ui/src/workspace.rs:1539-1560</code>, <code>roster_active</code> at <code>:1596-1605</code>). On wake it requests a full <code>Sessions(None)</code> roster load (<code>workspace.rs:1567-1572</code>), and its result is applied only to <code>self.agents</code> in <code>finish_refresh</code> (<code>workspace.rs:1831-1880</code>), never to the decision-first Home state. Meanwhile <code>DecisionHome</code> itself is replaced only by explicit <code>R</code>/navigation requests (<code>workspace.rs:3948-3957</code>).</p>
+<p>Consequences measured here:</p>
+<ul>
+<li><strong>Hidden work while idle/paused:</strong> candidate archive idle logical reads were <code>211,369 B/s</code> (small) and <code>572,628 B/s</code> (large) over the 5 s window (~1.06 MiB / 2.86 MiB) versus <code>0</code> / <code>1,638 B/s</code> baseline; CPU <code>0.4%</code> / <code>0.6%</code> versus <code>0.0%</code> / <code>0.2%</code>. Large paused-collector cockpit logical reads were <code>1,429,338 B/s</code> over the 2 s window (~2.86 MiB) versus <code>60 B/s</code> baseline. This is consistent with a periodic full roster refresh while Decision Home is displayed and gains nothing for the visible decision rows.</li>
+<li><strong>Under ingestion:</strong> candidate small scroll-ingest cockpit wakeups rose to <code>66.03/s</code> vs <code>40.45/s</code> baseline and cockpit CPU to <code>12.09%</code> vs <code>8.37%</code> (collector CPU also <code>14.42%</code> vs <code>8.84%</code>); candidate UI paints stayed at the 40 key changes while baseline painted 63/49 including background roster updates. On large, candidate wakeups were lower (<code>34.41/s</code> vs <code>46.50/s</code>) amid high host load, but background roster reloads still occur on every wake path.</li>
+<li><strong>Stale view:</strong> because <code>finish_refresh</code> never updates decision Home and <code>DecisionHome</code> has no wake-triggered refresh, live ingestion does not refresh the displayed decision rows until the operator presses <code>R</code> (<code>workspace.rs:3948-3957</code>). The off-thread coalescing/generation-fencing <code>DecisionLoader</code> exists (<code>crates/applications/agenturm-app/src/decision_loader.rs:492-618</code>) but is still marked <code>#![allow(dead_code)]</code> (<code>:20</code>) and has no callers outside its module.</li>
+</ul>
+<p><strong>Blocker:</strong> <code>workspace.rs:1539-1572</code> + <code>:1831-1880</code> + <code>:3948-3957</code>. <strong>Required resolution:</strong> suppress roster/Agents refreshes while decision-first Home is the active view, or route the coalesced roster wake into a generation-fenced Decision Home refresh so displayed rows are not stale; wire or remove the unused <code>DecisionLoader</code>. Proposed gate: zero hidden roster-load IO while Decision Home is idle, and a visible Decision Home refresh after a committed ingestion change without requiring manual <code>R</code>.</p>
+<h3>4. Pressure and side effects</h3>
+<ul>
+<li>Collector pressure under large ingestion is high for both builds (<code>64–74%</code> CPU, <code>~1.0–1.4 GiB/s</code> logical reads, 16 sources); the candidate build does not introduce this pressure, and cockpit key-to-paint remains <code>3.22 ms</code> p95. The large candidate collector wakeup spike (<code>2011/s</code> vs <code>215/s</code>) needs follow-up in the collector path if it reproduces.</li>
+<li>The candidate opens <code>DecisionVisits</code> / bookmark state during each Home load (<code>crates/applications/agenturm-app/src/decision_page.rs:1203-1225</code>, backed by <code>decision_visits.rs:436-462</code> and acknowledgement at <code>:679</code>); first-visit state may write the durable journal. Idle and paused candidate windows showed <code>+2</code> open FDs versus baseline (<code>leak_ok</code> still true) and <code>Decision Home</code> always reports <code>refresh_pending: false</code> (<code>decision_page.rs:892</code>). This side effect is small compared with startup/RSS but should be checked when the load path is reduced.</li>
+<li>The stock usage-only fixture incompatibility itself is a harness/product boundary: the decision Home hides collection-attention-only history behind a banner with no selectable row. That is a precise blocker for bringing B8 stock <code>decision_load.py</code> to candidate parity: either emit decision-bearing synthetic events (as measured here) or make collection-attention items reachable/selectable; otherwise stock B8 <code>wait_roster</code> cannot measure candidate Home.</li>
+</ul>
+<h2>Proposed gates and outstanding status</h2>
+<p>Pre-registered B8 gates are unchanged and remain authoritative:</p>
+<ol>
+<li><code>p95_key_to_paint_ms &lt; 100</code> under ingestion and paused collector — <strong>MET</strong> on small/large (candidate max <code>12.44 ms</code>).</li>
+<li><code>no_input_thread_reads == 0</code> — <strong>MET</strong> on the small probe.</li>
+<li><code>startup_rss_regression &lt;= 10%</code> — <strong>FAIL / OUTSTANDING</strong> (all eight metrics).</li>
+</ol>
+<p>Proposed follow-up gates (not yet satisfied or existing thresholds lowered):</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Proposed gate</th>
+<th>Threshold</th>
+<th>Observed status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Idle archive responsiveness</td>
+<td>cockpit CPU &lt;= 1% of one core; no periodic decoded repaint after settle</td>
+<td>Candidate <code>0.4%</code> / <code>0.6%</code>, <code>0</code> paints: <strong>MET</strong>; hidden read IO and <code>+2</code> FDs still open blocker.</td>
+</tr>
+<tr>
+<td>Idle collector cost</td>
+<td>no &gt; 1 percentage-point CPU regression and cycles within 10% of 100 ms cadence</td>
+<td>Candidate <code>+0.4 pp</code> CPU and <code>9.2–9.6</code> cycles/s: <strong>MET</strong>.</td>
+</tr>
+<tr>
+<td>Background work while Decision Home is active</td>
+<td>zero roster-load reads while idle or paused; no hidden refresh storm</td>
+<td><strong>FAIL</strong> (<code>211–573 KB/s</code> idle archive, <code>1.43 MB/s</code> large paused; code path above).</td>
+</tr>
+<tr>
+<td>Decision Home freshness</td>
+<td>committed ingestion change becomes visible without manual <code>R</code></td>
+<td><strong>FAIL</strong> by code path (<code>finish_refresh</code> updates only Agents; explicit <code>R</code> only).</td>
+</tr>
+<tr>
+<td>Decision Home startup/RSS</td>
+<td>&lt;= 10% versus pinned default launch</td>
+<td><strong>FAIL</strong> (<code>+46.9–177.3%</code> RSS, <code>+739.5–7896.7%</code> latency).</td>
+</tr>
+</tbody>
+</table></div>
+<p>Release disposition: <strong>startup/RSS and hidden background refresh/stale decision view are outstanding gates</strong>. The candidate must resolve or explicitly gate the failing paths above before a responsiveness claim is made. No threshold was relaxed and no metric was guessed.</p>
+<h2>Limitations</h2>
+<ul>
+<li>Synthetic, deterministic metadata histories only; no operator database, prompt, transcript, tool output, native provider, network or live service was read.</li>
+<li>Linux x86-64 only; no native macOS/Windows measurement, no terminal-emulator presentation latency, no human participants or productivity measurement.</li>
+<li>Shared host with concurrent build/test jobs; end-of-chunk 1-minute load averages were <code>3.43–7.16</code> on 8 logical CPUs. Raw samples, MAD and deterministic bootstrap 90% CIs are retained in the non-committed raw JSON reports; shared-host noise can widen tails (especially large baseline scroll).</li>
+<li>Cold class evicts history DB/WAL/SHM only with <code>posix_fadvise</code>; executable, shared libraries and metadata remain warm; root <code>drop_caches</code> was not used. Fixture setup/backfill/checkpointing and seeding are outside timed intervals, though two wrapper adjustments were needed for the stock corpus (seed timeout and decision-bearing lifecycle-at-end adapter, disclosed above).</li>
+<li>Baseline and candidate defaults are different Home products (classic Agents versus decision-first Home) measured under matched workload/counts/seed/settings; this is a default-launch responsiveness comparison, not a same-component microbenchmark. Large and small chunks ran in separate harness invocations against fresh cloned fixtures; host load and generator differ from a single-process run.</li>
+<li>The wrapper changed only fixture seeding timeout and adapter event kinds for measurement; it did not change timing code, sampling, scenario code, gate thresholds, or the report evaluator. Raw generated reports are not committed.</li>
+</ul>
+<footer><a href="decision-performance.md">Markdown source</a> · Decision-first Home E3 performance report (synthetic local evidence only)</footer></main></body></html>
