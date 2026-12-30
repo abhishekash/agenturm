@@ -1399,6 +1399,8 @@ struct Workspace {
     decision_source_failed: bool,
     decision_saved: bool,
     decision_loaded: bool,
+    decision_full_loaded: bool,
+    decision_selection_touched: bool,
     refresh_coordinator: DecisionRefreshCoordinator,
     next_refresh_generation: u64,
     active_refresh_generation: Option<u64>,
@@ -1464,6 +1466,8 @@ impl Workspace {
             decision_source_failed: false,
             decision_saved: false,
             decision_loaded: false,
+            decision_full_loaded: false,
+            decision_selection_touched: false,
             refresh_coordinator: DecisionRefreshCoordinator::new(),
             next_refresh_generation: 0,
             active_refresh_generation: None,
@@ -2124,6 +2128,8 @@ impl Workspace {
                 self.decision_source_failed = true;
                 self.decision_saved = self.source == WorkspaceSource::Archive;
                 self.decision_loaded = true;
+                self.decision_full_loaded = false;
+                self.decision_selection_touched = false;
                 self.home.active = true;
                 self.message = Some(public_diagnostic(error, "Could not load decision history"));
                 self.finish_decision_refresh(true);
@@ -2545,6 +2551,8 @@ impl Workspace {
                 self.decision_sessions_loaded = 0;
                 self.decision_source_failed = false;
                 self.decision_loaded = false;
+                self.decision_full_loaded = false;
+                self.decision_selection_touched = false;
                 self.message = None;
                 if home && evidence_inbox_opt_in() {
                     self.request(
@@ -4061,6 +4069,7 @@ impl Workspace {
                     )
             );
             if candidate_key {
+                self.decision_selection_touched = true;
                 if matches!(code, KeyCode::Char('r' | 'R')) {
                     self.manual_decision_refresh_notice = true;
                     self.refresh_coordinator.note_manual_refresh();
@@ -6037,8 +6046,14 @@ impl Workspace {
         self.decision_source_failed = source_failed;
         self.decision_saved = saved;
         self.decision_loaded = true;
+        let adopt_full_selection = !self.decision_full_loaded
+            && !self.decision_selection_touched
+            && self.decision_review.is_none();
         if let Some(presenter) = self.decision_home.as_mut() {
             presenter.update(input);
+            if adopt_full_selection && let Some(owner) = selected_owner {
+                presenter.select_owner(&evidence_inbox::DecisionOwnerKey::Owner(owner));
+            }
         } else {
             let mut presenter = evidence_inbox::decision_home::DecisionHomePresenter::new(input);
             presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
@@ -6054,6 +6069,7 @@ impl Workspace {
             }
             self.decision_home = Some(presenter);
         }
+        self.decision_full_loaded = true;
         if let Some(health) = self.decision_health.as_mut() {
             let origin = self
                 .decision_home

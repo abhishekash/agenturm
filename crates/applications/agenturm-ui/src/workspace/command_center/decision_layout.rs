@@ -894,7 +894,14 @@ fn render_list(
     }
     let selected = state.selected.min(home.len() - 1);
     state.selected = selected;
-    let mut start = state.offset.min(selected);
+    // A progressive update can move the selected exact owner upward after its
+    // section changed. Keep one preceding row/heading in view instead of
+    // starting at the selected row and hiding its section context.
+    let mut start = if selected < state.offset {
+        selected.saturating_sub(1)
+    } else {
+        state.offset.min(selected)
+    };
     let mut plan = build_window(home, width, height, start, selected);
     while !plan.included_selected && start < selected {
         start += 1;

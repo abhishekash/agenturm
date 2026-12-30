@@ -148,6 +148,10 @@ pub struct DecisionInput<'a> {
     pub change_evidence: Option<ChangeEvidence>,
     pub route: InboxNativeReturn,
     pub history_truncated: bool,
+    /// True for the bounded first-paint summary where checks and verification
+    /// have not been loaded yet. Completion copy must stay explicitly pending
+    /// instead of claiming that no check result exists.
+    pub evidence_pending: bool,
 }
 
 impl<'a> DecisionInput<'a> {
@@ -162,6 +166,7 @@ impl<'a> DecisionInput<'a> {
             change_evidence: None,
             route: InboxNativeReturn::Unknown,
             history_truncated: false,
+            evidence_pending: false,
         }
     }
 
@@ -202,6 +207,11 @@ impl<'a> DecisionInput<'a> {
 
     pub fn with_truncated_history(mut self, truncated: bool) -> Self {
         self.history_truncated = truncated;
+        self
+    }
+
+    pub fn with_evidence_pending(mut self, pending: bool) -> Self {
+        self.evidence_pending = pending;
         self
     }
 }
@@ -508,6 +518,19 @@ fn recorded_tool_failed_copy(input: &DecisionInput<'_>) -> DecisionCopy {
 
 fn completed_copy(input: &DecisionInput<'_>) -> DecisionCopy {
     let edit = input.change_evidence.map(EditProvenance::from_evidence);
+    if input.evidence_pending {
+        return DecisionCopy {
+            status: "Check pending",
+            reason: "Checks and verification are still loading for this completed run.".into(),
+            availability: "Indexed lifecycle summary only; checks are not loaded yet.".into(),
+            next_step: "Wait for the evidence check before relying on completion.".into(),
+            edit,
+            details: vec![
+                detail("Kind", "agent completed"),
+                detail("Check result", "pending"),
+            ],
+        };
+    }
     let stale = matches!(
         input.candidate.kind,
         ExceptionKind::AgentCompletedWithStaleCheck

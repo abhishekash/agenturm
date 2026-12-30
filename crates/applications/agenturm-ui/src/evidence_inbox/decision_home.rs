@@ -950,6 +950,7 @@ fn copy_for_item(
     let facts = &entry.facts;
     let mut decision = DecisionInput::new(&entry.candidate)
         .with_route(item.native_return.clone())
+        .with_evidence_pending(input.refresh_pending)
         .with_truncated_history(
             input.history_truncated || item.evidence_truncated || facts.history_truncated,
         );
