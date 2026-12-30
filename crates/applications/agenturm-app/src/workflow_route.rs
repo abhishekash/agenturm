@@ -11,6 +11,7 @@ pub(super) use terminal_route::{
 };
 
 mod terminal_route;
+pub(crate) mod decision_return;
 
 const INVALID_RESUME: &str =
     "This request has no verifiable native resume command for its provider or session identifier.";
