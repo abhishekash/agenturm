@@ -1,56 +1,32 @@
-//! Off-thread, generation-fenced reads for the opt-in decision Home surface.
+//! Progressive, generation-fenced reads for the opt-in decision Home surface.
 //!
-//! This module reuses the bounded inbox page sources (`HistoryReader`,
-//! `roster_refresh`, and the existing session-summary/capture-quality
-//! projections) without adding provider-specific branches. The initial page
-//! keeps the existing 24-session / 500-observation bounds, and exposes both
-//! continuation and truncation so a 25th session is reachable and a 501st
-//! event is disclosed rather than silently omitted.
+//! All database work happens inside [`load_decision_progressively`], which
+//! callers invoke only on the existing off-thread foreground reader lane. It
+//! reuses the bounded indexed summary page
+//! ([`load_decision_summary_page`]) for first useful paint, publishes that
+//! summary through the caller-supplied callback, then loads the complete
+//! evidence page ([`load_decision_page`]) and returns it. Nothing in this
+//! module spawns a second worker or touches a store from polling or UI code.
 //!
-//! All database work runs either on the dedicated loader worker or - when the
-//! integration owner prefers the existing app reader lane - inside the
-//! caller-supplied off-thread reader. `DecisionLoader::submit`,
-//! `try_response`, `queued_request_count`, and `DecisionHomeState::accept`
-//! never touch a store. Each worker keeps one active job and at most one
-//! coalesced replacement queued; a newer requested intent cancels every older
-//! job token. Responses carry the exact request generation, source scope,
-//! filter, owner, page cursor and snapshot so late work is rejected instead of
-//! replacing newer Home state.
+//! The generation/source/filter/owner/snapshot fence ([`DecisionHomeState`])
+//! rejects late summary or full responses instead of mixing them into newer
+//! Home state. The shared request, failure, cursor and observation-window types
+//! stay compatible with `decision_page`.
 
 #![allow(dead_code)] // Wired into the workspace by the integration owner.
 #![allow(clippy::result_large_err)] // Bounded DecisionFailure is part of the loader contract.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Instant;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use agenturm_kernel::evidence_contracts::CaptureCoverage;
-use agenturm_kernel::exception_candidates::reduce_exception_candidates;
-use agenturm_kernel::work_summary::WorkSummary;
-use agenturm_kernel::{
-    Observation, ObservationPage, ObservationPosition, ObservationQuery, ReadSnapshot, Snapshot,
-};
-use agenturm_store::{SessionPosition, SessionQuery, Store};
-use agenturm_ui::RecordedSession;
-use agenturm_ui::evidence_inbox::{
-    InboxAvailability, InboxCatalog, InboxFilter, InboxOwner, InboxOwnerKey, InboxRouteLookup,
-    InboxState,
-};
+use agenturm_kernel::{ObservationPosition, ReadSnapshot};
+use agenturm_store::SessionPosition;
+use agenturm_ui::evidence_inbox::{InboxFilter, InboxOwnerKey};
 
-use crate::evidence_inbox_page::{INBOX_OBSERVATION_LIMIT, MAX_INBOX_SESSIONS};
-use crate::roster_refresh;
-use crate::session_evidence::capture_quality::{CaptureDiagnostics, project_capture_quality};
-use crate::session_evidence::summary::project_session_summary;
-use crate::{HistoryReader, basic_session_catalog, enrich_session_catalog};
-
-/// Preserved initial Home session bound (matches the existing inbox page).
-pub(crate) const DECISION_SESSION_PAGE_LIMIT: usize = MAX_INBOX_SESSIONS;
-/// Preserved per-session observation bound (matches the existing inbox page).
-pub(crate) const DECISION_OBSERVATION_PAGE_LIMIT: usize = INBOX_OBSERVATION_LIMIT;
+use crate::HistoryReader;
+use crate::decision_page::{
+    DecisionPageModel, DecisionPageOptions, load_decision_page, load_decision_summary_page,
+};
 
 /// Exact provider/source scope for a Home read. No provider-name branching is
 /// performed: the source id is only passed to the existing store query filter.
@@ -151,39 +127,7 @@ pub(crate) struct DecisionFailure {
 }
 
 impl DecisionFailure {
-    fn source_read(source_id: Option<String>, runtime: Option<String>) -> Self {
-        Self {
-            kind: DecisionFailureKind::SourceReadFailed,
-            source_id,
-            runtime,
-            message: "Saved history source could not be read.".into(),
-        }
-    }
-
-    fn snapshot_drift(
-        expected: Option<ReadSnapshot>,
-        found: Option<ReadSnapshot>,
-        source_id: Option<String>,
-        runtime: Option<String>,
-    ) -> Self {
-        Self {
-            kind: DecisionFailureKind::SnapshotDrift { expected, found },
-            source_id,
-            runtime,
-            message: "History changed while paging; refresh Home.".into(),
-        }
-    }
-
-    fn continuation_mismatch(source_id: Option<String>) -> Self {
-        Self {
-            kind: DecisionFailureKind::ContinuationMismatch,
-            source_id,
-            runtime: None,
-            message: "History page cursor does not match the selected source.".into(),
-        }
-    }
-
-    fn cancelled(source_id: Option<String>) -> Self {
+    pub(crate) fn cancelled(source_id: Option<String>) -> Self {
         Self {
             kind: DecisionFailureKind::Cancelled,
             source_id,
@@ -217,58 +161,12 @@ pub(crate) struct DecisionObservationWindow {
     pub next: Option<DecisionObservationCursor>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DecisionPage {
-    pub state: InboxState,
-    pub snapshot_id: ReadSnapshot,
-    pub history_identity: Option<String>,
-    pub sessions_loaded: usize,
-    pub sessions_limit: usize,
-    pub sessions_truncated: bool,
-    pub next_sessions: Option<DecisionSessionCursor>,
-    pub observation_windows: Vec<DecisionObservationWindow>,
-    pub observations_truncated: bool,
-    pub source_failures: Vec<DecisionFailure>,
-}
-
-impl DecisionPage {
-    pub(crate) fn has_more_sessions(&self) -> bool {
-        self.next_sessions.is_some()
-    }
-
-    pub(crate) fn has_more_observations(&self) -> bool {
-        self.observations_truncated
-            || self
-                .observation_windows
-                .iter()
-                .any(|window| window.has_more)
-    }
-
-    pub(crate) fn observation_window(
-        &self,
-        owner: &InboxOwnerKey,
-    ) -> Option<&DecisionObservationWindow> {
-        self.observation_windows
-            .iter()
-            .find(|window| &window.owner == owner)
-    }
-
-    pub(crate) fn is_partial(&self) -> bool {
-        self.has_more_sessions() || self.has_more_observations() || !self.source_failures.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Page/failure outcomes are transient request results.
-pub(crate) enum DecisionOutcome {
-    Ready(DecisionPage),
-    Failed(DecisionFailure),
-}
-
+/// One fenced Home completion: either a pending summary page or the complete
+/// evidence page, or a safe failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecisionResponse {
     pub request: DecisionRequest,
-    pub outcome: DecisionOutcome,
+    pub outcome: Result<DecisionPageModel, DecisionFailure>,
 }
 
 impl DecisionResponse {
@@ -276,11 +174,8 @@ impl DecisionResponse {
         &self.request.key
     }
 
-    pub(crate) fn page(&self) -> Option<&DecisionPage> {
-        match &self.outcome {
-            DecisionOutcome::Ready(page) => Some(page),
-            DecisionOutcome::Failed(_) => None,
-        }
+    pub(crate) fn page(&self) -> Option<&DecisionPageModel> {
+        self.outcome.as_ref().ok()
     }
 }
 
@@ -317,11 +212,13 @@ impl DecisionStaleRejection {
 
 /// UI-side generation/source/filter/owner fence and last accepted page.
 /// `accept` performs no I/O and never lets a late response overwrite newer
-/// state.
+/// state. Both the pending summary and the complete full page for the same
+/// request are accepted in order; a stale generation or mismatched request key
+/// is rejected.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DecisionHomeState {
     key: DecisionRequestKey,
-    page: Option<DecisionPage>,
+    page: Option<DecisionPageModel>,
     failure: Option<DecisionFailure>,
     loading: bool,
     last_rejection: Option<DecisionStaleRejection>,
@@ -336,7 +233,7 @@ impl DecisionHomeState {
         &self.key
     }
 
-    pub(crate) fn page(&self) -> Option<&DecisionPage> {
+    pub(crate) fn page(&self) -> Option<&DecisionPageModel> {
         self.page.as_ref()
     }
 
@@ -439,7 +336,7 @@ impl DecisionHomeState {
         if key.owner != self.key.owner {
             return self.reject(DecisionStaleRejection::DifferentOwner);
         }
-        if let DecisionOutcome::Ready(page) = &response.outcome {
+        if let Ok(page) = &response.outcome {
             if let DecisionPageRequest::AfterSessions(cursor) = &response.request.page {
                 let expected = cursor.snapshot_id();
                 if page.snapshot_id != expected
@@ -459,11 +356,11 @@ impl DecisionHomeState {
             }
         }
         match response.outcome {
-            DecisionOutcome::Ready(page) => {
+            Ok(page) => {
                 self.page = Some(page);
                 self.failure = None;
             }
-            DecisionOutcome::Failed(failure) => {
+            Err(failure) => {
                 self.failure = Some(failure);
             }
         }
@@ -473,589 +370,63 @@ impl DecisionHomeState {
     }
 }
 
-struct DecisionJob {
-    request: DecisionRequest,
-    cancelled: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct DecisionMailbox {
-    waiting: Option<DecisionJob>,
-    closed: bool,
-}
-
-type DecisionLoad =
-    dyn FnMut(DecisionRequest, Arc<AtomicBool>) -> Option<DecisionOutcome> + Send + 'static;
-
-/// Bounded, latest-intent loader. The mailbox holds one active job and one
-/// queued replacement; the result slot holds at most one latest completion.
-/// Submitting a request cancels all older job tokens (and therefore their
-/// `with_read_cancellation` reads) and replaces any not-yet-started job.
-pub(crate) struct DecisionLoader {
-    mailbox: Arc<(Mutex<DecisionMailbox>, Condvar)>,
-    results: Arc<Mutex<Option<DecisionResponse>>>,
-    current_cancel: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl DecisionLoader {
-    /// Spawn the loader for saved history at `db`. Store opens, revision
-    /// probes, cursor reads, observation queries and projections all run on
-    /// the worker thread.
-    pub(crate) fn spawn_history(db: PathBuf) -> Result<Self, String> {
-        let mut worker = HistoryWorker::new(db);
-        Self::spawn_with(move |request, cancel| worker.load(request, cancel))
-            .map_err(|error| format!("Start decision loader failed: {error}"))
-    }
-
-    pub(crate) fn spawn_with<F>(mut load: F) -> std::io::Result<Self>
-    where
-        F: FnMut(DecisionRequest, Arc<AtomicBool>) -> Option<DecisionOutcome> + Send + 'static,
-    {
-        let mailbox = Arc::new((Mutex::new(DecisionMailbox::default()), Condvar::new()));
-        let results = Arc::new(Mutex::new(None));
-        let worker_mailbox = Arc::clone(&mailbox);
-        let worker_results = Arc::clone(&results);
-        let worker = std::thread::Builder::new()
-            .name("agenturm-decision-loader".into())
-            .spawn(move || {
-                loop {
-                    let job = {
-                        let (lock, ready) = &*worker_mailbox;
-                        let mut mailbox = lock.lock().unwrap();
-                        while mailbox.waiting.is_none() && !mailbox.closed {
-                            mailbox = ready.wait(mailbox).unwrap();
-                        }
-                        if mailbox.closed {
-                            break;
-                        }
-                        mailbox.waiting.take().unwrap()
-                    };
-                    if job.cancelled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let outcome = load(job.request.clone(), Arc::clone(&job.cancelled));
-                    if job.cancelled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Some(outcome) = outcome {
-                        let response = DecisionResponse {
-                            request: job.request,
-                            outcome,
-                        };
-                        if let Ok(mut slot) = worker_results.lock() {
-                            *slot = Some(response);
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            mailbox,
-            results,
-            current_cancel: Arc::new(AtomicBool::new(false)),
-            worker: Some(worker),
-        })
-    }
-
-    /// Enqueue a request as the newest intent, canceling any older active or
-    /// queued job and coalescing all pending refreshes into this one slot.
-    pub(crate) fn submit(&mut self, request: DecisionRequest) {
-        self.current_cancel.store(true, Ordering::Release);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.current_cancel = Arc::clone(&cancelled);
-        let (lock, ready) = &*self.mailbox;
-        if let Ok(mut mailbox) = lock.lock() {
-            if let Some(previous) = mailbox.waiting.take() {
-                previous.cancelled.store(true, Ordering::Release);
-            }
-            mailbox.waiting = Some(DecisionJob { request, cancelled });
-            ready.notify_one();
-        }
-    }
-
-    /// Cancel the current active/queued intent without enqueuing another.
-    pub(crate) fn cancel_current(&mut self) {
-        self.current_cancel.store(true, Ordering::Release);
-        let (lock, ready) = &*self.mailbox;
-        if let Ok(mut mailbox) = lock.lock() {
-            if let Some(previous) = mailbox.waiting.take() {
-                previous.cancelled.store(true, Ordering::Release);
-            }
-            ready.notify_one();
-        }
-    }
-
-    /// Non-blocking per-frame poll. Takes the latest completion, if any; it
-    /// performs no database or history work.
-    pub(crate) fn try_response(&self) -> Option<DecisionResponse> {
-        self.results.lock().ok().and_then(|mut slot| slot.take())
-    }
-
-    /// Poll one completion and apply it through the generation/source/filter/
-    /// owner/snapshot fence. `None` means no completion is ready this frame.
-    pub(crate) fn poll_into(
-        &self,
-        state: &mut DecisionHomeState,
-    ) -> Option<Result<(), DecisionStaleRejection>> {
-        self.try_response().map(|response| state.accept(response))
-    }
-
-    /// Bounded queue observation for diagnostics/tests: 0 or 1 waiting job.
-    pub(crate) fn queued_request_count(&self) -> usize {
-        self.mailbox
-            .0
-            .lock()
-            .map(|mailbox| usize::from(mailbox.waiting.is_some()))
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn result_pending(&self) -> bool {
-        self.results
-            .lock()
-            .map(|slot| slot.is_some())
-            .unwrap_or(false)
-    }
-}
-
-impl Drop for DecisionLoader {
-    fn drop(&mut self) {
-        self.current_cancel.store(true, Ordering::Release);
-        let (lock, ready) = &*self.mailbox;
-        if let Ok(mut mailbox) = lock.lock() {
-            mailbox.closed = true;
-            if let Some(job) = mailbox.waiting.take() {
-                job.cancelled.store(true, Ordering::Release);
-            }
-        }
-        ready.notify_one();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-struct DecisionCache {
-    source: DecisionSourceScope,
-    page: DecisionPage,
-}
-
-struct HistoryWorker {
-    db: PathBuf,
-    store: Option<Store>,
-    database: Option<roster_refresh::DatabaseStamp>,
-    revision: Option<(roster_refresh::Revision, Instant)>,
-    cached: Option<DecisionCache>,
-}
-
-impl HistoryWorker {
-    fn new(db: PathBuf) -> Self {
-        Self {
-            db,
-            store: None,
-            database: None,
-            revision: None,
-            cached: None,
-        }
-    }
-
-    fn open_store(&mut self) -> Result<(), DecisionFailure> {
-        let current_database = roster_refresh::database_stamp(&self.db);
-        if self.store.is_none() || self.database != current_database {
-            self.store = None;
-            self.database = None;
-            self.revision = None;
-            self.cached = None;
-            match Store::open_read_only(&self.db) {
-                Ok(store) => {
-                    self.store = Some(store);
-                    self.database = current_database;
-                }
-                Err(_) => return Err(DecisionFailure::source_read(None, None)),
-            }
-        }
-        Ok(())
-    }
-
-    fn load(
-        &mut self,
-        request: DecisionRequest,
-        cancel: Arc<AtomicBool>,
-    ) -> Option<DecisionOutcome> {
-        if cancel.load(Ordering::Acquire) {
-            return None;
-        }
-        if let Err(failure) = self.open_store() {
-            return Some(DecisionOutcome::Failed(failure));
-        }
-        let db = self.db.clone();
-        let (outcome, revision) = {
-            let store = self.store.as_ref().expect("history opened");
-            let revision = roster_refresh::Revision::read(store, &db, None);
-            if request.page == DecisionPageRequest::Newest
-                && self
-                    .cached
-                    .as_ref()
-                    .is_some_and(|cached| cached.source == request.key.source)
-                && roster_refresh::unchanged(&self.revision, revision.as_ref())
-            {
-                let mut page = self.cached.as_ref().expect("cached page").page.clone();
-                page.state.set_filter(request.key.filter);
-                return Some(DecisionOutcome::Ready(page));
-            }
-            let cancel_read = Arc::clone(&cancel);
-            let outcome = store.with_read_cancellation(cancel_read, |store| {
-                load_decision_outcome(store, &db, &request, cancel.as_ref())
-            });
-            (outcome, revision)
-        };
-        if cancel.load(Ordering::Acquire) {
-            return None;
-        }
-        if request.page == DecisionPageRequest::Newest {
-            match &outcome {
-                DecisionOutcome::Ready(page) if page.source_failures.is_empty() => {
-                    self.revision = revision.map(|revision| (revision, Instant::now()));
-                    self.cached = Some(DecisionCache {
-                        source: request.key.source.clone(),
-                        page: page.clone(),
-                    });
-                }
-                _ => {
-                    self.revision = None;
-                    self.cached = None;
-                }
-            }
-        }
-        Some(outcome)
-    }
-}
-
-/// Synchronous bounded read usable from the existing app reader lane. The
-/// caller must invoke it off the input/render thread and pass the request's
-/// cancellation flag; the worker path in this module already does both.
-pub(crate) fn load_decision_outcome(
+/// Load a decision Home page progressively on the off-thread foreground reader
+/// lane.
+///
+/// The first bounded indexed summary page is published through `publish` only
+/// when the read has not been cancelled and the callback accepts it (returns
+/// `true`); a rejected callback aborts without starting the full read. The
+/// complete evidence page is then loaded and returned. Cancellation is checked
+/// before the summary, before and after publishing it, and before and after the
+/// full read, so no stale or late response is published after cancellation and
+/// neither a summary failure nor a full-page failure is reported as success.
+/// All store reads and the `publish` call run on the caller's worker lane; this
+/// function never performs I/O on the UI thread and never spawns a thread.
+pub(crate) fn load_decision_progressively(
     store: &impl HistoryReader,
     db: &Path,
-    request: &DecisionRequest,
+    options: &DecisionPageOptions,
     cancel: &AtomicBool,
-) -> DecisionOutcome {
+    publish: &mut dyn FnMut(DecisionPageModel) -> bool,
+) -> Result<DecisionPageModel, DecisionFailure> {
+    let source_id = options.source.harness_id().map(str::to_owned);
     if cancel.load(Ordering::Acquire) {
-        return DecisionOutcome::Failed(DecisionFailure::cancelled(None));
+        return Err(DecisionFailure::cancelled(None));
     }
-    let source_id = request.key.source.harness_id().map(str::to_owned);
-    let mut page = match &request.page {
-        DecisionPageRequest::Newest => {
-            let mut query = SessionQuery::latest(DECISION_SESSION_PAGE_LIMIT);
-            query.harness_id = source_id.clone();
-            match store.query_roster_sessions(&query) {
-                Ok(page) => page,
-                Err(error) => {
-                    return DecisionOutcome::Failed(page_read_failure(&error, source_id, None));
-                }
-            }
-        }
-        DecisionPageRequest::AfterSessions(cursor) => {
-            if cursor.source != request.key.source {
-                return DecisionOutcome::Failed(DecisionFailure::continuation_mismatch(source_id));
-            }
-            let expected = cursor.snapshot_id();
-            let mut query = SessionQuery::latest(DECISION_SESSION_PAGE_LIMIT);
-            query.harness_id = source_id.clone();
-            query.before = Some(cursor.position.clone());
-            query.snapshot_id = Some(expected);
-            match store.query_roster_sessions(&query) {
-                Ok(page) => {
-                    if page.snapshot_id != expected {
-                        return DecisionOutcome::Failed(DecisionFailure::snapshot_drift(
-                            Some(expected),
-                            Some(page.snapshot_id),
-                            source_id,
-                            None,
-                        ));
-                    }
-                    page
-                }
-                Err(error) => {
-                    return DecisionOutcome::Failed(page_read_failure(
-                        &error,
-                        source_id,
-                        Some(expected),
-                    ));
-                }
-            }
-        }
-    };
-    if let Some(next) = &page.next_before
-        && next.snapshot_id != page.snapshot_id
-    {
-        return DecisionOutcome::Failed(DecisionFailure::snapshot_drift(
-            Some(page.snapshot_id),
-            Some(next.snapshot_id),
-            source_id,
-            None,
-        ));
+    let summary = load_decision_summary_page(store, db, options, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(DecisionFailure::cancelled(source_id));
+    }
+    if !publish(summary) {
+        return Err(DecisionFailure::cancelled(source_id));
     }
     if cancel.load(Ordering::Acquire) {
-        return DecisionOutcome::Failed(DecisionFailure::cancelled(source_id));
+        return Err(DecisionFailure::cancelled(source_id));
     }
-    let snapshot_id = page.snapshot_id;
-    let history_identity = store.workspace_history_identity();
-    let mut catalog = basic_session_catalog(store, &page);
-    enrich_session_catalog(store, db, &mut page, &mut catalog, false, None);
+    let full = load_decision_page(store, db, options, cancel)?;
     if cancel.load(Ordering::Acquire) {
-        return DecisionOutcome::Failed(DecisionFailure::cancelled(source_id));
+        return Err(DecisionFailure::cancelled(source_id));
     }
-    let sessions_truncated_by_bound = catalog.sessions.len() > DECISION_SESSION_PAGE_LIMIT;
-    let next_sessions = page
-        .next_before
-        .as_ref()
-        .map(|position| DecisionSessionCursor {
-            source: request.key.source.clone(),
-            position: position.clone(),
-            history_identity: history_identity.clone(),
-        });
-    let sessions: Vec<RecordedSession> = catalog
-        .sessions
-        .iter()
-        .take(DECISION_SESSION_PAGE_LIMIT)
-        .cloned()
-        .collect();
-    if cancel.load(Ordering::Acquire) {
-        return DecisionOutcome::Failed(DecisionFailure::cancelled(source_id));
-    }
-    let (evidence, failures) =
-        match collect_session_observations(&sessions, snapshot_id, cancel, |row, snapshot| {
-            read_session_observations(store, row, snapshot)
-        }) {
-            Ok(result) => result,
-            Err(failure) => return DecisionOutcome::Failed(failure),
-        };
-    let page = assemble_decision_page(
-        &sessions,
-        evidence,
-        failures,
-        snapshot_id,
-        history_identity,
-        next_sessions,
-        sessions_truncated_by_bound,
-        request.key.filter,
-    );
-    DecisionOutcome::Ready(page)
-}
-
-fn read_session_observations(
-    store: &impl HistoryReader,
-    row: &RecordedSession,
-    snapshot_id: ReadSnapshot,
-) -> Result<ObservationPage, String> {
-    let query = ObservationQuery {
-        harness_id: Some(row.harness_id.clone()),
-        session_id: Some(row.session_id.clone()),
-        before: None,
-        snapshot_id: Some(snapshot_id),
-        limit: DECISION_OBSERVATION_PAGE_LIMIT,
-    };
-    match store.query_review_history(&query, None, None) {
-        Ok(Some(page)) => Ok(page),
-        Ok(None) => store.query_observations(&query),
-        Err(error) => Err(error),
-    }
-}
-
-struct DecisionSessionEvidence {
-    row: RecordedSession,
-    observations: ObservationPage,
-}
-
-/// Read bounded per-session observation pages with per-source failure
-/// isolation. A snapshot mismatch aborts the whole page (never mix snapshots);
-/// an ordinary source read failure is recorded once for that source and the
-/// remaining sessions from that source are skipped while other sources load.
-fn collect_session_observations(
-    sessions: &[RecordedSession],
-    snapshot_id: ReadSnapshot,
-    cancel: &AtomicBool,
-    mut read: impl FnMut(&RecordedSession, ReadSnapshot) -> Result<ObservationPage, String>,
-) -> Result<(Vec<DecisionSessionEvidence>, Vec<DecisionFailure>), DecisionFailure> {
-    let mut evidence = Vec::new();
-    let mut failures = BTreeMap::<String, DecisionFailure>::new();
-    for row in sessions {
-        if cancel.load(Ordering::Acquire) {
-            return Err(DecisionFailure::cancelled(None));
-        }
-        if failures.contains_key(&row.harness_id) {
-            continue;
-        }
-        match read(row, snapshot_id) {
-            Ok(page) => {
-                if page.snapshot_id != snapshot_id {
-                    return Err(DecisionFailure::snapshot_drift(
-                        Some(snapshot_id),
-                        Some(page.snapshot_id),
-                        Some(row.harness_id.clone()),
-                        Some(row.provider_label().to_owned()),
-                    ));
-                }
-                evidence.push(DecisionSessionEvidence {
-                    row: row.clone(),
-                    observations: page,
-                });
-            }
-            Err(error) if is_snapshot_error(&error) => {
-                return Err(DecisionFailure::snapshot_drift(
-                    Some(snapshot_id),
-                    None,
-                    Some(row.harness_id.clone()),
-                    Some(row.provider_label().to_owned()),
-                ));
-            }
-            Err(_) => {
-                failures.insert(
-                    row.harness_id.clone(),
-                    DecisionFailure::source_read(
-                        Some(row.harness_id.clone()),
-                        Some(row.provider_label().to_owned()),
-                    ),
-                );
-            }
-        }
-    }
-    Ok((evidence, failures.into_values().collect()))
-}
-
-#[allow(clippy::too_many_arguments)] // Bounded page assembly inputs stay explicit.
-fn assemble_decision_page(
-    sessions: &[RecordedSession],
-    evidence: Vec<DecisionSessionEvidence>,
-    source_failures: Vec<DecisionFailure>,
-    snapshot_id: ReadSnapshot,
-    history_identity: Option<String>,
-    next_sessions: Option<DecisionSessionCursor>,
-    sessions_truncated_by_bound: bool,
-    filter: InboxFilter,
-) -> DecisionPage {
-    let sessions_truncated = sessions_truncated_by_bound || next_sessions.is_some();
-    let mut summaries: Vec<WorkSummary> = Vec::with_capacity(evidence.len());
-    let mut observations: Vec<Observation> = Vec::new();
-    let mut observation_windows = Vec::with_capacity(evidence.len());
-    let mut observations_truncated = false;
-    let mut any_truncated = sessions_truncated || !source_failures.is_empty();
-    for evidence in evidence {
-        let page = evidence.observations;
-        let row = evidence.row;
-        let owner = InboxOwnerKey::new(&row.harness_id, &row.session_id, None);
-        let loaded = page.observations.len();
-        let next = page
-            .older_position()
-            .map(|before| DecisionObservationCursor {
-                owner: owner.clone(),
-                snapshot_id: page.snapshot_id,
-                before,
-            });
-        observation_windows.push(DecisionObservationWindow {
-            owner,
-            loaded,
-            limit: DECISION_OBSERVATION_PAGE_LIMIT,
-            has_more: page.has_more,
-            next,
-        });
-        observations_truncated |= page.has_more;
-        any_truncated |= page.has_more;
-        let truncated_for_summary = page.has_more || sessions_truncated;
-        let summary = {
-            let refs: Vec<&Observation> = page.observations.iter().collect();
-            project_session_summary(&row, &refs, None, truncated_for_summary)
-        };
-        summaries.push(summary);
-        observations.extend(page.observations);
-    }
-    let snapshot = Snapshot {
-        observations,
-        observations_truncated: any_truncated,
-        history_snapshot_id: snapshot_id,
-        ..Snapshot::default()
-    };
-    let diagnostics = CaptureDiagnostics {
-        collection_truncated: sessions_truncated,
-        ..CaptureDiagnostics::default()
-    };
-    let quality = project_capture_quality(&snapshot, &diagnostics);
-    let mut captures: Vec<CaptureCoverage> = quality.sources.clone();
-    captures.extend(quality.runs.iter().cloned());
-    let page_truncated = any_truncated || next_sessions.is_some();
-    let reduction = reduce_exception_candidates(&summaries, &captures, page_truncated);
-
-    let mut labels = InboxCatalog::default();
-    for row in sessions {
-        let runtime = row.provider_label().to_owned();
-        labels.insert_source(row.harness_id.clone(), runtime.clone());
-        labels.insert_owner(
-            row.harness_id.clone(),
-            row.session_id.clone(),
-            row.worker_id.as_deref(),
-            InboxOwner {
-                task: row
-                    .task_title
-                    .as_deref()
-                    .map(agenturm_ui::human_task_title)
-                    .map(str::to_owned),
-                project: project_label(row),
-                runtime,
-                worker_name: None,
-            },
-        );
-    }
-    let routes = InboxRouteLookup::default();
-    let mut state =
-        InboxState::from_reduction(&reduction, &labels, &routes, InboxAvailability::Ready);
-    state.set_filter(filter);
-    DecisionPage {
-        state,
-        snapshot_id,
-        history_identity,
-        sessions_loaded: sessions.len(),
-        sessions_limit: DECISION_SESSION_PAGE_LIMIT,
-        sessions_truncated,
-        next_sessions,
-        observation_windows,
-        observations_truncated,
-        source_failures,
-    }
-}
-
-fn project_label(row: &RecordedSession) -> Option<String> {
-    let _origin = row.project_origin?;
-    let project = row.project_path.as_deref()?.trim();
-    let name = std::path::Path::new(project).file_name()?.to_string_lossy();
-    (!name.is_empty()).then(|| name.into_owned())
-}
-
-fn page_read_failure(
-    error: &str,
-    source_id: Option<String>,
-    expected: Option<ReadSnapshot>,
-) -> DecisionFailure {
-    if is_snapshot_error(error) {
-        DecisionFailure::snapshot_drift(expected, None, source_id, None)
-    } else {
-        DecisionFailure::source_read(source_id, None)
-    }
-}
-
-fn is_snapshot_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("snapshot") || lower.contains("history changed")
+    Ok(full)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_kernel::exception_candidates::ExceptionKind;
-    use agenturm_kernel::{ExtensionId, ObservationIdentity, ObservationKind, ObservationStore};
-    use agenturm_store::Store;
+    use crate::decision_page::{DecisionPageMode, decision_reviews};
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationPage,
+        ObservationQuery, ObservationStore,
+    };
+    use agenturm_store::decision_summary::{
+        DecisionSummaryPage, DecisionSummaryQuery, DecisionWindowPage, DecisionWindowQuery,
+    };
+    use agenturm_store::request_index_page::RequestQuery;
+    use agenturm_store::{SessionPage, SessionQuery, Store};
+    use agenturm_ui::RecordedSession;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     struct Scratch {
         dir: PathBuf,
@@ -1086,43 +457,64 @@ mod tests {
         }
     }
 
-    fn running_observation(
+    fn lifecycle(
         source: &ExtensionId,
         session: &str,
+        worker: Option<&str>,
+        turn: &str,
         event: &str,
-        timestamp: u64,
+        state: &str,
+        at: u64,
     ) -> Observation {
-        let mut observation = Observation {
-            harness_id: source.clone(),
-            event_id: event.into(),
-            revision: 0,
-            identity: ObservationIdentity::session(session),
-            observed_at_unix_ns: timestamp,
-            kind: ObservationKind::Lifecycle {
-                state: "running".into(),
-                reason_code: None,
-            },
-        };
-        observation.identity.turn_id = Some(format!("{session}-turn"));
-        observation
-    }
-
-    fn activity_observation(
-        source: &ExtensionId,
-        session: &str,
-        event: &str,
-        timestamp: u64,
-    ) -> Observation {
+        let mut identity = ObservationIdentity::session(session);
+        identity.worker_id = worker.map(str::to_owned);
+        identity.turn_id = Some(turn.into());
         Observation {
             harness_id: source.clone(),
             event_id: event.into(),
             revision: 0,
-            identity: ObservationIdentity::session(session),
-            observed_at_unix_ns: timestamp,
-            kind: ObservationKind::Activity {
-                category: "synthetic".into(),
+            identity,
+            observed_at_unix_ns: at,
+            kind: ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: None,
             },
         }
+    }
+
+    fn check_observation(
+        source: &ExtensionId,
+        session: &str,
+        worker: Option<&str>,
+        turn: &str,
+        event: &str,
+        result: &str,
+        at: u64,
+    ) -> Observation {
+        let mut identity = ObservationIdentity::session(session);
+        identity.worker_id = worker.map(str::to_owned);
+        identity.turn_id = Some(turn.into());
+        Observation {
+            harness_id: source.clone(),
+            event_id: event.into(),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: at,
+            kind: ObservationKind::Check {
+                category: "test".into(),
+                result: result.into(),
+            },
+        }
+    }
+
+    fn commit(path: &std::path::Path, source: &ExtensionId, rows: &[Observation]) {
+        static NEXT_COMMIT: AtomicUsize = AtomicUsize::new(0);
+        let mut store = Store::open(path).unwrap();
+        let expected = ObservationStore::source_cursor(&store, source.as_str()).unwrap();
+        let next = format!("loaded-{}", NEXT_COMMIT.fetch_add(1, Ordering::Relaxed) + 1);
+        store
+            .commit(source.as_str(), expected.as_deref(), &next, rows)
+            .unwrap();
     }
 
     fn request(
@@ -1143,58 +535,676 @@ mod tests {
         }
     }
 
-    fn empty_page(snapshot_id: ReadSnapshot) -> DecisionPage {
-        let reduction = reduce_exception_candidates(&[], &[], false);
-        let labels = InboxCatalog::default();
-        let routes = InboxRouteLookup::default();
-        let mut state =
-            InboxState::from_reduction(&reduction, &labels, &routes, InboxAvailability::Ready);
-        state.set_filter(InboxFilter::All);
-        DecisionPage {
-            state,
-            snapshot_id,
-            history_identity: None,
-            sessions_loaded: 0,
-            sessions_limit: DECISION_SESSION_PAGE_LIMIT,
-            sessions_truncated: false,
-            next_sessions: None,
-            observation_windows: Vec::new(),
-            observations_truncated: false,
-            source_failures: Vec::new(),
-        }
+    /// Test reader that delegates to a real read-only store while allowing
+    /// focused failure/cancellation/call-count injection at the loader boundary.
+    struct TestReader<'a> {
+        inner: &'a Store,
+        fail_roster: bool,
+        fail_window: bool,
+        cancel_on_summary: Option<&'a AtomicBool>,
+        roster_calls: AtomicUsize,
+        window_calls: AtomicUsize,
     }
 
-    fn wait_response(loader: &DecisionLoader) -> DecisionResponse {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(response) = loader.try_response() {
-                return response;
+    impl<'a> TestReader<'a> {
+        fn new(inner: &'a Store) -> Self {
+            Self {
+                inner,
+                fail_roster: false,
+                fail_window: false,
+                cancel_on_summary: None,
+                roster_calls: AtomicUsize::new(0),
+                window_calls: AtomicUsize::new(0),
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for decision loader response"
-            );
-            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        fn roster_calls(&self) -> usize {
+            self.roster_calls.load(Ordering::Relaxed)
+        }
+
+        fn window_calls(&self) -> usize {
+            self.window_calls.load(Ordering::Relaxed)
         }
     }
 
-    fn candidate_session_ids(page: &DecisionPage) -> Vec<String> {
-        page.state
-            .queue()
-            .items()
-            .filter_map(|item| item.scope.session_id.clone())
-            .collect()
+    impl ObservationStore for TestReader<'_> {
+        fn source_cursor(&self, source_id: &str) -> Result<Option<String>, String> {
+            ObservationStore::source_cursor(self.inner, source_id)
+        }
+
+        fn load_observations(&self, limit: usize) -> Result<ObservationPage, String> {
+            ObservationStore::load_observations(self.inner, limit)
+        }
+
+        fn commit(
+            &mut self,
+            _source_id: &str,
+            _expected_cursor: Option<&str>,
+            _next_cursor: &str,
+            _rows: &[Observation],
+        ) -> Result<agenturm_kernel::StoreCommit, String> {
+            Err("test reader is read-only".into())
+        }
+
+        fn query_observations(&self, query: &ObservationQuery) -> Result<ObservationPage, String> {
+            ObservationStore::query_observations(self.inner, query)
+        }
+    }
+
+    impl HistoryReader for TestReader<'_> {
+        fn query_review_history(
+            &self,
+            query: &ObservationQuery,
+            turn: Option<&str>,
+            worker: Option<Option<&str>>,
+        ) -> Result<Option<ObservationPage>, String> {
+            HistoryReader::query_review_history(self.inner, query, turn, worker)
+        }
+
+        fn query_pending_requests(
+            &self,
+            query: &RequestQuery,
+        ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+            HistoryReader::query_pending_requests(self.inner, query)
+        }
+
+        fn query_decision_summary(
+            &self,
+            query: &DecisionSummaryQuery,
+        ) -> Result<Option<DecisionSummaryPage>, String> {
+            if let Some(cancel) = self.cancel_on_summary {
+                cancel.store(true, Ordering::Release);
+            }
+            HistoryReader::query_decision_summary(self.inner, query)
+        }
+
+        fn query_decision_observation_window(
+            &self,
+            query: &DecisionWindowQuery,
+        ) -> Result<Option<DecisionWindowPage>, String> {
+            self.window_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_window {
+                return Err("injected snapshot change while loading evidence".into());
+            }
+            HistoryReader::query_decision_observation_window(self.inner, query)
+        }
+
+        fn review_ledger(
+            &self,
+            path: &std::path::Path,
+            session: &RecordedSession,
+        ) -> Result<crate::ReviewLedger, String> {
+            HistoryReader::review_ledger(self.inner, path, session)
+        }
+
+        fn query_selected_evals(
+            &self,
+            source: &ExtensionId,
+            query: &agenturm_store::SelectedEvalQuery,
+        ) -> Result<Option<agenturm_store::SelectedEvalPage>, String> {
+            HistoryReader::query_selected_evals(self.inner, source, query)
+        }
+
+        fn workspace_history_identity(&self) -> Option<String> {
+            HistoryReader::workspace_history_identity(self.inner)
+        }
+
+        fn session_title_store(&self) -> Option<&Store> {
+            HistoryReader::session_title_store(self.inner)
+        }
+
+        fn workspace_ledger(
+            &self,
+            marker: &std::path::Path,
+        ) -> Result<agenturm_store::WorkspaceLedger, String> {
+            HistoryReader::workspace_ledger(self.inner, marker)
+        }
+
+        fn query_execution_clocks(
+            &self,
+            query: &agenturm_store::native_attention::ExecutionClockQuery,
+        ) -> Result<agenturm_store::native_attention::ExecutionClockPage, String> {
+            HistoryReader::query_execution_clocks(self.inner, query)
+        }
+
+        fn query_native_attention(
+            &self,
+            query: &agenturm_store::native_attention::NativeAttentionQuery,
+        ) -> Result<agenturm_store::native_attention::NativeAttentionPage, String> {
+            HistoryReader::query_native_attention(self.inner, query)
+        }
+
+        fn query_standalone_trace(
+            &self,
+            query: &agenturm_store::StandaloneTraceQuery,
+        ) -> Result<ObservationPage, String> {
+            HistoryReader::query_standalone_trace(self.inner, query)
+        }
+
+        fn query_projected_history(
+            &self,
+            query: &ObservationQuery,
+            projection: &agenturm_kernel::retained_history::HistoryProjection,
+            turn: Option<&str>,
+            worker: Option<Option<&str>>,
+        ) -> Result<ObservationPage, String> {
+            HistoryReader::query_projected_history(self.inner, query, projection, turn, worker)
+        }
+
+        fn query_mcp_traces(
+            &self,
+            query: &agenturm_store::McpTraceQuery,
+        ) -> Result<Option<ObservationPage>, String> {
+            HistoryReader::query_mcp_traces(self.inner, query)
+        }
+
+        fn query_metric_history(
+            &self,
+            query: &agenturm_kernel::retained_history::MetricHistoryQuery,
+        ) -> Result<agenturm_kernel::retained_history::MetricHistoryPage, String> {
+            HistoryReader::query_metric_history(self.inner, query)
+        }
+
+        fn query_usage_history(
+            &self,
+            query: &agenturm_kernel::retained_history::UsageHistoryQuery,
+        ) -> Result<agenturm_kernel::retained_history::UsageHistoryPage, String> {
+            HistoryReader::query_usage_history(self.inner, query)
+        }
+
+        fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage, String> {
+            HistoryReader::query_roster_sessions(self.inner, query)
+        }
+
+        fn query_roster_sessions(&self, query: &SessionQuery) -> Result<SessionPage, String> {
+            self.roster_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_roster {
+                return Err("injected summary roster read failure".into());
+            }
+            HistoryReader::query_roster_sessions(self.inner, query)
+        }
+
+        fn query_linked_traces(&self, query: &ObservationQuery) -> Result<ObservationPage, String> {
+            HistoryReader::query_linked_traces(self.inner, query)
+        }
+
+        fn query_linked_turn_traces(
+            &self,
+            query: &ObservationQuery,
+            turn_id: &str,
+            worker_id: Option<&str>,
+        ) -> Result<ObservationPage, String> {
+            HistoryReader::query_linked_turn_traces(self.inner, query, turn_id, worker_id)
+        }
+
+        fn review_trace_turn(
+            &self,
+            query: &crate::TraceReviewQuery,
+        ) -> Result<Option<crate::ResolvedTraceReview>, String> {
+            HistoryReader::review_trace_turn(self.inner, query)
+        }
+    }
+
+    fn sample_page(scratch: &Scratch, source: &ExtensionId) -> DecisionPageModel {
+        commit(
+            &scratch.path,
+            source,
+            &[lifecycle(
+                source,
+                "session-fence",
+                Some("worker-fence"),
+                "turn-fence",
+                "fence-start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        load_decision_summary_page(
+            &store,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn progressive_loader_publishes_summary_first_then_returns_complete_model() {
+        let scratch = Scratch::new("progressive");
+        let source = ExtensionId::parse("harness.synthetic-progressive").unwrap();
+        let other = ExtensionId::parse("harness.synthetic-progressive-other").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[
+                lifecycle(
+                    &source,
+                    "session-progressive",
+                    Some("worker-progressive"),
+                    "turn-progressive",
+                    "start",
+                    "running",
+                    10,
+                ),
+                check_observation(
+                    &source,
+                    "session-progressive",
+                    Some("worker-progressive"),
+                    "turn-progressive",
+                    "check",
+                    "passed",
+                    11,
+                ),
+            ],
+        );
+        commit(
+            &scratch.path,
+            &other,
+            &[lifecycle(
+                &other,
+                "session-other",
+                None,
+                "turn-other",
+                "other-start",
+                "running",
+                20,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let worker = InboxOwnerKey::new(
+            source.as_str(),
+            "session-progressive",
+            Some("worker-progressive"),
+        );
+        let options = DecisionPageOptions::saved()
+            .with_source(DecisionSourceScope::One(source.as_str().to_owned()))
+            .with_filter(InboxFilter::Working)
+            .with_selected_owner(Some(worker.clone()));
+        let caller = std::thread::current().id();
+        let mut published = Vec::new();
+        let full = load_decision_progressively(
+            &store,
+            &scratch.path,
+            &options,
+            &AtomicBool::new(false),
+            &mut |page| {
+                assert_eq!(std::thread::current().id(), caller);
+                published.push(page);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            published.len(),
+            1,
+            "summary is published exactly once before the full page returns"
+        );
+        let summary = &published[0];
+        assert_eq!(summary.mode(), DecisionPageMode::Saved);
+        assert!(summary.evidence_pending);
+        assert!(summary.observation_windows.is_empty());
+        assert_eq!(summary.state.filter(), InboxFilter::Working);
+        assert_eq!(summary.selected_owner(), Some(worker.clone()));
+        assert!(!summary.selected_owner_missing);
+        assert!(
+            summary
+                .source_coverage
+                .iter()
+                .all(|coverage| coverage.source_id == source.as_str())
+        );
+        assert!(summary.ranked.iter().any(|row| row.owner == worker));
+        assert!(
+            summary
+                .verdicts
+                .verdicts
+                .iter()
+                .all(|verdict| verdict.verification.checks.is_empty())
+        );
+        assert!(!summary.monitor_health.is_clear());
+        assert!(
+            decision_reviews(summary)
+                .values()
+                .all(|review| review.checks.is_empty())
+        );
+
+        assert!(!full.evidence_pending);
+        assert_eq!(full.mode(), DecisionPageMode::Saved);
+        assert_eq!(full.snapshot_id, summary.snapshot_id);
+        assert_eq!(full.state.filter(), InboxFilter::Working);
+        assert_eq!(full.selected_owner(), Some(worker.clone()));
+        assert!(!full.selected_owner_missing);
+        assert!(
+            full.source_coverage
+                .iter()
+                .all(|coverage| coverage.source_id == source.as_str())
+        );
+        assert!(full.ranked.iter().any(|row| row.owner == worker));
+        assert!(
+            full.observation_window(&worker).is_some(),
+            "full page exposes the owner observation window"
+        );
+        assert!(
+            full.verdicts
+                .verdicts
+                .iter()
+                .any(|verdict| !verdict.verification.checks.is_empty()),
+            "full page loads recorded check evidence"
+        );
+    }
+
+    #[test]
+    fn progressive_loader_applies_continuation_to_summary_and_full_pages() {
+        let scratch = Scratch::new("progressive-continuation");
+        let source = ExtensionId::parse("harness.synthetic-progressive-25").unwrap();
+        let rows: Vec<_> = (1..=25)
+            .map(|index| {
+                lifecycle(
+                    &source,
+                    &format!("session-{index:02}"),
+                    None,
+                    &format!("turn-{index:02}"),
+                    &format!("event-{index:02}"),
+                    "running",
+                    100 - index as u64,
+                )
+            })
+            .collect();
+        commit(&scratch.path, &source, &rows);
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let options = DecisionPageOptions::saved();
+        let first =
+            load_decision_summary_page(&store, &scratch.path, &options, &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(first.sessions_loaded, 24);
+        let cursor = first.next_sessions.clone().expect("25th session cursor");
+        let continuation = options.with_page(DecisionPageRequest::AfterSessions(cursor));
+        let mut published = Vec::new();
+        let full = load_decision_progressively(
+            &store,
+            &scratch.path,
+            &continuation,
+            &AtomicBool::new(false),
+            &mut |page| {
+                published.push(page);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(published.len(), 1);
+        let summary = &published[0];
+        assert!(summary.evidence_pending);
+        assert_eq!(summary.snapshot_id, first.snapshot_id);
+        assert_eq!(summary.sessions_loaded, 1);
+        assert!(!summary.has_more_sessions());
+        assert!(
+            summary
+                .ranked
+                .iter()
+                .any(|row| row.owner.session_id == "session-25")
+        );
+        assert!(!full.evidence_pending);
+        assert_eq!(full.snapshot_id, first.snapshot_id);
+        assert_eq!(full.sessions_loaded, 1);
+        assert!(!full.has_more_sessions());
+        assert!(
+            full.ranked
+                .iter()
+                .any(|row| row.owner.session_id == "session-25")
+        );
+        let owner = InboxOwnerKey::new(source.as_str(), "session-25", None);
+        assert!(full.observation_window(&owner).is_some());
+    }
+
+    #[test]
+    fn progressive_loader_never_publishes_when_cancelled_before_or_during_summary() {
+        let scratch = Scratch::new("progressive-cancel-summary");
+        let source = ExtensionId::parse("harness.synthetic-cancel-summary").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-cancel",
+                None,
+                "turn-cancel",
+                "cancel-start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let options = DecisionPageOptions::saved();
+        let mut publish_calls = 0;
+
+        let reader = TestReader {
+            fail_roster: true,
+            ..TestReader::new(&store)
+        };
+        let failure = load_decision_progressively(
+            &reader,
+            &scratch.path,
+            &options,
+            &AtomicBool::new(true),
+            &mut |_| {
+                publish_calls += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::Cancelled);
+        assert_eq!(publish_calls, 0);
+        assert_eq!(
+            reader.roster_calls(),
+            0,
+            "cancelled read must not touch store"
+        );
+        assert_eq!(reader.window_calls(), 0);
+
+        let cancel = AtomicBool::new(false);
+        let reader = TestReader {
+            cancel_on_summary: Some(&cancel),
+            ..TestReader::new(&store)
+        };
+        let failure =
+            load_decision_progressively(&reader, &scratch.path, &options, &cancel, &mut |_| {
+                publish_calls += 1;
+                true
+            })
+            .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::Cancelled);
+        assert_eq!(publish_calls, 0);
+        assert_eq!(reader.roster_calls(), 1);
+        assert_eq!(reader.window_calls(), 0);
+    }
+
+    #[test]
+    fn progressive_loader_stops_after_cancellation_during_publish() {
+        let scratch = Scratch::new("progressive-cancel-publish");
+        let source = ExtensionId::parse("harness.synthetic-cancel-publish").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-cancel-publish",
+                None,
+                "turn-cancel-publish",
+                "start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = TestReader::new(&store);
+        let cancel = AtomicBool::new(false);
+        let mut published = 0;
+        let failure = load_decision_progressively(
+            &reader,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &cancel,
+            &mut |page| {
+                assert!(page.evidence_pending);
+                published += 1;
+                cancel.store(true, Ordering::Release);
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::Cancelled);
+        assert_eq!(published, 1);
+        assert_eq!(
+            reader.roster_calls(),
+            1,
+            "full page load must not start after cancellation"
+        );
+        assert_eq!(reader.window_calls(), 0);
+    }
+
+    #[test]
+    fn progressive_loader_aborts_when_summary_publish_is_rejected() {
+        let scratch = Scratch::new("progressive-reject-publish");
+        let source = ExtensionId::parse("harness.synthetic-reject-publish").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-reject-publish",
+                None,
+                "turn-reject-publish",
+                "start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = TestReader::new(&store);
+        let mut calls = 0;
+        let failure = load_decision_progressively(
+            &reader,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &AtomicBool::new(false),
+            &mut |page| {
+                assert!(page.evidence_pending);
+                calls += 1;
+                false
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::Cancelled);
+        assert_eq!(calls, 1);
+        assert_eq!(reader.roster_calls(), 1);
+        assert_eq!(reader.window_calls(), 0);
+    }
+
+    #[test]
+    fn progressive_loader_reports_summary_failure_without_publishing() {
+        let scratch = Scratch::new("progressive-summary-failure");
+        let source = ExtensionId::parse("harness.synthetic-summary-failure").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-summary-failure",
+                None,
+                "turn-summary-failure",
+                "start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = TestReader {
+            fail_roster: true,
+            ..TestReader::new(&store)
+        };
+        let mut calls = 0;
+        let failure = load_decision_progressively(
+            &reader,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &AtomicBool::new(false),
+            &mut |_| {
+                calls += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::SourceReadFailed);
+        assert_eq!(calls, 0);
+        assert_eq!(reader.roster_calls(), 1);
+        assert_eq!(reader.window_calls(), 0);
+    }
+
+    #[test]
+    fn progressive_loader_reports_full_failure_after_summary_publish() {
+        let scratch = Scratch::new("progressive-full-failure");
+        let source = ExtensionId::parse("harness.synthetic-full-failure").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-full-failure",
+                None,
+                "turn-full-failure",
+                "start",
+                "running",
+                10,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = TestReader {
+            fail_window: true,
+            ..TestReader::new(&store)
+        };
+        let mut published = Vec::new();
+        let failure = load_decision_progressively(
+            &reader,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &AtomicBool::new(false),
+            &mut |page| {
+                published.push(page);
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(published.len(), 1);
+        assert!(published[0].evidence_pending);
+        assert!(failure.is_snapshot_drift());
+        assert!(matches!(
+            failure.kind,
+            DecisionFailureKind::SnapshotDrift {
+                expected: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(reader.roster_calls(), 2);
+        assert_eq!(reader.window_calls(), 1);
     }
 
     #[test]
     fn late_responses_never_replace_newer_owner_filter_or_source() {
+        let scratch = Scratch::new("fence-late");
+        let source = ExtensionId::parse("harness.synthetic-fence-late").unwrap();
+        let base = sample_page(&scratch, &source);
+        let with_snapshot = |snapshot: ReadSnapshot| {
+            let mut page = base.clone();
+            page.snapshot_id = snapshot;
+            page
+        };
         let mut state = DecisionHomeState::new();
         let first = state.begin(DecisionPageRequest::Newest);
         assert_eq!(first.key.generation, 1);
         state
             .accept(DecisionResponse {
                 request: first.clone(),
-                outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(10))),
+                outcome: Ok(with_snapshot(ReadSnapshot::from(10))),
             })
             .unwrap();
         assert_eq!(state.page().unwrap().snapshot_id, ReadSnapshot::from(10));
@@ -1211,7 +1221,7 @@ mod tests {
                 Some(owner_b.clone()),
                 DecisionPageRequest::Newest,
             ),
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(98))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(98))),
         };
         assert_eq!(
             state.accept(wrong_owner),
@@ -1229,7 +1239,7 @@ mod tests {
                 Some(owner_a.clone()),
                 DecisionPageRequest::Newest,
             ),
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(97))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(97))),
         };
         assert_eq!(
             state.accept(wrong_filter),
@@ -1239,7 +1249,7 @@ mod tests {
 
         let late_first = DecisionResponse {
             request: first,
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(96))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(96))),
         };
         assert_eq!(
             state.accept(late_first),
@@ -1258,7 +1268,7 @@ mod tests {
                 Some(owner_a.clone()),
                 DecisionPageRequest::Newest,
             ),
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(95))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(95))),
         };
         assert_eq!(
             state.accept(wrong_source),
@@ -1270,7 +1280,7 @@ mod tests {
         state
             .accept(DecisionResponse {
                 request: next.clone(),
-                outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(30))),
+                outcome: Ok(with_snapshot(ReadSnapshot::from(30))),
             })
             .unwrap();
         assert_eq!(state.page().unwrap().snapshot_id, ReadSnapshot::from(30));
@@ -1282,7 +1292,7 @@ mod tests {
                 Some(owner_b),
                 DecisionPageRequest::Newest,
             ),
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(94))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(94))),
         };
         assert_eq!(
             state.accept(stale_owner_same_generation),
@@ -1293,12 +1303,20 @@ mod tests {
 
     #[test]
     fn snapshot_drift_is_rejected_instead_of_mixed_into_the_page() {
+        let scratch = Scratch::new("fence-drift");
+        let source = ExtensionId::parse("harness.synthetic-drift").unwrap();
+        let base = sample_page(&scratch, &source);
+        let with_snapshot = |snapshot: ReadSnapshot| {
+            let mut page = base.clone();
+            page.snapshot_id = snapshot;
+            page
+        };
         let mut state = DecisionHomeState::new();
         let first = state.begin(DecisionPageRequest::Newest);
         state
             .accept(DecisionResponse {
                 request: first,
-                outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(20))),
+                outcome: Ok(with_snapshot(ReadSnapshot::from(20))),
             })
             .unwrap();
         let cursor = DecisionSessionCursor {
@@ -1314,7 +1332,7 @@ mod tests {
         let continuation = state.begin(DecisionPageRequest::AfterSessions(cursor.clone()));
         let drifted = DecisionResponse {
             request: continuation,
-            outcome: DecisionOutcome::Ready(empty_page(ReadSnapshot::from(21))),
+            outcome: Ok(with_snapshot(ReadSnapshot::from(21))),
         };
         assert_eq!(
             state.accept(drifted),
@@ -1322,434 +1340,105 @@ mod tests {
         );
         assert_eq!(state.page().unwrap().snapshot_id, ReadSnapshot::from(20));
 
-        let store_dir = Scratch::new("drift-worker");
-        let db = store_dir.path.clone();
-        {
-            let mut store = Store::open(&db).unwrap();
-            let source = ExtensionId::parse("harness.synthetic-drift").unwrap();
-            store
-                .commit(
-                    source.as_str(),
-                    None,
-                    "loaded",
-                    &[running_observation(&source, "session-1", "event-1", 10)],
-                )
-                .unwrap();
-        }
-        let store = Store::open_read_only(&db).unwrap();
-        let mut broken = cursor;
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let mut broken = cursor.clone();
         broken.position.snapshot_id = ReadSnapshot::new(999, None);
-        let request = request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::AfterSessions(broken),
-        );
-        let outcome = load_decision_outcome(&store, &db, &request, &AtomicBool::new(false));
-        match outcome {
-            DecisionOutcome::Failed(failure) => {
-                assert!(failure.is_snapshot_drift());
-                assert!(matches!(
-                    failure.kind,
-                    DecisionFailureKind::SnapshotDrift {
-                        expected: Some(_),
-                        ..
-                    }
-                ));
-            }
-            other => panic!("expected snapshot drift failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn session_page_continuation_reaches_the_25th_session() {
-        let scratch = Scratch::new("twenty-five");
-        let db = scratch.path.clone();
-        {
-            let mut store = Store::open(&db).unwrap();
-            let source = ExtensionId::parse("harness.synthetic-25").unwrap();
-            let observations: Vec<_> = (1..=25)
-                .map(|index| {
-                    running_observation(
-                        &source,
-                        &format!("session-{index:02}"),
-                        &format!("event-{index:02}"),
-                        100 - index as u64,
-                    )
-                })
-                .collect();
-            store
-                .commit(source.as_str(), None, "loaded", &observations)
-                .unwrap();
-        }
-        let store = Store::open_read_only(&db).unwrap();
-        let first_request = request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::Newest,
-        );
-        let DecisionOutcome::Ready(first) =
-            load_decision_outcome(&store, &db, &first_request, &AtomicBool::new(false))
-        else {
-            panic!("expected first page");
-        };
-        assert_eq!(first.sessions_loaded, 24);
-        assert_eq!(first.sessions_limit, 24);
-        assert_eq!(first.sessions_limit, DECISION_SESSION_PAGE_LIMIT);
-        assert!(first.sessions_truncated);
-        assert!(first.has_more_sessions());
-        let cursor = first
-            .next_sessions
-            .clone()
-            .expect("the 25th session is reachable through a cursor");
-        assert_eq!(cursor.snapshot_id(), first.snapshot_id);
-        let first_sessions = candidate_session_ids(&first);
-        assert!(first_sessions.iter().any(|id| id == "session-24"));
-        assert!(!first_sessions.iter().any(|id| id == "session-25"));
-
-        let second_request = request(
-            2,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::AfterSessions(cursor),
-        );
-        let DecisionOutcome::Ready(second) =
-            load_decision_outcome(&store, &db, &second_request, &AtomicBool::new(false))
-        else {
-            panic!("expected continuation page");
-        };
-        assert_eq!(second.snapshot_id, first.snapshot_id);
-        assert_eq!(second.sessions_loaded, 1);
-        assert!(!second.sessions_truncated);
-        assert!(!second.has_more_sessions());
-        assert!(
-            candidate_session_ids(&second)
-                .iter()
-                .any(|id| id == "session-25"),
-            "the 25th session must appear through continuation"
-        );
-    }
-
-    #[test]
-    fn observation_limit_discloses_the_501st_event() {
-        let scratch = Scratch::new("five-hundred-one");
-        let db = scratch.path.clone();
-        {
-            let mut store = Store::open(&db).unwrap();
-            let source = ExtensionId::parse("harness.synthetic-501").unwrap();
-            let mut observations: Vec<_> = (1..=500)
-                .map(|index| {
-                    activity_observation(
-                        &source,
-                        "session-501",
-                        &format!("activity-{index:03}"),
-                        index,
-                    )
-                })
-                .collect();
-            observations.push(running_observation(&source, "session-501", "running", 501));
-            store
-                .commit(source.as_str(), None, "loaded", &observations)
-                .unwrap();
-        }
-        let store = Store::open_read_only(&db).unwrap();
-        let request = request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::Newest,
-        );
-        let DecisionOutcome::Ready(page) =
-            load_decision_outcome(&store, &db, &request, &AtomicBool::new(false))
-        else {
-            panic!("expected bounded observation page");
-        };
-        let owner = InboxOwnerKey::new("harness.synthetic-501", "session-501", None);
-        let window = page
-            .observation_window(&owner)
-            .expect("session observation window is explicit");
-        assert_eq!(window.limit, 500);
-        assert_eq!(window.limit, DECISION_OBSERVATION_PAGE_LIMIT);
-        assert_eq!(window.loaded, 500);
-        assert!(window.has_more, "the 501st event must be disclosed");
-        let next = window.next.as_ref().expect("older event cursor");
-        assert_eq!(next.owner, owner);
-        assert_eq!(next.snapshot_id, page.snapshot_id);
-        assert_eq!(next.before.observed_at_unix_ns, 2);
-        assert!(page.observations_truncated);
-        assert!(page.has_more_observations());
-        assert!(page.is_partial());
-        assert!(
-            page.state.queue().coverage().is_partial(),
-            "bounded observation page must stay visibly partial"
-        );
-        assert!(page.state.queue().items().any(|item| {
-            item.scope.session_id.as_deref() == Some("session-501")
-                && item.kind == ExceptionKind::AgentRunning
-        }));
-    }
-
-    #[test]
-    fn per_source_failure_is_isolated_and_disclosed() {
-        let scratch = Scratch::new("source-failure");
-        let db = scratch.path.clone();
-        let source_a = ExtensionId::parse("harness.synthetic-a").unwrap();
-        let source_b = ExtensionId::parse("harness.synthetic-b").unwrap();
-        {
-            let mut store = Store::open(&db).unwrap();
-            let observations_b = vec![
-                running_observation(&source_b, "session-b1", "b1", 30),
-                running_observation(&source_b, "session-b2", "b2", 29),
-            ];
-            store
-                .commit(source_b.as_str(), None, "loaded-b", &observations_b)
-                .unwrap();
-            store
-                .commit(
-                    source_a.as_str(),
-                    None,
-                    "loaded-a",
-                    &[running_observation(&source_a, "session-a", "a1", 20)],
-                )
-                .unwrap();
-        }
-        let store = Store::open_read_only(&db).unwrap();
-        let page = store
-            .query_roster_sessions(&SessionQuery::latest(DECISION_SESSION_PAGE_LIMIT))
-            .unwrap();
-        let snapshot_id = page.snapshot_id;
-        let mut catalog = basic_session_catalog(&store, &page);
-        let mut page = page;
-        enrich_session_catalog(&store, &db, &mut page, &mut catalog, false, None);
-        let sessions: Vec<_> = catalog
-            .sessions
-            .iter()
-            .take(DECISION_SESSION_PAGE_LIMIT)
-            .cloned()
-            .collect();
-        let calls = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let calls_for_read = &calls;
-        let source_b_id = source_b.as_str();
-        let store_ref = &store;
-        let (evidence, failures) = collect_session_observations(
-            &sessions,
-            snapshot_id,
+        let options =
+            DecisionPageOptions::saved().with_page(DecisionPageRequest::AfterSessions(broken));
+        let mut publish_calls = 0;
+        let failure = load_decision_progressively(
+            &store,
+            &scratch.path,
+            &options,
             &AtomicBool::new(false),
-            move |row, snapshot| {
-                *calls_for_read
-                    .lock()
-                    .unwrap()
-                    .entry(row.harness_id.clone())
-                    .or_default() += 1;
-                if row.harness_id == source_b_id {
-                    Err("injected source failure with private details".into())
-                } else {
-                    read_session_observations(store_ref, row, snapshot)
-                }
+            &mut |_| {
+                publish_calls += 1;
+                true
             },
         )
-        .unwrap();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].source_id.as_deref(), Some(source_b.as_str()));
-        assert_eq!(failures[0].kind, DecisionFailureKind::SourceReadFailed);
-        assert_eq!(
-            failures[0].message,
-            "Saved history source could not be read."
-        );
-        assert!(!failures[0].message.contains("private details"));
-        assert!(
-            evidence
-                .iter()
-                .all(|row| row.row.harness_id == source_a.as_str())
-        );
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.get(source_b.as_str()).copied(), Some(1));
-        assert_eq!(calls.get(source_a.as_str()).copied(), Some(1));
-
-        let page = assemble_decision_page(
-            &sessions,
-            evidence,
-            failures,
-            snapshot_id,
-            store.workspace_history_identity(),
-            None,
-            false,
-            InboxFilter::All,
-        );
-        assert_eq!(page.source_failures.len(), 1);
-        assert!(page.is_partial());
-        assert!(page.state.queue().coverage().is_partial());
-        let items: Vec<_> = page.state.queue().items().collect();
-        assert!(
-            items
-                .iter()
-                .any(|item| item.scope.source_id.as_str() == source_a.as_str())
-        );
-        assert!(
-            !items
-                .iter()
-                .any(|item| item.scope.source_id.as_str() == source_b.as_str()),
-            "a failed source must not be presented as an empty/clean queue"
-        );
-    }
-
-    #[test]
-    fn bounded_queue_coalesces_refreshes_to_the_latest_intent() {
-        let (started_tx, started_rx) = mpsc::channel::<u64>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let mut loader = DecisionLoader::spawn_with(move |request, _cancel| {
-            let generation = request.key.generation;
-            let _ = started_tx.send(generation);
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
-            Some(DecisionOutcome::Ready(empty_page(ReadSnapshot::from(
-                generation,
-            ))))
-        })
-        .unwrap();
-
-        loader.submit(request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::Newest,
-        ));
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        for generation in 2..=10 {
-            loader.submit(request(
-                generation,
-                DecisionSourceScope::All,
-                InboxFilter::All,
-                None,
-                DecisionPageRequest::Newest,
-            ));
-            assert_eq!(
-                loader.queued_request_count(),
-                1,
-                "mailbox keeps at most one coalesced replacement"
-            );
-        }
-        // Release the in-flight stale job. It is canceled and must not be
-        // delivered; the worker must pick only the newest coalesced job.
-        release_tx.send(()).unwrap();
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 10);
-        assert!(loader.try_response().is_none());
-        release_tx.send(()).unwrap();
-        let response = wait_response(&loader);
-        assert_eq!(response.request.key.generation, 10);
-        assert_eq!(response.page().unwrap().snapshot_id, ReadSnapshot::from(10));
-        assert_eq!(loader.queued_request_count(), 0);
-        assert!(!loader.result_pending());
-        assert!(
-            started_rx.try_recv().is_err(),
-            "intermediate coalesced requests never start"
-        );
-    }
-
-    #[test]
-    fn stale_in_flight_work_observes_cancellation() {
-        let (started_tx, started_rx) = mpsc::channel::<u64>();
-        let cancelled_observed = Arc::new(AtomicBool::new(false));
-        let cancelled_flag = Arc::clone(&cancelled_observed);
-        let mut loader = DecisionLoader::spawn_with(move |request, cancel| {
-            let generation = request.key.generation;
-            let _ = started_tx.send(generation);
-            if generation == 1 {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !cancel.load(Ordering::Acquire) {
-                    assert!(Instant::now() < deadline, "cancellation was not observed");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                cancelled_flag.store(true, Ordering::Release);
-                Some(DecisionOutcome::Ready(empty_page(ReadSnapshot::from(1))))
-            } else {
-                Some(DecisionOutcome::Ready(empty_page(ReadSnapshot::from(
-                    generation,
-                ))))
+        .unwrap_err();
+        assert!(failure.is_snapshot_drift());
+        assert!(matches!(
+            failure.kind,
+            DecisionFailureKind::SnapshotDrift {
+                expected: Some(_),
+                ..
             }
-        })
-        .unwrap();
+        ));
+        assert_eq!(publish_calls, 0);
 
-        loader.submit(request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::Newest,
-        ));
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        loader.submit(request(
-            2,
-            DecisionSourceScope::One("harness.synthetic".into()),
-            InboxFilter::Working,
-            Some(InboxOwnerKey::new(
-                "harness.synthetic",
-                "session-2",
-                Some("worker-2"),
-            )),
-            DecisionPageRequest::Newest,
-        ));
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-        let response = wait_response(&loader);
-        assert_eq!(response.request.key.generation, 2);
-        assert_eq!(response.page().unwrap().snapshot_id, ReadSnapshot::from(2));
-        assert!(
-            cancelled_observed.load(Ordering::Acquire),
-            "the superseded read token must be canceled"
-        );
+        let mut wrong_source = cursor;
+        wrong_source.source = DecisionSourceScope::One("harness.synthetic-other".into());
+        let options = DecisionPageOptions::saved()
+            .with_page(DecisionPageRequest::AfterSessions(wrong_source));
+        let failure = load_decision_progressively(
+            &store,
+            &scratch.path,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| panic!("continuation mismatch must not publish"),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, DecisionFailureKind::ContinuationMismatch);
     }
 
     #[test]
-    fn polling_is_off_thread_and_never_reads_history() {
-        let caller = std::thread::current().id();
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let worker_thread = Arc::new(Mutex::new(None));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let worker_thread_for_load = Arc::clone(&worker_thread);
-        let runs_for_load = Arc::clone(&runs);
-        let mut loader = DecisionLoader::spawn_with(move |_request, _cancel| {
-            *worker_thread_for_load.lock().unwrap() = Some(std::thread::current().id());
-            runs_for_load.fetch_add(1, Ordering::Relaxed);
-            let _ = started_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            Some(DecisionOutcome::Ready(empty_page(ReadSnapshot::from(1))))
-        })
-        .unwrap();
-        loader.submit(request(
-            1,
-            DecisionSourceScope::All,
-            InboxFilter::All,
-            None,
-            DecisionPageRequest::Newest,
-        ));
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Simulate repeated frame polls while IO is in flight.
-        for _ in 0..100 {
-            assert!(loader.try_response().is_none());
-        }
-        assert_eq!(
-            runs.load(Ordering::Relaxed),
-            1,
-            "frame polling must not invoke history IO or database reads"
+    fn progressive_summary_then_full_are_accepted_through_generation_fence() {
+        let scratch = Scratch::new("fence-progressive");
+        let source = ExtensionId::parse("harness.synthetic-fence-progressive").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[lifecycle(
+                &source,
+                "session-progressive-fence",
+                None,
+                "turn-progressive-fence",
+                "start",
+                "running",
+                10,
+            )],
         );
-        release_tx.send(()).unwrap();
-        let response = wait_response(&loader);
-        assert_eq!(response.request.key.generation, 1);
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
-        assert_ne!(
-            *worker_thread.lock().unwrap(),
-            Some(caller),
-            "history IO must run on the loader worker thread"
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let options = DecisionPageOptions::saved();
+        let summary =
+            load_decision_summary_page(&store, &scratch.path, &options, &AtomicBool::new(false))
+                .unwrap();
+        let full =
+            load_decision_page(&store, &scratch.path, &options, &AtomicBool::new(false)).unwrap();
+        assert!(summary.evidence_pending);
+        assert!(!full.evidence_pending);
+        let mut state = DecisionHomeState::new();
+        let request = state.begin(DecisionPageRequest::Newest);
+        state
+            .accept(DecisionResponse {
+                request: request.clone(),
+                outcome: Ok(summary),
+            })
+            .unwrap();
+        assert!(state.page().unwrap().evidence_pending);
+        assert_eq!(state.page().unwrap().snapshot_id, full.snapshot_id);
+        state
+            .accept(DecisionResponse {
+                request,
+                outcome: Ok(full.clone()),
+            })
+            .unwrap();
+        assert!(!state.page().unwrap().evidence_pending);
+        assert_eq!(state.page().unwrap(), &full);
+
+        let mut stale_key = state.key().clone();
+        stale_key.generation = 0;
+        let stale = DecisionResponse {
+            request: DecisionRequest {
+                key: stale_key,
+                page: DecisionPageRequest::Newest,
+            },
+            outcome: Ok(full),
+        };
+        assert_eq!(
+            state.accept(stale),
+            Err(DecisionStaleRejection::ChangedGeneration)
         );
     }
 }
