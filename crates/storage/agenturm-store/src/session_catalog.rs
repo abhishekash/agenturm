@@ -377,7 +377,18 @@ impl Store {
 
     /// First paint from the ready session catalog, before reading lifecycle
     /// facts. The returned identities and review versions share a snapshot.
+    /// Legacy preview callers do not own pagination; the bounded decision
+    /// summary preview uses [`Self::decision_roster_preview`] when it needs the
+    /// continuation cursor.
     pub fn session_roster_preview(&self, limit: usize) -> Result<SessionPage> {
+        let mut page = self.decision_roster_preview(limit)?;
+        page.next_before = None;
+        Ok(page)
+    }
+
+    /// Bounded indexed catalog preview with an optional continuation cursor
+    /// for the decision Home summary page.
+    pub fn decision_roster_preview(&self, limit: usize) -> Result<SessionPage> {
         self.query_sessions_impl(&SessionQuery::latest(limit), None, SessionRead::Preview)
     }
 

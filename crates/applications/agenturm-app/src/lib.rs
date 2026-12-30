@@ -3387,7 +3387,7 @@ impl HistoryReader for Store {
         &self,
         limit: usize,
     ) -> Result<Option<agenturm_store::SessionPage>, String> {
-        Store::session_roster_preview(self, limit)
+        Store::decision_roster_preview(self, limit)
             .map(|page| {
                 (page.snapshot_id.watermark() != 0 || !page.sessions.is_empty()).then_some(page)
             })
