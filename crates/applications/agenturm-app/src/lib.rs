@@ -2090,10 +2090,12 @@ pub fn execute_cockpit_with_extensions(
             .map_err(Clone::clone)?;
         // A separate SQLite connection sees commits from either collector.
         // Periodic roster refresh still works if the watcher cannot start.
-        history_watch.get_or_init(|| {
-            let signal = Arc::clone(&roster_changed);
-            history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
-        });
+        if db.is_none() {
+            history_watch.get_or_init(|| {
+                let signal = Arc::clone(&roster_changed);
+                history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
+            });
+        }
         Ok::<_, String>(startup)
     };
     let lane = |mut app: AgenturmApp| {

@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::decision_privacy::PrivacyNotice;
+use crate::decision_refresh::{
+    DecisionRefreshCoordinator, HomeRefreshMode, RefreshAction, RefreshContext,
+};
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
@@ -1390,6 +1393,10 @@ struct Workspace {
     decision_source_failed: bool,
     decision_saved: bool,
     decision_loaded: bool,
+    refresh_coordinator: DecisionRefreshCoordinator,
+    next_refresh_generation: u64,
+    active_refresh_generation: Option<u64>,
+    manual_decision_refresh_notice: bool,
     candidate_home: bool,
     request_detail: Option<RequestDetail>,
     source: WorkspaceSource,
@@ -1451,6 +1458,10 @@ impl Workspace {
             decision_source_failed: false,
             decision_saved: false,
             decision_loaded: false,
+            refresh_coordinator: DecisionRefreshCoordinator::new(),
+            next_refresh_generation: 0,
+            active_refresh_generation: None,
+            manual_decision_refresh_notice: false,
             candidate_home: false,
             request_detail: None,
             source: WorkspaceSource::default(),
@@ -1576,6 +1587,107 @@ impl Workspace {
         true
     }
 
+    fn decision_home_refresh_mode(&self) -> Option<HomeRefreshMode> {
+        if !self.candidate_home
+            || !self.home.active
+            || !(self.decision_home.is_some() || matches!(self.pending, Some(Change::DecisionHome)))
+        {
+            return None;
+        }
+        Some(if self.source == WorkspaceSource::Archive {
+            HomeRefreshMode::SavedArchive
+        } else {
+            HomeRefreshMode::DecisionHome
+        })
+    }
+
+    fn finish_decision_refresh(&mut self, applied: bool) {
+        if let Some(generation) = self.active_refresh_generation.take() {
+            self.refresh_coordinator
+                .request_finished(generation, applied);
+        }
+        self.manual_decision_refresh_notice = false;
+    }
+
+    fn refresh_visible_if_due(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        _wake_at: Option<Instant>,
+        _timings: bool,
+    ) -> bool {
+        let Some(mode) = self.decision_home_refresh_mode() else {
+            return false;
+        };
+        let blocked_by_other_view = !self.history.is_empty()
+            || self.request_detail.is_some()
+            || self.work.is_some()
+            || self.investigation.is_some()
+            || self.prompt.is_some()
+            || self.prompt_nav.is_some()
+            || self.palette.is_open()
+            || self.help.is_open()
+            || self.inbox_state.is_some()
+            || self.home.browsing_requests
+            || self.decision_review.is_some()
+            || self
+                .decision_visits
+                .as_ref()
+                .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail);
+        let context = RefreshContext {
+            now: Instant::now(),
+            mode,
+            home_in_flight: self.pending.is_some()
+                || self.refresh_coordinator.is_in_flight()
+                || self.foreground_read.is_some(),
+            roster_in_flight: self.roster_refresh.is_some(),
+            paused: self.agents.paused,
+            manual_due: false,
+            blocked_by_other_view,
+        };
+        match self.refresh_coordinator.decide(&context) {
+            RefreshAction::RefreshDecisionHome => {
+                let selected = self.decision_home.as_ref().and_then(|presenter| {
+                    presenter.selected_row().map(|row| row.owner_key.clone())
+                });
+                let filter = self
+                    .decision_home
+                    .as_ref()
+                    .map_or(evidence_inbox::InboxFilter::All, |presenter| {
+                        presenter.navigation().filter()
+                    });
+                let manual_notice = std::mem::take(&mut self.manual_decision_refresh_notice);
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionHome {
+                        saved: self.source == WorkspaceSource::Archive,
+                        selected,
+                        filter,
+                    },
+                    Change::DecisionHome,
+                );
+                if matches!(self.pending, Some(Change::DecisionHome)) {
+                    self.next_refresh_generation = self.next_refresh_generation.wrapping_add(1);
+                    if self.next_refresh_generation == 0 {
+                        self.next_refresh_generation = 1;
+                    }
+                    let generation = self.next_refresh_generation;
+                    self.active_refresh_generation = Some(generation);
+                    self.refresh_coordinator.request_started(generation);
+                    if manual_notice {
+                        self.message = Some("Refreshing decision home…".into());
+                    }
+                    return true;
+                }
+                self.manual_decision_refresh_notice = false;
+                false
+            }
+            RefreshAction::RefreshRoster | RefreshAction::None => {
+                self.manual_decision_refresh_notice = false;
+                false
+            }
+        }
+    }
+
     fn roster_stamp(&self) -> RosterStamp {
         RosterStamp {
             generation: self.generation,
@@ -1613,6 +1725,7 @@ impl Workspace {
         }
         self.pending = None;
         self.pending_generation = None;
+        self.finish_decision_refresh(false);
         true
     }
 
@@ -1894,6 +2007,9 @@ impl Workspace {
         }
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
+            if matches!(change, Change::DecisionHome) {
+                self.finish_decision_refresh(false);
+            }
             if !matches!(
                 change,
                 Change::RequestLive(_)
@@ -2004,6 +2120,7 @@ impl Workspace {
                 self.decision_loaded = true;
                 self.home.active = true;
                 self.message = Some(public_diagnostic(error, "Could not load decision history"));
+                self.finish_decision_refresh(true);
             }
             (_, Err(error)) => {
                 let error = public_diagnostic(
@@ -2331,6 +2448,7 @@ impl Workspace {
             }
             (Change::DecisionHome, Ok(WorkspaceResponse::DecisionHome(page))) => {
                 self.apply_decision_home(*page);
+                self.finish_decision_refresh(true);
             }
             (Change::DecisionVisit, Ok(WorkspaceResponse::DecisionVisitState(state))) => {
                 self.decision_visits = Some(*state);
@@ -3938,27 +4056,8 @@ impl Workspace {
             );
             if candidate_key {
                 if matches!(code, KeyCode::Char('r' | 'R')) {
-                    let selected = self.decision_home.as_ref().and_then(|presenter| {
-                        presenter.selected_row().map(|row| row.owner_key.clone())
-                    });
-                    let filter = self
-                        .decision_home
-                        .as_ref()
-                        .map_or(evidence_inbox::InboxFilter::All, |presenter| {
-                            presenter.navigation().filter()
-                        });
-                    self.request(
-                        sender,
-                        WorkspaceRequest::DecisionHome {
-                            saved: self.source == WorkspaceSource::Archive,
-                            selected,
-                            filter,
-                        },
-                        Change::DecisionHome,
-                    );
-                    if self.pending.is_some() {
-                        self.message = Some("Refreshing decision home…".into());
-                    }
+                    self.manual_decision_refresh_notice = true;
+                    self.refresh_coordinator.note_manual_refresh();
                     return false;
                 }
                 if matches!(code, KeyCode::Char('m' | 'M' | 'u' | 'U' | 'w' | 'W'))
@@ -7282,10 +7381,23 @@ fn run_workspace_internal(
                     );
                     dirty = true;
                 }
-                dirty |= workspace.refresh_permissions_if_due(&request, roster_changed.as_deref());
-                dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
-                dirty |=
-                    workspace.refresh_roster_if_due(&request, roster_changed.as_deref(), timings);
+                let decision_surface = workspace.decision_home_refresh_mode().is_some();
+                if decision_surface {
+                    let wake_at = roster_changed.as_deref().and_then(RosterWakeSignal::take);
+                    if wake_at.is_some() {
+                        workspace.refresh_coordinator.note_history_change();
+                    }
+                    dirty |= workspace.refresh_visible_if_due(&request, wake_at, timings);
+                } else {
+                    dirty |=
+                        workspace.refresh_permissions_if_due(&request, roster_changed.as_deref());
+                    dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
+                    dirty |= workspace.refresh_roster_if_due(
+                        &request,
+                        roster_changed.as_deref(),
+                        timings,
+                    );
+                }
                 dirty |= workspace.expire_prompt(Instant::now());
                 let tracing_visible = workspace.prompt.is_none()
                     && !workspace
