@@ -1361,6 +1361,7 @@ struct Workspace {
     cancel_backfill: bool,
     tracing_available: bool,
     tracing_request: bool,
+    first_visit: crate::first_visit::FirstVisit,
     pending_task_search: bool,
     generation: u64,
     pending_generation: Option<u64>,
@@ -1409,6 +1410,7 @@ impl Workspace {
             cancel_backfill: false,
             tracing_available: false,
             tracing_request: false,
+            first_visit: crate::first_visit::FirstVisit::new(false),
             pending_task_search: false,
             generation: 0,
             pending_generation: None,
@@ -5461,6 +5463,30 @@ impl Workspace {
             .collect()
     }
 
+    fn first_visit_facts(&self) -> crate::first_visit::ContentFacts {
+        let catalog = self.agents.catalog.as_ref();
+        let loaded_rows = catalog.map_or(0, |catalog| catalog.sessions.len());
+        let notice = catalog
+            .and_then(|catalog| catalog.notice.as_deref())
+            .unwrap_or_default();
+        let pending = self.pending.is_some() || self.roster_refresh.is_some();
+        crate::first_visit::ContentFacts {
+            reading: pending && loaded_rows == 0,
+            discovering: pending && loaded_rows == 0,
+            unavailable: catalog.is_none() && !pending && self.message.is_some(),
+            stale: notice.contains("showing saved history") || notice.contains("Saved history"),
+            filtered: !self.agents.search.is_empty()
+                || self.agents.filter != Filter::All
+                || self.agents.failed_runs_only
+                || self.agents.session_scope.is_some()
+                || self.agents.time_scope == TimeScope::Today,
+            saved_only: self.source == WorkspaceSource::Archive
+                || notice.contains("discovery disabled"),
+            loaded_rows,
+            visible_rows: self.agents.visible.len(),
+        }
+    }
+
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
         if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
             return Some("No decision version is selected");
@@ -6569,6 +6595,7 @@ fn run_workspace_internal(
             workspace.source = source;
             workspace.view_io.clipboard_cancel = Arc::clone(&stop);
             workspace.tracing_available = controls.tracing.is_some();
+            workspace.first_visit = crate::first_visit::FirstVisit::new(workspace.tracing_available);
             let mut tracing = controls
                 .tracing
                 .map(|s| crate::tracing_setup::Picker::start(scope, s));
@@ -6607,6 +6634,8 @@ fn run_workspace_internal(
                     .backfill
                     .is_some_and(|job| job.state == BackfillState::Running);
                 dirty |= workspace.poll_clipboard_copy();
+                let first_visit_facts = workspace.first_visit_facts();
+                workspace.first_visit.observe(first_visit_facts, None);
 
                 if let Some(t) = tracing.as_mut() {
                     if std::mem::take(&mut workspace.tracing_request) {
@@ -6727,6 +6756,17 @@ fn run_workspace_internal(
                     }
                     workspace.acknowledge_redaction();
                     drop(gate);
+                    if workspace.prompt.is_none()
+                        && workspace.inbox_state.is_none()
+                        && !appearance.active()
+                    {
+                        workspace.first_visit.note_value_presented();
+                        if workspace.first_visit.take_offer()
+                            && let Some(t) = tracing.as_mut()
+                        {
+                            t.offer();
+                        }
+                    }
                     if workspace
                         .prompt_nav
                         .as_ref()
@@ -7730,7 +7770,12 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         .catalog
         .as_ref()
         .and_then(|catalog| catalog.notice.as_deref());
-    let message = workspace.message.as_deref().or(notice).map(str::to_owned);
+    let message = workspace
+        .message
+        .as_deref()
+        .or(notice)
+        .map(str::to_owned)
+        .or_else(|| workspace.first_visit.status_line());
     if workspace.home.active {
         workspace.home.frame_revision = Some(workspace.agents.home_revision);
         command_center::home::draw(
