@@ -901,7 +901,7 @@ impl<'a> ReceiptView<'a> {
             verdict: owner_matched.then_some(scope.verdict),
             next_human_action: owner_matched.then_some(scope.next_human_action),
             selected_artifact: owner_matched
-                .then(|| scope.selected_artifact.as_ref())
+                .then_some(scope.selected_artifact.as_ref())
                 .flatten(),
             sequence: &[],
             historical: false,
@@ -1390,15 +1390,13 @@ fn build_completion_brief(
         match &check.artifact_match {
             ReviewedArtifactMatch::DifferentRevision { .. } => {
                 let mut facts = vec![check.fact.clone()];
-                match &check.artifact_match {
-                    ReviewedArtifactMatch::DifferentRevision {
-                        reviewed: Some(reviewed),
-                        linked: Some(linked),
-                    } => {
-                        facts.push(reviewed.fact.clone());
-                        facts.push(linked.fact.clone());
-                    }
-                    _ => {}
+                if let ReviewedArtifactMatch::DifferentRevision {
+                    reviewed: Some(reviewed),
+                    linked: Some(linked),
+                } = &check.artifact_match
+                {
+                    facts.push(reviewed.fact.clone());
+                    facts.push(linked.fact.clone());
                 }
                 push_conflict(
                     &mut conflicts,
@@ -1712,9 +1710,7 @@ fn build_completion_brief(
         agrees_with_kernel: receipt_view
             .verdict
             .map(|receipt| Some(receipt) == revision_verdict.map(RevisionVerdict::as_str)),
-        receipt_next_action: receipt_view
-            .next_human_action
-            .map(|action| clean_text(action)),
+        receipt_next_action: receipt_view.next_human_action.map(clean_text),
         historical: receipt_view.historical,
         page_truncated: receipt_view.page_truncated,
         coverage_complete: receipt_view.coverage_complete,
@@ -2312,6 +2308,7 @@ fn insert_chronology(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Exact chronology inputs stay explicit.
 fn build_chronology(
     owner: &OutcomeScopeKey,
     verdict: Option<&DecisionVerdict>,
@@ -2682,6 +2679,7 @@ fn receipt_conflicts(
     (verdict_conflict, artifact_conflict)
 }
 
+#[allow(clippy::too_many_arguments)] // Exact coverage inputs stay explicit.
 fn build_coverage(
     page_truncated: bool,
     verdict: Option<&DecisionVerdict>,

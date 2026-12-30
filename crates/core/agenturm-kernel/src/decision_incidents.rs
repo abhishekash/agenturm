@@ -1363,7 +1363,7 @@ mod tests {
 
     #[test]
     fn missing_owner_is_unbound_and_partial_coverage_is_explicit() {
-        let rows = vec![
+        let rows = [
             with_session(
                 check("test-fail-no-session", 10, "test", "failed", Some("op-1")),
                 None,

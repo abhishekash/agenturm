@@ -107,10 +107,11 @@ impl DecisionHealthLabels {
             .map(agenturm_ui::human_task_title)
             .map(|title| title.trim().to_owned())
             .filter(|title| !title.is_empty());
-        let project = row
-            .project_origin
-            .and_then(|_| row.project_path.as_deref())
-            .and_then(project_display_label);
+        let project = if row.project_origin.is_some() {
+            row.project_path.as_deref().and_then(project_display_label)
+        } else {
+            None
+        };
         self.insert_owner(
             source_id,
             row.session_id.clone(),
@@ -695,7 +696,6 @@ mod tests {
             collection_truncated: true,
             retained_observations: Some(12),
             receipt_sequence: Some(4),
-            ..Default::default()
         };
         let summaries = vec![summary(
             &agent,

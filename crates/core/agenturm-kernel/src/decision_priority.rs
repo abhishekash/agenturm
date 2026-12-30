@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn recovered_failure_alone_does_not_demand_action() {
-        let observations = vec![
+        let observations = [
             lifecycle_observation("start", 10, "running"),
             lifecycle_observation("failed", 20, "failed"),
             lifecycle_observation("resumed", 30, "running"),
@@ -1392,7 +1392,7 @@ mod tests {
 
     #[test]
     fn failure_recovery_requires_exact_turn_and_exact_failed_fact() {
-        let observations = vec![
+        let observations = [
             lifecycle_observation("start", 10, "running"),
             lifecycle_observation("failed", 20, "failed"),
             lifecycle_observation("completed", 40, "completed"),
@@ -1457,7 +1457,7 @@ mod tests {
 
     #[test]
     fn latest_failure_without_later_recovery_remains_unresolved() {
-        let observations = vec![
+        let observations = [
             lifecycle_observation("start", 10, "running"),
             lifecycle_observation("failed", 20, "failed"),
             lifecycle_observation("resumed", 30, "running"),

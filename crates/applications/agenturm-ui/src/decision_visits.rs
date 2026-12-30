@@ -242,6 +242,7 @@ pub enum VisitView {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Exact identity stays inline for transient key requests.
 pub enum VisitAckScope {
     DisplayedChanges,
     Group(DecisionChangeGroup),
@@ -1544,7 +1545,6 @@ mod tests {
         let text = flat(&render_summary(&partial, 70, 14));
         assert!(text.contains("Partial history"));
         assert!(!text.contains("M mark reviewed"));
-        let mut partial = partial;
         assert_eq!(partial.handle_key(KeyCode::Char('M')), VisitEvent::None);
         partial.handle_key(KeyCode::Enter);
         // Entry-level review remains reachable while the list is partial.

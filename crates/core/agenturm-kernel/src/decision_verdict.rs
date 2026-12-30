@@ -1693,6 +1693,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Focused table-test fixture builder.
     fn assessment(
         scope: &OutcomeScopeKey,
         check: FactRef,
@@ -1807,6 +1808,7 @@ mod tests {
     fn decision_table_separates_lifecycle_and_check_states() {
         // (name, checks [category, result, time], changes [time], lifecycle,
         //  expected verification state)
+        #[allow(clippy::type_complexity)]
         let cases: Vec<(
             &str,
             Vec<(&str, CheckResult, u64)>,

@@ -18,6 +18,7 @@
 //! replacing newer Home state.
 
 #![allow(dead_code)] // Wired into the workspace by the integration owner.
+#![allow(clippy::result_large_err)] // Bounded DecisionFailure is part of the loader contract.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -258,6 +259,7 @@ impl DecisionPage {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Page/failure outcomes are transient request results.
 pub(crate) enum DecisionOutcome {
     Ready(DecisionPage),
     Failed(DecisionFailure),
@@ -921,6 +923,7 @@ fn collect_session_observations(
     Ok((evidence, failures.into_values().collect()))
 }
 
+#[allow(clippy::too_many_arguments)] // Bounded page assembly inputs stay explicit.
 fn assemble_decision_page(
     sessions: &[RecordedSession],
     evidence: Vec<DecisionSessionEvidence>,

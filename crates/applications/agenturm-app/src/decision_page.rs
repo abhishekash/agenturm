@@ -21,6 +21,7 @@
 //! command execution happens here.
 
 #![allow(dead_code)] // Wired into the workspace by the integration owner.
+#![allow(clippy::result_large_err)] // Bounded DecisionFailure is part of the page contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -881,7 +882,7 @@ pub(crate) fn decision_home_input(page: &DecisionPageModel) -> DecisionHomeInput
             .as_ref()
             .and_then(|owner| page.change_evidence.get(owner))
         {
-            facts = facts.with_change_evidence(change.clone());
+            facts = facts.with_change_evidence(*change);
         }
         input = input.with_candidate_facts(candidate.clone(), facts);
     }
@@ -943,7 +944,7 @@ pub(crate) fn decision_reviews(
         let mut copy_input =
             DecisionInput::new(candidate).with_truncated_history(decision_page_truncated(page));
         if let Some(change) = change {
-            copy_input = copy_input.with_change_evidence(change.clone());
+            copy_input = copy_input.with_change_evidence(*change);
         }
         let copy = DecisionCopy::from_input(&copy_input);
         let Some(scope) = outcome_scope_for_exception(&item.scope) else {
@@ -1889,8 +1890,8 @@ mod tests {
         ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationPage,
         ObservationQuery, ObservationStore,
     };
-    use agenturm_store::Store;
     use agenturm_store::request_index_page::RequestQuery;
+    use agenturm_store::{SessionPage, Store};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::{SystemTime, UNIX_EPOCH};

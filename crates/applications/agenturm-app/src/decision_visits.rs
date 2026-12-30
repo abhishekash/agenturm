@@ -345,6 +345,7 @@ impl VisitStaleReason {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)] // Closed scope-rejection vocabulary.
 pub(crate) enum VisitRejectReason {
     InvalidDisplayedScope,
     IncompleteDisplayedScope,
@@ -485,15 +486,15 @@ impl DecisionVisits {
                 None
             }
         };
-        if let Err(reason) = self.probe_bookmarks() {
-            if !matches!(availability, VisitAvailability::Damaged { .. }) {
-                availability = VisitAvailability::Damaged { reason };
-            }
+        if let Err(reason) = self.probe_bookmarks()
+            && !matches!(availability, VisitAvailability::Damaged { .. })
+        {
+            availability = VisitAvailability::Damaged { reason };
         }
-        if availability.is_ready() {
-            if let Some(reason) = self.write_blocked() {
-                availability = VisitAvailability::ReadOnly { reason };
-            }
+        if availability.is_ready()
+            && let Some(reason) = self.write_blocked()
+        {
+            availability = VisitAvailability::ReadOnly { reason };
         }
 
         let baseline_cursor = journal

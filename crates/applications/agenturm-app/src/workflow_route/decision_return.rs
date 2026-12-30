@@ -91,6 +91,7 @@ impl ReturnProof for Er05RouteProof<'_> {
 
 /// Why no route could be resolved for the selected exact owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)] // Closed reason vocabulary for unresolved routes.
 pub(crate) enum UnknownReason {
     /// The row has no exact session owner (for example a source-level row).
     NoExactOwner,
