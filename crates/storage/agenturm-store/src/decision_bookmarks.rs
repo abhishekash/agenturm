@@ -582,7 +582,7 @@ impl DecisionBookmarks {
         };
         let connection =
             Connection::open_with_flags(&self.state, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        connection.busy_timeout(Duration::from_millis(500))?;
+        connection.busy_timeout(Duration::from_secs(5))?;
         if write {
             connection.pragma_update(None, "secure_delete", true)?;
         }
