@@ -38,12 +38,15 @@ use agenturm_kernel::decision_verdict::{
 };
 use agenturm_kernel::evidence_contracts::{CaptureCoverage, EvidenceReference};
 use agenturm_kernel::exception_candidates::{
-    ExceptionCandidateId, ExceptionCategory, ExceptionKind, ExceptionScope,
+    ExceptionCandidate, ExceptionCandidateId, ExceptionCategory, ExceptionKind, ExceptionScope,
     reduce_exception_candidates,
+};
+use agenturm_kernel::revision_verification::{
+    RevisionVerificationReduction, reduce_revision_verification,
 };
 use agenturm_kernel::turn_lifecycle::TurnLifecycle;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
-use agenturm_kernel::work_summary::WorkSummary;
+use agenturm_kernel::work_summary::{ChangeEvidence, SummaryValue, WorkSummary};
 use agenturm_kernel::{
     ExtensionFailure, ExtensionId, ExtensionStage, Observation, ObservationPage, ObservationQuery,
     ObservationScope, ReadSnapshot, Snapshot, is_lifecycle_state,
@@ -55,6 +58,7 @@ use agenturm_ui::evidence_inbox::{
     InboxRouteLookup, InboxState,
 };
 
+use crate::decision_health::{DecisionHealthLabels, project_decision_health};
 use crate::decision_loader::{
     DecisionFailure, DecisionFailureKind, DecisionObservationCursor, DecisionObservationWindow,
     DecisionPageRequest, DecisionSessionCursor, DecisionSourceScope,
@@ -282,6 +286,13 @@ pub(crate) struct DecisionPageModel {
     pub monitor_health: MonitorHealth,
     pub tasks_truncated: bool,
     pub selected_owner_missing: bool,
+    pub candidates: Vec<ExceptionCandidate>,
+    pub owners: BTreeMap<InboxOwnerKey, InboxOwner>,
+    pub change_evidence: BTreeMap<InboxOwnerKey, ChangeEvidence>,
+    pub health: agenturm_ui::decision_health::DecisionHealthState,
+    pub revision_verification: RevisionVerificationReduction,
+    pub verdicts: DecisionVerdictReduction,
+    pub incidents: DecisionIncidentReduction,
     details_by_candidate: BTreeMap<ExceptionCandidateId, DecisionDetailReference>,
     details_by_owner: BTreeMap<InboxOwnerKey, ExceptionCandidateId>,
 }
@@ -492,9 +503,12 @@ pub(crate) fn load_decision_page(
     }
 
     let mut labels = InboxCatalog::default();
+    let mut owners_map: BTreeMap<InboxOwnerKey, InboxOwner> = BTreeMap::new();
+    let mut health_labels = DecisionHealthLabels::new();
     for row in &sessions {
         let runtime = runtime_label(row);
         labels.insert_source(row.harness_id.clone(), runtime.clone());
+        health_labels.insert_recorded_session(row);
     }
 
     let mut summaries: Vec<WorkSummary> = Vec::new();
@@ -528,17 +542,19 @@ pub(crate) fn load_decision_page(
                 worker.as_deref(),
             );
             let owner_row = owner_scoped_row(row, worker.as_deref(), lifecycle.as_ref());
+            let owner_label = InboxOwner {
+                task: owner_task(row),
+                project: project_label(row),
+                runtime: runtime_label(row),
+                worker_name: safe_worker_name(row, worker.as_deref()),
+            };
             labels.insert_owner(
                 row.harness_id.clone(),
                 row.session_id.clone(),
                 worker.as_deref(),
-                InboxOwner {
-                    task: owner_task(row),
-                    project: project_label(row),
-                    runtime: runtime_label(row),
-                    worker_name: safe_worker_name(row, worker.as_deref()),
-                },
+                owner_label.clone(),
             );
+            owners_map.insert(owner_key.clone(), owner_label);
             let refs: Vec<&Observation> = observations
                 .observations
                 .iter()
@@ -639,6 +655,50 @@ pub(crate) fn load_decision_page(
         || observations_truncated
         || owners_truncated
         || !source_failures.is_empty();
+    let health = project_decision_health(&snapshot, &diagnostics, &summaries, &health_labels);
+    let mut change_evidence: BTreeMap<InboxOwnerKey, ChangeEvidence> = BTreeMap::new();
+    for summary in &summaries {
+        let Some(worker_id) = summary
+            .scope
+            .turn_worker
+            .as_ref()
+            .and_then(|turn| turn.worker_id.as_deref())
+        else {
+            continue;
+        };
+        let owner = InboxOwnerKey::new(
+            summary.scope.source_session.source_id.as_str(),
+            summary.scope.source_session.session_id.clone(),
+            Some(worker_id),
+        );
+        if let SummaryValue::Known(changes) = &summary.reported_changes
+            && let Some(record) = changes.records.last()
+        {
+            change_evidence.insert(owner, record.evidence);
+        }
+    }
+    // Session scope has no worker id; collect it separately so exact owner
+    // labels never borrow a sibling worker's change provenance.
+    for summary in &summaries {
+        if summary
+            .scope
+            .turn_worker
+            .as_ref()
+            .is_some_and(|turn| turn.worker_id.is_some())
+        {
+            continue;
+        }
+        let owner = InboxOwnerKey::new(
+            summary.scope.source_session.source_id.as_str(),
+            summary.scope.source_session.session_id.clone(),
+            None,
+        );
+        if let SummaryValue::Known(changes) = &summary.reported_changes
+            && let Some(record) = changes.records.last()
+        {
+            change_evidence.insert(owner, record.evidence);
+        }
+    }
     let reduction = reduce_exception_candidates(&summaries, &captures, page_truncated);
     let priority = reduce_decision_priorities(
         &reduction,
@@ -653,6 +713,8 @@ pub(crate) fn load_decision_page(
         Some(snapshot_id),
         page_truncated,
     );
+    let revision_verification =
+        reduce_revision_verification(&snapshot.observations, Some(snapshot_id), page_truncated);
     let observed_refs: Vec<&Observation> = snapshot.observations.iter().collect();
     let incidents = reduce_decision_incidents(&observed_refs, Some(snapshot_id), page_truncated);
 
@@ -697,6 +759,13 @@ pub(crate) fn load_decision_page(
         monitor_health: priority.monitor_health,
         tasks_truncated: priority.tasks_truncated,
         selected_owner_missing,
+        candidates: reduction.candidates,
+        owners: owners_map,
+        change_evidence,
+        health,
+        revision_verification,
+        verdicts,
+        incidents,
         details_by_candidate,
         details_by_owner,
     })

@@ -97,7 +97,8 @@ pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> Stri
 }
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
-    HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
+    DecisionHomePage, HistorySelection, HomeEvidence, HomeReview, McpSearchScope,
+    NativeSessionContext,
     ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
     SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls, WorkspaceExit,
     WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView, run_workspace,

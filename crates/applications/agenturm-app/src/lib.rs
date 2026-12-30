@@ -2298,6 +2298,7 @@ pub fn execute_cockpit_with_extensions(
                 Box::<tracing_setup::LocalSetup>::default()
                     as Box<dyn agenturm_ui::tracing_setup::Setup>
             }),
+            decision_home: true,
         },
     )
     .map_err(|error| error.to_string())?;
@@ -2458,6 +2459,71 @@ fn workspace_response_with_sources(
         }
         WorkspaceRequest::EvidenceInbox => crate::evidence_inbox_page::build_inbox_state(store, db)
             .map(|state| WorkspaceResponse::EvidenceInbox(Box::new(state))),
+        WorkspaceRequest::DecisionHome {
+            saved,
+            selected,
+            filter,
+        } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            }
+            .with_selected_owner(selected)
+            .with_filter(filter);
+            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
+                .map_err(|failure| failure.message)?;
+            let mut input =
+                agenturm_ui::evidence_inbox::decision_home::DecisionHomeInput::new(
+                    page.state.queue().clone(),
+                    page.state.availability().clone(),
+                );
+            for candidate in &page.candidates {
+                let owner = candidate.scope.session_id.as_ref().map(|session| {
+                    agenturm_ui::evidence_inbox::InboxOwnerKey::new(
+                        candidate.scope.source_id.as_str(),
+                        session.clone(),
+                        candidate.scope.worker_id.as_deref(),
+                    )
+                });
+                let mut facts =
+                    agenturm_ui::evidence_inbox::decision_home::DecisionHomeFacts::new();
+                if let Some(change) = owner
+                    .as_ref()
+                    .and_then(|owner| page.change_evidence.get(owner))
+                {
+                    facts = facts.with_change_evidence(change.clone());
+                }
+                input = input.with_candidate_facts(candidate.clone(), facts);
+            }
+            input = input
+                .with_owners(page.owners.clone())
+                .with_source_label(page.mode_label())
+                .with_history_truncated(page.is_partial())
+                .with_refresh_pending(false);
+            let selected_owner = page.selected_owner();
+            let source_failed = !page.source_failures.is_empty();
+            let sessions_loaded = page.sessions_loaded;
+            let saved = page.is_saved();
+            let health = Some(page.health.clone());
+            let notice = if page.selected_owner_missing {
+                Some("The selected run left this page; kept the nearest recorded row.".into())
+            } else {
+                None
+            };
+            Ok(WorkspaceResponse::DecisionHome(Box::new(
+                agenturm_ui::DecisionHomePage {
+                    input,
+                    selected_owner,
+                    health,
+                    visits: None,
+                    notice,
+                    sessions_loaded,
+                    source_failed,
+                    saved,
+                },
+            )))
+        }
         WorkspaceRequest::ReviewVisibility(value) => Ok(WorkspaceResponse::ReviewVisibility(value)),
         WorkspaceRequest::MetricHistory(query) => store
             .query_metric_history(&query)
