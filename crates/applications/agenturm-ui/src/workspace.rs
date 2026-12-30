@@ -60,6 +60,12 @@ pub enum WorkspaceSource {
     Archive,
 }
 
+fn evidence_inbox_opt_in() -> bool {
+    std::env::var_os("AGENTURM_EVIDENCE_INBOX")
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
 impl WorkspaceSource {
     fn label(self) -> &'static str {
         match self {
@@ -276,6 +282,7 @@ pub enum WorkspaceRequest {
     Work(WorkCommand),
     MetricHistory(Box<agenturm_kernel::retained_history::MetricHistoryQuery>),
     ReviewVisibility(bool),
+    EvidenceInbox,
     History {
         selection: HistorySelection,
         before: Option<ObservationPosition>,
@@ -296,6 +303,7 @@ pub enum WorkspaceResponse {
     Work(WorkResult),
     MetricHistory(agenturm_kernel::retained_history::MetricHistoryPage),
     ReviewVisibility(bool),
+    EvidenceInbox(Box<evidence_inbox::InboxState>),
     History(HistoryPage),
 }
 
@@ -1174,6 +1182,7 @@ enum Change {
         cancelled: bool,
     },
     ReviewVisibility,
+    EvidenceInbox,
     MarkReviewed(RecordedSession),
     Work(Option<WorkAnchor>),
     ReviewCopy,
@@ -1215,6 +1224,7 @@ impl Change {
                 | Self::LatestHistory
                 | Self::RefreshPermissions(_)
                 | Self::MetricHistory { .. }
+                | Self::EvidenceInbox
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::InvestigationMetadata { .. }
@@ -1318,6 +1328,7 @@ struct Workspace {
     view_io: view_io::ViewIo,
     agents: AgentList,
     home: HomeCursor,
+    inbox_state: Option<evidence_inbox::InboxState>,
     request_detail: Option<RequestDetail>,
     source: WorkspaceSource,
     newer_sessions: VecDeque<SessionCatalog>,
@@ -1365,6 +1376,7 @@ impl Workspace {
             view_io: view_io::ViewIo::default(),
             agents: AgentList::default(),
             home: HomeCursor::default(),
+            inbox_state: None,
             request_detail: None,
             source: WorkspaceSource::default(),
             newer_sessions: VecDeque::new(),
@@ -2184,6 +2196,10 @@ impl Workspace {
                     nav.fail("Prompt reader returned an unexpected page");
                 }
             }
+            (Change::EvidenceInbox, Ok(WorkspaceResponse::EvidenceInbox(state))) => {
+                self.inbox_state = Some(*state);
+                self.message = None;
+            }
             (Change::Work(target), Ok(WorkspaceResponse::Work(data))) => {
                 if let Some(work) = &mut self.work {
                     work.apply(data);
@@ -2254,12 +2270,24 @@ impl Workspace {
         self.request_detail = None;
         let view = match destination {
             Destination::Home | Destination::Agents => {
-                self.home.active = destination == Destination::Home;
+                let home = destination == Destination::Home;
+                self.home.active = home;
                 self.home.browsing_requests = false;
                 self.home.frame_revision = None;
                 self.history.clear();
                 self.generation = self.generation.wrapping_add(1);
+                self.inbox_state = None;
                 self.message = None;
+                if home && evidence_inbox_opt_in() {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::EvidenceInbox,
+                        Change::EvidenceInbox,
+                    );
+                    if self.pending.is_some() {
+                        self.message = Some("Loading evidence review inbox…".into());
+                    }
+                }
                 return;
             }
             Destination::Host => {
@@ -2631,6 +2659,148 @@ impl Workspace {
             self.refresh_after = Instant::now();
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    fn activate_inbox(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        request: evidence_inbox::InboxActionRequest,
+    ) {
+        let target = request.action.target;
+        match target {
+            evidence_inbox::InboxActionTarget::Request { scope, fact } => {
+                let entry = self.agents.catalog.as_ref().and_then(|catalog| {
+                    for session in &catalog.sessions {
+                        if session.harness_id != scope.source_id.as_str()
+                            || Some(session.session_id.as_str()) != scope.session_id.as_deref()
+                        {
+                            continue;
+                        }
+                        for entry in &session.pending_requests {
+                            if entry.owner.source == scope.source_id.as_str()
+                                && Some(entry.owner.session.as_str()) == scope.session_id.as_deref()
+                                && entry.owner.worker == scope.worker_id
+                                && fact.as_ref().is_none_or(|fact| {
+                                    entry.event_id == fact.event_id
+                                        && entry.revision == fact.revision
+                                })
+                            {
+                                return Some(entry.clone());
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(entry) = entry {
+                    self.open_request(sender, entry, RequestCaller::Home);
+                } else {
+                    self.message =
+                        Some("The selected request is no longer in this recorded page".into());
+                }
+            }
+            evidence_inbox::InboxActionTarget::ReviewChronology { scope, evidence } => {
+                if let Some(turn) = self.inbox_turn(&scope, &evidence) {
+                    self.home.active = true;
+                    self.open(sender, HistorySelection::TurnReview(Box::new(turn)));
+                } else {
+                    self.message =
+                        Some("Exact turn chronology is unavailable for this scope".into());
+                }
+            }
+            evidence_inbox::InboxActionTarget::RecordedFailure { scope, evidence } => {
+                let session = self.inbox_session(&scope);
+                let anchor = WorkAnchor {
+                    source: scope.source_id.as_str().to_owned(),
+                    session: scope.session_id.clone().unwrap_or_default(),
+                    worker: scope.worker_id.clone(),
+                    turn: scope.turn_id.clone(),
+                };
+                let history_identity = session.and_then(|row| row.history_identity.clone());
+                let snapshot_id = evidence
+                    .first()
+                    .and_then(|reference| reference.fact.snapshot_id)
+                    .or_else(|| session.map(|row| row.snapshot_id));
+                let Some(snapshot_id) = snapshot_id else {
+                    self.message =
+                        Some("Recorded failure evidence has no readable snapshot".into());
+                    return;
+                };
+                let local_history_file = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.local_history_file.clone());
+                let investigation = Investigation::recorded_failures(
+                    anchor,
+                    history_identity,
+                    snapshot_id,
+                    local_history_file,
+                );
+                self.start_investigation(sender, investigation);
+            }
+            evidence_inbox::InboxActionTarget::CollectionDiagnostics { .. } => {
+                self.open_collection_diagnostics();
+            }
+            evidence_inbox::InboxActionTarget::VerifiedNativeReturn { .. }
+            | evidence_inbox::InboxActionTarget::SafeResumeCopy { .. } => {
+                self.message = Some(
+                    "No verified native route is attached to this read-only inbox snapshot; no command was executed"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn inbox_session(
+        &self,
+        scope: &agenturm_kernel::exception_candidates::ExceptionScope,
+    ) -> Option<&RecordedSession> {
+        let catalog = self.agents.catalog.as_ref()?;
+        let session_id = scope.session_id.as_deref()?;
+        catalog.sessions.iter().find(|row| {
+            row.harness_id == scope.source_id.as_str()
+                && row.session_id == session_id
+                && (row.worker_id == scope.worker_id || row.worker_id.is_none())
+        })
+    }
+
+    fn inbox_turn(
+        &self,
+        scope: &agenturm_kernel::exception_candidates::ExceptionScope,
+        evidence: &[agenturm_kernel::evidence_contracts::EvidenceReference],
+    ) -> Option<RecordedTurn> {
+        let session = self.inbox_session(scope);
+        if let Some(review) = session.and_then(|row| row.home_evidence.review.as_deref())
+            && review.turn.worker_id == scope.worker_id
+            && scope
+                .turn_id
+                .as_deref()
+                .is_none_or(|turn| review.turn.turn_id == turn)
+        {
+            return Some(review.turn.clone());
+        }
+        let turn_id = scope
+            .turn_id
+            .clone()
+            .or_else(|| session.and_then(|row| row.turn_id.clone()))?;
+        let snapshot_id = evidence
+            .first()
+            .and_then(|reference| reference.fact.snapshot_id)
+            .or_else(|| session.map(|row| row.snapshot_id))?;
+        let observed_at_unix_ns = evidence
+            .first()
+            .and_then(|reference| reference.fact.observed_at_unix_ns)
+            .or_else(|| session.map(|row| row.updated_at_unix_ns))
+            .unwrap_or(0);
+        Some(RecordedTurn {
+            harness_id: scope.source_id.as_str().to_owned(),
+            session_id: scope.session_id.clone()?,
+            turn_id,
+            worker_id: scope.worker_id.clone(),
+            snapshot_id,
+            observed_at_unix_ns,
+            lifecycle: None,
+        })
     }
 
     fn home_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
@@ -3453,6 +3623,58 @@ impl Workspace {
             }
             if let Some(destination) = keymap::destination(code) {
                 self.switch_view(sender, destination);
+                return false;
+            }
+        }
+        if self.home.active
+            && self.history.is_empty()
+            && self.work.is_none()
+            && self.prompt.is_none()
+            && self.inbox_state.is_some()
+        {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            if code == KeyCode::Char('q') {
+                return true;
+            }
+            let inbox_key = matches!(
+                code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Char('j' | 'k' | 'f' | '0' | '1' | '2' | '3' | '4' | '#' | 'r')
+            );
+            if inbox_key {
+                if code == KeyCode::Char('r') {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::EvidenceInbox,
+                        Change::EvidenceInbox,
+                    );
+                    return false;
+                }
+                let event = self
+                    .inbox_state
+                    .as_mut()
+                    .expect("inbox state checked")
+                    .handle_key(code);
+                match event {
+                    evidence_inbox::InboxEvent::None
+                    | evidence_inbox::InboxEvent::OpenInspector
+                    | evidence_inbox::InboxEvent::Back => {}
+                    evidence_inbox::InboxEvent::Exit => {
+                        self.inbox_state = None;
+                        self.home.active = false;
+                        self.navigate(sender, Destination::Agents);
+                    }
+                    evidence_inbox::InboxEvent::Activate(request) => {
+                        self.activate_inbox(sender, *request);
+                    }
+                }
                 return false;
             }
         }
@@ -4887,6 +5109,9 @@ impl Workspace {
             !empty_decisions || action.id != keymap::id::TASK_DECISION_SUPERSEDE
         });
         let mut current = Vec::new();
+        if self.home.active && self.inbox_state.is_some() {
+            current.push("Evidence review inbox (Home with AGENTURM_EVIDENCE_INBOX=1): j/k or arrows select · Enter inspect · Esc back or exit · f or 0-4 filter · # technical references · R reload. Start with task, reason and safe next action; raw identifiers stay behind #.".into());
+        }
         if self.backfill.is_some() {
             current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
         }
@@ -7474,6 +7699,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             };
             frame.render_widget(Paragraph::new(status), footer);
         }
+        return;
+    }
+    if workspace.home.active
+        && let Some(inbox) = workspace.inbox_state.as_mut()
+    {
+        let area = frame.area();
+        inbox.set_viewport(area.width, area.height);
+        evidence_inbox::draw(frame, inbox);
         return;
     }
     let notice = workspace
@@ -14437,5 +14670,81 @@ mod tests {
             "{screen}"
         );
         assert!(!screen.contains("s · command source"), "{screen}");
+    }
+}
+
+#[cfg(test)]
+mod inbox_route_tests {
+    use super::*;
+    use crate::evidence_inbox::{InboxAvailability, InboxCatalog, InboxRouteLookup, InboxState};
+    use agenturm_kernel::exception_candidates::reduce_exception_candidates;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn empty_inbox_state() -> InboxState {
+        let reduction = reduce_exception_candidates(&[], &[], false);
+        InboxState::from_reduction(
+            &reduction,
+            &InboxCatalog::default(),
+            &InboxRouteLookup::default(),
+            InboxAvailability::Ready,
+        )
+    }
+
+    fn screen(workspace: &mut Workspace, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_workspace(frame, workspace))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn opt_in_inbox_renders_in_home_route_and_esc_returns_to_agents() {
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        workspace.inbox_state = Some(empty_inbox_state());
+        let rendered = screen(&mut workspace, 80, 24);
+        assert!(rendered.contains("Evidence review"), "{rendered}");
+        assert!(rendered.contains("No decision-relevant work"), "{rendered}");
+        let (sender, requests) = mpsc::channel();
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!workspace.home.active);
+        assert!(workspace.inbox_state.is_none());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn opt_in_inbox_keys_filter_and_request_reload_without_leaving_shell() {
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        workspace.inbox_state = Some(empty_inbox_state());
+        let (sender, requests) = mpsc::channel();
+        assert!(!workspace.key(
+            &sender,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SHIFT)
+        ));
+        assert_eq!(
+            workspace.inbox_state.as_ref().unwrap().filter(),
+            crate::evidence_inbox::InboxFilter::Working
+        );
+        assert!(!workspace.key(
+            &sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT)
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::EvidenceInbox)
+        ));
+        assert!(workspace.pending.is_some());
+        let rendered = screen(&mut workspace, 60, 18);
+        assert!(rendered.contains("Evidence review"), "{rendered}");
     }
 }

@@ -24,6 +24,7 @@ mod discovery;
 mod doctor;
 mod eval_detail_cli;
 mod eval_import;
+mod evidence_inbox_page;
 mod findings;
 mod handoff_export;
 mod history_change_watch;
@@ -2450,6 +2451,8 @@ fn workspace_response_with_sources(
             }
             Ok(WorkspaceResponse::ReviewSaved)
         }
+        WorkspaceRequest::EvidenceInbox => crate::evidence_inbox_page::build_inbox_state(store, db)
+            .map(|state| WorkspaceResponse::EvidenceInbox(Box::new(state))),
         WorkspaceRequest::ReviewVisibility(value) => Ok(WorkspaceResponse::ReviewVisibility(value)),
         WorkspaceRequest::MetricHistory(query) => store
             .query_metric_history(&query)
