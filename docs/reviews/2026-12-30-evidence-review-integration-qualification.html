@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm evidence-backed review integration qualification (ER-12)</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm evidence-backed review integration qualification (ER-12)</h1>
+<p><strong>Date:</strong> 2026-12-30<br />
+<strong>Beads ticket:</strong> <code>agenturm-1jr.12</code> (ER-12)<br />
+<strong>Qualification base commit:</strong> <code>c9c1c5ad4300def452e8699e9f3c32f65abbd622</code><br />
+<strong>Host:</strong> Linux x86_64 (local only) · <strong>Toolchain:</strong> rustc/cargo 1.100.0, Python 3.12.3, uv 0.13.9, pyte 0.8.2 (offline cache)<br />
+<strong>Evidence scope:</strong> synthetic metadata fixtures only. No real operator database, native provider transcript, personal path, credential, model payload, network resource, remote CI, or published artifact was read or used.</p>
+<h2 id="status">Status</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Gate</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Required local build, format, clippy and workspace tests</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Focused contract and configured-plugin tests</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Synthetic PTY stories at 60×18, 80×24, 120×30 in normal and monochrome modes</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Operator-facing release / default Agents replacement</td>
+<td><strong>BLOCKED</strong> — orchestrator-owned shared wiring remains open (see Open issues)</td>
+</tr>
+<tr>
+<td>Native macOS, live-provider, live-terminal and human qualification</td>
+<td><strong>NOT RUN</strong></td>
+</tr>
+<tr>
+<td>Public or remote side effects</td>
+<td><strong>NONE</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>All required local checks passed on this qualification branch. Release remains
+explicitly blocked by the shared-entrypoint wiring items below and by the unrun
+native, live-provider and human gates. Automated PTY results are not human
+results, and synthetic-only capability cells are never live-qualified.</p>
+<h2 id="environment-and-build">Environment and build</h2>
+<p>The qualification used an isolated Cargo target directory so concurrent worker
+artifacts could not affect the result. All workspace binaries were built before
+the test run, including <code>agenturm</code>, <code>agenturm-plugin-host</code>, the bundled adapters
+(<code>agenturm-claude-harness</code>, <code>agenturm-codex-harness</code>, <code>agenturm-kiro-harness</code>,
+<code>agenturm-opencode-harness</code>, <code>agenturm-pi-harness</code>), the configured synthetic
+adapter <code>agenturm-sample-harness</code>, and the configured synthetic extension
+<code>agenturm-prompt-signals-extension</code>.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CARGO_TARGET_DIR=&lt;isolated&gt; CARGO_NET_OFFLINE=true cargo build --workspace --bins --locked --offline</code></td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td><code>cargo fmt --all -- --check</code></td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td><code>CARGO_TARGET_DIR=&lt;isolated&gt; CARGO_NET_OFFLINE=true cargo clippy --workspace --all-targets --locked --offline -- -D warnings</code></td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td><code>CARGO_TARGET_DIR=&lt;isolated&gt; CARGO_NET_OFFLINE=true cargo test --workspace --locked --offline</code></td>
+<td><strong>PASS</strong> — 2676 passed, 0 failed, 30 ignored across 163 test groups/doc-test groups</td>
+</tr>
+<tr>
+<td><code>cargo test --offline --locked -p agenturm-prompt-signals-fixture --test artifact_revision --test capability_report --test decision_journeys --test evidence_contracts --test host_compatibility</code></td>
+<td><strong>PASS</strong> — 25 passed, 0 failed, 0 ignored</td>
+</tr>
+<tr>
+<td><code>python3 -B scripts/usability/decision_journeys.py --fixtures-only</code></td>
+<td><strong>PASS</strong> — 11 journeys, 55 wrong decisions rejected, 6 injected failing controls rejected</td>
+</tr>
+<tr>
+<td><code>UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B scripts/usability/decision_journeys.py --bin-dir &lt;isolated&gt;/debug</code></td>
+<td><strong>PASS</strong> — all 11 journeys verified</td>
+</tr>
+<tr>
+<td><code>UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B scripts/usability/er12_pty_matrix.py --bin-dir &lt;isolated&gt;/debug</code></td>
+<td><strong>PASS</strong> — 48 sessions: 8 stories × 3 sizes × 2 modes</td>
+</tr>
+<tr>
+<td><code>CARGO_TARGET_DIR=&lt;isolated&gt; CARGO_NET_OFFLINE=true cargo test --workspace --locked --offline -- --ignored --list</code></td>
+<td><strong>Listed 30 ignored tests</strong>; none run</td>
+</tr>
+</tbody>
+</table></div>
+<p>The focused contract run passed these targets: <code>artifact_revision</code> (2),
+<code>capability_report</code> (2), <code>decision_journeys</code> (8), <code>evidence_contracts</code> (12),
+<code>host_compatibility</code> (1). The new ER-12 integration targets passed inside the
+workspace run: <code>crates/applications/agenturm-app/tests/evidence_qualification.rs</code>
+(8 tests) and <code>crates/applications/agenturm-ui/tests/evidence_inbox_qualification.rs</code>
+(4 tests).</p>
+<p><strong>Concurrency note:</strong> an earlier workspace test run overlapped with the PTY
+matrix and hit one transient <code>collector writer lease unavailable: writer lease is already held by another process</code> failure in the existing
+<code>storage_cli::v2_f03_tests::v2_f03_saved_preferences_are_separate_and_override_preset_rules_hold</code>
+test. The test passed alone and the clean sequential workspace rerun above
+passed 2676/0/30. No production code was changed for this transient.</p>
+<h2 id="requirement-verification">Requirement verification</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>ER-12 requirement</th>
+<th>Independent verification performed</th>
+<th>Result and honest limit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Build <code>agenturm</code>, plugin host, bundled adapters and configured synthetic adapter</td>
+<td>Workspace <code>--bins</code> build; <code>configured_synthetic_extension_runs_through_the_process_boundary</code>; configured sample-harness collect through plugin host; configured Pi collection; configured capability descriptor registration</td>
+<td><strong>PASS</strong> for local synthetic configured path; no live provider installation was probed</td>
+</tr>
+<tr>
+<td>Pending response, running, completed/stale</td>
+<td><code>exception_reduction_keeps_pending_running_stale_worker_and_partial_collection_distinct</code>; public inbox queue/action render test; PTY completed-parent and review-chronology stories in all 6 size/mode combinations</td>
+<td><strong>PASS</strong> for reducer and inbox module; shared Home/opt-in inbox route is not wired (see Open issues)</td>
+</tr>
+<tr>
+<td>Exact-revision pass</td>
+<td>Configured <code>agenturm-sample-harness</code> collect → <code>agenturm review --format json/html/markdown</code> reports <code>passed_for_recorded_revision</code>, <code>current_worktree_verified: false</code>, exact <code>rust-sample:check-1</code> link; PTY exact-pass story shows the recorded pass with no failure or current-worktree claim</td>
+<td><strong>PASS</strong> for retained-evidence semantics; receipt does not attest the present checkout or independent verification</td>
+</tr>
+<tr>
+<td>Worker isolation</td>
+<td>Reused-turn worker cases in <code>revision_verification_isolates_workers_revisions_and_acknowledgement</code> and both inbox tests; PTY worker/parent stories at all 6 combinations; worker never receives a verified live route</td>
+<td><strong>PASS</strong>; sibling worker evidence never merged</td>
+</tr>
+<tr>
+<td>500+ newer records</td>
+<td>PTY <code>older_page</code> story retains 510 newer non-failures across all 6 size/mode combinations; ER-06 <code>many_newer_non_failures</code> journey also passed</td>
+<td><strong>PASS</strong> for bounded retained evidence, not a complete-history claim</td>
+</tr>
+<tr>
+<td>Partial collection</td>
+<td>Partial <code>CaptureCoverage</code> (page/collection truncation, <code>CollectorDelayed</code>, unsupported class distinct from zero) in reducer and inbox tests; PTY saved-vs-collected delayed story at all 6 combinations; ER-03/ER-10 lane unit tests executed in the workspace run</td>
+<td><strong>PASS</strong> for state distinctions; diagnostics presenter has no shared CLI/workspace entrypoint yet</td>
+</tr>
+<tr>
+<td>Native return</td>
+<td>Public <code>WorkflowResume</code> copy-only/worker/invalid-session/stale tests; inbox route states verified live, vanished copy fallback, worker unsupported; ER-05 route/terminal unit tests executed; ER-06 vanished-target story</td>
+<td><strong>PASS</strong> for typed/module semantics; no synthetic or live tmux target was created and live native return is unrun</td>
+</tr>
+<tr>
+<td>Export privacy</td>
+<td>Configured Pi fixture with private canary in prompt/command output/edit text: <code>query</code> and exported review JSON/Markdown/HTML omit canary, raw path and raw command; no current-worktree claim; 0700 directory / 0600 files; no-overwrite preserved; content grant read/revoke boundary checked</td>
+<td><strong>PASS</strong>; synthetic canary only, no real private data</td>
+</tr>
+<tr>
+<td>Old payload compatibility</td>
+<td><code>legacy_payloads_and_capability_descriptors_stay_compatible_and_bounded</code> deserializes legacy <code>WorkSummary</code> and <code>ObservationBatch</code>, decodes through <code>ObservationV1Decoder</code>, round-trips, and rejects unknown fields without echoing private sentinels</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Replay</td>
+<td>Configured collection rerun leaves 2 observations unchanged; store replay is idempotent (<code>inserted: 0</code>, <code>replay: true</code>); correction revision wins while earlier revisions remain retained; invalid metadata rejected without advancing cursor</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Revocation</td>
+<td>CLI <code>content grant</code> then <code>content revoke</code> on configured Pi source toggles enabled grant 1 → 0; store <code>revoke_bound_content</code> denies stale grant; reading/exporting never creates a grant</td>
+<td><strong>PASS</strong>; no grant widening added</td>
+</tr>
+<tr>
+<td>No cross-source/session/worker/revision leakage</td>
+<td>PTY same-title 3-source shared-session story at all 6 combinations; exact worker/revision isolation tests; wrong-revision check stays <code>revision_or_coverage_unknown</code>; approval acknowledgement never changes verdict and goes stale on snapshot/artifact change; raw IDs stay behind <code>#</code> references</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Privacy canary and no grants</td>
+<td>Every PTY session asserts the canary is absent; Rust tests assert canary absent from candidates, receipts, JSON/HTML/Markdown and inbox renders; saved snapshot stays unchanged before explicit collection</td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Evidence semantics</td>
+<td>Reviewer acknowledgement separate from evidence status; unsupported/metadata-only/unavailable/stale/inferred/withheld distinct; no wall-clock inference; no current-worktree or independent-verification claim</td>
+<td><strong>PASS</strong></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="pty-matrix-detail">PTY matrix detail</h2>
+<p>Both PTY suites used disposable synthetic archives, the configured adapter path,
+fixed timestamps and no wall-clock sleeps. Monochrome sessions set <code>NO_COLOR=1</code>
+and the PTY driver rejected any painted color cell on every wait.</p>
+<ul>
+<li>Existing ER-06 <code>decision_journeys.py</code>: all 11 journeys verified
+(<code>same_title_three_sources</code>, <code>worker_turn_reuse</code>,
+<code>many_newer_non_failures</code>, <code>fail_pass_later_edit</code>,
+<code>exact_same_revision_pass</code>, <code>completed_parent_failed_worker</code>,
+<code>permission_denied</code>, <code>metadata_only</code>, <code>delayed_collector</code>,
+<code>vanished_native_target</code>, <code>late_read_a_to_b</code>).</li>
+<li>New ER-12 <code>er12_pty_matrix.py</code>: all 8 stories × 6 combinations passed:
+<code>same_title</code>, <code>workers_and_parent</code>, <code>older_page</code>, <code>review_chronology</code>,
+<code>exact_pass</code>, <code>metadata_only</code>, <code>delayed_collector</code>, <code>late_read</code>.</li>
+</ul>
+<p>The <code>vanished_native_target</code> story is fixture-level route contract only; no
+tmux or native terminal target was created.</p>
+<h2 id="unrun-and-not-qualified-cases">Unrun and not-qualified cases</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Native macOS app, terminal rendering/PTY matrix, menu bar, launchd service, Apple Silicon filesystem lease behavior</td>
+<td><strong>Not run</strong> — Linux host only</td>
+</tr>
+<tr>
+<td>Live provider installations/transcripts for Claude Code, Codex, Kiro, OpenCode and Pi</td>
+<td><strong>Not run</strong> — capability matrix keeps <code>live-qualified</code> at 0 cells</td>
+</tr>
+<tr>
+<td>Live native-return/tmux target verification and remote broker/live receiver routes</td>
+<td><strong>Not run</strong> — typed route states and synthetic vanished target only</td>
+</tr>
+<tr>
+<td>Human operator review <code>docs/usability/cockpit-human-review.md</code> and ER-13 pilot</td>
+<td><strong>Not run</strong> — 0 participants, 0 timings; automated PTY is not human evidence</td>
+</tr>
+<tr>
+<td>Remote CI, publication, packaging, signing/notarization</td>
+<td><strong>Not run</strong> by local-only guardrail</td>
+</tr>
+<tr>
+<td>30 ignored Rust tests</td>
+<td><strong>Not run</strong> — archive/disk qualification runners (<code>v2_d08r_*</code>, <code>v2_d14_*</code>, <code>v2_d12t_full</code>, <code>v2_d12u_full</code>, <code>c10_disk_qualification_runner</code>, <code>c10_hybrid_evaluation_runner</code>, <code>d08_archive_qualification_runner</code>), configured cockpit release stories (<code>configured_cockpit::*</code>), benchmarks (<code>reference_cockpit_under_ingest</code>, <code>benchmark_history_pages</code>, <code>benchmark_million_observation_roster</code>, <code>benchmark_batched_max_sequence_roster</code>, <code>benchmark_matched_*</code>, <code>benchmark_idle_poll_large_committed_prefix</code>, <code>live_fixture_receipt_to_visible_roster_latency</code>, <code>observability_demo::*</code>), child probes (<code>v2_d13_*</code>, <code>v2_d08r_*</code>), and <code>write_manual_native_gui_fixture</code></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="open-issues-release-blockers">Open issues (release blockers)</h2>
+<ol>
+<li><strong>ER-09 evidence inbox is not wired into the shared Home/opt-in route.</strong>
+<code>agenturm_ui::evidence_inbox</code> is exported and its public API/render tests pass,
+but <code>workspace.rs</code>, <code>workbench.rs</code>, <code>keymap.rs</code> and <code>help.rs</code> contain no
+reference to it. Orchestrator-owned changes are required to build an
+<code>InboxCatalog</code> from safe labels, map ER-05 route states, forward keys, and
+wire detail refresh/action handling. Until then an operator cannot reach the
+inbox in the cockpit.</li>
+<li><strong>ER-10 capture diagnostics has no shared CLI/workspace entrypoint.</strong>
+<code>agenturm_app::capture_diagnostics</code> is exported, but its projection/presenter
+builders are <code>pub(crate)</code> and <code>session_evidence::capture_quality</code> is
+<code>pub(crate)</code>; no command or view calls them. The lane unit tests pass in the
+workspace run and partial-collection states are verified through fixtures and
+reducers, but the operator-facing diagnostics path remains unwired.</li>
+<li><strong>Known base Agents ordinary-view gap.</strong> Per the ER-06 fixture README, the
+existing Agents wide selected-task preview still shows raw worker/turn
+identifiers for worker/parent stories; the new opt-in inbox module hides
+them behind <code>#</code>. Default Agents behavior remains intentionally unchanged
+until acceptance and human evidence justify a switch.</li>
+<li><strong>Test prerequisite.</strong> The new integration tests require the workspace
+binaries built in the same target directory (as required by the ticket);
+they fail with a clear missing-binary message if only <code>cargo test</code> is run in
+a clean target without building the bins first.</li>
+<li><strong>Native/live/human gates remain open.</strong> No automated result here closes the
+native macOS, live-provider, live-terminal or human operator gates.</li>
+</ol>
+<h2 id="evidence-semantics-introduced-and-not-proved">Evidence semantics introduced and not proved</h2>
+<p>The qualified labels describe retained evidence only:</p>
+<ul>
+<li><code>passed_for_recorded_revision</code> / <code>failed_for_recorded_revision</code> mean an
+explicitly recorded check is linked to the same recorded artifact revision for
+the exact source/session/worker/turn scope.</li>
+<li><code>passed_before_later_change</code> is chronological evidence, never exact revision
+proof.</li>
+<li><code>no_applicable_check_recorded</code> and <code>revision_or_coverage_unknown</code> stay
+distinct from failure and success.</li>
+<li><code>unsupported</code>, <code>metadata_only</code>, <code>unavailable</code>, <code>partial</code>, <code>inferred_from_scope</code>,
+<code>withheld</code> and <code>unknown</code> stay distinct; unsupported is not zero or missing.</li>
+<li>Reviewer acknowledgement is a separate marker and never changes verification.</li>
+</ul>
+<p>None of these results prove that the present checkout passes, provide
+independent attestation, certify a release, prove complete history, or turn
+synthetic capability cells into live qualification.</p>
+<h2 id="compatibility-privacy-and-resources">Compatibility, privacy and resources</h2>
+<ul>
+<li>All new tests and fixtures are synthetic; no operator history, native
+transcript, secret, real path or model payload was read.</li>
+<li>No production code, manifest, lockfile, storage schema/migration, shared UI
+shell or baseline report was edited by ER-12.</li>
+<li>No new private content capture, no widened grant, and no remote/public
+side effect was introduced. The only content grant exercised was synthetic
+and explicitly revoked.</li>
+<li>Scratch archives were disposable and removed. The isolated Cargo target
+directory used for qualification was removed after the run; shared user
+files and the integration worktree were not touched.</li>
+</ul>
+<footer><a href="2026-12-30-evidence-review-integration-qualification.md">Markdown source</a></footer></main></body></html>
