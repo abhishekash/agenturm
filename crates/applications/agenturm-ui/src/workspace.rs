@@ -78,6 +78,12 @@ fn classic_home_preference() -> bool {
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
 }
 
+/// Whether the default Home opens the decision-first surface for this launch.
+/// Native/archive callers opt in; `AGENTURM_CLASSIC_HOME=1` restores classic.
+pub fn decision_home_enabled(opt_in: bool) -> bool {
+    opt_in && !classic_home_preference()
+}
+
 impl WorkspaceSource {
     fn label(self) -> &'static str {
         match self {
@@ -1781,21 +1787,13 @@ impl Workspace {
             return false;
         }
         if !completion.finished {
-            eprintln!("DBG accept_read intermediate");
             let Ok(WorkspaceResponse::DecisionHome(page)) = completion.result else {
-                eprintln!("DBG accept_read not decision home");
                 return false;
             };
-            eprintln!(
-                "DBG accept_read progressive={} pending_match={}",
-                page.progressive,
-                matches!(self.pending, Some(Change::DecisionHome))
-            );
             if !page.progressive || !matches!(self.pending, Some(Change::DecisionHome)) {
                 return false;
             }
             self.apply_decision_home_progress(*page);
-            eprintln!("DBG accept_read applied progress");
             return true;
         }
         self.foreground_read = None;
@@ -7204,7 +7202,7 @@ fn run_workspace_internal(
     source: WorkspaceSource,
     controls: WorkspaceControls<'_>,
 ) -> io::Result<WorkspaceExit> {
-    let decision_home_enabled = controls.decision_home && !classic_home_preference();
+    let decision_home_enabled = decision_home_enabled(controls.decision_home);
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
         && !std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -7425,7 +7423,7 @@ fn run_workspace_internal(
                     && prompt_loading_since
                         .is_some_and(|started| started.elapsed() < PROMPT_LOADING_RENDER_DELAY);
                 if dirty && !defer_loading_render {
-                    result_poll = Duration::from_millis(8);
+                    result_poll = Duration::from_millis(2);
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
                     if active.is_some() {

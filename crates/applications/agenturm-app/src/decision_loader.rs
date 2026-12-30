@@ -393,21 +393,13 @@ pub(crate) fn load_decision_progressively(
     if cancel.load(Ordering::Acquire) {
         return Err(DecisionFailure::cancelled(None));
     }
-    eprintln!("DBG loader before summary");
     let summary = load_decision_summary_page(store, db, options, cancel)?;
-    eprintln!(
-        "DBG loader after summary rows={} pending={}",
-        summary.ranked.len(),
-        summary.evidence_pending
-    );
     if cancel.load(Ordering::Acquire) {
         return Err(DecisionFailure::cancelled(source_id));
     }
     if !publish(summary) {
-        eprintln!("DBG loader publish rejected");
         return Err(DecisionFailure::cancelled(source_id));
     }
-    eprintln!("DBG loader after publish");
     if cancel.load(Ordering::Acquire) {
         return Err(DecisionFailure::cancelled(source_id));
     }

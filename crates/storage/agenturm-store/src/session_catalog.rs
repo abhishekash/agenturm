@@ -521,28 +521,37 @@ impl Store {
         };
 
         if read == SessionRead::Preview {
-            let sessions = rows
-                .by_ref()
-                .take(query.limit)
-                .map(|packed| {
-                    let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
-                    Ok(SessionSummary {
-                        harness_id: parse_harness_id(&harness_id)?,
-                        session_id,
-                        observed_at_unix_ns,
-                        review_version,
-                        lifecycle: None,
-                        worker_lifecycles: Vec::new(),
-                        worker_lifecycles_truncated: false,
-                        parent_session_id: None,
-                        relationship_kind: None,
-                    })
+            let mut sessions: Vec<SessionSummary> = Vec::new();
+            for packed in rows.by_ref().take(query.limit) {
+                let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
+                sessions.push(SessionSummary {
+                    harness_id: parse_harness_id(&harness_id)?,
+                    session_id,
+                    observed_at_unix_ns,
+                    review_version,
+                    lifecycle: None,
+                    worker_lifecycles: Vec::new(),
+                    worker_lifecycles_truncated: false,
+                    parent_session_id: None,
+                    relationship_kind: None,
+                });
+            }
+            let has_more = rows.next().transpose()?.is_some();
+            let next_before = if has_more {
+                sessions.last().map(|last| SessionPosition {
+                    observed_at_unix_ns: last.observed_at_unix_ns,
+                    harness_id: last.harness_id.as_str().to_owned(),
+                    session_id: last.session_id.clone(),
+                    snapshot_id,
                 })
-                .collect::<Result<_>>()?;
+            } else {
+                None
+            };
             return Ok(SessionPage {
                 sessions,
                 snapshot_id,
-                ..SessionPage::default()
+                next_before,
+                lifecycle_coverage_partial: false,
             });
         }
 

@@ -134,41 +134,36 @@ impl Store {
                 sessions: Vec::new(),
             }));
         }
-        let sql = summary_sql(&keys, query.lifecycle_limit);
-        let mut params = Vec::<Value>::new();
-        for key in &keys {
-            params.push(Value::Text(key.harness_id.as_str().to_owned()));
-            params.push(Value::Text(key.session_id.clone()));
-            params.push(Value::Integer(watermark));
-            params.push(Value::Integer(watermark));
-        }
-        let mut statement = transaction.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(params), |row| {
-            Ok(SummaryRow {
-                branch: row.get::<_, i64>(0)?,
-                event_id: row.get(1)?,
-                revision: row.get(2)?,
-                scope: row.get(3)?,
-                worker_id: row.get(4)?,
-                turn_id: row.get(5)?,
-                operation_id: row.get(6)?,
-                observed_at_unix_ns: row.get(7)?,
-                kind_json: row.get(8)?,
-            })
-        })?;
-        let mut grouped: BTreeMap<usize, Vec<SummaryRow>> = BTreeMap::new();
-        for row in rows {
-            let row = row?;
-            let branch = usize::try_from(row.branch)
-                .map_err(|_| StoreError::Invalid("invalid decision summary branch"))?;
-            grouped.entry(branch).or_default().push(row);
-        }
-        drop(statement);
-
+        // One fixed statement is prepared once and seeks each explicit
+        // session through the sparse lifecycle index. Building a 40 KB
+        // per-session UNION costs more to compile than the bounded read itself.
+        let mut statement = transaction.prepare(SUMMARY_SESSION_SQL)?;
+        let bound = query.lifecycle_limit as i64 + 1;
         let mut sessions = Vec::with_capacity(keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            let mut rows = grouped.remove(&index).unwrap_or_default();
-            // Each branch is ordered newest first and bounded to limit + 1.
+        for key in &keys {
+            let map = |row: &rusqlite::Row<'_>| {
+                Ok(SummaryRow {
+                    branch: 0,
+                    event_id: row.get(0)?,
+                    revision: row.get(1)?,
+                    scope: row.get(2)?,
+                    worker_id: row.get(3)?,
+                    turn_id: row.get(4)?,
+                    operation_id: row.get(5)?,
+                    observed_at_unix_ns: row.get(6)?,
+                    kind_json: row.get(7)?,
+                })
+            };
+            let rows = statement.query_map(
+                rusqlite::params![
+                    key.harness_id.as_str(),
+                    key.session_id.as_str(),
+                    watermark,
+                    bound
+                ],
+                map,
+            )?;
+            let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             let truncated = rows.len() > query.lifecycle_limit;
             rows.truncate(query.lifecycle_limit);
             rows.reverse();
@@ -193,6 +188,7 @@ impl Store {
                 lifecycles_truncated: truncated,
             });
         }
+        drop(statement);
         transaction.commit()?;
         Ok(Some(DecisionSummaryPage {
             snapshot_id,
@@ -753,47 +749,31 @@ fn validate_keys(keys: &[SessionKey]) -> Result<Vec<SessionKey>> {
     Ok(validated)
 }
 
-fn summary_sql(keys: &[SessionKey], lifecycle_limit: usize) -> String {
-    let limit_plus_one = lifecycle_limit + 1;
-    let mut sql = String::new();
-    for (index, _) in keys.iter().enumerate() {
-        if index > 0 {
-            sql.push_str("\nUNION ALL\n");
-        }
-        sql.push_str(&format!(
-            "SELECT {index} AS branch, s.event_id, s.revision, s.scope, s.worker_id,
-                    s.turn_id, s.operation_id, s.observed_at_unix_ns, s.kind_json
-             FROM (
-               SELECT o.event_id, o.revision, o.scope, o.worker_id, o.turn_id,
-                      o.operation_id, o.observed_at_unix_ns, o.kind_json
-               FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
-               JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
-               WHERE o.source_id = ? AND o.session_id = ? AND o.scope = 'session'
-                 AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
-                 AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
-                 AND h.sequence <= ?
-                 AND NOT EXISTS (
-                   SELECT 1 FROM agenturm_observations correction
-                   JOIN agenturm_history_batches correction_batch
-                     ON correction_batch.request_id = correction.request_id
-                   WHERE correction.source_id = o.source_id
-                     AND correction.event_id = o.event_id
-                     AND correction.revision > o.revision
-                     AND correction_batch.sequence <= ?
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM agenturm_retired_observations retired
-                   WHERE retired.source_id = o.source_id
-                     AND retired.event_id = o.event_id
-                     AND retired.revision > o.revision
-                 )
-               ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
-               LIMIT {limit_plus_one}
-             ) AS s"
-        ));
-    }
-    sql
-}
+const SUMMARY_SESSION_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+       AND h.sequence <= ?3
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_observations correction
+         JOIN agenturm_history_batches correction_batch
+           ON correction_batch.request_id = correction.request_id
+         WHERE correction.source_id = o.source_id
+           AND correction.event_id = o.event_id
+           AND correction.revision > o.revision
+           AND correction_batch.sequence <= ?3
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_retired_observations retired
+         WHERE retired.source_id = o.source_id
+           AND retired.event_id = o.event_id
+           AND retired.revision > o.revision
+       )
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?4";
 
 fn window_sql(keys: &[SessionKey], limit: usize) -> String {
     let limit_plus_one = limit + 1;

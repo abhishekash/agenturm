@@ -2073,7 +2073,9 @@ pub fn execute_cockpit_with_extensions(
     let mut app = AgenturmApp::default_composition();
     install_process_extensions(&mut app, &extensions)?;
     // Report an invalid explicit archive before entering the terminal, and
-    // let the refresh worker reuse that read-only connection.
+    // reuse that validated read-only connection for the first Home request
+    // instead of paying a second schema validation on the startup path.
+    let decision_home = agenturm_ui::decision_home_enabled(true);
     let archive_database = db.and_then(roster_refresh::database_stamp);
     let archive = db
         .map(Store::open_read_only)
@@ -2096,9 +2098,12 @@ pub fn execute_cockpit_with_extensions(
         });
         Ok::<_, String>(startup)
     };
-    let lane = |mut app: AgenturmApp| {
-        let mut store: Option<Store> = None;
-        let mut database = None;
+    let lane = |mut app: AgenturmApp,
+                initial: Option<(Store, Option<roster_refresh::DatabaseStamp>)>| {
+        let (mut store, mut database) = match initial {
+            Some((store, database)) => (Some(store), database),
+            None => (None, None),
+        };
         move |request: WorkspaceRequest,
               cancel: Arc<AtomicBool>,
               publish: &mut dyn FnMut(WorkspaceResponse) -> bool| {
@@ -2170,10 +2175,19 @@ pub fn execute_cockpit_with_extensions(
         }
     };
     let ui_stop = Arc::new(AtomicBool::new(false));
-    let mut commands = lane(AgenturmApp::default_composition());
-    let foreground = lane(app);
-    let mut roster_store = archive;
-    let mut roster_database = archive_database;
+    // The default decision Home starts on the foreground lane, so hand it
+    // the already validated archive connection. Classic Home starts on the
+    // roster refresh lane and keeps the archive there; whichever lane does
+    // not receive it opens its own connection lazily if it is ever used.
+    let (foreground_seed, initial_roster_store, initial_roster_database) = if decision_home {
+        (archive.map(|store| (store, archive_database)), None, None)
+    } else {
+        (None, archive, archive_database)
+    };
+    let mut commands = lane(AgenturmApp::default_composition(), None);
+    let foreground = lane(app, foreground_seed);
+    let mut roster_store = initial_roster_store;
+    let mut roster_database = initial_roster_database;
     let mut roster_revision = None;
     let mut first_roster = true;
     let exit = agenturm_ui::run_workspace_with_progressive_tracing(
@@ -3217,6 +3231,15 @@ trait HistoryReader: ObservationStore {
     ) -> Result<agenturm_store::SessionPage, String> {
         self.query_sessions(query)
     }
+    /// Bounded catalog preview without lifecycle/relationship fact lookups.
+    /// `None` means the reader or store cannot serve the preview and callers
+    /// must use the full roster path.
+    fn query_decision_roster_preview(
+        &self,
+        _limit: usize,
+    ) -> Result<Option<agenturm_store::SessionPage>, String> {
+        Ok(None)
+    }
     fn query_linked_traces(
         &self,
         query: &ObservationQuery,
@@ -3358,6 +3381,16 @@ impl HistoryReader for Store {
         query: &SessionQuery,
     ) -> Result<agenturm_store::SessionPage, String> {
         Store::query_roster_sessions(self, query).map_err(|error| error.to_string())
+    }
+    fn query_decision_roster_preview(
+        &self,
+        limit: usize,
+    ) -> Result<Option<agenturm_store::SessionPage>, String> {
+        Store::session_roster_preview(self, limit)
+            .map(|page| {
+                (page.snapshot_id.watermark() != 0 || !page.sessions.is_empty()).then_some(page)
+            })
+            .map_err(|error| error.to_string())
     }
     fn query_linked_traces(
         &self,

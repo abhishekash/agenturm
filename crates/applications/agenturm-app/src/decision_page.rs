@@ -578,7 +578,22 @@ pub(crate) fn load_decision_summary_page(
         return Err(cancelled_failure(None));
     }
     let source_id = options.source.harness_id().map(str::to_owned);
-    let page = load_decision_roster_page(store, options)?;
+    let page = if options.page == DecisionPageRequest::Newest
+        && options.source == DecisionSourceScope::All
+    {
+        match store.query_decision_roster_preview(MAX_INBOX_SESSIONS) {
+            Ok(Some(page)) => page,
+            Ok(None) => load_decision_roster_page(store, options)?,
+            Err(error) if is_snapshot_error(&error) => {
+                return Err(snapshot_drift_failure(None, None, source_id));
+            }
+            Err(error) => {
+                return Err(page_read_failure(&error, source_id, None));
+            }
+        }
+    } else {
+        load_decision_roster_page(store, options)?
+    };
     if cancel.load(Ordering::Acquire) {
         return Err(cancelled_failure(source_id));
     }
