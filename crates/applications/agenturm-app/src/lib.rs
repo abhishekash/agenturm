@@ -20,6 +20,7 @@ mod cockpit_host;
 mod cockpit_startup;
 mod cockpit_workflows;
 mod content_preview;
+mod decision_dispatch;
 mod decision_health;
 mod decision_loader;
 mod discovery;
