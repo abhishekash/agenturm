@@ -8,4 +8,5 @@ pub use roster::{
     parse_session_index, project_codex_sessions, rollout_source_id,
 };
 
+pub mod capability;
 pub mod tracing_setup;
