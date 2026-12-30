@@ -3130,6 +3130,7 @@ pub mod artifact_revision;
 pub mod decision_delta;
 pub mod decision_incidents;
 pub mod decision_priority;
+pub mod decision_verdict;
 pub mod evidence_contracts;
 pub mod exception_candidates;
 pub mod operation_lifecycle;
