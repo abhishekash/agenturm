@@ -28,6 +28,7 @@
 //! recheck before presenting a native return or copy fallback).
 
 pub mod decision_copy;
+pub mod decision_home;
 mod decision_navigation;
 pub mod return_action;
 mod model;
