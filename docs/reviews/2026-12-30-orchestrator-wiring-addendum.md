@@ -60,8 +60,9 @@ remote, PR, CI, publication, or Beads remote was touched.
 - `python3 -B scripts/usability/render_docs.py` reproduced the committed ER-13
   HTML with no diff.
 - Existing ER-12 automated contract/qualification tests remained green in the
-  full workspace run above. Default-mode PTY behavior was rechecked with the
-  ER-12 matrix; see the final orchestration handoff for the recorded result.
+  full workspace run above. The ER-12 PTY matrix was re-run after wiring with the
+  opt-in environment unset: **48 sessions passed** (8 stories × 3 sizes × 2 modes),
+  exit 0, confirmation that default-mode behavior is unchanged.
 
 ## Honest limits after wiring
 
