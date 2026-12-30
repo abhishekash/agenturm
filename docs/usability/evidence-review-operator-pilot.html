@@ -61,7 +61,7 @@ fixture generation commands, platform, terminal emulator/version,
 viewport/monochrome, and whether native macOS, a broker or live tmux was used.
 Default baseline is the unchanged default Agents workflow using the same
 pinned build with <code>AGENTURM_EVIDENCE_INBOX</code> unset; candidate is the same build
-with <code>AGENTURM_EVIDENCE_INBOX=1</code> and Home opened from the command palette. If
+with <code>AGENTURM_EVIDENCE_INBOX=1</code>, which opens the review inbox directly. If
 a separately built pre-epic baseline is chosen, pin both commit SHAs and
 binary hashes and run identical fixtures/questions on both.</li>
 </ul>
@@ -86,7 +86,7 @@ which keeps the full <code>same-title</code>/<code>recovered</code> 80×24, 60×
 coverage; run that full matrix too when claiming both. Record exact
 viewport/mode per row; never compare unlike viewports.</li>
 <li><strong>Start surfaces:</strong> baseline begins at default Agents; candidate begins at
-the Home evidence review inbox loaded from saved history. For receipt-reading
+the direct-launch review inbox loaded from saved history. For receipt-reading
 tasks both arms use the same bounded receipt surface and the same question.</li>
 <li><strong>Timing:</strong> facilitator stopwatch from the fully rendered start screen to
 first correct answer/visible evidence; stop at 60 s and record <code>timeout</code>
@@ -172,8 +172,9 @@ goal is to observe whether the candidate earns repeat use beside normal
 terminals/tmux, not to require adoption.</p>
 <ol>
 <li>Give the participant the pinned candidate build and the opt-in command
-(<code>AGENTURM_EVIDENCE_INBOX=1</code> on the Home route) plus the rollback instruction
-(unset the variable to return to the default Agents workflow). The
+(<code>AGENTURM_EVIDENCE_INBOX=1</code>, which opens the review inbox directly) plus the
+rollback instruction (unset the variable to return to the default Agents
+workflow). The
 participant keeps using their normal terminal/tmux and agent tools exactly as
 they choose; no background study daemon or telemetry is added, no capture or
 content-grant setting is changed, and no real session is shared.</li>

@@ -1472,7 +1472,10 @@ impl Workspace {
         if !self.roster_active()
             || self.roster_refresh.is_some()
             || self.browsing_older
-            || (self.home.active && self.home.browsing_requests)
+            || (self.home.active
+                && (self.home.browsing_requests
+                    || self.inbox_state.is_some()
+                    || matches!(self.pending, Some(Change::EvidenceInbox))))
             || self.agents.paused
         {
             return false;
@@ -2285,7 +2288,7 @@ impl Workspace {
                         Change::EvidenceInbox,
                     );
                     if self.pending.is_some() {
-                        self.message = Some("Loading evidence review inbox…".into());
+                        self.message = Some("Loading review inbox…".into());
                     }
                 }
                 return;
@@ -5110,7 +5113,7 @@ impl Workspace {
         });
         let mut current = Vec::new();
         if self.home.active && self.inbox_state.is_some() {
-            current.push("Evidence review inbox (Home with AGENTURM_EVIDENCE_INBOX=1): j/k or arrows select · Enter inspect · Esc back or exit · f or 0-4 filter · # technical references · R reload. Start with task, reason and safe next action; raw identifiers stay behind #.".into());
+            current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
         }
         if self.backfill.is_some() {
             current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
@@ -6550,6 +6553,19 @@ fn run_workspace_internal(
         let terminal_result = terminal::run_cockpit_terminal(|terminal| {
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
+            // The documented opt-in must open the review inbox directly. A
+            // hidden palette step was a usability dead end, not a feature.
+            if evidence_inbox_opt_in() {
+                workspace.home.active = true;
+                workspace.request(
+                    &request,
+                    WorkspaceRequest::EvidenceInbox,
+                    Change::EvidenceInbox,
+                );
+                if workspace.pending.is_some() {
+                    workspace.message = Some("Loading review inbox…".into());
+                }
+            }
             workspace.source = source;
             workspace.view_io.clipboard_cancel = Arc::clone(&stop);
             workspace.tracing_available = controls.tracing.is_some();
@@ -14712,8 +14728,8 @@ mod inbox_route_tests {
         workspace.home.active = true;
         workspace.inbox_state = Some(empty_inbox_state());
         let rendered = screen(&mut workspace, 80, 24);
-        assert!(rendered.contains("Evidence review"), "{rendered}");
-        assert!(rendered.contains("No decision-relevant work"), "{rendered}");
+        assert!(rendered.contains("Agenturm · Review"), "{rendered}");
+        assert!(rendered.contains("No runs need review"), "{rendered}");
         let (sender, requests) = mpsc::channel();
         assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!workspace.home.active);
@@ -14733,7 +14749,7 @@ mod inbox_route_tests {
         ));
         assert_eq!(
             workspace.inbox_state.as_ref().unwrap().filter(),
-            crate::evidence_inbox::InboxFilter::Working
+            crate::evidence_inbox::InboxFilter::NeedsResponse
         );
         assert!(!workspace.key(
             &sender,
@@ -14745,6 +14761,7 @@ mod inbox_route_tests {
         ));
         assert!(workspace.pending.is_some());
         let rendered = screen(&mut workspace, 60, 18);
-        assert!(rendered.contains("Evidence review"), "{rendered}");
+        assert!(rendered.contains("Agenturm · Review"), "{rendered}");
+        assert!(rendered.contains("Needs you"), "{rendered}");
     }
 }

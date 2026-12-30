@@ -9,31 +9,34 @@ this guide makes no claim that operators prefer the inbox.
 
 ## What the opt-in inbox is
 
-With `AGENTURM_EVIDENCE_INBOX=1`, the existing Home route loads a bounded,
-read-only evidence review inbox from saved history. It is provider-neutral,
-metadata-first and never starts collection, reads native transcripts, creates
-or widens a content grant, approves a request, or executes a resume command.
+With `AGENTURM_EVIDENCE_INBOX=1`, the candidate opens directly into a compact
+review inbox built from saved history. It is provider-neutral, metadata-first
+and never starts collection, reads native transcripts, creates or widens a
+content grant, approves a request, or executes a resume command.
 
-The inbox projects saved observations through the shared exception contracts
-and shows the selected run's reason, latest retained fact, safe next action,
-human-readable time and evidence references. Raw identifiers stay behind `#`.
-When evidence is partial, the screen says `Partial evidence` and points to
-`Collection attention` or an older scan; it never presents a bounded page as
-complete history.
+The queue shows **one row per run**, not one row per evidence problem. Blocking
+requests lead, followed by review work, running agents, and a separate Capture
+filter. Each row shows the task, owner, a plain-language reason and a short
+status tag. The selected run's summary or `Enter` detail shows the safe next
+action and recorded time. Raw identifiers stay behind `#`. A bounded history is
+marked `Partial history` in the header rather than taking a line away from the
+queue.
 
 ### Queue categories
 
 | Category | What it groups | Example reason text |
 | --- | --- | --- |
-| `Needs response` | Recorded requests awaiting a response | `Approval request waiting` |
-| `Working` | Running or working agents | `Agent is working` / `Worker agent is working` |
-| `Ready for review` | Completed work, including stale-check cases | `Recorded check passed for retained evidence` / `Passing check predates a later reported edit` |
-| `Collection attention` | Capture or summary coverage gaps, separate from agent failure | `Capture unavailable; source permission denied`, `Capture is metadata-only; raw output was not retained`, `Capture coverage is partial` |
+| `Needs you` | Recorded requests awaiting a response | `Waiting for approval` |
+| `Review` | Completed work, including stale-check cases | `Check passed before a later change` |
+| `Working` | Running or working agents | `Working` |
+| `Capture` | Capture or summary coverage gaps, separate from agent failure | `Capture permission denied`, `Metadata-only · output not captured`, `Capture is partial` |
 
 A recorded check failure, source read failure and agent lifecycle failure stay
 distinct. `unsupported`, `metadata_only`, `unavailable`, `partial`, `unknown`,
 `inferred`, `withheld` and stale states are not collapsed into zero, failure or
-success. Approval or review acknowledgement never changes verification.
+success. Approval or review acknowledgement never changes verification. Capture
+checks are available under their own filter and never crowd the primary run
+queue.
 
 ### Controls
 
@@ -46,35 +49,35 @@ AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 The accepted opt-in values are `1`, `true`, `TRUE` and `yes`. Without the
 variable the shell uses the unchanged default Agents workflow.
 
-1. Open the command palette (`Ctrl+P` or `:`) and run `Home`. With the opt-in
-   variable set, Home loads the evidence review inbox from saved history.
+1. Launch with the variable set. The review inbox opens directly; no command
+   palette step is required.
 2. Use `j`/`k` or the arrow keys to select a row. `Home`/`End` and
    `PageUp`/`PageDown` move within the visible list.
 3. Press `Enter` for the run detail inspector. `Esc` returns to the queue with
-   the same selection, filter, scroll, reference toggle and order; when the
-   origin run is no longer present, the nearest row is kept and the screen says
-   so. `Esc` in the queue exits the inbox and returns to Agents.
-4. `f` cycles the category filter; `0`-`4` select All, Working, Needs response,
-   Ready for review and Collection attention.
-5. `#` toggles technical references in the inspector. `r`/`R` reloads the inbox
-   from saved history; it does not run collection.
+   the same selection, filter, scroll, notes toggle and order; when the origin
+   run is no longer present, the nearest row is kept and the screen says so.
+   `Esc` in the queue exits the inbox and returns to Agents.
+4. `f` cycles the filter; `0`-`4` select All, Needs you, Review, Working and
+   Capture. The filter bar shows each count.
+5. `#` toggles notes and technical references in the inspector. `r`/`R`
+   reloads the inbox from saved history; it does not run collection.
 6. `q` exits the cockpit.
 
 ### One safe next action per run
 
 | Selected run | Action shown | What activation does |
 | --- | --- | --- |
-| Pending request (no verified live route attached) | `Inspect the open request` | Asks the existing shell to open the recorded request when it is still in the loaded page. It never guesses a terminal or acknowledges a request. |
-| Pending request (verified live route attached by the shell) | `Return to the verified native terminal` | Uses only the typed verified route state after the shell's immediate handoff recheck; never auto-executes. |
-| Pending request (copy fallback attached) | `Copy safe resume command; no live terminal` | Copy-only fallback for a verified exact main-session request; the screen never runs it or approves the request. |
-| Recorded failure (run or worker) | `Open recorded failures` / `Open the recorded run failure` / `Open the failed worker's evidence` | Opens the exact recorded failure scope and snapshot without widening to a sibling owner. |
-| Completed run | `Open review chronology` | Opens exact-turn review for the recorded owner and turn. |
-| Running run | `Inspect running turn chronology` / `Inspect worker turn chronology` | Opens exact-turn review for the recorded owner and turn; a worker never inherits a session view. |
-| Collection coverage gap | `Open collection diagnostics` | Opens the existing collection diagnostics view; it does not enable capture. |
+| Pending request (no verified live route attached) | `Read the request` | Asks the existing shell to open the recorded request when it is still in the loaded page. It never guesses a terminal or acknowledges a request. |
+| Pending request (verified live route attached by the shell) | `Return to the agent` | Uses only the typed verified route state after the shell's immediate handoff recheck; never auto-executes. |
+| Pending request (copy fallback attached) | `Copy resume command` | Copy-only fallback for a verified exact main-session request; the screen never runs it or approves the request. |
+| Recorded failure (run or worker) | `Inspect the failure` / `Inspect worker failure` | Opens the exact recorded failure scope and snapshot without widening to a sibling owner. |
+| Completed run | `Review the work` | Opens exact-turn review for the recorded owner and turn. |
+| Running run | `Inspect current turn` / `Inspect worker turn` | Opens exact-turn review for the recorded owner and turn; a worker never inherits a session view. |
+| Collection coverage gap | `Check capture status` | Opens the existing collection diagnostics view; it does not enable capture. |
 
 ### Current build limit: live native route is not attached to the inbox snapshot
 
-The current Home inbox adapter reads saved history only and deliberately does
+The current inbox adapter reads saved history only and deliberately does
 not consult live terminal routing. Every owner therefore starts with the
 explicit `Unknown` route state (`No live terminal route was verified.`). If a
 return or copy action is activated without an attached route, the shell reports:
@@ -163,8 +166,8 @@ revision from wall-clock time or the current worktree.
   prove the present checkout passes or that an independent check ran.
 - **Default Agents behavior is unchanged.** Without the environment variable
   the existing Agents workflow, filters, recorded failures, Review and request
-  detail remain the default. The inbox is an opt-in Home projection, not a new
-  default.
+  detail remain the default. The inbox is an opt-in launch projection, not a
+  new default.
 - **Human value is unmeasured.** The blinded human protocol and two-week pilot
   are not run. Automated PTY stories, contract tests and qualification reports
   are not human evidence and do not justify a default switch.
@@ -178,8 +181,8 @@ revision from wall-clock time or the current worktree.
 Rollback is immediate and local:
 
 1. Do not set `AGENTURM_EVIDENCE_INBOX`, or remove it from the launch command.
-   If the inbox is open, `Esc` from the queue returns to Agents; restarting
-   without the variable starts the unchanged default Agents workflow.
+   The existing default Agents workflow opens instead. If the inbox is open,
+   `Esc` from the queue also returns to Agents.
 2. No storage schema, migration, database content, retention policy or content
    grant is changed by the inbox, capture diagnostics, or receipt read/export.
    There is nothing to migrate back and no saved preference to edit.

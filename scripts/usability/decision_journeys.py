@@ -343,8 +343,8 @@ def run_failing_controls(fixture):
 
 
 @contextmanager
-def cockpit(fixture, size, *, monochrome=False, verify_exit=False):
-    with terminal(fixture, *size, monochrome=monochrome) as send:
+def cockpit(fixture, size, *, monochrome=False, verify_exit=False, evidence_inbox=False):
+    with terminal(fixture, *size, monochrome=monochrome, evidence_inbox=evidence_inbox) as send:
         def key(value):
             send("key", key=value)
             if value == "\x1b":

@@ -500,8 +500,10 @@ pub struct InboxCounts {
 }
 
 impl InboxCounts {
+    /// Visible All-queue runs. Capture checks have their own filter so they do
+    /// not crowd out the run the operator is trying to review.
     pub fn total(self) -> usize {
-        self.working + self.needs_response + self.ready_for_review + self.collection_attention
+        self.working + self.needs_response + self.ready_for_review
     }
 
     fn add(&mut self, category: ExceptionCategory) {
@@ -526,25 +528,57 @@ pub struct InboxQueue {
 }
 
 impl InboxQueue {
+    /// Build one row per recorded run. The kernel keeps separate exception
+    /// candidates so evidence stays exact; a human review queue must not show
+    /// the same session repeatedly under Working, Review and Capture.
     pub fn build(
         reduction: &ExceptionReduction,
         catalog: &InboxCatalog,
         routes: &InboxRouteLookup,
     ) -> Self {
-        let mut captures: BTreeMap<ExceptionScope, &ExceptionCandidate> = BTreeMap::new();
-        for candidate in &reduction.candidates {
-            if candidate.kind == ExceptionKind::IncompleteCaptureCoverage {
-                captures.entry(candidate.scope.clone()).or_insert(candidate);
+        let mut groups: BTreeMap<RunGroupKey, Vec<&ExceptionCandidate>> = BTreeMap::new();
+        for candidate in reduction.candidates.iter().take(MAX_EXCEPTION_CANDIDATES) {
+            groups
+                .entry(run_group_key(candidate))
+                .or_default()
+                .push(candidate);
+        }
+        let mut rows = Vec::with_capacity(groups.len());
+        for candidates in groups.into_values() {
+            let collection = candidates
+                .iter()
+                .copied()
+                .find(|candidate| candidate.kind == ExceptionKind::IncompleteCaptureCoverage)
+                .or_else(|| {
+                    candidates.iter().copied().find(|candidate| {
+                        candidate.kind == ExceptionKind::IncompleteSummaryCoverage
+                    })
+                });
+            let primary = candidates
+                .iter()
+                .copied()
+                .filter(|candidate| run_candidate_rank(candidate) < 3)
+                .reduce(|current, next| {
+                    if prefer_run_candidate(current, next) {
+                        next
+                    } else {
+                        current
+                    }
+                });
+            if let Some(primary) = primary {
+                rows.push(build_item(primary, catalog, routes, collection));
+            }
+            if let Some(collection) = collection {
+                // Run and capture are separate filters. Keep the coverage row
+                // reachable in Capture without duplicating it in All.
+                rows.push(build_item(collection, catalog, routes, None));
             }
         }
+        rows.sort_by(compare_inbox_items);
         let mut items = BTreeMap::new();
-        let mut order = Vec::with_capacity(reduction.candidates.len());
+        let mut order = Vec::with_capacity(rows.len());
         let mut counts = InboxCounts::default();
-        for candidate in reduction.candidates.iter().take(MAX_EXCEPTION_CANDIDATES) {
-            let related = (candidate.kind != ExceptionKind::IncompleteCaptureCoverage)
-                .then(|| captures.get(&candidate.scope).copied())
-                .flatten();
-            let item = build_item(candidate, catalog, routes, related);
+        for item in rows {
             counts.add(item.category);
             order.push(item.id.clone());
             items.insert(item.id.clone(), item);
@@ -598,6 +632,94 @@ impl InboxQueue {
     }
 }
 
+type RunGroupKey = (String, Option<String>, Option<String>);
+
+fn run_group_key(candidate: &ExceptionCandidate) -> RunGroupKey {
+    (
+        candidate.scope.source_id.as_str().to_owned(),
+        candidate.scope.session_id.clone(),
+        candidate.scope.worker_id.clone(),
+    )
+}
+
+fn run_candidate_rank(candidate: &ExceptionCandidate) -> u8 {
+    match candidate.kind {
+        ExceptionKind::PendingRequest => 0,
+        ExceptionKind::AgentRunning => 1,
+        ExceptionKind::IncompleteSummaryCoverage | ExceptionKind::IncompleteCaptureCoverage => 3,
+        _ => 2,
+    }
+}
+
+fn ready_candidate_rank(kind: ExceptionKind) -> u8 {
+    match kind {
+        ExceptionKind::AgentFailed | ExceptionKind::AgentInterrupted => 0,
+        ExceptionKind::RecordedCheckFailed | ExceptionKind::RecordedToolFailed => 1,
+        ExceptionKind::AgentCompletedWithStaleCheck => 2,
+        ExceptionKind::AgentCompleted => 3,
+        _ => 4,
+    }
+}
+
+/// Prefer a blocking request, then an active run, then the latest review
+/// candidate. Capture coverage joins as supporting detail instead of a
+/// duplicate run row. This ordering belongs to the human queue, not to the
+/// exact kernel evidence identities.
+fn prefer_run_candidate(current: &ExceptionCandidate, next: &ExceptionCandidate) -> bool {
+    let current_rank = run_candidate_rank(current);
+    let next_rank = run_candidate_rank(next);
+    if next_rank != current_rank {
+        return next_rank < current_rank;
+    }
+    if next_rank == 2 {
+        let current_time = current.observed_at_unix_ns.unwrap_or(0);
+        let next_time = next.observed_at_unix_ns.unwrap_or(0);
+        if next_time != current_time {
+            return next_time > current_time;
+        }
+        let current_kind = ready_candidate_rank(current.kind);
+        let next_kind = ready_candidate_rank(next.kind);
+        if next_kind != current_kind {
+            return next_kind < current_kind;
+        }
+    }
+    false
+}
+
+fn inbox_category_rank(category: ExceptionCategory) -> u8 {
+    match category {
+        ExceptionCategory::NeedsResponse => 0,
+        ExceptionCategory::ReadyForReview => 1,
+        ExceptionCategory::Working => 2,
+        ExceptionCategory::CollectionAttention => 3,
+    }
+}
+
+fn compare_inbox_items(left: &InboxItem, right: &InboxItem) -> std::cmp::Ordering {
+    inbox_category_rank(left.category)
+        .cmp(&inbox_category_rank(right.category))
+        .then_with(|| {
+            if left.category == ExceptionCategory::NeedsResponse {
+                left.observed_at_unix_ns
+                    .unwrap_or(u64::MAX)
+                    .cmp(&right.observed_at_unix_ns.unwrap_or(u64::MAX))
+            } else if left.category == ExceptionCategory::CollectionAttention {
+                left.scope
+                    .session_id
+                    .is_none()
+                    .cmp(&right.scope.session_id.is_none())
+            } else {
+                right
+                    .observed_at_unix_ns
+                    .unwrap_or(0)
+                    .cmp(&left.observed_at_unix_ns.unwrap_or(0))
+            }
+        })
+        .then_with(|| left.task.cmp(&right.task))
+        .then_with(|| left.owner.cmp(&right.owner))
+        .then_with(|| left.id.cmp(&right.id))
+}
+
 fn build_item(
     candidate: &ExceptionCandidate,
     catalog: &InboxCatalog,
@@ -608,11 +730,6 @@ fn build_item(
     let owner_line = resolved.owner_line();
     let route = effective_route(&candidate.scope, routes.state_for(&candidate.scope));
     let mut reason = base_reason(candidate);
-    if let Some(capture) = related_capture
-        && let Some(suffix) = related_capture_suffix(capture)
-    {
-        reason.push_str(suffix);
-    }
     if candidate.kind == ExceptionKind::PendingRequest
         && matches!(
             route,
@@ -625,7 +742,7 @@ fn build_item(
         reason.push_str("; native target vanished");
     }
     // Ordinary reasons stay bounded to the narrow decision line; capture
-    // details remain distinct in notes and in the Collection attention row.
+    // details remain distinct in notes and in the Capture filter.
     let action = build_action(
         candidate.kind,
         &candidate.scope,
@@ -681,9 +798,9 @@ fn base_reason(candidate: &ExceptionCandidate) -> String {
                 _ => (PendingRequestReason::Recorded, None, None),
             };
             let mut base = match request_reason {
-                PendingRequestReason::Approval => "Approval request waiting".to_owned(),
-                PendingRequestReason::UserInput => "Input request waiting".to_owned(),
-                PendingRequestReason::Recorded => "Request waiting".to_owned(),
+                PendingRequestReason::Approval => "Waiting for approval".to_owned(),
+                PendingRequestReason::UserInput => "Waiting for your input".to_owned(),
+                PendingRequestReason::Recorded => "Waiting for your reply".to_owned(),
             };
             if let Some(kind) = request_kind {
                 let kind = match kind {
@@ -700,15 +817,15 @@ fn base_reason(candidate: &ExceptionCandidate) -> String {
                 }
             }
             if seen == Some(true) {
-                base.push_str(" · marked seen, still open");
+                base.push_str(" · still open");
             }
             base
         }
         ExceptionKind::AgentRunning => {
             if worker {
-                "Worker agent is working".into()
+                "Worker is working".into()
             } else {
-                "Agent is working".into()
+                "Working".into()
             }
         }
         ExceptionKind::AgentCompleted => {
@@ -717,27 +834,18 @@ fn base_reason(candidate: &ExceptionCandidate) -> String {
                 _ => VerificationStatus::Unknown,
             };
             match verification {
-                VerificationStatus::Passed => "Recorded check passed for retained evidence".into(),
-                VerificationStatus::Failed => "Completed with a recorded failed check".into(),
-                VerificationStatus::Stale => "Passing check predates a later reported edit".into(),
-                VerificationStatus::Unknown => {
-                    "Agent completed; recorded check status unknown".into()
-                }
+                VerificationStatus::Passed => "Tests passed".into(),
+                VerificationStatus::Failed => "Completed with a failed check".into(),
+                VerificationStatus::Stale => "Check passed before a later change".into(),
+                VerificationStatus::Unknown => "Completed · no check result recorded".into(),
             }
         }
-        ExceptionKind::AgentCompletedWithStaleCheck => {
-            "Passing check predates a later reported edit".into()
-        }
+        ExceptionKind::AgentCompletedWithStaleCheck => "Check passed before a later change".into(),
         ExceptionKind::AgentFailed => {
-            let base = if worker {
-                "Worker run failed"
+            if worker {
+                "Worker run failed".into()
             } else {
-                "Run failed"
-            };
-            match &candidate.recorded_reason {
-                SummaryValue::Known(code) => format!("{base}; recorded reason {code}"),
-                SummaryValue::Withheld => format!("{base}; recorded reason withheld"),
-                _ => base.into(),
+                "Run failed".into()
             }
         }
         ExceptionKind::AgentInterrupted => {
@@ -751,7 +859,7 @@ fn base_reason(candidate: &ExceptionCandidate) -> String {
             if worker {
                 "Worker check failed".into()
             } else {
-                "Recorded check failed".into()
+                "Check failed".into()
             }
         }
         ExceptionKind::RecordedToolFailed => {
@@ -765,18 +873,16 @@ fn base_reason(candidate: &ExceptionCandidate) -> String {
                 Some(WorkActionKind::FileEdit) => "file edit",
                 Some(WorkActionKind::FileChange) => "file change",
                 Some(WorkActionKind::Mcp) => "MCP call",
-                Some(WorkActionKind::Permission) => "permission",
+                Some(WorkActionKind::Permission) => "permission check",
                 _ => "tool",
             };
             if worker {
                 format!("Worker {label} failed")
             } else {
-                format!("Recorded {label} failed")
+                format!("{label} failed")
             }
         }
-        ExceptionKind::IncompleteSummaryCoverage => {
-            "Summary evidence coverage is incomplete".into()
-        }
+        ExceptionKind::IncompleteSummaryCoverage => "Some evidence is incomplete".into(),
         ExceptionKind::IncompleteCaptureCoverage => capture_reason_summary(candidate),
     }
 }
@@ -789,107 +895,55 @@ fn capture_reason_summary(candidate: &ExceptionCandidate) -> String {
         ..
     } = &candidate.coverage
     else {
-        return "Capture coverage needs attention".into();
+        return "Capture needs attention".into();
     };
     if reasons.contains(&CaptureReason::PermissionDenied)
         || classes
             .iter()
             .any(|class| class.reasons.contains(&CaptureReason::PermissionDenied))
     {
-        return "Capture unavailable; source permission denied".into();
+        return "Capture permission denied".into();
     }
     if reasons.contains(&CaptureReason::MetadataOnly)
         || classes
             .iter()
             .any(|class| class.reasons.contains(&CaptureReason::MetadataOnly))
     {
-        return "Capture is metadata-only; raw output was not retained".into();
+        return "Metadata-only · output not captured".into();
     }
     if reasons.contains(&CaptureReason::CollectorDelayed)
         || classes
             .iter()
             .any(|class| class.reasons.contains(&CaptureReason::CollectorDelayed))
     {
-        return "Collector delayed; explicit collection is required".into();
+        return "Collector delayed".into();
     }
     if reasons.contains(&CaptureReason::SourceUnavailable)
         || reasons.contains(&CaptureReason::SourceReadFailed)
     {
-        return "Source capture could not be read".into();
+        return "Source unavailable".into();
     }
     if reasons.contains(&CaptureReason::UnsupportedBySource) || *state == CaptureState::Unsupported
     {
-        return "Capture is unsupported by the source".into();
+        return "Capture not supported".into();
     }
     if reasons.contains(&CaptureReason::RevisionLinkageUnavailable) {
-        return "Revision linkage is unavailable".into();
+        return "Revision not recorded".into();
     }
     if reasons.contains(&CaptureReason::BackfillLimited)
         || reasons.contains(&CaptureReason::PageLimited)
         || reasons.contains(&CaptureReason::CollectionLimited)
     {
-        return "Capture is bounded; some records may be omitted".into();
+        return "Older history limited".into();
     }
     match state {
-        CaptureState::Captured => "Capture coverage needs attention".into(),
-        CaptureState::Partial => "Capture coverage is partial".into(),
-        CaptureState::MetadataOnly => "Capture is metadata-only".into(),
-        CaptureState::Unsupported => "Capture is unsupported by the source".into(),
-        CaptureState::Unavailable => "Capture is unavailable".into(),
-        CaptureState::Unknown => "Capture coverage is unknown".into(),
+        CaptureState::Captured => "Capture needs attention".into(),
+        CaptureState::Partial => "Capture is partial".into(),
+        CaptureState::MetadataOnly => "Metadata-only · output not captured".into(),
+        CaptureState::Unsupported => "Capture not supported".into(),
+        CaptureState::Unavailable => "Capture unavailable".into(),
+        CaptureState::Unknown => "Capture status unknown".into(),
     }
-}
-
-fn related_capture_suffix(capture: &ExceptionCandidate) -> Option<&'static str> {
-    let ExceptionCandidateCoverage::Capture {
-        state,
-        classes,
-        reasons,
-        ..
-    } = &capture.coverage
-    else {
-        return None;
-    };
-    if reasons.contains(&CaptureReason::PermissionDenied)
-        || classes
-            .iter()
-            .any(|class| class.reasons.contains(&CaptureReason::PermissionDenied))
-    {
-        return Some("; source permission denied");
-    }
-    if reasons.contains(&CaptureReason::MetadataOnly)
-        || classes
-            .iter()
-            .any(|class| class.reasons.contains(&CaptureReason::MetadataOnly))
-    {
-        return Some("; raw output is metadata-only");
-    }
-    if reasons.contains(&CaptureReason::CollectorDelayed)
-        || classes
-            .iter()
-            .any(|class| class.reasons.contains(&CaptureReason::CollectorDelayed))
-    {
-        return Some("; collector delayed");
-    }
-    if reasons.contains(&CaptureReason::UnsupportedBySource) || *state == CaptureState::Unsupported
-    {
-        return Some("; capture unsupported by source");
-    }
-    if reasons.contains(&CaptureReason::SourceUnavailable)
-        || reasons.contains(&CaptureReason::SourceReadFailed)
-    {
-        return Some("; source evidence unavailable");
-    }
-    if reasons.contains(&CaptureReason::RevisionLinkageUnavailable) {
-        return Some("; revision linkage unavailable");
-    }
-    if reasons.contains(&CaptureReason::BackfillLimited)
-        || reasons.contains(&CaptureReason::PageLimited)
-        || reasons.contains(&CaptureReason::CollectionLimited)
-    {
-        return Some("; bounded page");
-    }
-    Some("; capture coverage needs attention")
 }
 
 fn related_capture_note(capture: &ExceptionCandidate) -> String {
@@ -941,34 +995,28 @@ fn build_action(
     match kind {
         ExceptionKind::PendingRequest => {
             if route.offers_verified_live_target() {
-                make(
-                    InboxActionKind::VerifiedNativeReturn,
-                    "Return to the verified native terminal",
-                )
+                make(InboxActionKind::VerifiedNativeReturn, "Return to the agent")
             } else if route.allows_copy_fallback() {
                 make(
                     InboxActionKind::CopySafeResumeFallback,
-                    "Copy safe resume command; no live terminal",
+                    "Copy resume command",
                 )
             } else {
-                make(InboxActionKind::InspectRequest, "Inspect the open request")
+                make(InboxActionKind::InspectRequest, "Read the request")
             }
         }
         ExceptionKind::AgentRunning => {
             if route.offers_verified_live_target() {
-                make(
-                    InboxActionKind::VerifiedNativeReturn,
-                    "Return to the verified native terminal",
-                )
+                make(InboxActionKind::VerifiedNativeReturn, "Return to the agent")
             } else if worker {
                 make(
                     InboxActionKind::InspectReviewChronology,
-                    "Inspect worker turn chronology",
+                    "Inspect worker turn",
                 )
             } else {
                 make(
                     InboxActionKind::InspectReviewChronology,
-                    "Inspect running turn chronology",
+                    "Inspect current turn",
                 )
             }
         }
@@ -976,12 +1024,12 @@ fn build_action(
             if worker {
                 make(
                     InboxActionKind::InspectRecordedFailure,
-                    "Open the failed worker's evidence",
+                    "Inspect worker failure",
                 )
             } else {
                 make(
                     InboxActionKind::InspectRecordedFailure,
-                    "Open recorded failures",
+                    "Inspect the failure",
                 )
             }
         }
@@ -989,23 +1037,22 @@ fn build_action(
             if worker {
                 make(
                     InboxActionKind::InspectRecordedFailure,
-                    "Open the failed worker's evidence",
+                    "Inspect worker failure",
                 )
             } else {
                 make(
                     InboxActionKind::InspectRecordedFailure,
-                    "Open the recorded run failure",
+                    "Inspect the failure",
                 )
             }
         }
-        ExceptionKind::AgentCompleted | ExceptionKind::AgentCompletedWithStaleCheck => make(
-            InboxActionKind::InspectReviewChronology,
-            "Open review chronology",
-        ),
+        ExceptionKind::AgentCompleted | ExceptionKind::AgentCompletedWithStaleCheck => {
+            make(InboxActionKind::InspectReviewChronology, "Review the work")
+        }
         ExceptionKind::IncompleteSummaryCoverage | ExceptionKind::IncompleteCaptureCoverage => {
             make(
                 InboxActionKind::OpenCollectionDiagnostics,
-                "Open collection diagnostics",
+                "Check capture status",
             )
         }
     }
@@ -1449,29 +1496,14 @@ fn reference_kind_label(kind: EvidenceReferenceKind) -> &'static str {
     }
 }
 
-/// Category heading text used by the queue and inspector.
+/// Short queue labels. The full category names stay in the kernel contract;
+/// this is the operator-facing vocabulary.
 pub fn category_label(category: ExceptionCategory) -> &'static str {
     match category {
-        ExceptionCategory::NeedsResponse => "Needs response",
+        ExceptionCategory::NeedsResponse => "Needs you",
         ExceptionCategory::Working => "Working",
-        ExceptionCategory::ReadyForReview => "Ready for review",
-        ExceptionCategory::CollectionAttention => "Collection attention",
-    }
-}
-
-/// Closed label for kind display in supporting inspector rows.
-pub fn kind_label(kind: ExceptionKind) -> &'static str {
-    match kind {
-        ExceptionKind::PendingRequest => "Pending request",
-        ExceptionKind::AgentRunning => "Agent running",
-        ExceptionKind::AgentCompleted => "Agent completed",
-        ExceptionKind::AgentCompletedWithStaleCheck => "Completed; recorded check stale",
-        ExceptionKind::AgentFailed => "Run failed",
-        ExceptionKind::AgentInterrupted => "Run interrupted",
-        ExceptionKind::RecordedCheckFailed => "Recorded check failed",
-        ExceptionKind::RecordedToolFailed => "Recorded tool failed",
-        ExceptionKind::IncompleteSummaryCoverage => "Summary coverage incomplete",
-        ExceptionKind::IncompleteCaptureCoverage => "Capture coverage incomplete",
+        ExceptionCategory::ReadyForReview => "Review",
+        ExceptionCategory::CollectionAttention => "Capture",
     }
 }
 
@@ -1491,20 +1523,10 @@ pub fn evidence_kind_label(kind: EvidenceReferenceKind) -> &'static str {
     }
 }
 
-fn evidence_role_label(role: EvidenceReferenceRole) -> &'static str {
-    match role {
-        EvidenceReferenceRole::Primary => "primary",
-        EvidenceReferenceRole::Supporting => "supporting",
-        EvidenceReferenceRole::Contradicting => "contradicting",
-        EvidenceReferenceRole::Context => "context",
-    }
-}
-
 pub(crate) fn evidence_line(reference: &EvidenceReference) -> String {
     format!(
-        "{} · {} · {}",
+        "{} · {}",
         evidence_kind_label(reference.kind),
-        evidence_role_label(reference.role),
         human_time(reference.fact.observed_at_unix_ns)
     )
 }

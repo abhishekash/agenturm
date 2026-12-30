@@ -341,8 +341,38 @@ def story_late_read(root, binaries, fixture, size, monochrome):
     return "A -> B replacement rejects stale A and preserves Back/search"
 
 
+def story_review_inbox(root, binaries, fixture, size, monochrome):
+    entry = dj.fixture_journey(fixture, "same_title_three_sources")
+    f = dj.build_same_title_archive(root, binaries, fixture)
+    private = (dj.ALPHA, dj.BETA, dj.GAMMA, dj.SHARED_SESSION)
+    with dj.cockpit(f, size, monochrome=monochrome, evidence_inbox=True) as (key, wait, _):
+        inbox = wait(
+            "Agenturm · Review",
+            "Needs you",
+            "Review",
+            "Working",
+            "Capture",
+            "Checkout review",
+        )
+        dj.assert_no_private_ids(inbox, entry, private)
+        require("Queue ·" not in inbox, "inbox still uses the old evidence queue layout")
+        key("2")
+        review = wait("Checkout review", "Release notes", "Review")
+        dj.assert_no_private_ids(review, entry, private)
+        key("\r")
+        detail = wait("Run detail · Review", "Next action", "Review the work")
+        dj.assert_no_private_ids(detail, entry, private)
+        key("\x1b")
+        wait("Agenturm · Review", "Runs ·")
+        key("\x1b")
+        wait("Checkout review", absent=("Agenturm · Review",))
+        key("q")
+    return "direct opt-in launch, one human queue, Review filter, inspector action, Back to Agents"
+
+
 STORIES = [
     ("same_title", story_same_title),
+    ("review_inbox", story_review_inbox),
     ("workers_and_parent", story_workers_and_parent),
     ("older_page", story_older_page),
     ("review_chronology", story_review_chronology),

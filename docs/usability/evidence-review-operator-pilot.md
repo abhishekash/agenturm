@@ -53,7 +53,7 @@ This is a local, consent-based evaluation only:
   viewport/monochrome, and whether native macOS, a broker or live tmux was used.
   Default baseline is the unchanged default Agents workflow using the same
   pinned build with `AGENTURM_EVIDENCE_INBOX` unset; candidate is the same build
-  with `AGENTURM_EVIDENCE_INBOX=1` and Home opened from the command palette. If
+  with `AGENTURM_EVIDENCE_INBOX=1`, which opens the review inbox directly. If
   a separately built pre-epic baseline is chosen, pin both commit SHAs and
   binary hashes and run identical fixtures/questions on both.
 
@@ -80,7 +80,7 @@ in **both matched arms** on synthetic-only fixtures:
    coverage; run that full matrix too when claiming both. Record exact
    viewport/mode per row; never compare unlike viewports.
 3. **Start surfaces:** baseline begins at default Agents; candidate begins at
-   the Home evidence review inbox loaded from saved history. For receipt-reading
+   the direct-launch review inbox loaded from saved history. For receipt-reading
    tasks both arms use the same bounded receipt surface and the same question.
 4. **Timing:** facilitator stopwatch from the fully rendered start screen to
    first correct answer/visible evidence; stop at 60 s and record `timeout`
@@ -117,8 +117,9 @@ goal is to observe whether the candidate earns repeat use beside normal
 terminals/tmux, not to require adoption.
 
 1. Give the participant the pinned candidate build and the opt-in command
-   (`AGENTURM_EVIDENCE_INBOX=1` on the Home route) plus the rollback instruction
-   (unset the variable to return to the default Agents workflow). The
+   (`AGENTURM_EVIDENCE_INBOX=1`, which opens the review inbox directly) plus the
+   rollback instruction (unset the variable to return to the default Agents
+   workflow). The
    participant keeps using their normal terminal/tmux and agent tools exactly as
    they choose; no background study daemon or telemetry is added, no capture or
    content-grant setting is changed, and no real session is shared.

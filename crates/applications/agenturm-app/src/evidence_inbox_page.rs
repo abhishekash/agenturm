@@ -19,6 +19,14 @@ use crate::session_evidence::capture_quality::{CaptureDiagnostics, project_captu
 use crate::session_evidence::summary::project_session_summary;
 use crate::{HistoryReader, basic_session_catalog, enrich_session_catalog, query_roster_page};
 
+/// Display-only project basename. Raw workspace paths never enter the inbox.
+fn project_label(row: &agenturm_ui::RecordedSession) -> Option<String> {
+    let _origin = row.project_origin?;
+    let project = row.project_path.as_deref()?.trim();
+    let name = std::path::Path::new(project).file_name()?.to_string_lossy();
+    (!name.is_empty()).then(|| name.into_owned())
+}
+
 pub(crate) const MAX_INBOX_SESSIONS: usize = 24;
 pub(crate) const INBOX_OBSERVATION_LIMIT: usize = 500;
 
@@ -92,8 +100,12 @@ pub(crate) fn build_inbox_state(
             row.session_id.clone(),
             row.worker_id.as_deref(),
             InboxOwner {
-                task: row.task_title.as_deref().map(str::to_owned),
-                project: None,
+                task: row
+                    .task_title
+                    .as_deref()
+                    .map(agenturm_ui::human_task_title)
+                    .map(str::to_owned),
+                project: project_label(row),
                 runtime,
                 worker_name: None,
             },

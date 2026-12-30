@@ -1,5 +1,6 @@
-//! Ratatui rendering for the evidence review inbox. Ordinary rows never show
-//! raw IDs or provenance; technical references appear only behind `#`.
+//! Ratatui rendering for the evidence review inbox. The default view is a
+//! compact run queue: one row per run, one plain-language reason and one next
+//! action. Technical references and capture details stay behind `#`.
 
 use agenturm_kernel::exception_candidates::ExceptionCategory;
 use ratatui::Frame;
@@ -10,27 +11,25 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::InboxPresentation;
-use super::model::{InboxItem, category_label, evidence_line, kind_label};
-use super::state::{InboxState, InboxView};
+use super::model::{InboxItem, category_label, evidence_line};
+use super::state::{InboxFilter, InboxState, InboxView};
 use crate::components;
 use crate::{heading_style, label_style, surface, theme};
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 18;
+/// Below this width the queue stays a single full-height list. The selected
+/// run's detail is one Enter away instead of consuming half of a small screen.
 const HORIZONTAL_MIN_WIDTH: u16 = 110;
 
 pub(super) fn queue_capacity_items(width: u16, height: u16, notice: bool) -> usize {
     if width < MIN_WIDTH || height < MIN_HEIGHT {
         return 1;
     }
-    let body_height = height.saturating_sub(2 + u16::from(notice));
-    let list_height = if width >= HORIZONTAL_MIN_WIDTH {
-        body_height
-    } else {
-        body_height.saturating_sub((body_height / 2).clamp(3, 10))
-    };
+    let chrome = 3 + u16::from(notice);
+    let list_height = height.saturating_sub(chrome);
     let inner_lines = usize::from(list_height.saturating_sub(2));
-    ((inner_lines.saturating_sub(1)) / 2).max(1)
+    (inner_lines / 2).max(1)
 }
 
 /// Render the inbox into the frame. The caller should call
@@ -46,22 +45,24 @@ pub fn draw(frame: &mut Frame, state: &InboxState) {
         area,
     );
     let header = Rect::new(area.x, area.y, area.width, 1);
+    let filters = Rect::new(area.x, area.y + 1, area.width, 1);
     let footer = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
     draw_header(frame, header, state);
+    draw_filter_bar(frame, filters, state);
     draw_footer(frame, footer, state);
 
     let notice = state.notice_line();
     let notice_height = u16::from(notice.is_some());
     if let Some(notice) = notice {
-        let row = Rect::new(area.x, area.y + 1, area.width, 1);
+        let row = Rect::new(area.x, area.y + 2, area.width, 1);
         let text = theme::clip_cells(&notice, usize::from(area.width));
         frame.render_widget(Paragraph::new(text).style(theme::muted()), row);
     }
     let body = Rect::new(
         area.x,
-        area.y + 1 + notice_height,
+        area.y + 2 + notice_height,
         area.width,
-        area.height.saturating_sub(2 + notice_height),
+        area.height.saturating_sub(3 + notice_height),
     );
     match state.view() {
         InboxView::Queue => draw_queue(frame, body, state),
@@ -70,7 +71,7 @@ pub fn draw(frame: &mut Frame, state: &InboxState) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &InboxState) {
-    let brand = " Agenturm · Evidence review";
+    let brand = " Agenturm · Review";
     let brand_width = brand.width() as u16;
     let [left, right] =
         Layout::horizontal([Constraint::Length(brand_width), Constraint::Fill(1)]).areas(area);
@@ -86,20 +87,45 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &InboxState) {
     }
 }
 
+fn draw_filter_bar(frame: &mut Frame, area: Rect, state: &InboxState) {
+    let counts = state.queue().counts();
+    let entries = [
+        (InboxFilter::All, counts.total()),
+        (InboxFilter::NeedsResponse, counts.needs_response),
+        (InboxFilter::ReadyForReview, counts.ready_for_review),
+        (InboxFilter::Working, counts.working),
+        (
+            InboxFilter::CollectionAttention,
+            counts.collection_attention,
+        ),
+    ];
+    let mut spans = Vec::with_capacity(entries.len() * 2);
+    for (index, (filter, count)) in entries.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", theme::muted()));
+        }
+        spans.push(components::tab(
+            format!("{} {count}", filter.label()),
+            state.filter() == filter,
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, state: &InboxState) {
     let pairs: &[(&str, &str)] = match state.view() {
         InboxView::Queue => &[
-            ("Esc", "back"),
+            ("Esc", "Agents"),
             ("↑↓", "move"),
-            ("Enter", "inspect"),
-            ("#", "refs"),
+            ("Enter", "open"),
             ("f", "filter"),
+            ("R", "reload"),
         ],
         InboxView::Inspector => &[
             ("Esc", "back"),
             ("↑↓", "run"),
             ("Enter", "activate"),
-            ("#", "refs"),
+            ("#", "notes"),
             ("PgUp/PgDn", "read"),
         ],
     };
@@ -108,19 +134,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &InboxState) {
 }
 
 fn draw_queue(frame: &mut Frame, body: Rect, state: &InboxState) {
-    let (list_area, detail_area) = if body.width >= HORIZONTAL_MIN_WIDTH {
-        let [left, right] = components::columns(frame, body, Constraint::Percentage(52));
-        (left, right)
+    if body.width >= HORIZONTAL_MIN_WIDTH {
+        let [left, right] = components::columns(frame, body, Constraint::Percentage(58));
+        draw_list(frame, left, state);
+        draw_summary(frame, right, state);
     } else {
-        let [list, detail] = Layout::vertical([
-            Constraint::Min(3),
-            Constraint::Length((body.height / 2).clamp(3, 10)),
-        ])
-        .areas(body);
-        (list, detail)
-    };
-    draw_list(frame, list_area, state);
-    draw_summary(frame, detail_area, state);
+        draw_list(frame, body, state);
+    }
 }
 
 fn status_lines(state: &InboxState, width: usize) -> Vec<Line<'static>> {
@@ -143,11 +163,7 @@ fn status_lines(state: &InboxState, width: usize) -> Vec<Line<'static>> {
 fn draw_list(frame: &mut Frame, area: Rect, state: &InboxState) {
     let width = usize::from(area.width.saturating_sub(2));
     let height = usize::from(area.height.saturating_sub(2));
-    let title = format!(
-        " Queue · {} · {} ",
-        state.filter().label(),
-        state.visible_ids().len()
-    );
+    let title = format!(" Runs · {} ", state.visible_ids().len());
     let presentation = state.presentation();
     let lines = match presentation {
         InboxPresentation::Loading | InboxPresentation::Unauthorized { .. } => {
@@ -162,36 +178,51 @@ fn draw_list(frame: &mut Frame, area: Rect, state: &InboxState) {
 fn item_lines(state: &InboxState, width: usize, height: usize) -> Vec<Line<'static>> {
     let visible = state.visible_ids();
     let start = state.scroll().min(visible.len().saturating_sub(1));
+    let selected_style = components::rich_selection();
     let mut lines = Vec::new();
-    let mut previous: Option<ExceptionCategory> = None;
     for id in visible.iter().skip(start) {
-        let Some(item) = state.queue().item(id) else {
-            continue;
-        };
-        if previous != Some(item.category) {
-            if lines.len() + 3 > height {
-                break;
-            }
-            lines.push(Line::styled(
-                category_label(item.category).to_owned(),
-                category_style(item.category),
-            ));
-            previous = Some(item.category);
-        }
         if lines.len() + 2 > height {
             break;
         }
+        let Some(item) = state.queue().item(id) else {
+            continue;
+        };
         let selected = state.selected_id() == Some(id);
         let marker = if selected { "› " } else { "  " };
-        let first = theme::clip_cells(&format!("{marker}{} · {}", item.task, item.owner), width);
-        let second = theme::clip_cells(&format!("  {}", item.reason), width);
-        let style = if selected {
-            components::rich_selection()
+        let status = category_label(item.category);
+        let left_width = width.saturating_sub(status.width() + 1);
+        let task = theme::clip_cells(&format!("{marker}{}", item.task), left_width);
+        let padding = " ".repeat(left_width.saturating_sub(task.width()) + 1);
+        let title_style = if selected {
+            selected_style
         } else {
-            Style::default()
+            Style::default().add_modifier(Modifier::BOLD)
         };
-        lines.push(Line::styled(first, style));
-        lines.push(Line::styled(second, style));
+        let status_style = if selected {
+            selected_style
+        } else {
+            category_style(item.category)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(task, title_style),
+            Span::raw(padding),
+            Span::styled(status.to_owned(), status_style),
+        ]));
+        let meta = match (item.owner.is_empty(), item.reason.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => item.reason.clone(),
+            (false, true) => item.owner.clone(),
+            (false, false) => format!("{} · {}", item.owner, item.reason),
+        };
+        let meta = theme::clip_cells(&format!("  {meta}"), width);
+        lines.push(Line::styled(
+            meta,
+            if selected {
+                selected_style
+            } else {
+                theme::muted()
+            },
+        ));
     }
     lines
 }
@@ -199,7 +230,7 @@ fn item_lines(state: &InboxState, width: usize, height: usize) -> Vec<Line<'stat
 fn category_style(category: ExceptionCategory) -> Style {
     match category {
         ExceptionCategory::Working => theme::status("working"),
-        ExceptionCategory::NeedsResponse => theme::status("waiting"),
+        ExceptionCategory::NeedsResponse => theme::status("needs you"),
         ExceptionCategory::ReadyForReview => theme::status("ready"),
         ExceptionCategory::CollectionAttention => theme::foreground(theme::palette().primary),
     }
@@ -228,28 +259,28 @@ fn draw_summary(frame: &mut Frame, area: Rect, state: &InboxState) {
 }
 
 fn summary_lines(item: &InboxItem, width: usize, height: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![
-        Line::styled(
-            theme::clip_cells(&format!("{} · {}", item.task, item.owner), width),
-            heading_style(),
-        ),
-        Line::styled(theme::clip_cells(&item.reason, width), Style::default()),
-        Line::styled(
-            theme::clip_cells(&format!("Latest: {}", item.latest_fact.summary), width),
-            Style::default(),
-        ),
-        Line::styled(
-            theme::clip_cells(&format!("Next: {}", item.action.label), width),
-            Style::default(),
-        ),
-        Line::from(format!("Recorded  {}", item.human_time)),
-    ];
-    for note in item.notes.iter().map(String::as_str).chain(item.route_note) {
-        if lines.len() >= height {
+    let mut lines = vec![Line::styled(
+        theme::clip_cells(&item.task, width),
+        heading_style(),
+    )];
+    if !item.owner.is_empty() {
+        lines.push(Line::styled(
+            theme::clip_cells(&item.owner, width),
+            theme::muted(),
+        ));
+    }
+    for line in theme::wrap_cells(&item.reason, width).into_iter().take(2) {
+        lines.push(Line::styled(line, Style::default()));
+    }
+    for line in theme::wrap_cells(&format!("Next  {}", item.action.label), width) {
+        if lines.len() >= height.saturating_sub(1) {
             break;
         }
+        lines.push(Line::styled(line, Style::default()));
+    }
+    if lines.len() < height {
         lines.push(Line::styled(
-            theme::clip_cells(&format!("Note: {note}"), width),
+            theme::clip_cells(&format!("At    {}", item.human_time), width),
             theme::muted(),
         ));
     }
@@ -279,67 +310,42 @@ fn inspector_lines(state: &InboxState, width: usize) -> Vec<Line<'static>> {
     let Some(item) = state.selected_item() else {
         return status_lines(state, width);
     };
-    let mut lines = vec![
-        Line::styled(
-            theme::clip_cells(&format!("{} · {}", item.task, item.owner), width),
-            heading_style(),
-        ),
-        Line::styled(theme::clip_cells(&item.reason, width), Style::default()),
-        Line::from(vec![
-            Span::styled("Latest fact  ", label_style()),
-            Span::raw(theme::clip_cells(
-                &item.latest_fact.summary,
-                width.saturating_sub(13),
-            )),
-        ]),
-        Line::from(vec![
-            Span::styled("Next action  ", label_style()),
-            Span::raw(theme::clip_cells(
-                &item.action.label,
-                width.saturating_sub(13),
-            )),
-        ]),
-        Line::from(vec![
-            Span::styled("Recorded  ", label_style()),
-            Span::raw(theme::clip_cells(
-                &item.human_time,
-                width.saturating_sub(10),
-            )),
-        ]),
-        Line::from(vec![
-            Span::styled("Category  ", label_style()),
-            Span::raw(theme::clip_cells(
-                &format!(
-                    "{} · {}",
-                    category_label(item.category),
-                    kind_label(item.kind)
-                ),
-                width.saturating_sub(10),
-            )),
-        ]),
-    ];
-    if let Some(route_note) = item.route_note {
-        lines.push(Line::from(vec![
-            Span::styled("Route  ", label_style()),
-            Span::raw(theme::clip_cells(route_note, width.saturating_sub(7))),
-        ]));
-    }
-    if let Some(notice) = state.notice() {
+    let mut lines = vec![Line::styled(
+        theme::clip_cells(&item.task, width),
+        heading_style(),
+    )];
+    if !item.owner.is_empty() {
         lines.push(Line::styled(
-            theme::clip_cells(notice, width),
+            theme::clip_cells(&item.owner, width),
             theme::muted(),
         ));
     }
-    for note in &item.notes {
-        lines.push(Line::from(vec![
-            Span::styled("Note  ", label_style()),
-            Span::raw(theme::clip_cells(note, width.saturating_sub(6))),
-        ]));
+    for line in theme::wrap_cells(&item.reason, width) {
+        lines.push(Line::styled(line, Style::default()));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("Next action  ", label_style()),
+        Span::raw(theme::clip_cells(
+            &item.action.label,
+            width.saturating_sub(13),
+        )),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Recorded  ", label_style()),
+        Span::raw(theme::clip_cells(
+            &item.human_time,
+            width.saturating_sub(10),
+        )),
+    ]));
+    if let Some(route_note) = item.route_note {
+        for line in theme::wrap_cells(&format!("Route  {route_note}"), width) {
+            lines.push(Line::styled(line, theme::muted()));
+        }
     }
     lines.push(Line::styled("Evidence", heading_style()));
     if item.evidence.is_empty() {
         lines.push(Line::styled(
-            "  No retained evidence references for this projection.",
+            "  No retained evidence references for this run.",
             theme::muted(),
         ));
     } else {
@@ -351,6 +357,14 @@ fn inspector_lines(state: &InboxState, width: usize) -> Vec<Line<'static>> {
         }
     }
     if state.show_references() {
+        if !item.notes.is_empty() {
+            lines.push(Line::styled("Notes", heading_style()));
+            for note in &item.notes {
+                for line in theme::wrap_cells(&format!("  {note}"), width) {
+                    lines.push(Line::styled(line, theme::muted()));
+                }
+            }
+        }
         lines.push(Line::styled("References", heading_style()));
         for row in &item.technical_references {
             let prefix = format!("  {}  ", row.label);
@@ -362,7 +376,7 @@ fn inspector_lines(state: &InboxState, width: usize) -> Vec<Line<'static>> {
         }
     } else {
         lines.push(Line::styled(
-            "  # show technical references",
+            "  # show notes and references",
             theme::muted(),
         ));
     }

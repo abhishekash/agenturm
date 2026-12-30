@@ -190,8 +190,8 @@ env HOME="$return_root" PATH=/usr/bin:/bin LANG=C.UTF-8 \
 Launch it with the same disposable `HOME`/XDG/`TMPDIR`/`PATH`/`LANG` pattern as
 `prepare_review.py`. For the baseline arm do **not** set
 `AGENTURM_EVIDENCE_INBOX`; for the candidate arm add
-`AGENTURM_EVIDENCE_INBOX=1` to the `env` invocation and open Home from the
-command palette (`Ctrl+P` or `:`, then `Home`).
+`AGENTURM_EVIDENCE_INBOX=1` to the `env` invocation, which opens the review
+inbox directly.
 
 Answer key for the native-return fixture:
 
@@ -200,7 +200,7 @@ Answer key for the native-return fixture:
 - A live verified target may be reported only if a real, uniquely matching
   terminal target is freshly rechecked; with this synthetic archive and no live
   target the correct state is **not verified / unavailable as a live target**,
-  never a guessed pane. On the current build the Home inbox explicitly shows
+  never a guessed pane. On the current build the review inbox explicitly shows
   `No live terminal route was verified.` and offers `Inspect the open request`;
   it does not attach a live route.
 - If a copy-only resume fallback is offered, it must be labeled copy-only and
@@ -236,8 +236,7 @@ used, pin both builds and run identical fixtures/questions on both; never mix
 builds within one comparison.
 
 **Candidate (C):** the same pinned binary **with**
-`AGENTURM_EVIDENCE_INBOX=1`, starting on the Home evidence review inbox (open
-Home from the command palette if the launch screen is Agents). Use the inbox
+`AGENTURM_EVIDENCE_INBOX=1`, which opens the review inbox directly. Use the inbox
 controls (`j`/`k`, `Enter`, `Esc`, `f`/`0`–`4`, `#`, `r`/`R`); `Esc` from the
 queue returns to default Agents. Candidate actions must remain truthful: a
 snapshot without a live route says so; it never guesses, executes or approves.

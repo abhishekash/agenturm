@@ -221,8 +221,8 @@ env HOME=&quot;$return_root&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
 <p>Launch it with the same disposable <code>HOME</code>/XDG/<code>TMPDIR</code>/<code>PATH</code>/<code>LANG</code> pattern as
 <code>prepare_review.py</code>. For the baseline arm do <strong>not</strong> set
 <code>AGENTURM_EVIDENCE_INBOX</code>; for the candidate arm add
-<code>AGENTURM_EVIDENCE_INBOX=1</code> to the <code>env</code> invocation and open Home from the
-command palette (<code>Ctrl+P</code> or <code>:</code>, then <code>Home</code>).</p>
+<code>AGENTURM_EVIDENCE_INBOX=1</code> to the <code>env</code> invocation, which opens the review
+inbox directly.</p>
 <p>Answer key for the native-return fixture:</p>
 <ul>
 <li>The request belongs to the exact recorded Codex main session/turn; it is open
@@ -230,7 +230,7 @@ and needs a response. No synthetic tmux pane or live agent is running.</li>
 <li>A live verified target may be reported only if a real, uniquely matching
 terminal target is freshly rechecked; with this synthetic archive and no live
 target the correct state is <strong>not verified / unavailable as a live target</strong>,
-never a guessed pane. On the current build the Home inbox explicitly shows
+never a guessed pane. On the current build the review inbox explicitly shows
 <code>No live terminal route was verified.</code> and offers <code>Inspect the open request</code>;
 it does not attach a live route.</li>
 <li>If a copy-only resume fallback is offered, it must be labeled copy-only and
@@ -264,8 +264,7 @@ candidate-only hints or keys. If a separately built pre-epic baseline binary is
 used, pin both builds and run identical fixtures/questions on both; never mix
 builds within one comparison.</p>
 <p><strong>Candidate (C):</strong> the same pinned binary <strong>with</strong>
-<code>AGENTURM_EVIDENCE_INBOX=1</code>, starting on the Home evidence review inbox (open
-Home from the command palette if the launch screen is Agents). Use the inbox
+<code>AGENTURM_EVIDENCE_INBOX=1</code>, which opens the review inbox directly. Use the inbox
 controls (<code>j</code>/<code>k</code>, <code>Enter</code>, <code>Esc</code>, <code>f</code>/<code>0</code>–<code>4</code>, <code>#</code>, <code>r</code>/<code>R</code>); <code>Esc</code> from the
 queue returns to default Agents. Candidate actions must remain truthful: a
 snapshot without a live route says so; it never guesses, executes or approves.

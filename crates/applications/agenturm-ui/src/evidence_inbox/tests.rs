@@ -332,7 +332,7 @@ fn four_category_state() -> InboxState {
 }
 
 #[test]
-fn queue_keeps_four_categories_running_first_and_all_running_agents_reachable() {
+fn queue_keeps_one_row_per_category_action_first_and_all_running_agents_reachable() {
     let mut state = four_category_state();
     state.set_viewport(120, 30);
     let categories = state
@@ -343,10 +343,10 @@ fn queue_keeps_four_categories_running_first_and_all_running_agents_reachable() 
     assert_eq!(
         categories,
         vec![
-            ExceptionCategory::Working,
-            ExceptionCategory::Working,
             ExceptionCategory::NeedsResponse,
             ExceptionCategory::ReadyForReview,
+            ExceptionCategory::Working,
+            ExceptionCategory::Working,
             ExceptionCategory::CollectionAttention,
         ]
     );
@@ -355,51 +355,55 @@ fn queue_keeps_four_categories_running_first_and_all_running_agents_reachable() 
     assert_eq!(counts.needs_response, 1);
     assert_eq!(counts.ready_for_review, 1);
     assert_eq!(counts.collection_attention, 1);
-    assert_eq!(counts.total(), 5);
+    // All is the run queue; Capture is its own tab and never crowds out runs.
+    assert_eq!(counts.total(), 4);
     assert_eq!(state.presentation(), InboxPresentation::Partial);
 
     let screen = rendered(&state, 120, 30);
-    for heading in [
-        "Working",
-        "Needs response",
-        "Ready for review",
-        "Collection attention",
-    ] {
+    for heading in ["Needs you", "Review", "Working", "Capture"] {
         assert!(screen.contains(heading), "missing {heading}:\n{screen}");
     }
     assert!(screen.contains("Working newer"), "{screen}");
     assert!(!screen.contains("harness.fixture"), "{screen}");
     assert!(!screen.contains("session-working-new"), "{screen}");
 
-    // Both running agents stay reachable by exact selection identity.
-    assert_eq!(
-        state.selected_item().map(|item| item.task.as_str()),
-        Some("Working newer")
-    );
-    assert_eq!(state.handle_key(KeyCode::Down), InboxEvent::None);
-    assert_eq!(
-        state.selected_item().map(|item| item.task.as_str()),
-        Some("Working older")
-    );
-    let older_id = state.selected_id().cloned().unwrap();
-    state.handle_key(KeyCode::Down);
+    // The blocking request leads; all other runs stay reachable by exact ID.
     assert_eq!(
         state.selected_item().map(|item| item.task.as_str()),
         Some("Approval task")
     );
-    state.handle_key(KeyCode::Down);
+    assert_eq!(state.handle_key(KeyCode::Down), InboxEvent::None);
     assert_eq!(
         state.selected_item().map(|item| item.task.as_str()),
         Some("Checkout review")
     );
+    let older_id = state
+        .queue()
+        .items()
+        .find(|item| item.task == "Working older")
+        .map(|item| item.id.clone())
+        .unwrap();
+    state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Down);
     assert_eq!(
         state.selected_item().map(|item| item.task.as_str()),
-        Some("Collection task")
+        Some("Working older")
     );
 
-    // Direct category filters reach each section without raw IDs.
+    // Direct category filters use the same human order as the queue.
     state.handle_key(KeyCode::Char('1'));
+    assert_eq!(state.filter(), InboxFilter::NeedsResponse);
+    assert_eq!(
+        state.selected_item().map(|item| item.task.as_str()),
+        Some("Approval task")
+    );
+    state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.filter(), InboxFilter::ReadyForReview);
+    assert_eq!(
+        state.selected_item().map(|item| item.task.as_str()),
+        Some("Checkout review")
+    );
+    state.handle_key(KeyCode::Char('3'));
     assert_eq!(state.filter(), InboxFilter::Working);
     assert_eq!(
         state.selected_item().map(|item| item.task.as_str()),
@@ -407,18 +411,6 @@ fn queue_keeps_four_categories_running_first_and_all_running_agents_reachable() 
     );
     assert!(state.select_id(&older_id));
     assert_eq!(state.selected_id(), Some(&older_id));
-    state.handle_key(KeyCode::Char('2'));
-    assert_eq!(state.filter(), InboxFilter::NeedsResponse);
-    assert_eq!(
-        state.selected_item().map(|item| item.task.as_str()),
-        Some("Approval task")
-    );
-    state.handle_key(KeyCode::Char('3'));
-    assert_eq!(state.filter(), InboxFilter::ReadyForReview);
-    assert_eq!(
-        state.selected_item().map(|item| item.task.as_str()),
-        Some("Checkout review")
-    );
     state.handle_key(KeyCode::Char('4'));
     assert_eq!(state.filter(), InboxFilter::CollectionAttention);
     assert_eq!(
@@ -440,17 +432,17 @@ fn empty_loading_partial_unauthorized_and_filter_empty_explain_the_next_action()
     assert_eq!(empty.presentation(), InboxPresentation::Empty);
     let screen = rendered(&empty, 60, 18);
     let flat_screen = flat(&screen);
+    assert!(flat_screen.contains("All clear"), "{screen}");
     assert!(
-        flat_screen.contains("No decision-relevant work"),
+        flat_screen.contains("No runs need review · Esc back to Agents"),
         "{screen}"
     );
-    assert!(flat_screen.contains("Esc back to Agents"), "{screen}");
 
     let loading = InboxState::new(empty_queue.clone(), InboxAvailability::Loading);
     assert_eq!(loading.presentation(), InboxPresentation::Loading);
     let flat_screen = flat(&rendered(&loading, 60, 18));
     assert!(
-        flat_screen.contains("Waiting for saved evidence"),
+        flat_screen.contains("Loading saved evidence"),
         "{flat_screen}"
     );
     assert!(flat_screen.contains("Esc back"), "{flat_screen}");
@@ -478,9 +470,10 @@ fn empty_loading_partial_unauthorized_and_filter_empty_explain_the_next_action()
     partial.set_viewport(60, 18);
     assert_eq!(partial.presentation(), InboxPresentation::Partial);
     let flat_screen = flat(&rendered(&partial, 60, 18));
+    assert!(flat_screen.contains("Partial history"), "{flat_screen}");
     assert!(
-        flat_screen.contains("Partial evidence · review Collection attention or scan older"),
-        "{flat_screen}"
+        !flat_screen.contains("Partial evidence · review"),
+        "coverage warning consumed the queue:\n{flat_screen}"
     );
 
     let mut filtered_empty = InboxState::new(
@@ -514,10 +507,7 @@ fn empty_loading_partial_unauthorized_and_filter_empty_explain_the_next_action()
         InboxPresentation::FilterEmpty
     );
     let flat_screen = flat(&rendered(&filtered_empty, 60, 18));
-    assert!(
-        flat_screen.contains("No runs in this filter"),
-        "{flat_screen}"
-    );
+    assert!(flat_screen.contains("No runs here"), "{flat_screen}");
     assert!(flat_screen.contains("0 show all"), "{flat_screen}");
 }
 
@@ -617,10 +607,9 @@ fn ordering_is_frozen_selection_stays_by_exact_id_and_pending_reorder_is_labeled
         .collect::<Vec<_>>();
     assert_eq!(frozen_tasks, vec!["Task A", "Task B", "Task C"]);
     let screen = rendered(&state, 80, 24);
-    assert!(flat(&screen).contains("Pending reorder"), "{screen}");
+    assert!(flat(&screen).contains("New items"), "{screen}");
     assert!(
-        flat(&rendered(&state, 80, 24)).contains("order frozen while navigating")
-            || flat(&rendered(&state, 80, 24)).contains("Pending reorder"),
+        flat(&screen).contains("R refresh") || flat(&screen).contains("New items"),
         "{screen}"
     );
 
@@ -688,7 +677,7 @@ fn late_response_for_previous_run_is_dropped_and_back_restores_origin() {
         .map(|item| item.id.clone())
         .expect("B candidate");
     assert!(state.select_id(&a_id));
-    state.handle_key(KeyCode::Char('3'));
+    state.handle_key(KeyCode::Char('2'));
     assert_eq!(state.filter(), InboxFilter::ReadyForReview);
     assert!(state.select_id(&a_id));
     state.set_viewport(80, 24);
@@ -757,10 +746,7 @@ fn native_return_state_is_typed_truthful_and_never_guessed_or_executed() {
         "vanished target must not become a live return"
     );
     assert!(
-        item.action
-            .label
-            .to_lowercase()
-            .contains("no live terminal"),
+        item.action.label.contains("Copy resume command"),
         "{}",
         item.action.label
     );
@@ -770,6 +756,11 @@ fn native_return_state_is_typed_truthful_and_never_guessed_or_executed() {
     );
     assert!(item.reason.contains("native target vanished"));
     assert_eq!(state.handle_key(KeyCode::Enter), InboxEvent::OpenInspector);
+    let inspector = flat(&rendered(&state, 80, 24));
+    assert!(
+        inspector.contains("Next action") && inspector.contains("Copy resume command"),
+        "{inspector}"
+    );
     let activation = match state.handle_key(KeyCode::Enter) {
         InboxEvent::Activate(request) => *request,
         other => panic!("expected activation, got {other:?}"),
@@ -934,7 +925,7 @@ fn technical_references_stay_behind_the_toggle_and_ordinary_view_never_shows_raw
             "ordinary inspector exposed raw reference {value}:\n{ordinary}"
         );
     }
-    assert!(ordinary.contains("# show technical references"));
+    assert!(ordinary.contains("# show notes and references"));
     assert_eq!(state.handle_key(KeyCode::Char('#')), InboxEvent::None);
     assert!(state.show_references());
     let with_refs = rendered(&state, 120, 30);
@@ -1378,18 +1369,13 @@ fn er06_fixture_ordinary_views_lead_with_human_context_at_all_sizes() {
                     "{id} at {width}x{height}: queue worker name"
                 );
             }
+            let reason_prefix = item.reason.chars().take(20).collect::<String>();
             assert!(
-                queue_flat.contains(&item.reason),
-                "{id} at {width}x{height}: queue reason"
+                queue_flat.contains(&reason_prefix),
+                "{id} at {width}x{height}: queue reason\n{queue_screen}"
             );
-            assert!(
-                queue_flat.contains(&item.action.label),
-                "{id} at {width}x{height}: queue action"
-            );
-            assert!(
-                queue_flat.contains(&item.human_time),
-                "{id} at {width}x{height}: queue time"
-            );
+            // At compact sizes the queue stays dense: the action and exact
+            // recorded time live one Enter away in the inspector.
             assert!(
                 !queue_screen.to_ascii_lowercase().contains("canary"),
                 "{id} at {width}x{height}: canary leaked"
@@ -1428,7 +1414,6 @@ fn er06_fixture_ordinary_views_lead_with_human_context_at_all_sizes() {
                 project,
                 provider,
                 &item.reason,
-                &item.latest_fact.summary,
                 &item.action.label,
                 &item.human_time,
             ]
@@ -1443,18 +1428,16 @@ fn er06_fixture_ordinary_views_lead_with_human_context_at_all_sizes() {
             let lines = screen.lines().collect::<Vec<_>>();
             let task_line = lines
                 .iter()
-                .position(|line| line.contains(task) && line.contains(project))
+                .position(|line| line.trim() == task)
                 .unwrap_or_else(|| panic!("{id} at {width}x{height}: task line\n{screen}"));
+            let owner_line = lines
+                .iter()
+                .position(|line| line.contains(project))
+                .unwrap_or_else(|| panic!("{id} at {width}x{height}: owner line\n{screen}"));
             let reason_line = lines
                 .iter()
                 .position(|line| line.trim() == item.reason)
                 .unwrap_or_else(|| panic!("{id} at {width}x{height}: reason line\n{screen}"));
-            let latest_line = lines
-                .iter()
-                .position(|line| {
-                    line.contains("Latest fact") && line.contains(&item.latest_fact.summary)
-                })
-                .unwrap_or_else(|| panic!("{id} at {width}x{height}: latest line\n{screen}"));
             let action_line = lines
                 .iter()
                 .position(|line| line.contains("Next action") && line.contains(&item.action.label))
@@ -1464,9 +1447,9 @@ fn er06_fixture_ordinary_views_lead_with_human_context_at_all_sizes() {
                 .position(|line| line.contains("Recorded") && line.contains(&item.human_time))
                 .unwrap_or_else(|| panic!("{id} at {width}x{height}: time line\n{screen}"));
             assert!(
-                task_line < reason_line
-                    && reason_line < latest_line
-                    && latest_line < action_line
+                task_line < owner_line
+                    && owner_line < reason_line
+                    && reason_line < action_line
                     && action_line < time_line,
                 "{id} at {width}x{height}: lead order drifted:\n{screen}"
             );
@@ -1596,17 +1579,20 @@ fn er06_permission_metadata_and_delayed_collection_attention_stay_distinct() {
             "{id}: notes {:?} lack {expected_note}",
             item.notes
         );
+        let action_label = item.action.label.clone();
         let screen = flat(&rendered(&state, 80, 24));
         let screen_lower = screen.to_lowercase();
-        assert!(screen.contains("Collection attention"), "{id}: {screen}");
-        assert!(
-            screen.contains("Open collection diagnostics"),
-            "{id}: {screen}"
-        );
+        assert!(screen.contains("Capture"), "{id}: {screen}");
         assert!(screen_lower.contains(expected_reason), "{id}: {screen}");
+        assert_eq!(state.handle_key(KeyCode::Enter), InboxEvent::OpenInspector);
+        let inspector = flat(&rendered(&state, 80, 24));
+        assert!(
+            inspector.contains("Next action") && inspector.contains("Check capture status"),
+            "{id}: {inspector}"
+        );
         // No content grant field or auto-grant action exists in the presenter.
         assert!(
-            !item.action.label.to_lowercase().contains("grant"),
+            !action_label.to_lowercase().contains("grant"),
             "{id}: action widens grants"
         );
     }
@@ -1686,9 +1672,9 @@ fn back_restores_origin_scroll_filter_and_reference_toggle() {
         InboxAvailability::Ready,
     );
     state.set_viewport(60, 18);
-    state.handle_key(KeyCode::Char('3'));
+    state.handle_key(KeyCode::Char('2'));
     assert_eq!(state.filter(), InboxFilter::ReadyForReview);
-    for _ in 0..5 {
+    for _ in 0..7 {
         state.handle_key(KeyCode::Down);
     }
     let origin_id = state.selected_id().cloned().expect("selected origin");
@@ -1716,7 +1702,7 @@ fn back_restores_origin_scroll_filter_and_reference_toggle() {
     assert!(state.show_references());
     let screen = rendered(&state, 60, 18);
     assert!(screen.contains("› "), "{screen}");
-    assert!(screen.contains("Ready for review"), "{screen}");
+    assert!(screen.contains("Review"), "{screen}");
 }
 
 #[test]
@@ -1739,13 +1725,13 @@ fn theme_child_renders_all_categories_and_respects_monochrome() {
         .join("\n");
     for needle in [
         "Working",
-        "Needs response",
-        "Ready for review",
-        "Collection attention",
+        "Needs you",
+        "Review",
+        "Capture",
         "Working newer",
         "Working older",
-        "Inspect running turn chronology",
-        "2026-12-30 09:03:20",
+        "Read the request",
+        "2026-12-30 09:00:50",
         "› ",
     ] {
         assert!(
@@ -1765,12 +1751,17 @@ fn theme_child_renders_all_categories_and_respects_monochrome() {
     }
     let mut compact = four_category_state();
     compact.set_viewport(80, 24);
-    compact.handle_key(KeyCode::Char('3'));
+    compact.handle_key(KeyCode::Char('2'));
     let compact_text = flat(&rendered(&compact, 80, 24));
     assert!(compact_text.contains("Checkout review"));
-    assert!(compact_text.contains("Recorded check failed"));
-    assert!(compact_text.contains("Open recorded failures"));
-    assert!(compact_text.contains("2026-12-30 09:05:00"));
+    assert!(compact_text.contains("Check failed"));
+    assert_eq!(
+        compact.handle_key(KeyCode::Enter),
+        InboxEvent::OpenInspector
+    );
+    let detail_text = flat(&rendered(&compact, 80, 24));
+    assert!(detail_text.contains("Inspect the failure"), "{detail_text}");
+    assert!(detail_text.contains("2026-12-30 09:05:00"), "{detail_text}");
 }
 
 #[test]

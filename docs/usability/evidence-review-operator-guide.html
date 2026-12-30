@@ -18,16 +18,17 @@ and the pilot in <a href="evidence-review-operator-pilot.md">evidence-review-ope
 have not been run. Automated qualification results are not human results and
 this guide makes no claim that operators prefer the inbox.</p>
 <h2 id="what-the-opt-in-inbox-is">What the opt-in inbox is</h2>
-<p>With <code>AGENTURM_EVIDENCE_INBOX=1</code>, the existing Home route loads a bounded,
-read-only evidence review inbox from saved history. It is provider-neutral,
-metadata-first and never starts collection, reads native transcripts, creates
-or widens a content grant, approves a request, or executes a resume command.</p>
-<p>The inbox projects saved observations through the shared exception contracts
-and shows the selected run's reason, latest retained fact, safe next action,
-human-readable time and evidence references. Raw identifiers stay behind <code>#</code>.
-When evidence is partial, the screen says <code>Partial evidence</code> and points to
-<code>Collection attention</code> or an older scan; it never presents a bounded page as
-complete history.</p>
+<p>With <code>AGENTURM_EVIDENCE_INBOX=1</code>, the candidate opens directly into a compact
+review inbox built from saved history. It is provider-neutral, metadata-first
+and never starts collection, reads native transcripts, creates or widens a
+content grant, approves a request, or executes a resume command.</p>
+<p>The queue shows <strong>one row per run</strong>, not one row per evidence problem. Blocking
+requests lead, followed by review work, running agents, and a separate Capture
+filter. Each row shows the task, owner, a plain-language reason and a short
+status tag. The selected run's summary or <code>Enter</code> detail shows the safe next
+action and recorded time. Raw identifiers stay behind <code>#</code>. A bounded history is
+marked <code>Partial history</code> in the header rather than taking a line away from the
+queue.</p>
 <h3>Queue categories</h3>
 <div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>
@@ -39,31 +40,33 @@ complete history.</p>
 </thead>
 <tbody>
 <tr>
-<td><code>Needs response</code></td>
+<td><code>Needs you</code></td>
 <td>Recorded requests awaiting a response</td>
-<td><code>Approval request waiting</code></td>
+<td><code>Waiting for approval</code></td>
+</tr>
+<tr>
+<td><code>Review</code></td>
+<td>Completed work, including stale-check cases</td>
+<td><code>Check passed before a later change</code></td>
 </tr>
 <tr>
 <td><code>Working</code></td>
 <td>Running or working agents</td>
-<td><code>Agent is working</code> / <code>Worker agent is working</code></td>
+<td><code>Working</code></td>
 </tr>
 <tr>
-<td><code>Ready for review</code></td>
-<td>Completed work, including stale-check cases</td>
-<td><code>Recorded check passed for retained evidence</code> / <code>Passing check predates a later reported edit</code></td>
-</tr>
-<tr>
-<td><code>Collection attention</code></td>
+<td><code>Capture</code></td>
 <td>Capture or summary coverage gaps, separate from agent failure</td>
-<td><code>Capture unavailable; source permission denied</code>, <code>Capture is metadata-only; raw output was not retained</code>, <code>Capture coverage is partial</code></td>
+<td><code>Capture permission denied</code>, <code>Metadata-only · output not captured</code>, <code>Capture is partial</code></td>
 </tr>
 </tbody>
 </table></div>
 <p>A recorded check failure, source read failure and agent lifecycle failure stay
 distinct. <code>unsupported</code>, <code>metadata_only</code>, <code>unavailable</code>, <code>partial</code>, <code>unknown</code>,
 <code>inferred</code>, <code>withheld</code> and stale states are not collapsed into zero, failure or
-success. Approval or review acknowledgement never changes verification.</p>
+success. Approval or review acknowledgement never changes verification. Capture
+checks are available under their own filter and never crowd the primary run
+queue.</p>
 <h3>Controls</h3>
 <p>Open the inbox from the candidate build:</p>
 <pre><code class="language-sh">AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
@@ -71,18 +74,18 @@ success. Approval or review acknowledgement never changes verification.</p>
 <p>The accepted opt-in values are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>. Without the
 variable the shell uses the unchanged default Agents workflow.</p>
 <ol>
-<li>Open the command palette (<code>Ctrl+P</code> or <code>:</code>) and run <code>Home</code>. With the opt-in
-variable set, Home loads the evidence review inbox from saved history.</li>
+<li>Launch with the variable set. The review inbox opens directly; no command
+palette step is required.</li>
 <li>Use <code>j</code>/<code>k</code> or the arrow keys to select a row. <code>Home</code>/<code>End</code> and
 <code>PageUp</code>/<code>PageDown</code> move within the visible list.</li>
 <li>Press <code>Enter</code> for the run detail inspector. <code>Esc</code> returns to the queue with
-the same selection, filter, scroll, reference toggle and order; when the
-origin run is no longer present, the nearest row is kept and the screen says
-so. <code>Esc</code> in the queue exits the inbox and returns to Agents.</li>
-<li><code>f</code> cycles the category filter; <code>0</code>-<code>4</code> select All, Working, Needs response,
-Ready for review and Collection attention.</li>
-<li><code>#</code> toggles technical references in the inspector. <code>r</code>/<code>R</code> reloads the inbox
-from saved history; it does not run collection.</li>
+the same selection, filter, scroll, notes toggle and order; when the origin
+run is no longer present, the nearest row is kept and the screen says so.
+<code>Esc</code> in the queue exits the inbox and returns to Agents.</li>
+<li><code>f</code> cycles the filter; <code>0</code>-<code>4</code> select All, Needs you, Review, Working and
+Capture. The filter bar shows each count.</li>
+<li><code>#</code> toggles notes and technical references in the inspector. <code>r</code>/<code>R</code>
+reloads the inbox from saved history; it does not run collection.</li>
 <li><code>q</code> exits the cockpit.</li>
 </ol>
 <h3>One safe next action per run</h3>
@@ -97,43 +100,43 @@ from saved history; it does not run collection.</li>
 <tbody>
 <tr>
 <td>Pending request (no verified live route attached)</td>
-<td><code>Inspect the open request</code></td>
+<td><code>Read the request</code></td>
 <td>Asks the existing shell to open the recorded request when it is still in the loaded page. It never guesses a terminal or acknowledges a request.</td>
 </tr>
 <tr>
 <td>Pending request (verified live route attached by the shell)</td>
-<td><code>Return to the verified native terminal</code></td>
+<td><code>Return to the agent</code></td>
 <td>Uses only the typed verified route state after the shell's immediate handoff recheck; never auto-executes.</td>
 </tr>
 <tr>
 <td>Pending request (copy fallback attached)</td>
-<td><code>Copy safe resume command; no live terminal</code></td>
+<td><code>Copy resume command</code></td>
 <td>Copy-only fallback for a verified exact main-session request; the screen never runs it or approves the request.</td>
 </tr>
 <tr>
 <td>Recorded failure (run or worker)</td>
-<td><code>Open recorded failures</code> / <code>Open the recorded run failure</code> / <code>Open the failed worker's evidence</code></td>
+<td><code>Inspect the failure</code> / <code>Inspect worker failure</code></td>
 <td>Opens the exact recorded failure scope and snapshot without widening to a sibling owner.</td>
 </tr>
 <tr>
 <td>Completed run</td>
-<td><code>Open review chronology</code></td>
+<td><code>Review the work</code></td>
 <td>Opens exact-turn review for the recorded owner and turn.</td>
 </tr>
 <tr>
 <td>Running run</td>
-<td><code>Inspect running turn chronology</code> / <code>Inspect worker turn chronology</code></td>
+<td><code>Inspect current turn</code> / <code>Inspect worker turn</code></td>
 <td>Opens exact-turn review for the recorded owner and turn; a worker never inherits a session view.</td>
 </tr>
 <tr>
 <td>Collection coverage gap</td>
-<td><code>Open collection diagnostics</code></td>
+<td><code>Check capture status</code></td>
 <td>Opens the existing collection diagnostics view; it does not enable capture.</td>
 </tr>
 </tbody>
 </table></div>
 <h3>Current build limit: live native route is not attached to the inbox snapshot</h3>
-<p>The current Home inbox adapter reads saved history only and deliberately does
+<p>The current inbox adapter reads saved history only and deliberately does
 not consult live terminal routing. Every owner therefore starts with the
 explicit <code>Unknown</code> route state (<code>No live terminal route was verified.</code>). If a
 return or copy action is activated without an attached route, the shell reports:</p>
@@ -212,8 +215,8 @@ receipt describes retained evidence for a recorded revision; it does not
 prove the present checkout passes or that an independent check ran.</li>
 <li><strong>Default Agents behavior is unchanged.</strong> Without the environment variable
 the existing Agents workflow, filters, recorded failures, Review and request
-detail remain the default. The inbox is an opt-in Home projection, not a new
-default.</li>
+detail remain the default. The inbox is an opt-in launch projection, not a
+new default.</li>
 <li><strong>Human value is unmeasured.</strong> The blinded human protocol and two-week pilot
 are not run. Automated PTY stories, contract tests and qualification reports
 are not human evidence and do not justify a default switch.</li>
@@ -226,8 +229,8 @@ coverage remain separately unqualified. The capability matrix's
 <p>Rollback is immediate and local:</p>
 <ol>
 <li>Do not set <code>AGENTURM_EVIDENCE_INBOX</code>, or remove it from the launch command.
-If the inbox is open, <code>Esc</code> from the queue returns to Agents; restarting
-without the variable starts the unchanged default Agents workflow.</li>
+The existing default Agents workflow opens instead. If the inbox is open,
+<code>Esc</code> from the queue also returns to Agents.</li>
 <li>No storage schema, migration, database content, retention policy or content
 grant is changed by the inbox, capture diagnostics, or receipt read/export.
 There is nothing to migrate back and no saved preference to edit.</li>

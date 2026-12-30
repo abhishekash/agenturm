@@ -25,9 +25,9 @@ pub enum InboxView {
 pub enum InboxFilter {
     #[default]
     All,
-    Working,
     NeedsResponse,
     ReadyForReview,
+    Working,
     CollectionAttention,
 }
 
@@ -35,19 +35,19 @@ impl InboxFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::NeedsResponse => "Needs you",
+            Self::ReadyForReview => "Review",
             Self::Working => "Working",
-            Self::NeedsResponse => "Needs response",
-            Self::ReadyForReview => "Ready for review",
-            Self::CollectionAttention => "Collection attention",
+            Self::CollectionAttention => "Capture",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::All => Self::Working,
-            Self::Working => Self::NeedsResponse,
+            Self::All => Self::NeedsResponse,
             Self::NeedsResponse => Self::ReadyForReview,
-            Self::ReadyForReview => Self::CollectionAttention,
+            Self::ReadyForReview => Self::Working,
+            Self::Working => Self::CollectionAttention,
             Self::CollectionAttention => Self::All,
         }
     }
@@ -55,15 +55,19 @@ impl InboxFilter {
     pub fn category(self) -> Option<ExceptionCategory> {
         match self {
             Self::All => None,
-            Self::Working => Some(ExceptionCategory::Working),
             Self::NeedsResponse => Some(ExceptionCategory::NeedsResponse),
             Self::ReadyForReview => Some(ExceptionCategory::ReadyForReview),
+            Self::Working => Some(ExceptionCategory::Working),
             Self::CollectionAttention => Some(ExceptionCategory::CollectionAttention),
         }
     }
 
     fn matches(self, category: ExceptionCategory) -> bool {
-        self.category().is_none_or(|filter| filter == category)
+        match self.category() {
+            Some(filter) => filter == category,
+            // Capture checks are a separate filter, never primary run rows.
+            None => !matches!(category, ExceptionCategory::CollectionAttention),
+        }
     }
 }
 
@@ -303,24 +307,20 @@ impl InboxState {
         }
     }
 
-    /// Concise status/notice row used by the renderer. Empty, loading, partial,
-    /// unauthorized and pending-reorder states all explain the next action.
+    /// Notice row only when attention is actionable. Partial coverage is a
+    /// compact header status, not a sentence that replaces the queue.
     pub(super) fn notice_line(&self) -> Option<String> {
         let presentation = self.presentation();
         let pending = self.pending_reorder();
         let status = match presentation {
             InboxPresentation::Ready if !pending => None,
-            InboxPresentation::Ready => {
-                Some("Pending reorder · order frozen while navigating".into())
-            }
-            InboxPresentation::Partial if pending => Some(
-                "Pending reorder · Partial evidence · review Collection attention or scan older"
-                    .into(),
-            ),
-            InboxPresentation::Partial => Some(presentation.next_action().into()),
-            InboxPresentation::FilterEmpty if pending => {
-                Some(format!("Pending reorder · {}", presentation.next_action()))
-            }
+            InboxPresentation::Ready => Some("New items · R refresh".into()),
+            InboxPresentation::Partial if pending => Some("New items · R refresh".into()),
+            InboxPresentation::Partial => None,
+            InboxPresentation::FilterEmpty if pending => Some(format!(
+                "New items · R refresh · {}",
+                presentation.next_action()
+            )),
             InboxPresentation::Loading
             | InboxPresentation::Unauthorized { .. }
             | InboxPresentation::Empty
@@ -337,14 +337,16 @@ impl InboxState {
     pub(super) fn header_status(&self) -> String {
         let presentation = self.presentation();
         let mut parts = Vec::new();
-        if !matches!(
+        if matches!(presentation, InboxPresentation::Partial) {
+            parts.push("Partial history".into());
+        } else if !matches!(
             presentation,
             InboxPresentation::Ready | InboxPresentation::FilterEmpty
         ) {
             parts.push(presentation.label().to_owned());
         }
         if self.pending_reorder() {
-            parts.push("Pending reorder".into());
+            parts.push("New items".into());
         }
         parts.join(" · ")
     }
@@ -738,15 +740,15 @@ impl InboxState {
                     InboxEvent::None
                 }
                 KeyCode::Char('1') => {
-                    self.set_filter(InboxFilter::Working);
-                    InboxEvent::None
-                }
-                KeyCode::Char('2') => {
                     self.set_filter(InboxFilter::NeedsResponse);
                     InboxEvent::None
                 }
-                KeyCode::Char('3') => {
+                KeyCode::Char('2') => {
                     self.set_filter(InboxFilter::ReadyForReview);
+                    InboxEvent::None
+                }
+                KeyCode::Char('3') => {
+                    self.set_filter(InboxFilter::Working);
                     InboxEvent::None
                 }
                 KeyCode::Char('4') => {

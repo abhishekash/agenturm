@@ -28,12 +28,14 @@ def reply(**value):
     print(json.dumps(value), flush=True)
 
 
-def main(binary, home, width, height, archive=None, *, monochrome=False):
+def main(binary, home, width, height, archive=None, *, monochrome=False, evidence_inbox=False):
     home = Path(home).resolve()
     # Do not inherit a live user's config, source settings, or multiplexer socket.
     env = {"PATH": os.defpath, "TERM": "xterm-256color", "LANG": "C.UTF-8", "HOME": str(home)}
     if monochrome:
         env["NO_COLOR"] = "1"
+    if evidence_inbox:
+        env["AGENTURM_EVIDENCE_INBOX"] = "1"
     for name, path in {
         "XDG_CONFIG_HOME": home / ".config",
         "XDG_STATE_HOME": home / ".local/state",
@@ -186,5 +188,6 @@ def main(binary, home, width, height, archive=None, *, monochrome=False):
 
 
 if __name__ == "__main__":
-    main(*(arg for arg in sys.argv[1:] if arg != "--monochrome"),
-         monochrome="--monochrome" in sys.argv[1:])
+    main(*(arg for arg in sys.argv[1:] if arg not in ("--monochrome", "--evidence-inbox")),
+         monochrome="--monochrome" in sys.argv[1:],
+         evidence_inbox="--evidence-inbox" in sys.argv[1:])

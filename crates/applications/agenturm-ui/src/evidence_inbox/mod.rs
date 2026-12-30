@@ -100,23 +100,23 @@ impl InboxPresentation {
         match self {
             Self::Loading => "Loading",
             Self::Unauthorized { .. } => "Unauthorized",
-            Self::Empty => "No decision-relevant work",
-            Self::FilterEmpty => "No runs in this filter",
-            Self::Partial => "Partial evidence",
+            Self::Empty => "All clear",
+            Self::FilterEmpty => "No runs here",
+            Self::Partial => "Partial history",
             Self::Ready => "Ready",
         }
     }
 
-    /// The next action every empty/loading/partial/unauthorized state must
-    /// explain. Text is concise enough to stay visible at 60 columns.
+    /// The next action every empty/loading/unauthorized state must explain.
+    /// Text is concise enough to stay visible at 60 columns.
     pub fn next_action(self) -> &'static str {
         match self {
-            Self::Loading => "Waiting for saved evidence · Esc back",
+            Self::Loading => "Loading saved evidence · Esc back",
             Self::Unauthorized { reason } => reason.next_action(),
-            Self::Empty => "No decision-relevant work · Esc back to Agents",
-            Self::FilterEmpty => "No runs in this filter · 0 show all",
-            Self::Partial => "Partial evidence · review Collection attention or scan older",
-            Self::Ready => "Select a run · Enter inspect",
+            Self::Empty => "No runs need review · Esc back to Agents",
+            Self::FilterEmpty => "No runs here · 0 show all",
+            Self::Partial => "R reload · Esc back to Agents",
+            Self::Ready => "Select a run · Enter open",
         }
     }
 }

@@ -367,8 +367,8 @@ fn queue_categories_routes_late_responses_and_private_references_stay_truthful()
     assert!(counts.collection_attention >= 1);
     assert_eq!(
         state.selected_item().map(|item| item.category),
-        Some(ExceptionCategory::Working),
-        "running priority remains first"
+        Some(ExceptionCategory::NeedsResponse),
+        "a blocking request leads the review queue"
     );
 
     let running_id = item_id(&state, ExceptionKind::AgentRunning);
@@ -384,7 +384,7 @@ fn queue_categories_routes_late_responses_and_private_references_stay_truthful()
     let pending = state.selected_item().unwrap().clone();
     assert_eq!(pending.action.kind, InboxActionKind::CopySafeResumeFallback);
     assert!(pending.action.copy_only);
-    assert!(pending.action.label.contains("Copy safe resume command"));
+    assert!(pending.action.label.contains("Copy resume command"));
     assert!(pending.native_return.allows_copy_fallback());
     assert!(!pending.native_return.offers_verified_live_target());
     assert!(
@@ -451,7 +451,7 @@ fn queue_categories_routes_late_responses_and_private_references_stay_truthful()
     // Back restores the exact origin selection, filter, scroll and reference toggle.
     let mut navigation = fixture_state();
     navigation.set_viewport(60, 18);
-    assert_eq!(navigation.handle_key(KeyCode::Char('3')), InboxEvent::None);
+    assert_eq!(navigation.handle_key(KeyCode::Char('2')), InboxEvent::None);
     assert_eq!(navigation.filter(), InboxFilter::ReadyForReview);
     let origin_id = navigation.selected_id().cloned().expect("origin selection");
     assert_eq!(navigation.handle_key(KeyCode::Char('#')), InboxEvent::None);
@@ -490,18 +490,20 @@ fn ordinary_view_keeps_technical_references_and_canary_out_of_the_queue() {
         );
         assert!(normal.contains("Pi"), "{width}x{height}: {text}");
         assert!(
-            normal.contains("Approval request waiting"),
-            "{width}x{height}: {text}"
-        );
-        assert!(
-            normal.contains("Copy safe resume command"),
+            normal.contains("Waiting for approval"),
             "{width}x{height}: {text}"
         );
         let item = state.selected_item().unwrap();
-        assert!(
-            normal.contains(&item.human_time),
-            "{width}x{height}: {text}"
-        );
+        if width >= 110 {
+            assert!(
+                normal.contains("Copy resume command"),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                normal.contains(&item.human_time),
+                "{width}x{height}: {text}"
+            );
+        }
         for raw in [
             RAW_SOURCE,
             RAW_SESSION,
@@ -525,8 +527,22 @@ fn ordinary_view_keeps_technical_references_and_canary_out_of_the_queue() {
         inspector.handle_key(KeyCode::Enter),
         InboxEvent::OpenInspector
     );
-    let (before, _) = rendered(&inspector, 80, 24);
-    assert!(before.contains("# show technical references"));
+    for (width, height) in [(60, 18), (80, 24), (120, 30)] {
+        inspector.set_viewport(width, height);
+        let (before, _) = rendered(&inspector, width, height);
+        assert!(
+            before.contains("# show notes and references"),
+            "{width}x{height}: {before}"
+        );
+        assert!(
+            before.contains("Next action") && before.contains("Copy resume command"),
+            "{width}x{height}: {before}"
+        );
+        assert!(
+            before.contains(&state.selected_item().unwrap().human_time),
+            "{width}x{height}: {before}"
+        );
+    }
     let mut with_refs = inspector.clone();
     assert_eq!(with_refs.handle_key(KeyCode::Char('#')), InboxEvent::None);
     assert!(with_refs.show_references());
@@ -548,16 +564,9 @@ fn render_child_mode() {
     for (width, height) in [(60, 18), (80, 24), (120, 30)] {
         let (text, terminal) = rendered(&state, width, height);
         let normal = flat(&text);
+        assert!(normal.contains("Review"), "{width}x{height}: {text}");
         assert!(
-            normal.contains("Checkout review"),
-            "{width}x{height}: {text}"
-        );
-        assert!(
-            normal.contains("Approval request waiting"),
-            "{width}x{height}: {text}"
-        );
-        assert!(
-            normal.contains("Copy safe resume command"),
+            normal.contains("Waiting for approval"),
             "{width}x{height}: {text}"
         );
         assert!(!text.contains(RAW_SOURCE));
