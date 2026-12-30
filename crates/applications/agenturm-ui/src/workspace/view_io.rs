@@ -293,6 +293,7 @@ impl Workspace {
             KeyCode::Char('x') => {
                 if let Some(query) = self.pinned_review_query() {
                     self.view_io.review_form = Some(ReviewExportForm::new(query));
+                    self.privacy.show_export();
                 } else {
                     self.message = Some(
                         "Review export unavailable · loaded history identity is missing".into(),
@@ -579,6 +580,7 @@ impl Workspace {
                     document,
                     directory: String::new(),
                 });
+                self.privacy.show_export();
                 self.message = None;
             }
             _ => unreachable!(),

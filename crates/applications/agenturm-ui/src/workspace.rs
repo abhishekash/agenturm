@@ -1,6 +1,7 @@
 //! Session navigation over immutable history pages supplied by the host.
 
 use super::*;
+use crate::decision_privacy::PrivacyNotice;
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
@@ -1362,6 +1363,7 @@ struct Workspace {
     tracing_available: bool,
     tracing_request: bool,
     first_visit: crate::first_visit::FirstVisit,
+    privacy: PrivacyNotice,
     pending_task_search: bool,
     generation: u64,
     pending_generation: Option<u64>,
@@ -1411,6 +1413,7 @@ impl Workspace {
             tracing_available: false,
             tracing_request: false,
             first_visit: crate::first_visit::FirstVisit::new(false),
+            privacy: PrivacyNotice::first_use(),
             pending_task_search: false,
             generation: 0,
             pending_generation: None,
@@ -3598,6 +3601,9 @@ impl Workspace {
         // focus cycle and Escape precede navigator sections and the reader.
         if self.inspect_picker.is_open() {
             return self.inspect_picker_key(sender, key);
+        }
+        if (self.home.active || self.privacy.details_open()) && self.privacy.handle_key(key) {
+            return false;
         }
         // Explicit shell navigation must remain available while an inline
         // prompt is loading or displayed. Navigation closes the reader and
@@ -7069,6 +7075,7 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         workspace.pointer.clear_frame();
         workspace.inspect_picker.draw(frame, &mut workspace.pointer);
     }
+    workspace.privacy.draw(frame);
     if workspace.help.is_open() || workspace.palette.is_open() {
         workspace.pointer.clear_frame();
     }
