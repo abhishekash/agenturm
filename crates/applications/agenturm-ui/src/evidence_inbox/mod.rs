@@ -30,6 +30,7 @@
 pub mod decision_copy;
 pub mod decision_home;
 mod decision_navigation;
+pub mod decision_review;
 pub mod return_action;
 mod model;
 mod render;
