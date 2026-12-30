@@ -2382,6 +2382,7 @@ fn workspace_response(
     workspace_response_with_sources(app, store, db, request, notice, None, &mut |_| true, stop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_response_with_sources(
     app: &mut AgenturmApp,
     store: &impl HistoryReader,

@@ -3235,7 +3235,7 @@ mod tests {
         )
         .unwrap();
         assert!(one.ranked.iter().all(|row| row.owner == owner_a));
-        assert!(one.owners.get(&owner_b).is_none());
+        assert!(!one.owners.contains_key(&owner_b));
     }
 
     /// Reader wrapper that fails closed on any observation-history read while

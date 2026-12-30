@@ -935,6 +935,7 @@ fn map_compact_admission_error(error: crate::v2_admission::AdmissionError) -> St
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_observation(
     key: &SessionKey,
     event_id: String,
