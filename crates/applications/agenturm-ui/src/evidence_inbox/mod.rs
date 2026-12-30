@@ -28,12 +28,17 @@
 //! recheck before presenting a native return or copy fallback).
 
 pub mod decision_copy;
+mod decision_navigation;
 mod model;
 mod render;
 mod state;
 #[cfg(test)]
 mod tests;
 
+pub use decision_navigation::{
+    DecisionExit, DecisionExitRoute, DecisionFocus, DecisionGroup, DecisionNavigation,
+    DecisionOwnerKey, DecisionPendingChanges, DecisionPlace,
+};
 pub use model::{
     InboxAction, InboxActionKind, InboxActionTarget, InboxCatalog, InboxCounts, InboxFact,
     InboxItem, InboxNativeReturn, InboxOwner, InboxOwnerKey, InboxQueue, InboxRouteLookup,

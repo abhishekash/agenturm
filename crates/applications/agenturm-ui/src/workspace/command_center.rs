@@ -6,6 +6,7 @@ use agenturm_kernel::work_summary::{CoverageReason, SummaryValue};
 use ratatui::widgets::HighlightSpacing;
 use std::{collections::BTreeMap, ops::Range};
 
+pub(crate) mod decision_layout;
 pub(in crate::workspace) mod home;
 
 const COMMAND_CENTER_MIN_WIDTH: u16 = 60;

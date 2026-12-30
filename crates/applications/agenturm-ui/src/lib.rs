@@ -7,10 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod components;
+mod decision_commands;
+pub mod decision_health;
+pub mod decision_privacy;
 mod display_title;
 pub mod evidence_inbox;
 mod evidence_view;
 mod findings;
+pub mod first_visit;
 mod help;
 mod keymap;
 mod live_receiver;
