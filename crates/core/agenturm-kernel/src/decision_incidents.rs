@@ -37,7 +37,8 @@ use crate::evidence_contracts::{EvidenceReference, EvidenceReferenceKind, Eviden
 use crate::operation_lifecycle::{OperationKey, parse_operation_result};
 use crate::verification_outcome::{CheckScopeKey, OutcomeScopeKey, parse_check_result};
 use crate::work_summary::{
-    ActionResult, CheckResult, CoverageReason, CoverageState, FactRef, WorkActionKind, recorded_time,
+    ActionResult, CheckResult, CoverageReason, CoverageState, FactRef, WorkActionKind,
+    recorded_time,
 };
 use crate::{Observation, ObservationKind, ReadSnapshot};
 
@@ -107,7 +108,9 @@ pub enum IncidentSignal {
 impl IncidentSignal {
     pub fn outcome(&self) -> IncidentResult {
         match self {
-            Self::Tool { result, .. } | Self::McpCall { result, .. } => action_result_outcome(*result),
+            Self::Tool { result, .. } | Self::McpCall { result, .. } => {
+                action_result_outcome(*result)
+            }
             Self::Check { result, .. } => check_result_outcome(*result),
         }
     }
@@ -129,7 +132,6 @@ impl IncidentSignal {
             Self::Tool { .. } | Self::McpCall { .. } => EvidenceReferenceKind::Outcome,
         }
     }
-
 }
 
 fn action_result_outcome(result: ActionResult) -> IncidentResult {
@@ -294,7 +296,9 @@ impl SignalGroup {
             .map(|signal| signal.scope.clone())
             .expect("group has at least one signal");
         let operation = signals.first().and_then(|signal| signal.operation.clone());
-        let has_failure = signals.iter().any(|signal| signal.outcome == IncidentResult::Failed);
+        let has_failure = signals
+            .iter()
+            .any(|signal| signal.outcome == IncidentResult::Failed);
         let has_explicit_unknown = signals.iter().any(|signal| signal.explicit_unknown);
         let mut failed_check_anchors = BTreeSet::new();
         let mut passed_check_anchors = BTreeSet::new();
@@ -446,9 +450,7 @@ fn is_operation_or_check(row: &Observation) -> bool {
     )
 }
 
-fn recorded_bounds<'a>(
-    signals: impl Iterator<Item = &'a RawSignal>,
-) -> Option<(u64, u64)> {
+fn recorded_bounds<'a>(signals: impl Iterator<Item = &'a RawSignal>) -> Option<(u64, u64)> {
     let mut minimum = u64::MAX;
     let mut maximum = 0;
     let mut any = false;
@@ -474,9 +476,7 @@ fn make_attempt(
     if clipped.len() > MAX_INCIDENT_ATTEMPT_SIGNALS {
         signals_truncated = true;
         clipped.truncate(MAX_INCIDENT_ATTEMPT_SIGNALS);
-        if !clipped
-            .iter()
-            .any(|signal| signal.fact() == &primary.fact)
+        if !clipped.iter().any(|signal| signal.fact() == &primary.fact)
             && let Some(last) = clipped.last_mut()
         {
             *last = primary.signal.clone();
@@ -548,9 +548,7 @@ impl EvidenceCollector {
     }
 }
 
-fn incident_order_key(
-    incident: &DecisionIncident,
-) -> (bool, u64, &DecisionIncidentId) {
+fn incident_order_key(incident: &DecisionIncident) -> (bool, u64, &DecisionIncidentId) {
     (
         incident.observed_at_unix_ns.is_none(),
         incident.observed_at_unix_ns.unwrap_or(0),
@@ -605,19 +603,16 @@ pub fn reduce_decision_incidents(
                 revision: row.revision,
             },
         };
-        groups
-            .entry(group_id)
-            .or_default()
-            .push(RawSignal {
-                scope,
-                operation,
-                signal: parsed.signal,
-                outcome: parsed.outcome,
-                explicit_unknown: parsed.explicit_unknown,
-                observed_at: recorded_time(row.observed_at_unix_ns),
-                fact,
-                check_anchor: parsed.check_anchor,
-            });
+        groups.entry(group_id).or_default().push(RawSignal {
+            scope,
+            operation,
+            signal: parsed.signal,
+            outcome: parsed.outcome,
+            explicit_unknown: parsed.explicit_unknown,
+            observed_at: recorded_time(row.observed_at_unix_ns),
+            fact,
+            check_anchor: parsed.check_anchor,
+        });
     }
 
     let groups: Vec<SignalGroup> = groups
@@ -636,10 +631,7 @@ pub fn reduce_decision_incidents(
         }
         if !group.has_failure && !group.has_explicit_unknown {
             for anchor in &group.passed_check_anchors {
-                anchor_passes
-                    .entry(anchor.clone())
-                    .or_default()
-                    .push(index);
+                anchor_passes.entry(anchor.clone()).or_default().push(index);
             }
         }
     }
@@ -682,12 +674,12 @@ pub fn reduce_decision_incidents(
         ) else {
             continue;
         };
-        let Some(pass_bounds) = recorded_bounds(groups[pass_index].signals.iter().filter(
-            |signal| {
+        let Some(pass_bounds) =
+            recorded_bounds(groups[pass_index].signals.iter().filter(|signal| {
                 signal.outcome == IncidentResult::Passed
                     && signal.check_anchor.as_ref() == Some(anchor)
-            },
-        )) else {
+            }))
+        else {
             continue;
         };
         if pass_bounds.0 > fail_bounds.1 {
@@ -1098,7 +1090,10 @@ mod tests {
         assert_eq!(attempt.fact.event_id, "test-pass");
         assert_eq!(attempt.signals.len(), 2);
         assert_eq!(
-            attempt.operation.as_ref().map(|key| key.operation_id.as_str()),
+            attempt
+                .operation
+                .as_ref()
+                .map(|key| key.operation_id.as_str()),
             Some("call-pass")
         );
         assert!(incident.evidence.iter().any(|reference| {
@@ -1248,14 +1243,8 @@ mod tests {
         // A corrected check changes a failure into a pass; the superseded
         // failure revision must not become an incident.
         let rows = vec![
-            with_revision(
-                check("test-fail", 10, "test", "failed", Some("op-1")),
-                0,
-            ),
-            with_revision(
-                check("test-fail", 10, "test", "passed", Some("op-1")),
-                1,
-            ),
+            with_revision(check("test-fail", 10, "test", "failed", Some("op-1")), 0),
+            with_revision(check("test-fail", 10, "test", "passed", Some("op-1")), 1),
         ];
         let corrected_pass = reduce(&rows);
         assert!(corrected_pass.incidents.is_empty());
@@ -1264,14 +1253,8 @@ mod tests {
         // A correction from pass to fail produces one failure anchored at the
         // current revision, not both outcomes.
         let rows = vec![
-            with_revision(
-                check("test-pass", 10, "test", "passed", Some("op-1")),
-                0,
-            ),
-            with_revision(
-                check("test-pass", 10, "test", "failed", Some("op-1")),
-                1,
-            ),
+            with_revision(check("test-pass", 10, "test", "passed", Some("op-1")), 0),
+            with_revision(check("test-pass", 10, "test", "failed", Some("op-1")), 1),
         ];
         let corrected_fail = reduce(&rows);
         assert_eq!(corrected_fail.incidents.len(), 1);
@@ -1284,10 +1267,7 @@ mod tests {
         // Correction of the paired shell result removes the duplicate shell
         // failure but cannot erase the still-recorded check failure.
         let rows = vec![
-            with_revision(
-                tool("shell-result", 10, "shell", "failed", Some("op-1")),
-                0,
-            ),
+            with_revision(tool("shell-result", 10, "shell", "failed", Some("op-1")), 0),
             with_revision(
                 tool("shell-result", 10, "shell", "succeeded", Some("op-1")),
                 1,
@@ -1324,16 +1304,22 @@ mod tests {
         let reduction = reduce(&rows);
         assert_eq!(reduction.incidents.len(), 1);
         assert_eq!(reduction.incidents[0].state, IncidentState::Unresolved);
-        assert!(reduction.incidents[0].original.signals.iter().any(|signal| {
-            matches!(
-                signal,
-                IncidentSignal::Tool {
-                    result: ActionResult::Unknown,
-                    fact,
-                    ..
-                } if fact.event_id == "shell-empty"
-            )
-        }));
+        assert!(
+            reduction.incidents[0]
+                .original
+                .signals
+                .iter()
+                .any(|signal| {
+                    matches!(
+                        signal,
+                        IncidentSignal::Tool {
+                            result: ActionResult::Unknown,
+                            fact,
+                            ..
+                        } if fact.event_id == "shell-empty"
+                    )
+                })
+        );
 
         // A check with unknown result never clears a test failure.
         let rows = vec![
@@ -1398,7 +1384,11 @@ mod tests {
         assert_eq!(reduction.coverage.unbound_signals_considered, 2);
         assert_eq!(reduction.coverage.state, CoverageState::Partial);
         assert!(reduction.coverage.page_truncated);
-        assert!(reduction.coverage.has_reason(CoverageReason::EarlierObservationsOmitted));
+        assert!(
+            reduction
+                .coverage
+                .has_reason(CoverageReason::EarlierObservationsOmitted)
+        );
         assert!(reduction.coverage.is_partial());
     }
 }

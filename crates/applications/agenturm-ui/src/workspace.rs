@@ -1968,16 +1968,15 @@ impl Workspace {
                     &evidence_inbox::InboxCatalog::default(),
                     &evidence_inbox::InboxRouteLookup::default(),
                 );
-                let input =
-                    evidence_inbox::decision_home::DecisionHomeInput::new(
-                        queue,
-                        evidence_inbox::InboxAvailability::Ready,
-                    )
-                    .with_source_label(if self.source == WorkspaceSource::Archive {
-                        "Saved history"
-                    } else {
-                        "Live"
-                    });
+                let input = evidence_inbox::decision_home::DecisionHomeInput::new(
+                    queue,
+                    evidence_inbox::InboxAvailability::Ready,
+                )
+                .with_source_label(if self.source == WorkspaceSource::Archive {
+                    "Saved history"
+                } else {
+                    "Live"
+                });
                 let mut presenter =
                     evidence_inbox::decision_home::DecisionHomePresenter::new(input);
                 presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
@@ -1992,10 +1991,7 @@ impl Workspace {
                 self.decision_saved = self.source == WorkspaceSource::Archive;
                 self.decision_loaded = true;
                 self.home.active = true;
-                self.message = Some(public_diagnostic(
-                    error,
-                    "Could not load decision history",
-                ));
+                self.message = Some(public_diagnostic(error, "Could not load decision history"));
             }
             (_, Err(error)) => {
                 let error = public_diagnostic(
@@ -3921,18 +3917,8 @@ impl Workspace {
                     | KeyCode::Tab
                     | KeyCode::BackTab
                     | KeyCode::Char(
-                        'j' | 'k'
-                            | 'f'
-                            | '0'..='4'
-                            | '#'
-                            | 'r'
-                            | 'R'
-                            | 'm'
-                            | 'M'
-                            | 'u'
-                            | 'U'
-                            | 'w'
-                            | 'W'
+                        'j' | 'k' | 'f' | '0'
+                            ..='4' | '#' | 'r' | 'R' | 'm' | 'M' | 'u' | 'U' | 'w' | 'W'
                     )
             );
             if candidate_key {
@@ -3975,19 +3961,15 @@ impl Workspace {
                 }
                 if code == KeyCode::Enter {
                     let selected_id = self.decision_home.as_ref().and_then(|presenter| {
-                        presenter
-                            .selected_row()
-                            .map(|row| row.candidate_id.clone())
+                        presenter.selected_row().map(|row| row.candidate_id.clone())
                     });
                     if let Some(input) = selected_id
                         .as_ref()
                         .and_then(|id| self.decision_reviews.get(id).cloned())
                     {
                         let opened = {
-                            let presenter = self
-                                .decision_home
-                                .as_mut()
-                                .expect("decision home checked");
+                            let presenter =
+                                self.decision_home.as_mut().expect("decision home checked");
                             evidence_inbox::decision_review::DecisionReviewState::open_from_navigation(
                                 presenter.navigation_mut(),
                                 input,
@@ -5505,9 +5487,7 @@ impl Workspace {
             }
         };
         let mut sections = {
-            let model = decision_commands::CommandModel::new(context, |id| {
-                self.command_state(id)
-            });
+            let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
             model.help_sections()
         };
         sections.push(decision_commands::decision_routes_section());
@@ -5898,8 +5878,7 @@ impl Workspace {
             discovering: pending && loaded_rows == 0,
             unavailable,
             stale: !decision_active
-                && (notice.contains("showing saved history")
-                    || notice.contains("Saved history")),
+                && (notice.contains("showing saved history") || notice.contains("Saved history")),
             filtered,
             saved_only: if decision_active {
                 self.decision_saved || self.source == WorkspaceSource::Archive
@@ -5941,8 +5920,7 @@ impl Workspace {
         if let Some(presenter) = self.decision_home.as_mut() {
             presenter.update(input);
         } else {
-            let mut presenter =
-                evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+            let mut presenter = evidence_inbox::decision_home::DecisionHomePresenter::new(input);
             presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
             if let Some(owner) = selected_owner
                 && let Some(row) = presenter
@@ -7089,7 +7067,8 @@ fn run_workspace_internal(
             }
             workspace.view_io.clipboard_cancel = Arc::clone(&stop);
             workspace.tracing_available = controls.tracing.is_some();
-            workspace.first_visit = crate::first_visit::FirstVisit::new(workspace.tracing_available);
+            workspace.first_visit =
+                crate::first_visit::FirstVisit::new(workspace.tracing_available);
             let mut tracing = controls
                 .tracing
                 .map(|s| crate::tracing_setup::Picker::start(scope, s));

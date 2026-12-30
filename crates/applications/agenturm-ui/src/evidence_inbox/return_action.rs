@@ -19,15 +19,12 @@ use super::state::InboxView;
 const NO_RESOLUTION_MESSAGE: &str = "Native return has not been checked for this run.";
 const NO_EXACT_OWNER_MESSAGE: &str =
     "This row has no exact session owner; no native return action is available.";
-const WORKER_MESSAGE: &str =
-    "This run belongs to a worker; no native terminal route is available.";
+const WORKER_MESSAGE: &str = "This run belongs to a worker; no native terminal route is available.";
 const OWNER_CHANGED_MESSAGE: &str =
     "The selected owner changed before the return action was confirmed.";
-const INVALID_COPY_MESSAGE: &str =
-    "No reviewed resume command is available for this exact run.";
+const INVALID_COPY_MESSAGE: &str = "No reviewed resume command is available for this exact run.";
 const VERIFIED_TARGET_DETAIL: &str = "Verified unique live terminal target.";
-const COPY_FALLBACK_DETAIL: &str =
-    "Copy the reviewed resume command only; Agenturm never runs it.";
+const COPY_FALLBACK_DETAIL: &str = "Copy the reviewed resume command only; Agenturm never runs it.";
 
 const LOCATE_LABEL: &str = "Return to the agent";
 const COPY_LABEL: &str = "Copy resume command";
@@ -127,7 +124,8 @@ impl ReturnResolution {
             owner,
             native_return,
             message,
-            reviewed_command: reviewed_command.map(|command| ReviewedResumeText(command.to_owned())),
+            reviewed_command: reviewed_command
+                .map(|command| ReviewedResumeText(command.to_owned())),
         }
     }
 
@@ -150,10 +148,7 @@ impl std::fmt::Debug for ReturnResolution {
             .debug_struct("ReturnResolution")
             .field("native_return", &self.native_return)
             .field("message", &self.message)
-            .field(
-                "has_reviewed_command",
-                &self.reviewed_command.is_some(),
-            )
+            .field("has_reviewed_command", &self.reviewed_command.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -207,9 +202,7 @@ impl ReturnAction {
     }
 
     pub fn offers_locate(&self) -> bool {
-        self.is_dispatchable()
-            && self.kind == ReturnActionKind::Locate
-            && self.owner.is_some()
+        self.is_dispatchable() && self.kind == ReturnActionKind::Locate && self.owner.is_some()
     }
 
     pub fn offers_copy_fallback(&self) -> bool {
@@ -372,9 +365,7 @@ pub fn reviewed_resume_command_is_safe(owner: &InboxOwnerKey, command: &str) -> 
     let session = command
         .strip_prefix("codex resume ")
         .or_else(|| command.strip_prefix("claude --resume "));
-    session.is_some_and(|session| {
-        session == owner.session_id && safe_session_identifier(session)
-    })
+    session.is_some_and(|session| session == owner.session_id && safe_session_identifier(session))
 }
 
 fn safe_session_identifier(session: &str) -> bool {
@@ -473,9 +464,7 @@ impl ReturnSelection {
             detail_scroll: navigation.detail_scroll(),
             show_references: navigation.show_references(),
             order: navigation.frozen_order().to_vec(),
-            snapshot_id: navigation
-                .selected_item()
-                .and_then(|item| item.snapshot_id),
+            snapshot_id: navigation.selected_item().and_then(|item| item.snapshot_id),
         };
         Self {
             place,
@@ -542,8 +531,8 @@ mod tests {
     use agenturm_kernel::native_review::NativeRequestKind;
     use agenturm_kernel::work_summary::{
         CoverageReason, CoverageState, EvidenceCoverage, FactRef, PendingRequestReason,
-        PendingRequestSummary, SourceSessionKey, SourceSessionSummary, SummaryValue,
-        TurnWorkerKey, WorkSummary, WorkSummaryScope,
+        PendingRequestSummary, SourceSessionKey, SourceSessionSummary, SummaryValue, TurnWorkerKey,
+        WorkSummary, WorkSummaryScope,
     };
     use crossterm::event::KeyCode;
 
@@ -660,7 +649,9 @@ mod tests {
             // The explicit copy-only command is intentionally available only
             // through its dedicated accessor, never through debug/hint/evidence.
             surface.push_str(" <command accessible only for explicit copy>");
-            assert!(command.starts_with("codex resume ") || command.starts_with("claude --resume "));
+            assert!(
+                command.starts_with("codex resume ") || command.starts_with("claude --resume ")
+            );
         }
         for needle in raw {
             assert!(
@@ -696,7 +687,10 @@ mod tests {
         assert!(action.evidence().is_meaningful());
         assert_eq!(action.evidence().task, "Payments retry");
         assert_eq!(action.evidence().reason, "Waiting for approval");
-        assert_eq!(action.evidence().latest_fact, "Approval request awaiting response");
+        assert_eq!(
+            action.evidence().latest_fact,
+            "Approval request awaiting response"
+        );
         assert_eq!(action.evidence().recorded_time, "2026-12-30 09:00:00");
         assert_safe_surface(&action, &[RAW_SESSION, RAW_SOURCE, CANARY]);
         // Resolution/intent are reproducible and pure; calling the resolver
@@ -834,7 +828,10 @@ mod tests {
         assert_eq!(action.kind(), ReturnActionKind::Fallback);
         assert!(!action.is_dispatchable());
         assert_eq!(action.fallback_message(), Some(WORKER_MESSAGE));
-        assert_eq!(action.native_return(), &InboxNativeReturn::UnsupportedWorker);
+        assert_eq!(
+            action.native_return(),
+            &InboxNativeReturn::UnsupportedWorker
+        );
         assert!(action.evidence().is_meaningful());
         assert_safe_surface(&action, &[RAW_SESSION, RAW_WORKER]);
 
@@ -860,7 +857,10 @@ mod tests {
 
         // Each explicit unavailable route keeps its own message and evidence.
         for (route, message) in [
-            (InboxNativeReturn::Unknown, "No live terminal route was verified."),
+            (
+                InboxNativeReturn::Unknown,
+                "No live terminal route was verified.",
+            ),
             (
                 InboxNativeReturn::AmbiguousTarget { candidates: 2 },
                 "Multiple live terminal targets matched; no terminal was selected.",
@@ -890,7 +890,11 @@ mod tests {
         }
     }
 
-    fn navigation_fixture() -> (DecisionNavigation, ExceptionCandidateId, ExceptionCandidateId) {
+    fn navigation_fixture() -> (
+        DecisionNavigation,
+        ExceptionCandidateId,
+        ExceptionCandidateId,
+    ) {
         let base = 1_798_621_200_000_000_000u64;
         let make_summary = |session: &str, observed: u64| {
             let scope = scope(RAW_SOURCE, Some(session), None, Some("turn"));

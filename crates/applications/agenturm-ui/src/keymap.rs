@@ -1140,6 +1140,7 @@ pub(crate) fn hint(ids: &[&str]) -> String {
 }
 
 /// One scrollable reference section per action group.
+#[allow(dead_code)] // Kept for tests and callers that still render the raw registry.
 pub(crate) fn help_sections(
     context: Context,
     include: impl Fn(&Action) -> bool,

@@ -56,7 +56,7 @@ use agenturm_kernel::{
     ExtensionFailure, ExtensionId, ExtensionStage, Observation, ObservationPage, ObservationQuery,
     ObservationScope, ReadSnapshot, Snapshot, is_lifecycle_state,
 };
-use agenturm_store::{SessionPage, SessionPosition, SessionQuery, SessionSummary};
+use agenturm_store::{SessionPosition, SessionQuery, SessionSummary};
 use agenturm_ui::RecordedSession;
 use agenturm_ui::decision_visits::VisitState;
 use agenturm_ui::evidence_inbox::decision_copy::{DecisionCopy, DecisionInput};
@@ -65,27 +65,25 @@ use agenturm_ui::evidence_inbox::decision_review::{
     DecisionAnswerStatus, DecisionReviewInput, ReviewAttemptInput, ReviewCheckInput,
     ReviewIncidentInput,
 };
-use agenturm_ui::evidence_inbox::{
-    InboxOwner, InboxOwnerKey, InboxRouteLookup, InboxState,
-};
-use agenturm_ui::evidence_inbox::{
-    InboxActionKind, InboxAvailability, InboxCatalog, InboxFilter,
-};
+use agenturm_ui::evidence_inbox::{InboxActionKind, InboxAvailability, InboxCatalog, InboxFilter};
+use agenturm_ui::evidence_inbox::{InboxOwner, InboxOwnerKey, InboxRouteLookup, InboxState};
 
 use crate::decision_health::{DecisionHealthLabels, project_decision_health};
 use crate::decision_loader::{
     DecisionFailure, DecisionFailureKind, DecisionObservationCursor, DecisionObservationWindow,
     DecisionPageRequest, DecisionSessionCursor, DecisionSourceScope,
 };
-use crate::decision_visits::{DecisionVisits, VisitAckOutcome, VisitCatalog, VisitOwnerLabel, VisitUndoOutcome};
-use crate::session_evidence::decision_brief::{
-    BriefIncident, CompletionBriefStatus, ReviewedArtifactMatch, project_completion_brief,
+use crate::decision_visits::{
+    DecisionVisits, VisitAckOutcome, VisitCatalog, VisitOwnerLabel, VisitUndoOutcome,
 };
 use crate::evidence_inbox_page::{
     INBOX_OBSERVATION_LIMIT, MAX_INBOX_SESSIONS, project_label, runtime_label, safe_worker_name,
 };
 use crate::session_evidence::capture_quality::{
     CaptureDiagnostics, CaptureSourceDiagnostics, project_capture_quality,
+};
+use crate::session_evidence::decision_brief::{
+    BriefIncident, CompletionBriefStatus, ReviewedArtifactMatch, project_completion_brief,
 };
 use crate::session_evidence::summary::{project_session_summary, project_session_turn_lifecycles};
 use crate::{HistoryReader, basic_session_catalog, enrich_session_catalog};
@@ -871,8 +869,10 @@ pub(crate) fn decision_page_truncated(page: &DecisionPageModel) -> bool {
 }
 
 pub(crate) fn decision_home_input(page: &DecisionPageModel) -> DecisionHomeInput {
-    let mut input =
-        DecisionHomeInput::new(page.state.queue().clone(), page.state.availability().clone());
+    let mut input = DecisionHomeInput::new(
+        page.state.queue().clone(),
+        page.state.availability().clone(),
+    );
     for candidate in &page.candidates {
         let owner = owner_key_for_scope(&candidate.scope);
         let mut facts =
@@ -925,9 +925,15 @@ pub(crate) fn decision_reviews(
 ) -> BTreeMap<ExceptionCandidateId, DecisionReviewInput> {
     let mut reviews = BTreeMap::new();
     for item in page.state.queue().items() {
-        let Some(candidate) = page.candidates.iter().find(|candidate| candidate.id == item.id)
+        let Some(candidate) = page
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == item.id)
         else {
-            reviews.insert(item.id.clone(), DecisionReviewInput::from_item(item.clone()));
+            reviews.insert(
+                item.id.clone(),
+                DecisionReviewInput::from_item(item.clone()),
+            );
             continue;
         };
         let owner = owner_key_for_scope(&item.scope);
@@ -941,7 +947,10 @@ pub(crate) fn decision_reviews(
         }
         let copy = DecisionCopy::from_input(&copy_input);
         let Some(scope) = outcome_scope_for_exception(&item.scope) else {
-            reviews.insert(item.id.clone(), DecisionReviewInput::from_item(item.clone()));
+            reviews.insert(
+                item.id.clone(),
+                DecisionReviewInput::from_item(item.clone()),
+            );
             continue;
         };
         let brief = project_completion_brief(
@@ -1007,10 +1016,7 @@ pub(crate) fn decision_reviews(
             .with_recommended_check(None, recommended)
             .with_review_available(item.scope.session_id.is_some())
             .with_work_log_available(item.scope.session_id.is_some())
-            .with_coverage(
-                decision_page_truncated(page),
-                Some("bounded history page"),
-            );
+            .with_coverage(decision_page_truncated(page), Some("bounded history page"));
         if let Some(cause) = &brief.missing_cause {
             review = review.with_missing_cause(cause.kind.label(), cause.explanation.clone());
         }
@@ -1048,9 +1054,7 @@ fn answer_status(status: CompletionBriefStatus) -> DecisionAnswerStatus {
     }
 }
 
-fn review_check(
-    check: &crate::session_evidence::decision_brief::BriefCheck,
-) -> ReviewCheckInput {
+fn review_check(check: &crate::session_evidence::decision_brief::BriefCheck) -> ReviewCheckInput {
     let mut review = ReviewCheckInput::new(
         check.category.clone(),
         check.result,
@@ -1205,8 +1209,7 @@ pub(crate) fn decision_visit_state(page: &DecisionPageModel, db: &Path) -> Optio
     let catalog = visit_catalog(page);
     let visits = DecisionVisits::open(db).ok()?;
     let state = visits.state(&current, &catalog);
-    if state.coverage.status
-        == agenturm_kernel::decision_delta::DecisionDeltaStatus::FirstVisit
+    if state.coverage.status == agenturm_kernel::decision_delta::DecisionDeltaStatus::FirstVisit
         && state.availability.is_ready()
         && state.counts.total() == 0
     {

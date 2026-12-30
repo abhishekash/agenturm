@@ -10,8 +10,8 @@ pub(super) use terminal_route::{
     StaleReason,
 };
 
-mod terminal_route;
 pub(crate) mod decision_return;
+mod terminal_route;
 
 const INVALID_RESUME: &str =
     "This request has no verifiable native resume command for its provider or session identifier.";

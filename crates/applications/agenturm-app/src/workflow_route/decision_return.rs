@@ -25,13 +25,12 @@ use agenturm_kernel::exception_candidates::ExceptionScope;
 use agenturm_ui::evidence_inbox::{InboxNativeReturn, InboxOwnerKey, InboxRouteLookup};
 use agenturm_ui::{ResumeRuntime, WorkAnchor};
 
+use super::NativeRoute;
 use super::terminal_route::{
     LiveTarget, PlatformLimitation, RouteState, SourceLimitation, StaleReason, valid_pane_id,
 };
-use super::NativeRoute;
 
-const OWNER_CHANGED_MESSAGE: &str =
-    "The selected owner changed before the native return action was confirmed. Resolve the selected run again.";
+const OWNER_CHANGED_MESSAGE: &str = "The selected owner changed before the native return action was confirmed. Resolve the selected run again.";
 const ROUTE_DENIED_MESSAGE: &str =
     "The native return route is not permitted for this selected owner. No terminal was selected.";
 const PROOF_REVOKED_MESSAGE: &str =
@@ -233,25 +232,20 @@ impl DecisionReturnAction {
             Self::Unknown { reason } => match reason {
                 UnknownReason::NoExactOwner => NO_EXACT_OWNER_MESSAGE,
                 UnknownReason::NoRouteResolved => NO_ROUTE_RESOLVED_MESSAGE,
-                UnknownReason::NoConfiguredSourceBinding => {
-                    RouteState::UnsupportedSource {
-                        reason: SourceLimitation::NoUniqueSourceBinding,
-                    }
-                    .message()
+                UnknownReason::NoConfiguredSourceBinding => RouteState::UnsupportedSource {
+                    reason: SourceLimitation::NoUniqueSourceBinding,
                 }
+                .message(),
             },
             Self::Unsupported { reason } => match reason {
                 UnsupportedReason::Worker => RouteState::UnsupportedWorker.message(),
-                UnsupportedReason::AmbiguousTarget { candidates } => {
-                    RouteState::AmbiguousTarget {
-                        candidates: *candidates,
-                    }
-                    .message()
-                }
-                UnsupportedReason::Source(source) => RouteState::UnsupportedSource {
-                    reason: *source,
+                UnsupportedReason::AmbiguousTarget { candidates } => RouteState::AmbiguousTarget {
+                    candidates: *candidates,
                 }
                 .message(),
+                UnsupportedReason::Source(source) => {
+                    RouteState::UnsupportedSource { reason: *source }.message()
+                }
                 UnsupportedReason::Platform(platform) => RouteState::UnavailablePlatform {
                     reason: *platform,
                     copy_fallback: None,
@@ -402,7 +396,10 @@ impl DecisionReturn {
                         RecordedProof::Outcome(ReturnProofOutcome::Route(
                             RouteState::VerifiedLiveTarget { target: expected },
                         )) if expected == current => fresh,
-                        _ => revoked(selected_owner, RevokedReason::StaleEvidence(StaleReason::TargetReplaced)),
+                        _ => revoked(
+                            selected_owner,
+                            RevokedReason::StaleEvidence(StaleReason::TargetReplaced),
+                        ),
                     },
                     _ => revoked(
                         selected_owner,
@@ -494,10 +491,7 @@ pub(crate) fn selected_owner_key(
 /// Resolve the selected exact owner on demand using a caller-supplied proof
 /// source. Static exclusions (worker, malformed/malicious identifiers, or a
 /// missing session) return before the proof source is consulted.
-pub(crate) fn resolve_selected(
-    scope: &ExceptionScope,
-    proof: &impl ReturnProof,
-) -> DecisionReturn {
+pub(crate) fn resolve_selected(scope: &ExceptionScope, proof: &impl ReturnProof) -> DecisionReturn {
     match selected_owner_key(scope) {
         Ok(owner) => resolve_selected_owner(&owner, proof),
         Err(action) => DecisionReturn {
@@ -726,20 +720,28 @@ mod tests {
 
     #[test]
     fn locate_is_only_for_a_bounded_verified_target_and_projection_has_no_side_effects() {
-        let selected = scope("harness.codex.local", Some("session-22"), None, Some("turn-a"));
+        let selected = scope(
+            "harness.codex.local",
+            Some("session-22"),
+            None,
+            Some("turn-a"),
+        );
         let proof = MockProof::new(ReturnProofOutcome::Route(RouteState::VerifiedLiveTarget {
             target: target(5),
         }));
         let resolved = resolve_selected(&selected, &proof);
-        assert_eq!(resolved.owner(), &owner("harness.codex.local", "session-22", None));
         assert_eq!(
-            resolved.action(),
-            &DecisionReturnAction::Locate
+            resolved.owner(),
+            &owner("harness.codex.local", "session-22", None)
         );
+        assert_eq!(resolved.action(), &DecisionReturnAction::Locate);
         assert!(resolved.action().offers_locate());
         assert!(resolved.action().reviewed_resume_command().is_none());
         assert_eq!(resolved.action().message(), VERIFIED_TARGET_MESSAGE);
-        assert_eq!(resolved.native_return(), InboxNativeReturn::VerifiedLiveTarget);
+        assert_eq!(
+            resolved.native_return(),
+            InboxNativeReturn::VerifiedLiveTarget
+        );
         assert_eq!(proof.calls(), 1);
         assert_eq!(
             proof.owners(),
@@ -755,7 +757,12 @@ mod tests {
             lookup.state_for(&selected),
             InboxNativeReturn::VerifiedLiveTarget
         );
-        let other = scope("harness.claude.local", Some("session-22"), None, Some("turn-a"));
+        let other = scope(
+            "harness.claude.local",
+            Some("session-22"),
+            None,
+            Some("turn-a"),
+        );
         assert_eq!(lookup.state_for(&other), InboxNativeReturn::Unknown);
         assert_eq!(resolved.selected_lookup(), lookup);
         let debug = format!("{resolved:?} {}", resolved.action().message());
@@ -833,12 +840,11 @@ mod tests {
 
         // Unsupported platform with an explicit safe fallback stays copy-only
         // and records the platform unavailable state.
-        let unavailable_copy = MockProof::new(ReturnProofOutcome::Route(
-            RouteState::UnavailablePlatform {
+        let unavailable_copy =
+            MockProof::new(ReturnProofOutcome::Route(RouteState::UnavailablePlatform {
                 reason: PlatformLimitation::NoTmux,
                 copy_fallback: Some(ResumeRuntime::Codex),
-            },
-        ));
+            }));
         let resolved = resolve_selected(&selected, &unavailable_copy);
         assert_eq!(
             resolved.action().reviewed_resume_command(),
@@ -853,12 +859,11 @@ mod tests {
         assert!(!resolved.action().offers_locate());
 
         // Without a safe fallback the platform stays unsupported.
-        let unavailable_none = MockProof::new(ReturnProofOutcome::Route(
-            RouteState::UnavailablePlatform {
+        let unavailable_none =
+            MockProof::new(ReturnProofOutcome::Route(RouteState::UnavailablePlatform {
                 reason: PlatformLimitation::UnsupportedOs,
                 copy_fallback: None,
-            },
-        ));
+            }));
         let resolved = resolve_selected(&selected, &unavailable_none);
         assert!(matches!(
             resolved.action(),
@@ -875,11 +880,9 @@ mod tests {
         );
 
         // A provider without a copy fallback is unsupported, not guessed.
-        let no_copy = MockProof::new(ReturnProofOutcome::Route(
-            RouteState::UnsupportedSource {
-                reason: SourceLimitation::ResumeFallbackUnsupported,
-            },
-        ));
+        let no_copy = MockProof::new(ReturnProofOutcome::Route(RouteState::UnsupportedSource {
+            reason: SourceLimitation::ResumeFallbackUnsupported,
+        }));
         let resolved = resolve_selected(&selected, &no_copy);
         assert!(matches!(
             resolved.action(),
@@ -888,7 +891,12 @@ mod tests {
             }
         ));
         assert!(resolved.action().reviewed_resume_command().is_none());
-        assert!(resolved.action().message().contains("no safe resume-copy fallback"));
+        assert!(
+            resolved
+                .action()
+                .message()
+                .contains("no safe resume-copy fallback")
+        );
     }
 
     #[test]
@@ -1009,7 +1017,12 @@ mod tests {
         );
         assert!(!resolved.action().offers_locate());
         assert!(resolved.action().reviewed_resume_command().is_none());
-        assert!(resolved.action().message().contains("Multiple live terminal targets"));
+        assert!(
+            resolved
+                .action()
+                .message()
+                .contains("Multiple live terminal targets")
+        );
         assert_eq!(
             resolved.native_return(),
             InboxNativeReturn::AmbiguousTarget { candidates: 2 }
@@ -1022,7 +1035,12 @@ mod tests {
 
     #[test]
     fn worker_never_inherits_the_main_session_route_and_never_probes() {
-        let main = scope("harness.codex.local", Some("session-22"), None, Some("turn-main"));
+        let main = scope(
+            "harness.codex.local",
+            Some("session-22"),
+            None,
+            Some("turn-main"),
+        );
         let worker = scope(
             "harness.codex.local",
             Some("session-22"),
@@ -1057,11 +1075,11 @@ mod tests {
 
         // Recording the main session route never supplies a worker route.
         let lookup = resolved_main.selected_lookup();
+        assert_eq!(lookup.state_for(&worker), InboxNativeReturn::Unknown);
         assert_eq!(
-            lookup.state_for(&worker),
-            InboxNativeReturn::Unknown
+            lookup.state_for(&main),
+            InboxNativeReturn::VerifiedLiveTarget
         );
-        assert_eq!(lookup.state_for(&main), InboxNativeReturn::VerifiedLiveTarget);
     }
 
     #[test]
@@ -1089,7 +1107,12 @@ mod tests {
         assert!(!resolved.action().offers_locate());
         assert!(resolved.action().reviewed_resume_command().is_none());
         assert_eq!(resolved.native_return(), InboxNativeReturn::Unknown);
-        assert!(resolved.action().message().contains("No unique configured native source"));
+        assert!(
+            resolved
+                .action()
+                .message()
+                .contains("No unique configured native source")
+        );
 
         // Missing authority is equally unknown, never inferred from saved rows.
         let no_authority = resolve_selected_with_authority(&saved_only, None);
@@ -1151,7 +1174,10 @@ mod tests {
             }
         );
         let changed_scope = scope("harness.claude.local", Some("session-22"), None, None);
-        assert_eq!(original_lookup.state_for(&changed_scope), InboxNativeReturn::Unknown);
+        assert_eq!(
+            original_lookup.state_for(&changed_scope),
+            InboxNativeReturn::Unknown
+        );
 
         // A worker selected after a main-session route resolves is likewise
         // revoked as a changed owner, never retargeted to the main session.

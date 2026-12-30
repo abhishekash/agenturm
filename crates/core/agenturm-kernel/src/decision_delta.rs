@@ -1003,11 +1003,11 @@ fn valid_exception_candidate_id(id: &ExceptionCandidateId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReadIncarnation;
     use crate::exception_candidates::{
         ExceptionCategory, ExceptionIdentityAnchor, ExceptionKind, ExceptionScope,
     };
     use crate::work_summary::FactRef;
-    use crate::ReadIncarnation;
 
     const HISTORY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const HISTORY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1360,9 +1360,11 @@ mod tests {
         let expired = baseline(DecisionCursorInput::Expired, &current);
         assert_eq!(expired.coverage.status, DecisionDeltaStatus::CursorExpired);
         assert!(expired.coverage.is_partial());
-        assert!(expired
-            .coverage
-            .has_reason(DecisionDeltaReason::CursorExpired));
+        assert!(
+            expired
+                .coverage
+                .has_reason(DecisionDeltaReason::CursorExpired)
+        );
         assert_eq!(expired.total_count(), 0);
         assert!(expired.new_waits.is_empty());
         assert!(expired.finishes.is_empty());
@@ -1419,15 +1421,21 @@ mod tests {
         assert!(delta.coverage.page_truncated);
         assert!(delta.coverage.collection_truncated);
         assert!(delta.coverage.history_partial);
-        assert!(delta
-            .coverage
-            .has_reason(DecisionDeltaReason::PartialCurrentPage));
-        assert!(delta
-            .coverage
-            .has_reason(DecisionDeltaReason::PartialCollection));
-        assert!(delta
-            .coverage
-            .has_reason(DecisionDeltaReason::PartialRetainedHistory));
+        assert!(
+            delta
+                .coverage
+                .has_reason(DecisionDeltaReason::PartialCurrentPage)
+        );
+        assert!(
+            delta
+                .coverage
+                .has_reason(DecisionDeltaReason::PartialCollection)
+        );
+        assert!(
+            delta
+                .coverage
+                .has_reason(DecisionDeltaReason::PartialRetainedHistory)
+        );
         assert_eq!(delta.new_waits.count, 1);
         assert_eq!(delta.finishes.count, 0);
         assert_eq!(
@@ -1473,9 +1481,11 @@ mod tests {
             branch.coverage.status,
             DecisionDeltaStatus::CursorInvalidated
         );
-        assert!(branch
-            .coverage
-            .has_reason(DecisionDeltaReason::HistoryIdentityChanged));
+        assert!(
+            branch
+                .coverage
+                .has_reason(DecisionDeltaReason::HistoryIdentityChanged)
+        );
         assert_eq!(branch.total_count(), 0);
 
         let restored = batch_continue(
@@ -1492,9 +1502,11 @@ mod tests {
             restored.coverage.status,
             DecisionDeltaStatus::CursorInvalidated
         );
-        assert!(restored
-            .coverage
-            .has_reason(DecisionDeltaReason::ReadIncarnationChanged));
+        assert!(
+            restored
+                .coverage
+                .has_reason(DecisionDeltaReason::ReadIncarnationChanged)
+        );
         assert_eq!(restored.total_count(), 0);
 
         let regressed = batch_continue(
@@ -1511,9 +1523,11 @@ mod tests {
             regressed.coverage.status,
             DecisionDeltaStatus::CursorInvalidated
         );
-        assert!(regressed
-            .coverage
-            .has_reason(DecisionDeltaReason::SnapshotWatermarkRegressed));
+        assert!(
+            regressed
+                .coverage
+                .has_reason(DecisionDeltaReason::SnapshotWatermarkRegressed)
+        );
         assert_eq!(regressed.total_count(), 0);
     }
 
@@ -1536,9 +1550,11 @@ mod tests {
         let first = baseline(DecisionCursorInput::FirstVisit, &current);
         // Two invalid items were ignored (sequence above snapshot and zero).
         assert_eq!(first.coverage.ignored_revisions, 2);
-        assert!(first
-            .coverage
-            .has_reason(DecisionDeltaReason::InvalidRevisionIgnored));
+        assert!(
+            first
+                .coverage
+                .has_reason(DecisionDeltaReason::InvalidRevisionIgnored)
+        );
         assert!(first.coverage.is_partial());
         assert_eq!(first.total_count(), 0);
 
@@ -1548,9 +1564,11 @@ mod tests {
         invalid_cursor.sequence = 11;
         let result = compute_decision_delta(DecisionCursorInput::Trusted(invalid_cursor), &current);
         assert_eq!(result.coverage.status, DecisionDeltaStatus::CursorInvalid);
-        assert!(result
-            .coverage
-            .has_reason(DecisionDeltaReason::CursorInvalid));
+        assert!(
+            result
+                .coverage
+                .has_reason(DecisionDeltaReason::CursorInvalid)
+        );
         assert_eq!(result.total_count(), 0);
 
         let oversized = DecisionCursor::new(
@@ -1667,9 +1685,11 @@ mod tests {
             MAX_DECISION_DELTA_GROUP_ENTRIES
         );
         assert!(delta.coverage.entries_truncated);
-        assert!(delta
-            .coverage
-            .has_reason(DecisionDeltaReason::GroupEntryLimitReached));
+        assert!(
+            delta
+                .coverage
+                .has_reason(DecisionDeltaReason::GroupEntryLimitReached)
+        );
         assert_eq!(delta.new_waits.entries[0].stable_sequence, 10);
         assert_eq!(
             delta.verification_gaps.entries[0].identity.verdict,
@@ -1744,10 +1764,12 @@ mod tests {
             revision: 0,
             stable_sequence: 5,
         };
-        assert!(cursor
-            .clone()
-            .with_revisions(vec![duplicate.clone(), duplicate])
-            .is_err());
+        assert!(
+            cursor
+                .clone()
+                .with_revisions(vec![duplicate.clone(), duplicate])
+                .is_err()
+        );
         let newer = DecisionCursorRevision {
             group: DecisionChangeGroup::NewWaits,
             identity,

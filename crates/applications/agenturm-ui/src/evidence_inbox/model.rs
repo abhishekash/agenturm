@@ -742,7 +742,12 @@ fn build_item(
     }
     // Ordinary reasons stay bounded to the narrow decision line; capture
     // details remain distinct in notes and in the Capture filter.
-    let action = build_action(candidate.kind, &candidate.scope, &route, &candidate.evidence);
+    let action = build_action(
+        candidate.kind,
+        &candidate.scope,
+        &route,
+        &candidate.evidence,
+    );
     let mut notes = Vec::new();
     collect_coverage_notes(candidate, &mut notes);
     if let Some(capture) = related_capture {

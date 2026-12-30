@@ -7,6 +7,10 @@
 //! the one failure route and the one chronological review route as typed
 //! contracts.
 
+// Typed palette/help helpers are exercised by the focused module tests and
+// retained as the shared contract for contextual key wiring.
+#![allow(dead_code)]
+
 use crate::evidence_inbox::InboxActionKind;
 use crate::keymap::{self, Action, Context, Destination};
 use crate::palette;

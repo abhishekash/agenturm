@@ -36,11 +36,7 @@ use crate::workflow_route::decision_return::{
 /// caller's explicit clipboard delivery.
 pub(crate) trait ReturnActionSink {
     fn locate(&mut self, owner: &InboxOwnerKey) -> Result<String, String>;
-    fn copy_reviewed_resume(
-        &mut self,
-        owner: &InboxOwnerKey,
-        command: &str,
-    ) -> Result<(), String>;
+    fn copy_reviewed_resume(&mut self, owner: &InboxOwnerKey, command: &str) -> Result<(), String>;
 }
 
 /// The exact display hint and captured proof for one selected owner.
@@ -124,10 +120,7 @@ impl ActivationOutcome {
 /// Resolve the selected exact owner on demand and produce the shared hint and
 /// captured proof. Call only from the selected-row resolution/activation path,
 /// never while rendering. This function never calls an action sink.
-pub(crate) fn prepare_selected(
-    item: &InboxItem,
-    proof: &impl ReturnProof,
-) -> PreparedReturn {
+pub(crate) fn prepare_selected(item: &InboxItem, proof: &impl ReturnProof) -> PreparedReturn {
     let decision = resolve_selected(&item.scope, proof);
     let action = action_from_decision(item, &decision);
     PreparedReturn { decision, action }
@@ -162,17 +155,14 @@ pub(crate) fn activate_selected(
                 return ActivationOutcome::new(action, DispatchReceipt::NotDispatched);
             };
             match sink.locate(&owner) {
-                Ok(message) => {
-                    ActivationOutcome::new(action, DispatchReceipt::Located { message })
-                }
+                Ok(message) => ActivationOutcome::new(action, DispatchReceipt::Located { message }),
                 Err(message) => ActivationOutcome::new(action, DispatchReceipt::Failed { message }),
             }
         }
         ReturnActionKind::CopyReviewedResume if action.offers_copy_fallback() => {
-            let (Some(owner), Some(command)) = (
-                action.owner().cloned(),
-                action.reviewed_resume_command(),
-            ) else {
+            let (Some(owner), Some(command)) =
+                (action.owner().cloned(), action.reviewed_resume_command())
+            else {
                 return ActivationOutcome::new(action, DispatchReceipt::NotDispatched);
             };
             if !reviewed_resume_command_is_safe(&owner, command) {
@@ -181,9 +171,7 @@ pub(crate) fn activate_selected(
             }
             let command = command.to_owned();
             match sink.copy_reviewed_resume(&owner, &command) {
-                Ok(()) => {
-                    ActivationOutcome::new(action, DispatchReceipt::CopyReviewedResume)
-                }
+                Ok(()) => ActivationOutcome::new(action, DispatchReceipt::CopyReviewedResume),
                 Err(message) => ActivationOutcome::new(action, DispatchReceipt::Failed { message }),
             }
         }
@@ -242,11 +230,7 @@ impl ReturnActionSink for ExistingRouteActionSink<'_> {
         route.locate()
     }
 
-    fn copy_reviewed_resume(
-        &mut self,
-        owner: &InboxOwnerKey,
-        command: &str,
-    ) -> Result<(), String> {
+    fn copy_reviewed_resume(&mut self, owner: &InboxOwnerKey, command: &str) -> Result<(), String> {
         if !reviewed_resume_command_is_safe(owner, command) {
             return Err(
                 "The reviewed resume command did not match this exact owner; nothing was copied."
@@ -273,18 +257,16 @@ fn action_from_decision(item: &InboxItem, decision: &DecisionReturn) -> ReturnAc
 mod tests {
     use super::*;
     use agenturm_kernel::ReadSnapshot;
-    use agenturm_kernel::evidence_contracts::{
-        EvidenceReferenceKind, EvidenceReferenceRole,
-    };
+    use agenturm_kernel::evidence_contracts::{EvidenceReferenceKind, EvidenceReferenceRole};
     use agenturm_kernel::exception_candidates::{
         ExceptionCandidateId, ExceptionCategory, ExceptionIdentityAnchor, ExceptionKind,
         ExceptionScope,
     };
     use agenturm_kernel::work_summary::FactRef;
+    use agenturm_ui::ResumeRuntime;
     use agenturm_ui::evidence_inbox::{
         InboxAction, InboxActionKind, InboxActionTarget, InboxFact, InboxNativeReturn,
     };
-    use agenturm_ui::ResumeRuntime;
 
     use crate::discovery::AuthorizedSource;
     use crate::workflow_route::decision_return::ReturnProofOutcome;
@@ -516,14 +498,14 @@ mod tests {
         // sink exactly once with the verified locate path only.
         let outcome = activate_selected(&prepared, &item, &proof, &mut sink);
         assert!(outcome.dispatched());
-        assert_eq!(outcome.receipt(), &DispatchReceipt::Located {
-            message: "Selected tmux pane. Respond in the agent terminal.".into(),
-        });
-        assert_eq!(outcome.action().kind(), ReturnActionKind::Locate);
         assert_eq!(
-            sink.calls(),
-            &[SinkCall::Locate(expected_owner.clone())]
+            outcome.receipt(),
+            &DispatchReceipt::Located {
+                message: "Selected tmux pane. Respond in the agent terminal.".into(),
+            }
         );
+        assert_eq!(outcome.action().kind(), ReturnActionKind::Locate);
+        assert_eq!(sink.calls(), &[SinkCall::Locate(expected_owner.clone())]);
         assert_eq!(proof.calls(), 2);
         assert!(outcome.reviewed_copy_command().is_none());
     }
@@ -716,7 +698,13 @@ mod tests {
             let message = action.fallback_message().expect("fallback message");
             assert!(message.contains(expected_message), "{message:?}");
             assert!(action.evidence().is_meaningful());
-            assert!(action.evidence().lines().iter().any(|line| line.contains(TASK)));
+            assert!(
+                action
+                    .evidence()
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains(TASK))
+            );
         }
         assert_eq!(sink.len(), 0);
     }
@@ -752,8 +740,12 @@ mod tests {
         assert!(prepared.action().fallback_message().is_some());
         assert!(prepared.action().evidence().is_meaningful());
         let mut production_sink = ExistingRouteActionSink::new(Some(&authority));
-        let outcome =
-            activate_selected_with_authority(&prepared, &item, Some(&authority), &mut production_sink);
+        let outcome = activate_selected_with_authority(
+            &prepared,
+            &item,
+            Some(&authority),
+            &mut production_sink,
+        );
         assert!(!outcome.dispatched());
         assert!(production_sink.take_copy_command().is_none());
 

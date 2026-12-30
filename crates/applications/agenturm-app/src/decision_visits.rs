@@ -437,6 +437,7 @@ impl DecisionVisits {
         Self::open_inner(history_path.as_ref(), false)
     }
 
+    #[allow(dead_code)] // Explicit read-only shell mode API retained for embedded callers.
     pub(crate) fn open_read_only(history_path: impl AsRef<Path>) -> Result<Self, String> {
         Self::open_inner(history_path.as_ref(), true)
     }

@@ -98,12 +98,11 @@ pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> Stri
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     DecisionHomePage, HistorySelection, HomeEvidence, HomeReview, McpSearchScope,
-    NativeSessionContext,
-    ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
-    SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls, WorkspaceExit,
-    WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView, run_workspace,
-    run_workspace_with_readers, run_workspace_with_roster_signal, run_workspace_with_stop,
-    run_workspace_with_tracing,
+    NativeSessionContext, ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion,
+    RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls,
+    WorkspaceExit, WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView,
+    run_workspace, run_workspace_with_readers, run_workspace_with_roster_signal,
+    run_workspace_with_stop, run_workspace_with_tracing,
 };
 
 use agenturm_kernel::ReadSnapshot;

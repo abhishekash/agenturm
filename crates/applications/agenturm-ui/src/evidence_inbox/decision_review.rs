@@ -70,8 +70,7 @@ const CHECK_FALLBACK: &str = "check";
 const MAX_SUBJECT_CELLS: usize = 96;
 const MAX_TEXT_CELLS: usize = 240;
 const MAX_LABEL_CELLS: usize = 96;
-pub const WORKTREE_LIMITATION: &str =
-    "Retained evidence only · checkout not verified";
+pub const WORKTREE_LIMITATION: &str = "Retained evidence only · checkout not verified";
 
 /// Plain-language decision answer status from the C1 completion brief.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -416,11 +415,7 @@ impl DecisionReviewInput {
         self
     }
 
-    pub fn with_reported_target(
-        mut self,
-        target: impl Into<String>,
-        access: TargetAccess,
-    ) -> Self {
+    pub fn with_reported_target(mut self, target: impl Into<String>, access: TargetAccess) -> Self {
         self.reported_target = Some(target.into());
         self.target_access = access;
         self
@@ -516,9 +511,7 @@ impl RecoverySummary {
             } if count > 1 => {
                 format!("recovered by {count} linked later passing attempts")
             }
-            Self::Recovered { .. } => {
-                "recovered by a proven linked later attempt".into()
-            }
+            Self::Recovered { .. } => "recovered by a proven linked later attempt".into(),
             Self::Unresolved => "unresolved · no linked later passing attempt".into(),
             Self::Mixed {
                 recovered,
@@ -840,11 +833,7 @@ impl DecisionReviewState {
             scope: self.item_scope.clone(),
             evidence: failure.evidence.clone(),
         };
-        let request = self.request(
-            InboxActionKind::InspectRecordedFailure,
-            label,
-            target,
-        );
+        let request = self.request(InboxActionKind::InspectRecordedFailure, label, target);
         Some(DecisionReviewAction::InspectRetainedFailure {
             request: Box::new(request),
             incident_index: failure.incident_index,
@@ -902,12 +891,12 @@ impl DecisionReviewState {
             return Some(action);
         }
         match self.item_action.kind {
-            InboxActionKind::InspectReviewChronology => self
-                .review_action()
-                .or_else(|| self.existing_action()),
-            InboxActionKind::InspectRecordedFailure => self
-                .existing_action()
-                .or_else(|| self.review_action()),
+            InboxActionKind::InspectReviewChronology => {
+                self.review_action().or_else(|| self.existing_action())
+            }
+            InboxActionKind::InspectRecordedFailure => {
+                self.existing_action().or_else(|| self.review_action())
+            }
             InboxActionKind::InspectRequest
             | InboxActionKind::OpenCollectionDiagnostics
             | InboxActionKind::VerifiedNativeReturn
@@ -1097,12 +1086,7 @@ impl DecisionReviewState {
                 width,
             ));
         }
-        lines.extend(field_lines(
-            "",
-            "Recovery",
-            &review.recovery.label(),
-            width,
-        ));
+        lines.extend(field_lines("", "Recovery", &review.recovery.label(), width));
         lines.extend(field_lines(
             "",
             "Reported target",
@@ -1122,12 +1106,7 @@ impl DecisionReviewState {
             },
             None => "not recorded".into(),
         };
-        lines.extend(field_lines(
-            "",
-            "Recommended check",
-            &recommended,
-            width,
-        ));
+        lines.extend(field_lines("", "Recommended check", &recommended, width));
         if review.coverage_partial {
             let note = review
                 .coverage_note
@@ -1161,10 +1140,8 @@ impl DecisionReviewState {
                 for line in wrap_words(&heading, width) {
                     lines.push(Line::styled(line, Style::default()));
                 }
-                let timing_value = format!(
-                    "{} · Artifact linkage  {}",
-                    check.timing, check.linkage
-                );
+                let timing_value =
+                    format!("{} · Artifact linkage  {}", check.timing, check.linkage);
                 lines.extend(field_lines("    ", "Timing", &timing_value, width));
             }
         }
@@ -1307,13 +1284,20 @@ fn prepare_review(input: &DecisionReviewInput) -> PreparedReview {
         .filter(|value| *value != 0)
         .or_else(|| item.observed_at_unix_ns.filter(|value| *value != 0));
     let human = human_time(recorded_at);
-    let headline = safe_label(&input.headline, &redactions, HEADLINE_FALLBACK, MAX_TEXT_CELLS);
+    let headline = safe_label(
+        &input.headline,
+        &redactions,
+        HEADLINE_FALLBACK,
+        MAX_TEXT_CELLS,
+    );
     let missing_cause = input.missing_cause.as_ref().map(|cause| CauseView {
         label: safe_label(&cause.label, &redactions, "unspecified cause", 64),
         explanation: safe_text(&cause.explanation, &redactions, MAX_TEXT_CELLS).unwrap_or_default(),
     });
-    let recommended_check = input.recommended_check.as_ref().map(|check| {
-        RecommendedCheckView {
+    let recommended_check = input
+        .recommended_check
+        .as_ref()
+        .map(|check| RecommendedCheckView {
             category: check
                 .category
                 .as_deref()
@@ -1324,8 +1308,7 @@ fn prepare_review(input: &DecisionReviewInput) -> PreparedReview {
                 "no specific check recorded",
                 MAX_TEXT_CELLS,
             ),
-        }
-    });
+        });
 
     let reported_target = match (&input.reported_target, input.target_access) {
         (None, _) => ReportedTargetView::NotRecorded,
@@ -1366,11 +1349,9 @@ fn prepare_review(input: &DecisionReviewInput) -> PreparedReview {
         })
         .min_by_key(|(index, _, unresolved)| (u8::from(!*unresolved), *index))
         .map(|(index, evidence, _)| (index, evidence.clone()));
-    let retained_failure = failure_index.map(|(incident_index, evidence)| {
-        RetainedFailureRoute {
-            incident_index,
-            evidence,
-        }
+    let retained_failure = failure_index.map(|(incident_index, evidence)| RetainedFailureRoute {
+        incident_index,
+        evidence,
     });
 
     let incidents = input
@@ -1471,9 +1452,7 @@ fn linkage_label(binding: DecisionArtifactBinding, artifact: Option<&str>) -> St
         DecisionArtifactBinding::Conflicting => {
             "conflicting or non-exact link · not an exact artifact match".into()
         }
-        DecisionArtifactBinding::TimingOnly => {
-            "timing only · no exact artifact link".into()
-        }
+        DecisionArtifactBinding::TimingOnly => "timing only · no exact artifact link".into(),
         DecisionArtifactBinding::Absent => "no recorded artifact link".into(),
     }
 }
@@ -1688,12 +1667,7 @@ fn build_provenance(
         });
     }
     for entry in &input.provenance {
-        push_provenance(
-            &mut entries,
-            redactions,
-            &entry.label,
-            &entry.value,
-        );
+        push_provenance(&mut entries, redactions, &entry.label, &entry.value);
     }
     for (index, check) in input.checks.iter().enumerate() {
         push_provenance(
@@ -1754,12 +1728,7 @@ fn build_provenance(
         }
     }
     for limitation in &input.limitations {
-        push_provenance(
-            &mut entries,
-            redactions,
-            "Limitation",
-            limitation,
-        );
+        push_provenance(&mut entries, redactions, "Limitation", limitation);
     }
     entries
 }
@@ -1884,7 +1853,13 @@ fn scope_redactions(scope: &ExceptionScope) -> Vec<String> {
 
 fn collapse(raw: &str) -> String {
     raw.chars()
-        .map(|character| if character.is_control() { ' ' } else { character })
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1933,9 +1908,7 @@ fn redact(text: &str, redactions: &[String]) -> String {
     redacted
         .split_inclusive(char::is_whitespace)
         .map(|piece| {
-            let body_len = piece
-                .find(char::is_whitespace)
-                .unwrap_or(piece.len());
+            let body_len = piece.find(char::is_whitespace).unwrap_or(piece.len());
             let (body, whitespace) = piece.split_at(body_len);
             format!("{}{}", redact_opaque_token(body), whitespace)
         })
@@ -1955,12 +1928,7 @@ fn safe_text(raw: &str, redactions: &[String], max_cells: usize) -> Option<Strin
     Some(theme::clip_cells(trimmed, max_cells))
 }
 
-fn safe_label(
-    raw: &str,
-    redactions: &[String],
-    fallback: &str,
-    max_cells: usize,
-) -> String {
+fn safe_label(raw: &str, redactions: &[String], fallback: &str, max_cells: usize) -> String {
     safe_text(raw, redactions, max_cells).unwrap_or_else(|| fallback.to_owned())
 }
 
@@ -2065,10 +2033,7 @@ fn field_lines(indent: &str, label: &str, value: &str, width: usize) -> Vec<Line
                 Span::raw(part),
             ]));
         } else {
-            lines.push(Line::styled(
-                format!("{padding}{part}"),
-                Style::default(),
-            ));
+            lines.push(Line::styled(format!("{padding}{part}"), Style::default()));
         }
     }
     lines
@@ -2082,10 +2047,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &DecisionReviewState) {
     frame.render_widget(Paragraph::new(brand).style(heading_style()), left);
     let status = format!("{} · retained evidence", state.review.status.label());
     if right.width > 1 {
-        let text = theme::clip_cells(
-            &status,
-            usize::from(right.width.saturating_sub(1)),
-        );
+        let text = theme::clip_cells(&status, usize::from(right.width.saturating_sub(1)));
         frame.render_widget(
             Paragraph::new(text).right_aligned().style(theme::muted()),
             right,
@@ -2158,7 +2120,7 @@ mod tests {
     use agenturm_kernel::ExtensionId;
     use agenturm_kernel::evidence_contracts::EvidenceReference;
     use agenturm_kernel::exception_candidates::{
-        ExceptionCategory, ExceptionCandidateId, ExceptionIdentityAnchor, ExceptionKind,
+        ExceptionCandidateId, ExceptionCategory, ExceptionIdentityAnchor, ExceptionKind,
         reduce_exception_candidates,
     };
     use agenturm_kernel::native_review::NativeRequestKind;
@@ -2283,10 +2245,7 @@ mod tests {
                 "timing only",
                 "No recorded artifact link ties the check to the reviewed artifact.",
             )
-            .with_recommended_check(
-                Some("test"),
-                "Re-run test after the latest change.",
-            )
+            .with_recommended_check(Some("test"), "Re-run test after the latest change.")
     }
 
     fn origin_place() -> DecisionPlace {
@@ -2372,7 +2331,12 @@ mod tests {
         }
     }
 
-    fn failed_check_summary(scope: &ExceptionScope, category: &str, event: &str, observed: u64) -> WorkSummary {
+    fn failed_check_summary(
+        scope: &ExceptionScope,
+        category: &str,
+        event: &str,
+        observed: u64,
+    ) -> WorkSummary {
         let mut summary = base_summary(scope, observed);
         summary.verification = SummaryValue::Known(VerificationSummary {
             status: VerificationStatus::Failed,
@@ -2413,7 +2377,12 @@ mod tests {
             SOURCE,
             "session-older-discovery",
             None,
-            InboxOwner::new("Wrong first discovery event", Some("Agenturm"), "Codex", None),
+            InboxOwner::new(
+                "Wrong first discovery event",
+                Some("Agenturm"),
+                "Codex",
+                None,
+            ),
         );
         catalog.insert_owner(
             SOURCE,
@@ -2438,15 +2407,15 @@ mod tests {
     }
 
     fn selected_item_input(navigation: &DecisionNavigation) -> DecisionReviewInput {
-        let item = navigation
-            .selected_item()
-            .cloned()
-            .expect("selected row");
+        let item = navigation.selected_item().cloned().expect("selected row");
         DecisionReviewInput::from_item(item)
             .with_status(DecisionAnswerStatus::Failed)
             .with_headline("Correct decision answer first.")
             .with_recorded_at(Some(at(30)))
-            .with_missing_cause("link missing", "No exact recorded artifact link is present.")
+            .with_missing_cause(
+                "link missing",
+                "No exact recorded artifact link is present.",
+            )
             .with_recommended_check(Some("test"), "Inspect the failed test check.")
     }
 
@@ -2477,7 +2446,10 @@ mod tests {
         assert!(!text.contains("Wrong first discovery event"));
         let answer = text.find("Correct decision answer first.").unwrap();
         let timeline = text.find("Checks").unwrap();
-        assert!(answer < timeline, "answer must appear before checks/timeline: {text}");
+        assert!(
+            answer < timeline,
+            "answer must appear before checks/timeline: {text}"
+        );
     }
 
     #[test]
@@ -2552,7 +2524,11 @@ mod tests {
 
     #[test]
     fn misplaced_failure_scope_is_not_offered_as_exact() {
-        let item = review_item(scope("session-scope", None, Some("turn-scope")), "event", "Task");
+        let item = review_item(
+            scope("session-scope", None, Some("turn-scope")),
+            "event",
+            "Task",
+        );
         let other_scope = scope("session-scope", Some("other-worker"), Some("turn-scope"));
         let misplaced = ReviewIncidentInput::new(
             IncidentState::Unresolved,
@@ -2563,7 +2539,10 @@ mod tests {
         let mut state = open_state(input);
         assert!(!state.review().has_retained_failure);
         assert!(state.retained_failure_action().is_none());
-        assert_eq!(state.handle_key(KeyCode::Char('n')), DecisionReviewEvent::None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('n')),
+            DecisionReviewEvent::None
+        );
     }
 
     #[test]
@@ -2571,7 +2550,10 @@ mod tests {
         let (mut navigation, selected_scope) = navigation_with_two_rows();
         navigation.set_filter(super::super::InboxFilter::ReadyForReview);
         navigation.toggle_references();
-        let origin_owner = navigation.selected_owner().cloned().expect("selected owner");
+        let origin_owner = navigation
+            .selected_owner()
+            .cloned()
+            .expect("selected owner");
         let origin_id = navigation.selected_id().cloned().expect("selected id");
         let input = selected_item_input(&navigation);
         let state = DecisionReviewState::open_from_navigation(&mut navigation, input)
@@ -2593,7 +2575,10 @@ mod tests {
         assert!(state.restore_origin(&mut navigation));
         assert_eq!(navigation.view(), super::super::InboxView::Queue);
         assert_eq!(navigation.selected_id(), Some(&origin_id));
-        assert_eq!(navigation.filter(), super::super::InboxFilter::ReadyForReview);
+        assert_eq!(
+            navigation.filter(),
+            super::super::InboxFilter::ReadyForReview
+        );
         assert!(navigation.show_references());
         assert_eq!(
             navigation.selected_item().map(|item| item.scope.clone()),
@@ -2641,7 +2626,10 @@ mod tests {
             "Re-run test after the latest change.",
             "checkout not verified",
         ] {
-            assert!(narrow.contains(expected), "60x18 missing {expected:?}: {narrow}");
+            assert!(
+                narrow.contains(expected),
+                "60x18 missing {expected:?}: {narrow}"
+            );
         }
         // Scrolling reaches incident details at 60x18.
         state.handle_key(KeyCode::End);
@@ -2658,13 +2646,14 @@ mod tests {
 
         // 80x24 shows timing and artifact linkage beside each other.
         let state_wide = open_state(
-            simple_input(scope("session-wide", None, Some("turn-wide")))
-                .with_checks(vec![ReviewCheckInput::new(
+            simple_input(scope("session-wide", None, Some("turn-wide"))).with_checks(vec![
+                ReviewCheckInput::new(
                     "test",
                     CheckResult::Failed,
                     Some(at(20)),
                     DecisionArtifactBinding::TimingOnly,
-                )]),
+                ),
+            ]),
         );
         let wide = flat(&rendered(&state_wide, 80, 24));
         assert!(
@@ -2794,13 +2783,19 @@ mod tests {
         assert!(!ordinary.contains("Evidence basis"));
         assert!(!ordinary.contains("binding=source_linked"));
 
-        assert_eq!(state.handle_key(KeyCode::Char('#')), DecisionReviewEvent::None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('#')),
+            DecisionReviewEvent::None
+        );
         let deeper = flat(&rendered(&state, 80, 24));
         assert!(deeper.contains("References · technical provenance"));
         assert!(deeper.contains("Evidence basis recorded link basis from saved observations"));
         assert!(deeper.contains("Current worktree not verified by retained evidence"));
 
-        assert_eq!(state.handle_key(KeyCode::Char('#')), DecisionReviewEvent::None);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('#')),
+            DecisionReviewEvent::None
+        );
         let hidden_again = flat(&rendered(&state, 80, 24));
         assert!(!hidden_again.contains("References · technical provenance"));
     }
@@ -2818,7 +2813,10 @@ mod tests {
         else {
             panic!("V must offer the existing Review route");
         };
-        assert_eq!(request.action.kind, InboxActionKind::InspectReviewChronology);
+        assert_eq!(
+            request.action.kind,
+            InboxActionKind::InspectReviewChronology
+        );
         let InboxActionTarget::ReviewChronology {
             scope: review_scope,
             ..
@@ -2872,7 +2870,9 @@ mod tests {
         let state = open_state(
             simple_input(workspace_scope)
                 .with_status(DecisionAnswerStatus::RecordedRevisionPass)
-                .with_headline("Recorded check passed for the reviewed revision; retained evidence only.")
+                .with_headline(
+                    "Recorded check passed for the reviewed revision; retained evidence only.",
+                )
                 .with_incidents(vec![recovered]),
         );
         assert_eq!(
