@@ -1,0 +1,2 @@
+{"id":"check-1","session":"synthetic-session","at_ns":"200","kind":"check","category":"test","result":"passed","turn_id":"turn-1"}
+{"id":"artifact-rev-1","session":"synthetic-session","at_ns":"100","kind":"artifact_revision","artifact_kind":"workspace","artifact_revision":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","artifact_origin":"producer_declared","turn_id":"turn-1","linked_event_id":"check-1","linked_revision":0}

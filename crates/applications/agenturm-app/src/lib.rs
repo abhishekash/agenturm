@@ -4295,6 +4295,11 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                     "cache_write_tokens":cache_write_tokens,
                     "total_tokens":total_tokens,
                 }),
+                ObservationKind::ArtifactRevision(artifact) => {
+                    let mut evidence = serde_json::json!(artifact);
+                    evidence["kind"] = serde_json::json!("artifact_revision");
+                    evidence
+                }
             };
             serde_json::json!({
                 "harness_id":row.harness_id.as_str(),

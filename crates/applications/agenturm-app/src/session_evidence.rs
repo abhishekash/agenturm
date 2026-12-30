@@ -2076,6 +2076,9 @@ pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) 
         ObservationKind::Diagnostic { code, severity } => {
             ("Diagnostic", format!("{code} · {severity}"))
         }
+        ObservationKind::ArtifactRevision(artifact) => {
+            ("Artifact revision", artifact.artifact_kind.clone())
+        }
     }
 }
 

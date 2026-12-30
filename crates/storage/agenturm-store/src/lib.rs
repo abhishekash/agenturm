@@ -333,6 +333,7 @@ pub enum ObservationKind {
     },
     ReportedCost(agenturm_kernel::ReportedCost),
     SpanTokenUsage(agenturm_kernel::SpanTokenUsage),
+    ArtifactRevision(agenturm_kernel::ArtifactRevisionObservation),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -568,6 +569,9 @@ impl ObservationBatch {
                         cache_write_tokens: *cache_write_tokens,
                         total_tokens: *total_tokens,
                     },
+                    KernelObservationKind::ArtifactRevision(artifact) => {
+                        ObservationKind::ArtifactRevision(artifact.clone())
+                    }
                 },
             });
         }
@@ -3084,6 +3088,9 @@ impl Store {
                         cache_write_tokens,
                         total_tokens,
                     },
+                    ObservationKind::ArtifactRevision(artifact) => {
+                        KernelObservationKind::ArtifactRevision(artifact)
+                    }
                 },
             });
         }
@@ -3493,6 +3500,19 @@ fn validate_batch(batch: &ObservationBatch) -> Result<()> {
                 || !matches!(result.as_str(), "passed" | "failed" | "unknown"))
         {
             return Err(StoreError::Invalid("check category or result is invalid"));
+        }
+        if let ObservationKind::ArtifactRevision(artifact) = &observation.kind
+            && (observation.identity.scope != StoredScope::Session
+                || observation
+                    .identity
+                    .session_id
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                || !artifact.is_valid())
+        {
+            return Err(StoreError::Invalid(
+                "artifact revision metadata or identity is invalid",
+            ));
         }
         if let ObservationKind::PullRequestRaised { repository, number } = &observation.kind
             && (observation.identity.scope != StoredScope::Session

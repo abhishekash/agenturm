@@ -363,7 +363,8 @@ pub(crate) fn retention_category_for_kind(kind: &ObservationKind) -> Option<Stor
         | ObservationKind::Message { .. }
         | ObservationKind::Diagnostic { .. }
         | ObservationKind::NativeRequest(_)
-        | ObservationKind::InternalReview(_) => StorageCategory::Operations,
+        | ObservationKind::InternalReview(_)
+        | ObservationKind::ArtifactRevision(_) => StorageCategory::Operations,
         ObservationKind::TraceSpan(_)
         | ObservationKind::TraceProgress(_)
         | ObservationKind::OtlpActivityLog(_)
