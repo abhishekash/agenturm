@@ -328,6 +328,7 @@ pub enum Command {
     ServeTraces(TraceReceiverOptions),
     Run(TraceRunOptions),
     Collect(ConfiguredCollectOptions),
+    CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions),
     Discover {
         sessions_per_harness: usize,
         follow: bool,
@@ -968,6 +969,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         Some("discover") => parse_discover_options(&args[1..]),
         Some("doctor") => doctor::parse(&args[1..]).map(Command::Doctor),
         Some("collect") => parse_collect_options(&args[1..]).map(Command::Collect),
+        Some("capture-diagnostics") => parse_capture_diagnostics_options(&args[1..]),
         Some("service") => parse_service_options(&args[1..]).map(Command::Service),
         Some("ingest-usage") => parse_ingest_options(&args[1..], None).map(Command::Ingest),
         Some("serve-traces") => trace_receiver::parse(&args[1..]).map(Command::ServeTraces),
@@ -989,6 +991,53 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         }
         _ => Err(usage()),
     }
+}
+
+fn parse_capture_diagnostics_options(args: &[String]) -> Result<Command, String> {
+    let usage = || {
+        "usage: agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>]".to_owned()
+    };
+    let mut db = None;
+    let mut json = false;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" if !json => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--limit" => {
+                let flag = args[index].as_str();
+                let value = args.get(index + 1).ok_or_else(usage)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(usage());
+                }
+                if flag == "--db" {
+                    if db.replace(PathBuf::from(value)).is_some() {
+                        return Err(usage());
+                    }
+                } else {
+                    let parsed = value.parse::<usize>().map_err(|_| usage())?;
+                    if parsed == 0 || parsed > capture_diagnostics::MAX_CAPTURE_DIAGNOSTICS_LIMIT {
+                        return Err(usage());
+                    }
+                    if limit.replace(parsed).is_some() {
+                        return Err(usage());
+                    }
+                }
+                index += 2;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::CaptureDiagnostics(
+        capture_diagnostics::CaptureDiagnosticsOptions {
+            db: db.ok_or_else(usage)?,
+            json,
+            limit: limit.unwrap_or(capture_diagnostics::DEFAULT_CAPTURE_DIAGNOSTICS_LIMIT),
+        },
+    ))
 }
 
 fn parse_discover_options(mut args: &[String]) -> Result<Command, String> {
@@ -1844,7 +1893,7 @@ fn parse_ingest_options(
 }
 
 fn usage() -> String {
-    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory> [--compact-v4]] | agenturm restore --bundle <directory> --output <new-directory> [--compact-v4] | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
+    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory> [--compact-v4]] | agenturm restore --bundle <directory> --output <new-directory> [--compact-v4] | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
 }
 
 fn parse_backup_command(args: &[String]) -> Result<Command, String> {
@@ -5969,6 +6018,7 @@ pub fn render(command: Command) -> String {
             "       agenturm doctor [--json] [--db <path>] [--config <json-path>]\n",
             "       agenturm collect --config <json-path> --db <path>\n",
             "       agenturm collect --config <json-path> --db <path> --watch [--interval-ms <100..60000>]\n",
+            "       agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>]\n",
             "       agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>\n",
             "       agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>\n",
             "\n",
@@ -6019,7 +6069,7 @@ pub fn render(command: Command) -> String {
             String::new()
         }
         Command::Ingest(_) | Command::ImportTraces(_) | Command::ImportJsonl(_) | Command::WatchJsonl(_) | Command::Evals(_) | Command::ServeTraces(_) | Command::Run(_) => String::new(),
-        Command::Collect(_) => String::new(),
+        Command::Collect(_) | Command::CaptureDiagnostics(_) => String::new(),
         Command::Service(_) => String::new(),
     }
 }
@@ -7384,6 +7434,60 @@ mod tests {
         assert!(snapshot.metrics.is_empty());
         assert!(snapshot.panes.is_empty());
         assert!(snapshot.failures.is_empty());
+    }
+
+    #[test]
+    fn capture_diagnostics_cli_parses_bounded_saved_history_options() {
+        assert_eq!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+            ])
+            .unwrap(),
+            Command::CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions {
+                db: PathBuf::from("state.sqlite"),
+                json: false,
+                limit: capture_diagnostics::DEFAULT_CAPTURE_DIAGNOSTICS_LIMIT,
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--json".into(),
+                "--limit".into(),
+                "64".into(),
+            ])
+            .unwrap(),
+            Command::CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions {
+                db: PathBuf::from("state.sqlite"),
+                json: true,
+                limit: 64,
+            })
+        );
+        assert!(parse_command(&["capture-diagnostics".into()]).is_err());
+        assert!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--limit".into(),
+                "0".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--limit".into(),
+                "20000".into(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

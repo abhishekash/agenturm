@@ -336,6 +336,45 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Collect(options) => {
+            if let Some(interval) = options.watch_interval {
+                match execute_watch(&options, interval) {
+                    Ok(report) => {
+                        println!("Stopped after {} collection cycle(s).", report.cycles);
+                        if report.had_failures {
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(message) => {
+                        eprintln!("collection watch failed: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                match execute_collect(&options) {
+                    Ok(report) => {
+                        print!("{}", report.summary);
+                        if report.has_failures() {
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(message) => {
+                        eprintln!("collection failed: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+
+        Command::CaptureDiagnostics(options) => {
+            match agenturm_app::capture_diagnostics::execute_capture_diagnostics(&options) {
+                Ok(output) => print!("{output}"),
+                Err(message) => {
+                    eprintln!("capture diagnostics failed: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         Command::Service(action) => match execute_service(&action) {
             Ok(message) => print!("{message}"),
             Err(message) => {

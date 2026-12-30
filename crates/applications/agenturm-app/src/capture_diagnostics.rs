@@ -30,20 +30,71 @@ use agenturm_kernel::evidence_contracts::{
     CaptureClass, CaptureCoverage, CaptureReason, CaptureScope, CaptureState,
 };
 use agenturm_kernel::work_summary::{CoverageState, SummaryValue};
-use agenturm_kernel::{ExtensionId, ReadSnapshot, Snapshot};
+use agenturm_kernel::{ExtensionId, ObservationQuery, ReadSnapshot, Snapshot};
 use agenturm_protocol::capability_report::{
     CONTEXT_DIMENSIONS, CapabilityDimension, CapabilityLimitation, CapabilityReport,
     CapabilitySummary, EVIDENCE_DIMENSIONS, ProviderOrigin, QualificationProvenance,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::discovery::DiscoveryCoverage;
 use crate::session_evidence::capture_quality::{
     CaptureDiagnostics, CapturePercent, CapturePercentBasis, CaptureQualityReport,
     project_capture_quality,
 };
+use agenturm_store::Store;
 
 pub const CAPTURE_DIAGNOSTICS_SCHEMA_VERSION: u16 = 1;
+pub const DEFAULT_CAPTURE_DIAGNOSTICS_LIMIT: usize = 2048;
+pub const MAX_CAPTURE_DIAGNOSTICS_LIMIT: usize = 16_384;
+
+/// Opt-in CLI options for the bounded, metadata-only capture diagnostics view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureDiagnosticsOptions {
+    pub db: PathBuf,
+    pub json: bool,
+    pub limit: usize,
+}
+
+/// Read one bounded saved-history page and render capture-quality diagnostics.
+///
+/// This is an explicit operator-invoked, read-only report: it opens the store
+/// read-only, performs no collection, grants no content access, and never
+/// claims complete history or live provider parity. Source-to-provider links
+/// are intentionally absent unless supplied by a caller that owns that exact
+/// mapping; bundled capability descriptors are still summarized.
+pub fn execute_capture_diagnostics(options: &CaptureDiagnosticsOptions) -> Result<String, String> {
+    if options.limit == 0 || options.limit > MAX_CAPTURE_DIAGNOSTICS_LIMIT {
+        return Err(format!(
+            "--limit must be between 1 and {MAX_CAPTURE_DIAGNOSTICS_LIMIT}"
+        ));
+    }
+    let store = Store::open_read_only(&options.db)
+        .map_err(|error| format!("open existing store failed: {error}"))?;
+    let page = store
+        .query_observations(&ObservationQuery::latest(options.limit))
+        .map_err(|error| format!("read observations failed: {error}"))?;
+    let snapshot = Snapshot {
+        observations: page.observations,
+        observations_truncated: page.has_more,
+        history_snapshot_id: page.snapshot_id,
+        ..Snapshot::default()
+    };
+    let capability = crate::capability_report::bundled_report()
+        .map_err(|error| format!("capability descriptors unavailable: {error}"))?;
+    let report = capture_diagnostics(
+        &snapshot,
+        &CaptureDiagnostics::default(),
+        Some(&capability),
+        &BTreeMap::new(),
+    );
+    if options.json {
+        report.to_json_pretty()
+    } else {
+        Ok(report.render_text())
+    }
+}
 
 const SCOPE_NOTE: &str = "Per-source saved-history diagnostics only; no global health or complete-history claim, no live-parity claim, and no capture or content-grant change.";
 const CAPABILITY_NOTE: &str = "Qualification provenance comes from registered provider descriptors only; synthetic-only is not live-qualified and no descriptor implies live parity for a source or current capture.";

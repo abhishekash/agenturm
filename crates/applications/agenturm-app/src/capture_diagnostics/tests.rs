@@ -963,3 +963,42 @@ fn configured_synthetic_harness_and_privacy_replay_are_deterministic() {
         Ok(())
     );
 }
+
+#[test]
+fn cli_report_reads_saved_history_and_never_claims_global_health() {
+    use agenturm_kernel::ObservationStore;
+    let path = std::env::temp_dir().join(format!(
+        "agenturm-capture-diagnostics-cli-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut store = Store::open(&path).unwrap();
+        let rows = vec![check(SOURCE, "cli-check", 10)];
+        store.commit(SOURCE, None, "loaded", &rows).unwrap();
+    }
+    let options = CaptureDiagnosticsOptions {
+        db: path.clone(),
+        json: true,
+        limit: 64,
+    };
+    let json = execute_capture_diagnostics(&options).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["metadata_only"], true);
+    assert_eq!(value["global_history_complete"], false);
+    assert_eq!(value["side_effects"]["capture_enabled"], false);
+    assert!(
+        value["sources"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
+    let text = execute_capture_diagnostics(&CaptureDiagnosticsOptions {
+        db: path.clone(),
+        json: false,
+        limit: 64,
+    })
+    .unwrap();
+    assert!(text.contains("Agenturm capture diagnostics"), "{text}");
+    assert!(text.contains("capture enabled: no"), "{text}");
+    let _ = std::fs::remove_file(&path);
+}
