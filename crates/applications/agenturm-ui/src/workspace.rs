@@ -1797,6 +1797,12 @@ impl Workspace {
             if !page.progressive || !matches!(self.pending, Some(Change::DecisionHome)) {
                 return false;
             }
+            // Very small bounded pages reach complete evidence almost
+            // immediately. Keep the loading frame until that full response
+            // instead of flashing a pending-evidence summary first.
+            if page.sessions_loaded <= 4 {
+                return false;
+            }
             self.apply_decision_home_progress(*page);
             return true;
         }
