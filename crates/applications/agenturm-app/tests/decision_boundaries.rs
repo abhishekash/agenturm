@@ -40,9 +40,7 @@ use agenturm_ui::LoadedView;
 use agenturm_ui::decision_privacy::{
     AccessBinding, AccessKind, PrivacyContext, PrivacyGuidance, PrivacyNotice, SensitiveAccess,
 };
-use agenturm_ui::evidence_inbox::decision_home::{
-    DecisionHomeInput, DecisionHomePresenter,
-};
+use agenturm_ui::evidence_inbox::decision_home::{DecisionHomeInput, DecisionHomePresenter};
 use agenturm_ui::evidence_inbox::{
     InboxAvailability, InboxCatalog, InboxNativeReturn, InboxOwner, InboxPresentation,
     InboxRouteLookup, InboxUnauthorizedReason,
@@ -87,8 +85,10 @@ const ARTIFACT_PRODUCER_BATCH_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../test-support/fixtures/artifact_revision/producer_batch.json"
 ));
-const PRIVACY_DOC: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/privacy.md"));
+const PRIVACY_DOC: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../docs/privacy.md"
+));
 
 const PI_PROMPT_CANARY: &str = "boundary-pi-prompt-canary-not-for-display";
 const PI_EDIT_OLD_CANARY: &str = "boundary-pi-edit-old-canary";
@@ -402,12 +402,7 @@ fn manifest_canary_marker() -> String {
 // Decision summary / UI boundary helpers
 // ---------------------------------------------------------------------------
 
-fn exact_scope(
-    source: &str,
-    session: &str,
-    worker: Option<&str>,
-    turn: &str,
-) -> ExceptionScope {
+fn exact_scope(source: &str, session: &str, worker: Option<&str>, turn: &str) -> ExceptionScope {
     ExceptionScope {
         source_id: ExtensionId::parse(source).expect("valid source ID"),
         session_id: Some(session.to_owned()),
@@ -416,7 +411,12 @@ fn exact_scope(
     }
 }
 
-fn fact_for(scope: &ExceptionScope, event_id: &str, operation_id: Option<&str>, at: u64) -> FactRef {
+fn fact_for(
+    scope: &ExceptionScope,
+    event_id: &str,
+    operation_id: Option<&str>,
+    at: u64,
+) -> FactRef {
     FactRef {
         source_id: scope.source_id.clone(),
         session_id: scope.session_id.clone(),
@@ -607,9 +607,8 @@ fn pi_file_proof(path: &Path) -> (String, String) {
         .position(|byte| *byte == b'\n')
         .map_or(bytes.len(), |index| index + 1);
     let header_digest = sha256_hex(&bytes[..header_end]);
-    let generation = sha256_hex(
-        format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes(),
-    );
+    let generation =
+        sha256_hex(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
     let cursor = format!(
         "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
         metadata.dev(),
@@ -773,10 +772,7 @@ fn content_command(
         "harness.pi".to_owned(),
     ];
     if action != "revoke" {
-        args.extend([
-            "--config".to_owned(),
-            path_text(&fixture.config).to_owned(),
-        ]);
+        args.extend(["--config".to_owned(), path_text(&fixture.config).to_owned()]);
     }
     args.extend(extra.iter().map(|value| (*value).to_owned()));
     run_cli_owned(home, &args)
@@ -929,9 +925,11 @@ fn configured_synthetic_plugin_registers_and_remote_capability_stays_unsupported
     let page: Value = serde_json::from_str(&query_json).expect("query JSON");
     let observations = page["observations"].as_array().expect("query observations");
     assert_eq!(observations.len(), 7);
-    assert!(observations.iter().all(|row| {
-        row["harness_id"] == fixture.source_id
-    }));
+    assert!(
+        observations
+            .iter()
+            .all(|row| { row["harness_id"] == fixture.source_id })
+    );
 
     let review = run_cli(
         scratch.path(),
@@ -1057,11 +1055,7 @@ fn legacy_archive_is_preserved_and_old_history_stays_readable() {
     assert_eq!(decoded_again, summary);
 
     let source_id = legacy.source_id.clone();
-    let rows = decoded_batch(
-        &legacy.legacy_observation_batch.to_string(),
-        &source_id,
-        5,
-    );
+    let rows = decoded_batch(&legacy.legacy_observation_batch.to_string(), &source_id, 5);
     let snapshot = snapshot_from_plugin(
         "fixture.decision-home.legacy",
         "capability.decision-home.legacy",
@@ -1079,10 +1073,11 @@ fn legacy_archive_is_preserved_and_old_history_stays_readable() {
             .query_observations(&ObservationQuery::latest(10))
             .expect("query legacy history");
         assert_eq!(page.observations.len(), 5);
-        assert!(page
-            .observations
-            .iter()
-            .all(|row| row.harness_id.as_str() == source_id));
+        assert!(
+            page.observations
+                .iter()
+                .all(|row| row.harness_id.as_str() == source_id)
+        );
         assert!(page.observations.iter().any(|row| {
             row.event_id == "legacy-check-1"
                 && row.revision == 1
@@ -1173,7 +1168,11 @@ fn legacy_archive_is_preserved_and_old_history_stays_readable() {
     assert_output_clean("legacy export", &exported, &forbidden);
     for name in ["review.json", "review.md", "review.html"] {
         let text = fs::read_to_string(export_dir.join(name)).expect("read legacy export file");
-        assert_forbidden_absent(&format!("legacy export {name}"), text.as_bytes(), &forbidden);
+        assert_forbidden_absent(
+            &format!("legacy export {name}"),
+            text.as_bytes(),
+            &forbidden,
+        );
     }
 }
 
@@ -1238,10 +1237,12 @@ fn cross_source_reused_ids_never_join_by_session_worker_turn_or_operation() {
         (rows, text)
     };
     let (rows_a, text_a) = query_source(&source_a);
-    assert!(rows_a
-        .iter()
-        .all(|row| row["harness_id"] == source_a));
-    assert!(rows_a.iter().any(|row| row["event_id"] == "st-check-alpha-failed"));
+    assert!(rows_a.iter().all(|row| row["harness_id"] == source_a));
+    assert!(
+        rows_a
+            .iter()
+            .any(|row| row["event_id"] == "st-check-alpha-failed")
+    );
     assert!(!text_a.contains("st-check-beta-passed"));
     let (rows_b, text_b) = query_source(&source_b);
     assert_eq!(rows_b.len(), 1);
@@ -1273,11 +1274,13 @@ fn cross_source_reused_ids_never_join_by_session_worker_turn_or_operation() {
     };
     let (text_a, receipt_a) = review_source(&source_a);
     assert_eq!(receipt_a["scope"]["source_id"], source_a);
-    assert!(receipt_a["observations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|row| row["harness_id"] == source_a));
+    assert!(
+        receipt_a["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["harness_id"] == source_a)
+    );
     assert!(!text_a.contains("st-check-beta-passed"));
     let (text_b, receipt_b) = review_source(&source_b);
     assert_eq!(receipt_b["scope"]["source_id"], source_b);
@@ -1289,8 +1292,20 @@ fn cross_source_reused_ids_never_join_by_session_worker_turn_or_operation() {
     let scope_a = exact_scope(&source_a, session, Some(worker), turn);
     let scope_b = exact_scope(&source_b, session, Some(worker), turn);
     let summaries = vec![
-        summary_with_check(&scope_a, 1_798_621_320_000_000_000, CheckResult::Failed, "st-check-alpha-failed", operation),
-        summary_with_check(&scope_b, 1_798_621_320_000_000_000, CheckResult::Passed, "st-check-beta-passed", operation),
+        summary_with_check(
+            &scope_a,
+            1_798_621_320_000_000_000,
+            CheckResult::Failed,
+            "st-check-alpha-failed",
+            operation,
+        ),
+        summary_with_check(
+            &scope_b,
+            1_798_621_320_000_000_000,
+            CheckResult::Passed,
+            "st-check-beta-passed",
+            operation,
+        ),
     ];
     let reduction = reduce_exception_candidates(&summaries, &[], false);
     let candidate_a = reduction
@@ -1311,21 +1326,27 @@ fn cross_source_reused_ids_never_join_by_session_worker_turn_or_operation() {
         &source_a,
         session,
         Some(worker),
-        InboxOwner::new("Shared title A", Some("Project A"), "Runtime A", Some("Blue A")),
+        InboxOwner::new(
+            "Shared title A",
+            Some("Project A"),
+            "Runtime A",
+            Some("Blue A"),
+        ),
     );
     catalog.insert_owner(
         &source_b,
         session,
         Some(worker),
-        InboxOwner::new("Shared title B", Some("Project B"), "Runtime B", Some("Blue B")),
+        InboxOwner::new(
+            "Shared title B",
+            Some("Project B"),
+            "Runtime B",
+            Some("Blue B"),
+        ),
     );
     let routes = InboxRouteLookup::default();
-    let input = DecisionHomeInput::from_reduction(
-        &reduction,
-        &catalog,
-        &routes,
-        InboxAvailability::Ready,
-    );
+    let input =
+        DecisionHomeInput::from_reduction(&reduction, &catalog, &routes, InboxAvailability::Ready);
     let presenter = DecisionHomePresenter::new(input);
     assert_eq!(presenter.view().rows().len(), 2);
     let queue_items = presenter.navigation().queue().items().collect::<Vec<_>>();
@@ -1366,20 +1387,24 @@ fn restricted_permissions_withhold_raw_cause_and_unsupported_remote_routes() {
     let source = fixture.source_id.clone();
     let session = "session-restricted-boundary";
     let raw_reason = "BOUNDARY_RAW_CAUSE_CANARY must not be disclosed";
-    let worker_scope = exact_scope(&source, session, Some("worker-restricted"), "turn-restricted");
+    let worker_scope = exact_scope(
+        &source,
+        session,
+        Some("worker-restricted"),
+        "turn-restricted",
+    );
     let pending_scope = exact_scope(&source, session, Some("worker-pending"), "turn-pending");
     let failed_summary = summary_failed_with_raw_reason(&worker_scope, 100, raw_reason);
     let capture = permission_denied_capture(&source, session);
 
     let mut pending = base_summary(&pending_scope, 90);
-    pending.pending_request = SummaryValue::Known(
-        agenturm_kernel::work_summary::PendingRequestSummary {
+    pending.pending_request =
+        SummaryValue::Known(agenturm_kernel::work_summary::PendingRequestSummary {
             kind: None,
             reason: agenturm_kernel::work_summary::PendingRequestReason::Approval,
             seen: Some(false),
             fact: fact_for(&pending_scope, "pending-request", None, 90),
-        },
-    );
+        });
 
     let reduction = reduce_exception_candidates(&[failed_summary, pending], &[capture], false);
     let failed = reduction
@@ -1436,12 +1461,8 @@ fn restricted_permissions_withhold_raw_cause_and_unsupported_remote_routes() {
         InboxNativeReturn::UnsupportedSource,
     );
 
-    let input = DecisionHomeInput::from_reduction(
-        &reduction,
-        &catalog,
-        &routes,
-        InboxAvailability::Ready,
-    );
+    let input =
+        DecisionHomeInput::from_reduction(&reduction, &catalog, &routes, InboxAvailability::Ready);
     let presenter = DecisionHomePresenter::new(input);
     let queue_items = presenter.navigation().queue().items().collect::<Vec<_>>();
     assert!(!queue_items.is_empty());
@@ -1463,33 +1484,54 @@ fn restricted_permissions_withhold_raw_cause_and_unsupported_remote_routes() {
         .iter()
         .find(|item| item.scope == pending_scope)
         .expect("pending queue item");
-    assert_eq!(pending_item.native_return, InboxNativeReturn::UnavailablePlatform { copy_fallback: false });
+    assert_eq!(
+        pending_item.native_return,
+        InboxNativeReturn::UnavailablePlatform {
+            copy_fallback: false
+        }
+    );
     assert!(!pending_item.action.kind.is_verified_native_return());
     assert!(!pending_item.action.kind.is_copy_only());
     assert_eq!(pending_item.action.label, "Read the request");
-    assert!(pending_item.route_note.is_none() || !pending_item.route_note.as_deref().unwrap().contains(raw_reason));
+    assert!(
+        pending_item.route_note.is_none()
+            || !pending_item
+                .route_note
+                .as_deref()
+                .unwrap()
+                .contains(raw_reason)
+    );
 
     let failed_item = queue_items
         .iter()
         .find(|item| item.scope == worker_scope)
         .expect("failed queue item");
-    assert_eq!(failed_item.native_return, InboxNativeReturn::UnsupportedSource);
+    assert_eq!(
+        failed_item.native_return,
+        InboxNativeReturn::UnsupportedSource
+    );
     assert!(!failed_item.action.kind.is_verified_native_return());
     assert!(!failed_item.action.kind.is_copy_only());
     assert!(!failed_item.reason.contains(raw_reason));
 
     let capture_item = queue_items
         .iter()
-        .find(|item| item.scope.session_id.as_deref() == Some(session) && item.scope.worker_id.is_none())
+        .find(|item| {
+            item.scope.session_id.as_deref() == Some(session) && item.scope.worker_id.is_none()
+        })
         .expect("capture permission denied candidate");
-    assert!(capture_item
-        .notes
-        .iter()
-        .any(|note| note.contains("Permission denied limits capture")));
-    assert!(!capture_item
-        .notes
-        .iter()
-        .any(|note| note.contains(raw_reason)));
+    assert!(
+        capture_item
+            .notes
+            .iter()
+            .any(|note| note.contains("Permission denied limits capture"))
+    );
+    assert!(
+        !capture_item
+            .notes
+            .iter()
+            .any(|note| note.contains(raw_reason))
+    );
     assert!(!format!("{:?}", presenter.view()).contains(raw_reason));
     assert!(!format!("{:?}", presenter).contains(raw_reason));
 
@@ -1510,10 +1552,12 @@ fn restricted_permissions_withhold_raw_cause_and_unsupported_remote_routes() {
         }
     );
     assert!(unauthorized.view().is_empty());
-    assert!(unauthorized
-        .view()
-        .empty_message()
-        .contains("Permission denied"));
+    assert!(
+        unauthorized
+            .view()
+            .empty_message()
+            .contains("Permission denied")
+    );
     let unauthorized_debug = format!("{:?}", unauthorized.view());
     assert!(!unauthorized_debug.contains(raw_reason));
     assert!(!unauthorized_debug.contains("Restricted task"));
@@ -1607,7 +1651,10 @@ fn r1_artifact_identity_replays_through_configured_plugin_store_and_review() {
         scope["selected_artifact"]["revision"],
         format!("sha256:{}", "a".repeat(64))
     );
-    assert_eq!(scope["artifact_links"][0]["fact"]["event_id"], "check-pass-a");
+    assert_eq!(
+        scope["artifact_links"][0]["fact"]["event_id"],
+        "check-pass-a"
+    );
     assert_eq!(scope["artifact_links"][0]["link_state"], "exact");
     assert_eq!(
         scope["artifact_links"][0]["verdict"],
@@ -1631,10 +1678,7 @@ fn r1_artifact_identity_replays_through_configured_plugin_store_and_review() {
             observed_at_unix_ns: 100,
             kind: ObservationKind::ArtifactRevision(ArtifactRevisionObservation {
                 artifact_kind: "workspace".into(),
-                revision: ArtifactRevisionValue::Known(format!(
-                    "sha256:{}",
-                    "d".repeat(64)
-                )),
+                revision: ArtifactRevisionValue::Known(format!("sha256:{}", "d".repeat(64))),
                 origin: ArtifactOrigin::ProducerDeclared,
                 linked_fact: None,
             }),
@@ -1686,9 +1730,10 @@ fn r1_artifact_identity_replays_through_configured_plugin_store_and_review() {
         negative["revision_verification"]["current_worktree_verified"],
         json!(false)
     );
-    assert!(negative["revision_verification"]["scopes"][0]["artifact_links"][0]
-        ["link_state"]
-        == "missing");
+    assert!(
+        negative["revision_verification"]["scopes"][0]["artifact_links"][0]["link_state"]
+            == "missing"
+    );
 }
 
 #[test]
@@ -1825,7 +1870,10 @@ fn native_prompt_access_survives_tool_grant_revocation_and_matches_r3() {
     let preview_after_text = ok_stdout("prompt preview after revoke", &preview_after);
     assert!(preview_after_text.contains(PI_PROMPT_CANARY));
     assert_eq!(enabled_content_grants(&fixture.db), 0);
-    assert!(fixture.source_file.is_file(), "revocation must not erase native logs");
+    assert!(
+        fixture.source_file.is_file(),
+        "revocation must not erase native logs"
+    );
     let history_after_revoke = run_cli(
         scratch.path(),
         &["query", "--db", path_text(&fixture.db), "--limit", "10"],
@@ -1849,8 +1897,7 @@ fn native_prompt_access_survives_tool_grant_revocation_and_matches_r3() {
     assert_output_clean("source revoke", &source_revoke, &prompt);
     assert!(source_revoke_text.contains("revoked"));
     assert_eq!(enabled_content_grants(&fixture.db), 0);
-    let after_source_revoke_tool =
-        content_command(scratch.path(), &fixture, "preview", &tool_refs);
+    let after_source_revoke_tool = content_command(scratch.path(), &fixture, "preview", &tool_refs);
     assert!(!after_source_revoke_tool.status.success());
     assert_output_clean(
         "tool preview after source revoke",
@@ -1870,8 +1917,10 @@ fn native_prompt_access_survives_tool_grant_revocation_and_matches_r3() {
             "0",
         ],
     );
-    let preview_after_source_revoke_text =
-        ok_stdout("prompt preview after source revoke", &preview_after_source_revoke);
+    let preview_after_source_revoke_text = ok_stdout(
+        "prompt preview after source revoke",
+        &preview_after_source_revoke,
+    );
     assert!(preview_after_source_revoke_text.contains(PI_PROMPT_CANARY));
     assert_eq!(enabled_content_grants(&fixture.db), 0);
 
@@ -1884,7 +1933,10 @@ fn native_prompt_access_survives_tool_grant_revocation_and_matches_r3() {
         binding: binding.clone(),
     };
     let notice = PrivacyNotice::for_access(&access);
-    assert_eq!(notice.context(), PrivacyContext::from_access(AccessKind::Revoke));
+    assert_eq!(
+        notice.context(),
+        PrivacyContext::from_access(AccessKind::Revoke)
+    );
     assert!(notice.strip_visible() && !notice.details_open());
     let revoke_guidance = guidance_text(notice.context().guidance());
     for expected in [
@@ -1993,10 +2045,7 @@ fn export_preview_refusal_and_no_overwrite_are_enforced() {
 
     let export_dir = scratch.path().join("export-new");
     let mut args = review_prefix("markdown");
-    args.extend([
-        "--output".to_owned(),
-        path_text(&export_dir).to_owned(),
-    ]);
+    args.extend(["--output".to_owned(), path_text(&export_dir).to_owned()]);
     let exported = run_cli_owned(scratch.path(), &args);
     let exported_text = ok_stdout("review export", &exported);
     assert_output_clean("review export", &exported, &forbidden);
@@ -2033,7 +2082,10 @@ fn export_preview_refusal_and_no_overwrite_are_enforced() {
     );
 
     let collision = run_cli_owned(scratch.path(), &args);
-    assert!(!collision.status.success(), "existing export must be refused");
+    assert!(
+        !collision.status.success(),
+        "existing export must be refused"
+    );
     assert_output_clean("review export collision", &collision, &forbidden);
     for name in names {
         assert_eq!(
@@ -2051,24 +2103,15 @@ fn export_preview_refusal_and_no_overwrite_are_enforced() {
     let existing_file = scratch.path().join("existing-output");
     fs::write(&existing_file, b"keep existing bytes").unwrap();
     let mut existing_args = review_prefix("json");
-    existing_args.extend([
-        "--output".to_owned(),
-        path_text(&existing_file).to_owned(),
-    ]);
+    existing_args.extend(["--output".to_owned(), path_text(&existing_file).to_owned()]);
     let existing_result = run_cli_owned(scratch.path(), &existing_args);
     assert!(!existing_result.status.success());
     assert_output_clean("review export existing file", &existing_result, &forbidden);
-    assert_eq!(
-        fs::read(&existing_file).unwrap(),
-        b"keep existing bytes"
-    );
+    assert_eq!(fs::read(&existing_file).unwrap(), b"keep existing bytes");
 
     let missing_parent = scratch.path().join("missing-parent").join("child");
     let mut missing_args = review_prefix("json");
-    missing_args.extend([
-        "--output".to_owned(),
-        path_text(&missing_parent).to_owned(),
-    ]);
+    missing_args.extend(["--output".to_owned(), path_text(&missing_parent).to_owned()]);
     let missing_result = run_cli_owned(scratch.path(), &missing_args);
     assert!(!missing_result.status.success());
     assert_output_clean("review export missing parent", &missing_result, &forbidden);
@@ -2143,7 +2186,9 @@ fn expired_snapshots_and_decision_baselines_fail_closed_without_private_text() {
                 result: "passed".into(),
             },
         };
-        store.commit(source, None, "expired-cursor-1", &[old]).unwrap();
+        store
+            .commit(source, None, "expired-cursor-1", &[old])
+            .unwrap();
         store
             .commit(source, Some("expired-cursor-1"), "expired-cursor-2", &[new])
             .unwrap();
@@ -2207,18 +2252,19 @@ fn expired_snapshots_and_decision_baselines_fail_closed_without_private_text() {
     let expired = compute_decision_delta(DecisionCursorInput::Expired, &current);
     assert_eq!(expired.coverage.status, DecisionDeltaStatus::CursorExpired);
     assert!(expired.coverage.is_partial());
-    assert!(expired
-        .coverage
-        .has_reason(DecisionDeltaReason::CursorExpired));
+    assert!(
+        expired
+            .coverage
+            .has_reason(DecisionDeltaReason::CursorExpired)
+    );
     assert_eq!(expired.total_count(), 0);
     assert!(expired.new_waits.is_empty());
-    let rebased = expired.next_cursor.expect("expired baseline rebaseline cursor");
+    let rebased = expired
+        .next_cursor
+        .expect("expired baseline rebaseline cursor");
     assert!(rebased.is_valid());
     let continued = compute_decision_delta(DecisionCursorInput::Trusted(rebased), &current);
-    assert_eq!(
-        continued.coverage.status,
-        DecisionDeltaStatus::Continuing
-    );
+    assert_eq!(continued.coverage.status, DecisionDeltaStatus::Continuing);
     assert_eq!(continued.total_count(), 0);
 }
 
@@ -2325,15 +2371,47 @@ fn unauthorized_synthetic_text_never_reaches_terminal_clipboard_diagnostics_or_e
         "json",
     ];
     let terminal_cases: Vec<(&str, Vec<&str>, bool)> = vec![
-        ("query", vec!["query", "--db", db_text, "--limit", "100"], true),
-        ("attention", vec!["attention", "status", "--db", db_text], true),
-        ("cockpit-once-text", vec!["cockpit", "--once", "--db", db_text], true),
-        ("cockpit-once-json", vec!["cockpit", "--once", "--json", "--db", db_text], true),
-        ("capture-diagnostics-text", vec!["capture-diagnostics", "--db", db_text], true),
-        ("capture-diagnostics-json", vec!["capture-diagnostics", "--json", "--db", db_text], true),
+        (
+            "query",
+            vec!["query", "--db", db_text, "--limit", "100"],
+            true,
+        ),
+        (
+            "attention",
+            vec!["attention", "status", "--db", db_text],
+            true,
+        ),
+        (
+            "cockpit-once-text",
+            vec!["cockpit", "--once", "--db", db_text],
+            true,
+        ),
+        (
+            "cockpit-once-json",
+            vec!["cockpit", "--once", "--json", "--db", db_text],
+            true,
+        ),
+        (
+            "capture-diagnostics-text",
+            vec!["capture-diagnostics", "--db", db_text],
+            true,
+        ),
+        (
+            "capture-diagnostics-json",
+            vec!["capture-diagnostics", "--json", "--db", db_text],
+            true,
+        ),
         ("doctor-text", vec!["doctor", "--db", db_text], false),
-        ("doctor-json", vec!["doctor", "--json", "--db", db_text], false),
-        ("review-configured-text", configured_review_text.to_vec(), true),
+        (
+            "doctor-json",
+            vec!["doctor", "--json", "--db", db_text],
+            false,
+        ),
+        (
+            "review-configured-text",
+            configured_review_text.to_vec(),
+            true,
+        ),
         ("review-legacy-json", legacy_review_args.to_vec(), true),
     ];
     for (label, args, require_success) in &terminal_cases {
@@ -2365,7 +2443,11 @@ fn unauthorized_synthetic_text_never_reaches_terminal_clipboard_diagnostics_or_e
         args[12] = format;
         let output = run_cli(scratch.path(), &args);
         assert!(output.status.success(), "review preview {format} failed");
-        assert_output_clean(&format!("review preview {format}"), &output, &forbidden_values);
+        assert_output_clean(
+            &format!("review preview {format}"),
+            &output,
+            &forbidden_values,
+        );
     }
 
     // Clipboard-bound derived text: Review receipt text (used by Review copy)
@@ -2432,10 +2514,7 @@ fn unauthorized_synthetic_text_never_reaches_terminal_clipboard_diagnostics_or_e
             path_text(&dir).to_owned(),
         ];
         if source == configured.source_id {
-            args.extend([
-                "--worker-id".to_owned(),
-                "worker-alpha-1".to_owned(),
-            ]);
+            args.extend(["--worker-id".to_owned(), "worker-alpha-1".to_owned()]);
         }
         let output = run_cli_owned(scratch.path(), &args);
         assert!(
@@ -2467,7 +2546,12 @@ fn unauthorized_synthetic_text_never_reaches_terminal_clipboard_diagnostics_or_e
     // Privacy notice guidance/debug state has no private access binding text.
     let binding = canary_binding("BOUNDARY_CHANNEL_CANARY");
     let canaries = binding_values(&binding);
-    for kind in [AccessKind::Grant, AccessKind::Deny, AccessKind::Revoke, AccessKind::Preview] {
+    for kind in [
+        AccessKind::Grant,
+        AccessKind::Deny,
+        AccessKind::Revoke,
+        AccessKind::Preview,
+    ] {
         let notice = PrivacyNotice::for_access(&SensitiveAccess {
             kind,
             binding: binding.clone(),
