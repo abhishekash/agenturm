@@ -15,6 +15,7 @@ pub use attention_native::NativeOptions as NativeAttentionOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod broker_cli;
 pub mod capability_report;
+pub mod capture_diagnostics;
 mod cockpit_host;
 mod cockpit_startup;
 mod cockpit_workflows;
