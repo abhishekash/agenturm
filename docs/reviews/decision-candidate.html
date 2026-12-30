@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decision-first Home local candidate validation (F1)</title>
+<style>
+:root{color-scheme:light dark;--bg:#ffffff;--fg:#18242c;--muted:#4f6170;--line:#b8c6ce;--panel:#f1f5f7;--accent:#075891;--warn:#6d2c17;--warn-bg:#f7ebe6}
+@media(prefers-color-scheme:dark){:root{--bg:#111a21;--fg:#e7eff4;--muted:#a9bac5;--line:#42535f;--panel:#19262f;--accent:#8fd3ff;--warn:#f3c9b8;--warn-bg:#3a2620}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:1rem/1.58 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:88rem;margin:0 auto;padding:clamp(1rem,3vw,2.5rem)}
+h1,h2,h3,h4{line-height:1.22}h1{margin-top:0;font-size:clamp(1.7rem,3.2vw,2.5rem)}h2{margin-top:2.2rem;padding-top:.75rem;border-top:1px solid var(--line)}h3{margin-top:1.6rem}
+p,li{max-width:98ch}a{color:var(--accent);overflow-wrap:anywhere}strong{font-weight:700}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--panel);padding:.08em .28em;border-radius:.25rem;overflow-wrap:anywhere}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:.45rem;padding:.9rem 1rem;overflow-x:auto}
+pre code{background:none;padding:0;white-space:pre}
+table{border-collapse:collapse;width:100%;min-width:42rem;font-size:.93rem}thead{background:var(--panel)}
+th,td{padding:.5rem .65rem;border:1px solid var(--line);text-align:left;vertical-align:top}
+.table-wrap,.md-table{overflow-x:auto;margin:1rem 0}table{min-width:44rem}
+blockquote{margin:1rem 0;padding:.4rem 1rem;border-left:.25rem solid var(--warn);background:var(--warn-bg)}
+hr{border:0;border-top:1px solid var(--line);margin:2rem 0}
+footer{margin-top:2.5rem;border-top:1px solid var(--line);padding-top:1rem;color:var(--muted)}
+@media(max-width:52rem){main{padding:.85rem}h1{font-size:1.7rem}h2{font-size:1.3rem}th,td{padding:.4rem}}
+@media print{body{background:#fff;color:#000}main{max-width:none;padding:0}table{min-width:0}.table-wrap,.md-table{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<h1>Decision-first Home local candidate validation (F1)</h1>
+<p><strong>Report date:</strong> 2026-12-30<br />
+<strong>Ticket:</strong> <code>agenturm-8gr.32</code> (F1 · Freeze and validate local candidate)<br />
+<strong>Base:</strong> <code>9d65937daff73dcfde59098bef606e9613b1aa3f</code> (evidence-review-orchestrator)<br />
+<strong>Validated candidate SHA:</strong> <code>c0471b5787b8ed571958671ea87e66ae04cf15c2</code><br />
+<strong>Integration branch:</strong> <code>decision-home/agenturm-8gr</code> (local only; worktree <code>/home/abhishekash/abhi-codes/agentic/agenturm-decision-home/wt-integration</code>)<br />
+<strong>Scope:</strong> Local candidate qualification on Linux. No push, PR, remote action, release, main merge, website/profile edit, or manual/later-gate dispatch was performed. This report is committed as a docs-only follow-up after the validated product/test SHA.</p>
+<h2>Status at a glance</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Result</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Formatting and lint</td>
+<td><strong>PASS</strong></td>
+<td><code>cargo fmt --all -- --check</code>; workspace <code>cargo clippy --all-targets --locked -- -D warnings</code></td>
+</tr>
+<tr>
+<td>Locked workspace tests</td>
+<td><strong>PASS</strong></td>
+<td><code>cargo test --workspace --locked</code> with runtime binaries present: <strong>2915 passed, 0 failed, 30 ignored</strong>; 6 ignored real-PTY tests rerun separately and passed</td>
+</tr>
+<tr>
+<td>E1 terminal journeys and recovery</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_acceptance.py</code> at <code>c0471b57</code>: <strong>132/132</strong> rows, 0 failed; required gates all 0</td>
+</tr>
+<tr>
+<td>E2 privacy and extension boundaries</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_boundaries</code> 9/9; R1 <code>decision_artifact_identity</code> 10/10; focused limits listed below</td>
+</tr>
+<tr>
+<td>E3 performance / responsiveness</td>
+<td><strong>OUTSTANDING GATE — FAIL</strong></td>
+<td>All eight startup/RSS regression metrics fail; hidden background refresh and stale decision view also fail; <strong>release disposition BLOCKED</strong></td>
+</tr>
+<tr>
+<td>E4 user guide and rollback docs</td>
+<td><strong>PASS</strong></td>
+<td>README/docs Markdown + self-contained HTML; relative links resolve; synthetic examples; candidate keys verified</td>
+</tr>
+<tr>
+<td>E5 operator trial kit</td>
+<td><strong>PASS (wiring only)</strong></td>
+<td><code>decision_trial.py self-check</code> and disposable smoke pass; synthetic only; <strong>no participant results</strong></td>
+</tr>
+<tr>
+<td>R2 compatibility drift check</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_compatibility.py --check</code>; 0 live-qualified cells; descriptor inputs unchanged from R2 base</td>
+</tr>
+<tr>
+<td>Human/live gates (F2, F3)</td>
+<td><strong>NOT RUN</strong></td>
+<td>Manual tickets <code>agenturm-8gr.33</code> and <code>agenturm-8gr.34</code> remain open and untouched</td>
+</tr>
+<tr>
+<td>Later follow-ons (P1–P4)</td>
+<td><strong>UNTOUCHED</strong></td>
+<td><code>agenturm-8gr.35</code>–<code>.37</code>, <code>.41</code> remain open; epic remains open</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Release disposition:</strong> this is a <strong>local candidate only</strong>. Do not describe it as ready for release, expansion, or productivity benefit. E3's pre-registered startup/RSS gate fails on all eight metrics and its background-refresh/stale-view blocker is unresolved; F2/F3 human and native evidence is absent, and R2 still reports <strong>0 live-qualified</strong> cells.</p>
+<h2>Automated blockers and outstanding gates</h2>
+<p>These are not hidden or waived:</p>
+<ol>
+<li>
+<p><strong>Startup/RSS regression (E3, pre-registered gate FAIL).</strong> On matched small/large release builds (baseline <code>9d65937d</code> vs candidate <code>b744c61f</code>), all eight comparable metrics fail the &lt;=10% regression budget:</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Metric</th>
+<th style="text-align:right">Baseline</th>
+<th style="text-align:right">Candidate</th>
+<th style="text-align:right">Delta</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Small cold startup p50</td>
+<td style="text-align:right">15.56 ms</td>
+<td style="text-align:right">207.53 ms</td>
+<td style="text-align:right"><strong>+1233.5%</strong></td>
+</tr>
+<tr>
+<td>Small warm startup p95</td>
+<td style="text-align:right">15.38 ms</td>
+<td style="text-align:right">129.10 ms</td>
+<td style="text-align:right"><strong>+739.5%</strong></td>
+</tr>
+<tr>
+<td>Small cold RSS p50</td>
+<td style="text-align:right">15.49 MiB</td>
+<td style="text-align:right">23.23 MiB</td>
+<td style="text-align:right"><strong>+50.0%</strong></td>
+</tr>
+<tr>
+<td>Small warm RSS p95</td>
+<td style="text-align:right">15.92 MiB</td>
+<td style="text-align:right">23.39 MiB</td>
+<td style="text-align:right"><strong>+46.9%</strong></td>
+</tr>
+<tr>
+<td>Large cold startup p50</td>
+<td style="text-align:right">21.75 ms</td>
+<td style="text-align:right">1739.36 ms</td>
+<td style="text-align:right"><strong>+7896.7%</strong></td>
+</tr>
+<tr>
+<td>Large warm startup p95</td>
+<td style="text-align:right">23.90 ms</td>
+<td style="text-align:right">372.49 ms</td>
+<td style="text-align:right"><strong>+1458.8%</strong></td>
+</tr>
+<tr>
+<td>Large cold RSS p50</td>
+<td style="text-align:right">14.18 MiB</td>
+<td style="text-align:right">39.32 MiB</td>
+<td style="text-align:right"><strong>+177.3%</strong></td>
+</tr>
+<tr>
+<td>Large warm RSS p95</td>
+<td style="text-align:right">17.37 MiB</td>
+<td style="text-align:right">39.83 MiB</td>
+<td style="text-align:right"><strong>+129.3%</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>The scroll p95 (&lt;100 ms) and zero input-thread non-terminal reads gates <strong>pass</strong>; paused-collector isolation also passes. Full method, raw summaries, bootstrap CIs, and limitations are in <a href="decision-performance.md">decision-performance.md</a> (<a href="decision-performance.html">offline HTML</a>).</p>
+<p><strong>Failing path filed by E3:</strong> default startup <code>workspace.rs</code> → <code>app/lib.rs</code> → <code>decision_page.rs::load_decision_page</code> performs up to 24 sequential per-session observation reads × 500 rows plus enrichment before the first selectable row (<code>decision_page.rs</code> <code>read_session_observations</code> path), rather than publishing a progressive/bounded summary first. Startup logical reads rose to 16.04 MiB small / 79.25 MiB large. Resolution requires progressive first-row rendering and/or replacing sequential per-session reads with a bounded summary/index projection or lazy per-owner read, then remeasuring against pinned baseline.</p>
+</li>
+<li>
+<p><strong>Background roster refresh storm / stale decision Home (E3, proposed gates FAIL).</strong> While decision Home is active, the history watcher's roster wake still requests a full <code>Sessions(None)</code> roster refresh; <code>finish_refresh</code> applies it only to <code>self.agents</code> and never to decision Home, while decision Home refreshes only on explicit <code>R</code>. E3 measured hidden idle archive reads of <code>211,369 B/s</code> small / <code>572,628 B/s</code> large and <code>1.43 MB/s</code> during a paused-collector large window, plus <code>+2</code> FDs, versus near-zero baseline reads; code paths are <code>workspace.rs</code> <code>refresh_roster_if_due</code> / <code>finish_refresh</code> / <code>DecisionHome</code> request handling, and <code>DecisionLoader</code> remains unused dead code. Resolution requires suppressing roster refresh while decision Home is active and/or routing a generation-fenced wake into decision Home, then removing or wiring <code>DecisionLoader</code>.</p>
+</li>
+<li>
+<p><strong>Stock B8 workload parity for usage-only history.</strong> The stock <code>decision_load.py</code> adapter emits only usage observations; candidate decision Home then renders a capture-attention banner with no selectable decision row, so stock <code>wait_roster</code> times out. E3 used an identical decision-bearing lifecycle-at-end adapter for both builds and disclosed the wrapper change in full; bringing stock B8 to candidate parity (or making collection-attention items selectable) remains a follow-up blocker for the harness boundary.</p>
+</li>
+</ol>
+<p><strong>Measurement-to-final reconciliation:</strong> E3 measured release binaries built at D2 <code>b744c61f</code>. The validated final SHA <code>c0471b57</code> includes only post-D2 changes in formatting, clippy cleanup, docs/scripts/tests, classic-fallback privacy gating (the privacy strip now stays scoped to the decision-first shell so classic PTY expectations remain intact), the bookmark sidecar busy timeout, and E1/E5 tooling; the default decision-Home startup path and its load pattern are unchanged. E3's blocking findings therefore remain applicable, and no performance improvement at <code>c0471b57</code> is claimed. Automated acceptance and workspace tests were rerun at <code>c0471b57</code>; performance numbers were not re-collected on a new release build.</p>
+<h2>Human and live qualification gaps</h2>
+<ul>
+<li><strong>F2 real blinded developer pilot (<code>agenturm-8gr.33</code>) — not run.</strong> No participants, recruiting, diary entries, comparison scorecards, or productivity/speed claims exist. E5 only prepared a synthetic trial kit.</li>
+<li><strong>F3 native return on supported systems (<code>agenturm-8gr.34</code>) — not run.</strong> No native macOS/Windows terminal, pasteboard/OSC backend, real provider handoff, or live route verification was performed. Saved-history routes remain explicitly read-only fallback; no native command is auto-executed.</li>
+<li><strong>R2 live qualification remains zero.</strong> The bundled and configured descriptors report 6 providers / 78 cells with <strong>0 live-qualified</strong>, 48 synthetic-only, 15 unsupported, 15 unknown; release <code>0.3.32</code> (<code>rust-v0.3.32</code> @ <code>534cfb61</code>) remains 63 unknown. Kiro native permission capture remains unrun (<code>unknown</code>); no fixture was promoted to live support.</li>
+<li><strong>Scope limits unchanged:</strong> evaluation imports only, structural OTLP inspection only, no automatic instrumentation, experiment execution, CI substitute, or productivity guarantee. Native prompt reading on Linux/macOS remains independent of tool grants; revocation blocks tool payload kinds without erasing native logs/history; retention is logical deletion and not guaranteed secure erasure; exports are not redacted.</li>
+</ul>
+<h2>What the candidate contains</h2>
+<p>The decision-first Home is now the local default and surfaces <strong>who needs me</strong>, <strong>what changed</strong>, and <strong>what should I check</strong> from retained evidence, with:</p>
+<ul>
+<li>typed reuse of ER evidence contracts, exception candidates, revision verification, capture quality, workflow route, and evidence inbox;</li>
+<li>exact owner identity <code>(source, session, worker)</code> without title joins; separate lifecycle, verification, capture, coverage, stale/unknown/withheld states; no false green or duplicate failure counts;</li>
+<li>one-action <code>Enter</code> review chronology, <code>#</code> technical provenance behind the receipt, recovery grouping, and <code>Esc</code>/resize selection restoration;</li>
+<li>durable local review state in additive SQLite sidecar files (<code>&lt;history&gt;.decision_bookmarks.sqlite</code> and visit state) with monotonic cursors, bounded retention, read-only/damaged fail-closed state, and no observation-archive mutation;</li>
+<li>first-use privacy strip and <code>i</code> details scoped to the decision-first shell, export preview/refusal/no-overwrite guidance, and history/visits outside-history change summary;</li>
+<li>optional local tracing setup deferred until after useful Home content/status; explicit <code>--db</code> saved-history mode; classic escape hatch <code>AGENTURM_CLASSIC_HOME=1</code>; legacy opt-in <code>AGENTURM_EVIDENCE_INBOX=1</code>; remote/broker callers keep classic limited reader; existing permissions and no additional capture or command execution;</li>
+<li>updated README/user guide and rollback steps, R2 compatibility matrix, E3 performance report, and E5 synthetic trial kit.</li>
+</ul>
+<h2>Validation evidence at <code>c0471b57</code></h2>
+<h3>Build, format, lint, workspace tests</h3>
+<pre><code class="language-sh">cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+</code></pre>
+<ul>
+<li>Formatting: exit 0.</li>
+<li>Clippy (<code>-D warnings</code>): exit 0.</li>
+<li>Workspace tests: <strong>2915 passed, 0 failed, 30 ignored</strong> (log <code>/tmp/opencode/f1-workspace-test.log</code>). The run had the workspace runtime binaries built under the external target directory and the synthetic standalone fixture on <code>AGENTURM_RUNTIME_PLUGIN_HOST</code> / <code>AGENTURM_RUNTIME_*_ADAPTER</code> / <code>AGENTURM_RUNTIME_STANDALONE_ADAPTER</code> / <code>AGENTURM_TEST_PYTHON</code> (the same configured-collection runtime setup used by CI), so env-gated prompt/process tests ran rather than silently skipping. <code>agenturm 0.3.32</code>; candidate binary SHA-256 recorded in the E1 archive <code>61f165137791887abbb923d51a56e945a043b72022330c7fd501d86481ffe467</code> (acceptance JSON), plugin-host <code>bfb2105b906997f26dad60b76f6d119db942901d7e95afe9b32a96ed133b4beb</code>.</li>
+<li>6 ignored real-PTY tests were rerun explicitly and all passed: <code>attention</code> release/degraded/lifecycle (3/3) and <code>configured_collection</code> standalone/first-live/saved-agents (3/3).</li>
+<li>30 ignored entries remain in the workspace log: 6 are the explicit PTY tests above; the other 24 are opt-in benchmarks, full qualification/disk runners, child-process probes, and the manual macOS GUI fixture (e.g. <code>live_fixture_receipt_to_visible_roster_latency</code>, <code>reference_cockpit_under_ingest</code>, <code>write_manual_native_gui_fixture</code>). None were counted as passes.</li>
+</ul>
+<h3>E1 terminal journeys and recovery (final rerun)</h3>
+<pre><code class="language-sh">UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_acceptance.py \
+  --bin-dir /tmp/opencode/agenturm-8gr-target-integration/debug \
+  --expected-sha c0471b5787b8ed571958671ea87e66ae04cf15c2 \
+  --output-json /tmp/opencode/f1-decision-acceptance.json \
+  --output-md /tmp/opencode/f1-decision-acceptance.md
+</code></pre>
+<ul>
+<li><strong>132/132 rows passed, 0 failed</strong>: decision Home journey matrix 42/42 (7 scenarios × 3 sizes × 2 modes), classic baseline control 12/12 under <code>AGENTURM_CLASSIC_HOME=1</code>, ER-12 cockpit regression 54/54 under classic fallback, acceptance routes 24/24 across all sizes/modes.</li>
+<li>Required gates all <strong>0</strong>: <code>wrong_owner_jumps</code>, <code>false_verified_outcomes</code>, <code>broken_back</code>, <code>hidden_verification_gaps</code>, <code>raw_id_leaks_in_ordinary_views</code>; observed <code>broken_chronology</code>, <code>broken_recovery</code>, <code>broken_prompt_path</code>, <code>broken_failure_path</code>, <code>broken_return_path</code>, <code>unexpected_state_mutation</code> also 0; <code>gate_status: PASS</code>.</li>
+<li>Evidence class is <strong>automated synthetic PTY harness only</strong> (<code>is_human_result: false</code>, <code>is_live_qualified: false</code>, <code>participants: 0</code>, <code>live_qualified_cells: 0</code>). Worktree clean at pinned SHA; binary/version checked. The tracked E1 archive (<a href="../../scripts/usability/decision_acceptance.json"><code>scripts/usability/decision_acceptance.json</code></a> and <code>.md</code>) remains pinned to D2 <code>b744c61f</code>; the final rerun archive is kept outside the repository as raw evidence.</li>
+<li>E1 harness self-checks pass (<code>decision_journeys_home.py --self-check</code>; fixture validator previously 11 journeys, 55 wrong decisions rejected, 6 failing controls rejected, 11 decision_home scenarios).</li>
+</ul>
+<h3>E2 privacy and extension compatibility</h3>
+<ul>
+<li><code>cargo test --locked -p agenturm-app --test decision_boundaries -- --nocapture</code>: <strong>9/9 passed</strong> — configured synthetic provider registration, legacy archive readability, cross-source reused IDs, restricted/revoked/expired records, unsupported remote capability, canary privacy across terminal/clipboard/diagnostics/exports, R1 replay, R3 native prompt access after revocation independent of tool grants, export preview/refusal/no-overwrite.</li>
+<li><code>cargo test --locked -p agenturm-app --test decision_artifact_identity -- --nocapture</code>: <strong>10/10 passed</strong> (R1 exact revision/link/unknown behavior through integrated candidate).</li>
+<li>Worker-reported untested E2 modes remain explicit: external configured <strong>process</strong> collection via <code>agenturm collect</code> was not exercised inside <code>decision_boundaries</code> (other workspace process-boundary tests ran), nor real provider binaries/transcripts, PTY/crossterm native pasteboard/OSC backends, live remote broker HTTP auth/transport, scheduled retention/time-expiry (no timed grant path), physical legacy schema-35 SQLite archive, or non-Linux/macOS platforms.</li>
+</ul>
+<h3>E3 responsiveness report</h3>
+<p><a href="decision-performance.md">decision-performance.md</a> (<a href="decision-performance.html">offline HTML</a>) records the full method, matched fixture digests, raw summaries/CIs, blockers, and limitations. Its explicit status is <strong>OUTSTANDING GATE — FAIL</strong> and <strong>Release decision: BLOCKED</strong>; scroll p95 passes (candidate max 12.44 ms small / 3.22 ms large vs &lt;100 ms gate), input-thread non-terminal reads = 0, paused-collector isolation passes. Startup/RSS failures and hidden idle/paused reads are summarized above.</p>
+<h3>E4 docs and E5 trial kit</h3>
+<ul>
+<li>E4 delivered <code>README.md</code>/<code>README.html</code> and <code>docs/usage.md</code>/<code>docs/usage.html</code>: self-contained responsive light/dark HTML, no external script/link/image assets, relative links resolve; worker ran 33/33 synthetic PTY assertions against the candidate for documented keys, saved mode, classic/legacy switches, privacy details, while-away actions, tracing deferral, and help. Remote/broker classic behavior was verified from the candidate code path, not a live remote server.</li>
+<li>E5 delivered <a href="../../scripts/usability/decision_trial.py"><code>scripts/usability/decision_trial.py</code></a>: <code>self-check</code> PASS and disposable smoke PASS (P1–P6, 18 matched synthetic forms, 21 datasets, separate answer key, baseline stub/candidate PTY/tmux launch, marker-limited cleanup, canary absent, no participant results/raw prompts/output collected). It is synthetic preparation only; <strong>not run as a human trial</strong>.</li>
+</ul>
+<h3>R2 compatibility reconciliation</h3>
+<pre><code class="language-sh">python3 -B scripts/usability/decision_compatibility.py --check
+</code></pre>
+<p>Drift check passes and committed compatibility docs match generator output. The R2 matrix is generated from registered descriptors and synthetic fixtures at pinned baseline <code>9d65937d</code>; the decision-home candidate diff does <strong>not</strong> modify <code>crates/plugins/harnesses</code>, <code>crates/test-support/fixtures/capability_report</code>, or <code>crates/test-support/fixtures/opencode</code> (descriptor input diff is empty), so its offline conclusions reconcile to the final candidate: <strong>0 live-qualified</strong> cells, 8 unsupported, 55 unknown candidate cells; release <code>0.3.32</code> has 63 unknown; Kiro permissions remain unknown/unrun. Synthetic fixtures are never live qualification.</p>
+<h3>Classic and legacy compatibility regression proof</h3>
+<ul>
+<li>Final ignored real-PTY tests above cover classic Observability/Attention stories, classic first-launch tracing, saved-history open under an older writer, and standalone configured cockpit.</li>
+<li>Classic CI scripts were rerun against the final candidate: <code>audit.py --check-fixed</code>, <code>filters.py</code>, <code>roster_names.py --fixture-adapter ...</code>, and <code>failure_stories.py --story recovered</code> all exited 0 (see <code>/tmp/opencode/f1-*.log</code>). Classic-only PTY suites now set <code>AGENTURM_CLASSIC_HOME=1</code> explicitly instead of relying on the old default; the default decision-first Home is covered by the 132-row final acceptance run.</li>
+</ul>
+<h3>Failures found and resolved during integration</h3>
+<p>No failures remain at <code>c0471b57</code>. During integration, the following were found and fixed rather than hidden:</p>
+<ul>
+<li>Existing classic PTY tests (<code>attention.rs</code>, <code>configured_collection/cockpit.rs</code>, <code>configured_collection.rs</code>, <code>macos_terminal_workflows.rs</code>, <code>prompt_content.rs</code>, <code>v2_compatibility.rs</code>, <code>persistent_collection.rs</code>) expected the old default Agents flow; they now opt into the preserved classic path explicitly, and the privacy strip is scoped to the decision-first shell so classic footers/hints are unchanged. New default Home behavior is covered by E1/C7 and decision tests.</li>
+<li>E2's new boundary test needed a clippy cleanup (<code>needless_option_as_deref</code>).</li>
+<li><code>DecisionBookmarks</code> concurrent writers could hit SQLite <code>DatabaseBusy</code> under heavy load; the sidecar busy timeout was raised from 500 ms to 5 s and the concurrency tests passed repeatedly.</li>
+<li>Missing prebuilt synthetic binaries caused <code>evidence_qualification</code> to miss during one intermediate run; binaries were built and the full final workspace suite passes.</li>
+</ul>
+<h2>Before/after and scoped diff</h2>
+<ul>
+<li><strong>Base → validated candidate:</strong> <code>9d65937d</code> → <code>c0471b57</code>, 83 files changed (before this report), all under <code>crates/</code>, <code>docs/</code>, <code>scripts/</code>, and README; no website/profile changes and no provider capability descriptor changes. Grouped diff: app src 11 files (+15224/-103), app tests 11 (+3975/-13), UI src 22 (+18409/-138), core kernel 5 (+7832/-0), storage 2 (+1544/-0), fixtures 9 (+19935/-0), scripts 13 (+18764/-10), docs 8 (+4042/-92), README 2 (+297/-26). <code>git diff --check</code> clean; pickaxe/source descriptors unchanged; main checkout at <code>a9c75890</code> untouched with its pre-existing untracked files preserved.</li>
+<li><strong>Behavior before/after:</strong> base opened classic Agents by default with optional evidence inbox and classic routes; candidate opens decision-first Home by default while retaining explicit classic (<code>AGENTURM_CLASSIC_HOME=1</code>), legacy opt-in (<code>AGENTURM_EVIDENCE_INBOX=1</code>), saved DB mode, remote classic limit, existing permissions and old archive readability. E1 shows the reference journey and wrong-revision/recovery/return/failure/chronology paths without raw IDs; E3 quantifies the startup/RSS/background-refresh regressions above; R2 shows candidate descriptor coverage with zero live-qualified cells.</li>
+<li><strong>Branches/worktrees:</strong> integration branch <code>decision-home/agenturm-8gr</code> at validated product SHA <code>c0471b57</code> (plus this docs-only F1 report commit) in <code>wt-integration</code>; worker branches <code>decision-home/8gr-1-a1</code> through <code>decision-home/8gr-40-r3</code> and their <code>workers/wt-8gr-*</code> worktrees remain local and preserved. No push/PR/remote/release/main merge occurred. All 34 prior build tickets were integrated and closed; F1 closes after this report commit; manual/later tickets and epic stay open.</li>
+</ul>
+<h2>Launch, rollback, and privacy-safe operation</h2>
+<p>Candidate is available from the validated integration worktree:</p>
+<pre><code class="language-sh">cd /home/abhishekash/abhi-codes/agentic/agenturm-decision-home/wt-integration
+# validated binary retained at the external target directory:
+/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm --version
+/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm cockpit --db ./history.sqlite
+
+# or build in the worktree with the repository Cargo wrapper/target:
+cargo build --locked -p agenturm-app --bin agenturm
+./target/debug/agenturm --version
+</code></pre>
+<ul>
+<li><strong>Default local Home:</strong> <code>agenturm</code> (live managed history) or <code>agenturm cockpit --db ./history.sqlite</code> (explicit saved history; saved-only status, no live discovery/tracing offer).</li>
+<li><strong>Classic fallback:</strong> <code>AGENTURM_CLASSIC_HOME=1 agenturm</code>; unset restores decision-first Home next launch. <strong>Legacy opt-in:</strong> <code>AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite</code> (takes startup precedence over decision Home; raw IDs stay behind <code>#</code>). <strong>Remote/broker:</strong> keeps classic Agents limited reader; decision Home is not the remote default.</li>
+<li><strong>Rollback:</strong> unset <code>AGENTURM_CLASSIC_HOME</code> or launch the previous binary against the same history; no schema migration is required. Review state sidecars are additive files beside the history and are left in place to preserve reviewed baselines; exports/reviews do not mutate observations. Read-only/damaged sidecars fail closed with a notice. Privacy details explain grant/deny/revoke/preview, native prompt reading independence, retention cleanup, logical deletion caveat, and export preview/no-overwrite; use <code>x</code> preview before exporting and remember exports may contain sensitive recorded text.</li>
+<li><strong>Operational limits:</strong> opening Home does not collect, grant, probe a live route, or execute commands; saved history never verifies present worktrees; no release recommendation follows from synthetic PTY speed. F2/F3 remain the required next evidence gates.</li>
+</ul>
+<h2>Open gates and next steps</h2>
+<ol>
+<li>Resolve E3 startup/RSS read amplification and background-refresh/stale-view blockers; then rebuild release binaries and rerun the pre-registered B8 comparisons without changing budgets. No responsiveness/release claim should be made until those gates pass or an explicit validated exception exists.</li>
+<li>Decide/fix stock B8 adapter parity for usage-only histories (selectable collection-attention rows or decision-bearing fixtures) so the stock harness measures candidate Home.</li>
+<li>F2 (<code>agenturm-8gr.33</code>) real blinded developer pilot and F3 (<code>agenturm-8gr.34</code>) native return verification remain manual/unrun; F2/F3 require real evidence, participant coding, and native platform checks. Do not close the epic or dispatch manual/later gates from this report.</li>
+<li>P1–P4 (<code>agenturm-8gr.35</code>, <code>.36</code>, <code>.37</code>, <code>.41</code>) are separate follow-on scope and remain untouched.</li>
+</ol>
+<h2>References</h2>
+<ul>
+<li><a href="decision-performance.md">E3 responsiveness report</a> · <a href="decision-performance.html">offline HTML</a></li>
+<li><a href="decision-compatibility.md">R2 runtime compatibility matrix</a> · <a href="decision-compatibility.html">offline HTML</a></li>
+<li><a href="../usage.md">Usage guide</a> · <a href="../usage.html">offline HTML</a> · <a href="../../README.md">README</a> · <a href="../../README.html">offline HTML</a></li>
+<li><a href="../usability/decision-trial.md">Blinded decision trial protocol</a> · <a href="../usability/decision-trial.html">offline HTML</a></li>
+<li><a href="../privacy.md">Privacy and capture boundaries</a> · <a href="../default-prompt-history.html">Local prompt history</a></li>
+<li>E1 acceptance archive: <a href="../../scripts/usability/decision_acceptance.json"><code>scripts/usability/decision_acceptance.json</code></a>, <a href="../../scripts/usability/decision_acceptance.md"><code>.md</code></a></li>
+<li>E5 kit: <a href="../../scripts/usability/decision_trial.py"><code>scripts/usability/decision_trial.py</code></a></li>
+</ul>
+
+<footer>Local candidate evidence only. Synthetic automated PTY and release-harness results are not human or live results. <a href="decision-candidate.md">Markdown source</a></footer>
+</main>
+</body>
+</html>
