@@ -792,7 +792,11 @@ def build_wait_gap_archive(root, binaries, fixture):
                     "type": "toolCall",
                     "id": "gap-edit-call",
                     "name": "edit",
-                    "arguments": {"path": "src/checkout.rs", "newText": "updated"},
+                    "arguments": {
+                        "path": "src/checkout.rs",
+                        "oldText": "original",
+                        "newText": "updated",
+                    },
                 }
             ],
         ),

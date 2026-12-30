@@ -582,6 +582,20 @@ impl DecisionHomePresenter {
         &self.navigation
     }
 
+    pub fn navigation_mut(&mut self) -> &mut DecisionNavigation {
+        &mut self.navigation
+    }
+
+    /// Restore the B3 origin after a decision-review detail route and
+    /// recompose the ordinary Home view without changing the page input.
+    pub fn restore_origin(&mut self) -> bool {
+        let changed = self.navigation.back_to_origin();
+        if changed {
+            self.recompose();
+        }
+        changed
+    }
+
     pub fn view(&self) -> &DecisionHomeView {
         &self.view
     }

@@ -297,6 +297,14 @@ pub enum WorkspaceRequest {
         selected: Option<evidence_inbox::InboxOwnerKey>,
         filter: evidence_inbox::InboxFilter,
     },
+    DecisionVisitAck {
+        saved: bool,
+        request: Box<decision_visits::VisitActionRequest>,
+    },
+    DecisionVisitUndo {
+        saved: bool,
+        request: Box<decision_visits::VisitUndoRequest>,
+    },
     History {
         selection: HistorySelection,
         before: Option<ObservationPosition>,
@@ -319,6 +327,7 @@ pub enum WorkspaceResponse {
     ReviewVisibility(bool),
     EvidenceInbox(Box<evidence_inbox::InboxState>),
     DecisionHome(Box<DecisionHomePage>),
+    DecisionVisitState(Box<decision_visits::VisitState>),
     History(HistoryPage),
 }
 
@@ -330,6 +339,10 @@ pub struct DecisionHomePage {
     pub selected_owner: Option<evidence_inbox::InboxOwnerKey>,
     pub health: Option<decision_health::DecisionHealthState>,
     pub visits: Option<decision_visits::VisitState>,
+    pub reviews: std::collections::BTreeMap<
+        agenturm_kernel::exception_candidates::ExceptionCandidateId,
+        evidence_inbox::decision_review::DecisionReviewInput,
+    >,
     pub notice: Option<String>,
     pub sessions_loaded: usize,
     pub source_failed: bool,
@@ -1213,6 +1226,7 @@ enum Change {
     ReviewVisibility,
     EvidenceInbox,
     DecisionHome,
+    DecisionVisit,
     MarkReviewed(RecordedSession),
     Work(Option<WorkAnchor>),
     ReviewCopy,
@@ -1256,6 +1270,7 @@ impl Change {
                 | Self::MetricHistory { .. }
                 | Self::EvidenceInbox
                 | Self::DecisionHome
+                | Self::DecisionVisit
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::InvestigationMetadata { .. }
@@ -1363,6 +1378,11 @@ struct Workspace {
     decision_home: Option<evidence_inbox::decision_home::DecisionHomePresenter>,
     decision_health: Option<decision_health::DecisionHealthState>,
     decision_visits: Option<decision_visits::VisitState>,
+    decision_reviews: std::collections::BTreeMap<
+        agenturm_kernel::exception_candidates::ExceptionCandidateId,
+        evidence_inbox::decision_review::DecisionReviewInput,
+    >,
+    decision_review: Option<evidence_inbox::decision_review::DecisionReviewState>,
     decision_home_notice: Option<String>,
     decision_sessions_loaded: usize,
     decision_source_failed: bool,
@@ -1422,6 +1442,8 @@ impl Workspace {
             decision_home: None,
             decision_health: None,
             decision_visits: None,
+            decision_reviews: std::collections::BTreeMap::new(),
+            decision_review: None,
             decision_home_notice: None,
             decision_sessions_loaded: 0,
             decision_source_failed: false,
@@ -1528,10 +1550,9 @@ impl Workspace {
             || (self.home.active
                 && (self.home.browsing_requests
                     || self.inbox_state.is_some()
-                    || self.decision_home.is_some()
                     || matches!(
                         self.pending,
-                        Some(Change::EvidenceInbox | Change::DecisionHome)
+                        Some(Change::EvidenceInbox | Change::DecisionHome | Change::DecisionVisit)
                     )))
             || self.agents.paused
         {
@@ -1936,6 +1957,46 @@ impl Workspace {
                 }
                 self.message = Some(error);
             }
+            (Change::DecisionHome, Err(error)) if self.candidate_home => {
+                let reduction = agenturm_kernel::exception_candidates::reduce_exception_candidates(
+                    &[],
+                    &[],
+                    false,
+                );
+                let queue = evidence_inbox::InboxQueue::build(
+                    &reduction,
+                    &evidence_inbox::InboxCatalog::default(),
+                    &evidence_inbox::InboxRouteLookup::default(),
+                );
+                let input =
+                    evidence_inbox::decision_home::DecisionHomeInput::new(
+                        queue,
+                        evidence_inbox::InboxAvailability::Ready,
+                    )
+                    .with_source_label(if self.source == WorkspaceSource::Archive {
+                        "Saved history"
+                    } else {
+                        "Live"
+                    });
+                let mut presenter =
+                    evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+                presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
+                self.decision_home = Some(presenter);
+                self.decision_health = None;
+                self.decision_visits = None;
+                self.decision_reviews.clear();
+                self.decision_review = None;
+                self.decision_home_notice = None;
+                self.decision_sessions_loaded = 0;
+                self.decision_source_failed = true;
+                self.decision_saved = self.source == WorkspaceSource::Archive;
+                self.decision_loaded = true;
+                self.home.active = true;
+                self.message = Some(public_diagnostic(
+                    error,
+                    "Could not load decision history",
+                ));
+            }
             (_, Err(error)) => {
                 let error = public_diagnostic(
                     error,
@@ -2263,6 +2324,9 @@ impl Workspace {
             (Change::DecisionHome, Ok(WorkspaceResponse::DecisionHome(page))) => {
                 self.apply_decision_home(*page);
             }
+            (Change::DecisionVisit, Ok(WorkspaceResponse::DecisionVisitState(state))) => {
+                self.decision_visits = Some(*state);
+            }
             (Change::Work(target), Ok(WorkspaceResponse::Work(data))) => {
                 if let Some(work) = &mut self.work {
                     work.apply(data);
@@ -2343,6 +2407,8 @@ impl Workspace {
                 self.decision_home = None;
                 self.decision_health = None;
                 self.decision_visits = None;
+                self.decision_reviews.clear();
+                self.decision_review = None;
                 self.decision_home_notice = None;
                 self.decision_sessions_loaded = 0;
                 self.decision_source_failed = false;
@@ -2746,13 +2812,88 @@ impl Workspace {
 
     fn activate_decision_home(
         &mut self,
-        _sender: &mpsc::Sender<WorkspaceRequest>,
+        sender: &mpsc::Sender<WorkspaceRequest>,
         request: evidence_inbox::InboxActionRequest,
     ) {
-        self.message = Some(format!(
-            "Selected action: {}",
-            visible_text(&request.action.label)
-        ));
+        if request.action.target.scope().session_id.is_some() {
+            self.activate_inbox(sender, request);
+        } else {
+            self.message = Some(format!(
+                "Selected action: {}",
+                visible_text(&request.action.label)
+            ));
+        }
+    }
+
+    fn activate_decision_review(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        action: evidence_inbox::decision_review::DecisionReviewAction,
+    ) {
+        match action {
+            evidence_inbox::decision_review::DecisionReviewAction::InspectRetainedFailure {
+                request,
+                ..
+            }
+            | evidence_inbox::decision_review::DecisionReviewAction::OpenReview { request }
+            | evidence_inbox::decision_review::DecisionReviewAction::Existing { request } => {
+                self.activate_inbox(sender, *request);
+            }
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog { target } => {
+                self.decision_review = None;
+                if let Some(presenter) = self.decision_home.as_mut() {
+                    presenter.restore_origin();
+                }
+                let _ = target;
+                self.switch_view(sender, Destination::Activity);
+            }
+        }
+    }
+
+    fn handle_visit_event(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        event: decision_visits::VisitEvent,
+    ) {
+        match event {
+            decision_visits::VisitEvent::None
+            | decision_visits::VisitEvent::OpenDetail
+            | decision_visits::VisitEvent::Back => {}
+            decision_visits::VisitEvent::Exit => {
+                self.decision_visits = None;
+                self.decision_review = None;
+                self.decision_home = None;
+                self.decision_health = None;
+                self.home.active = false;
+                self.navigate(sender, Destination::Agents);
+            }
+            decision_visits::VisitEvent::Acknowledge(request) => {
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionVisitAck {
+                        saved: self.source == WorkspaceSource::Archive,
+                        request,
+                    },
+                    Change::DecisionVisit,
+                );
+                if self.pending.is_some() {
+                    self.message = Some("Marking reviewed…".into());
+                }
+            }
+            decision_visits::VisitEvent::Undo(request) => {
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionVisitUndo {
+                        saved: self.source == WorkspaceSource::Archive,
+                        request,
+                    },
+                    Change::DecisionVisit,
+                );
+                if self.pending.is_some() {
+                    self.message = Some("Undoing review…".into());
+                }
+            }
+        }
     }
 
     fn activate_inbox(
@@ -3730,6 +3871,43 @@ impl Workspace {
             if code == KeyCode::Char('q') {
                 return true;
             }
+            if self.decision_review.is_some() {
+                let text_entry = self.focus().text_entry();
+                let event = self
+                    .decision_review
+                    .as_mut()
+                    .expect("decision review checked")
+                    .handle_key_event(key, text_entry);
+                match event {
+                    evidence_inbox::decision_review::DecisionReviewEvent::None => {}
+                    evidence_inbox::decision_review::DecisionReviewEvent::ReturnToOrigin {
+                        ..
+                    } => {
+                        self.decision_review = None;
+                        if let Some(presenter) = self.decision_home.as_mut() {
+                            presenter.restore_origin();
+                        }
+                        self.message = None;
+                    }
+                    evidence_inbox::decision_review::DecisionReviewEvent::Activate(action) => {
+                        self.activate_decision_review(sender, action);
+                    }
+                }
+                return false;
+            }
+            if self
+                .decision_visits
+                .as_ref()
+                .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail)
+            {
+                let event = self
+                    .decision_visits
+                    .as_mut()
+                    .expect("visit detail checked")
+                    .handle_key(code);
+                self.handle_visit_event(sender, event);
+                return false;
+            }
             let candidate_key = matches!(
                 code,
                 KeyCode::Esc
@@ -3792,14 +3970,35 @@ impl Workspace {
                     } else {
                         visits.handle_key(code)
                     };
-                    if let decision_visits::VisitEvent::Exit = event {
-                        self.decision_visits = None;
-                        self.decision_home = None;
-                        self.decision_health = None;
-                        self.home.active = false;
-                        self.navigate(sender, Destination::Agents);
-                    }
+                    self.handle_visit_event(sender, event);
                     return false;
+                }
+                if code == KeyCode::Enter {
+                    let selected_id = self.decision_home.as_ref().and_then(|presenter| {
+                        presenter
+                            .selected_row()
+                            .map(|row| row.candidate_id.clone())
+                    });
+                    if let Some(input) = selected_id
+                        .as_ref()
+                        .and_then(|id| self.decision_reviews.get(id).cloned())
+                    {
+                        let opened = {
+                            let presenter = self
+                                .decision_home
+                                .as_mut()
+                                .expect("decision home checked");
+                            evidence_inbox::decision_review::DecisionReviewState::open_from_navigation(
+                                presenter.navigation_mut(),
+                                input,
+                            )
+                        };
+                        if let Some(review) = opened {
+                            self.decision_review = Some(review);
+                            self.message = None;
+                            return false;
+                        }
+                    }
                 }
                 let text_entry = self.focus().text_entry();
                 let event = self
@@ -3815,6 +4014,8 @@ impl Workspace {
                         self.decision_home = None;
                         self.decision_health = None;
                         self.decision_visits = None;
+                        self.decision_reviews.clear();
+                        self.decision_review = None;
                         self.home.active = false;
                         self.navigate(sender, Destination::Agents);
                     }
@@ -5314,6 +5515,10 @@ impl Workspace {
         if self.home.active && self.inbox_state.is_some() {
             current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
         }
+        if self.home.active && self.decision_home.is_some() {
+            current.push("m Mark reviewed · w View changes · u Undo".into());
+            current.push("Decision Home: ↑↓ select · Enter open · Esc back · w View changes · m Mark reviewed · u Undo · R refresh · # references · f or 0-4 filter · i privacy details".into());
+        }
         if self.backfill.is_some() {
             current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
         }
@@ -5718,6 +5923,7 @@ impl Workspace {
             selected_owner,
             health,
             visits,
+            reviews,
             notice,
             sessions_loaded,
             source_failed,
@@ -5725,6 +5931,8 @@ impl Workspace {
         } = page;
         self.decision_health = health;
         self.decision_visits = visits;
+        self.decision_reviews = reviews;
+        self.decision_review = None;
         self.decision_home_notice = notice.clone();
         self.decision_sessions_loaded = sessions_loaded;
         self.decision_source_failed = source_failed;
@@ -7042,8 +7250,11 @@ fn run_workspace_internal(
                     }
                     workspace.acknowledge_redaction();
                     drop(gate);
+                    let decision_home_useful =
+                        !workspace.candidate_home || workspace.decision_home.is_some();
                     if workspace.prompt.is_none()
                         && workspace.inbox_state.is_none()
+                        && decision_home_useful
                         && !appearance.active()
                     {
                         workspace.first_visit.note_value_presented();
@@ -7413,24 +7624,28 @@ fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
         return;
     }
     let mut parts: Vec<String> = Vec::new();
+    if let Some(notice) = &workspace.decision_home_notice {
+        parts.push(notice.clone());
+    }
+    let visits_summary = workspace.decision_visits.as_ref().and_then(|visits| {
+        let summary = decision_visits::counts_summary(visits.counts);
+        (!summary.is_empty()).then_some((summary, visits.counts.total()))
+    });
+    if let Some((summary, _)) = visits_summary.as_ref() {
+        parts.push(format!("While away · {summary}"));
+    }
     if workspace.first_visit.state().is_some() {
         if let Some(line) = workspace.first_visit.status_line() {
             parts.push(line);
         }
-    } else if let Some(visits) = &workspace.decision_visits {
-        let summary = decision_visits::counts_summary(visits.counts);
-        let body = if summary.is_empty() {
-            "No changes".to_owned()
-        } else {
-            summary
-        };
-        parts.push(format!(
-            "While away · {body} · w View changes · m Mark reviewed"
-        ));
-    } else if let Some(notice) = &workspace.decision_home_notice {
-        parts.push(notice.clone());
+    } else if visits_summary.is_none()
+        && let Some(visits) = &workspace.decision_visits
+    {
+        let _ = visits;
+        parts.push("While away · No changes".to_owned());
     }
     if let Some(health) = &workspace.decision_health
+        && parts.is_empty()
         && (health.model().has_attention() || health.model().coverage_limited())
     {
         parts.push(format!("Health · {}", health.model().strip_summary()));
@@ -8078,6 +8293,27 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 visible_text(&status)
             };
             frame.render_widget(Paragraph::new(status), footer);
+        }
+        return;
+    }
+    if workspace.home.active && workspace.decision_review.is_some() {
+        let area = frame.area();
+        if let Some(review) = workspace.decision_review.as_mut() {
+            review.set_viewport(area.width, area.height);
+        }
+        if let Some(review) = workspace.decision_review.as_ref() {
+            evidence_inbox::decision_review::draw(frame, review);
+        }
+        return;
+    }
+    if workspace.home.active
+        && workspace
+            .decision_visits
+            .as_ref()
+            .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail)
+    {
+        if let Some(visits) = workspace.decision_visits.as_ref() {
+            decision_visits::draw(frame, visits);
         }
         return;
     }

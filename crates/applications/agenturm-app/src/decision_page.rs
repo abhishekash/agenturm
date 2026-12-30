@@ -26,15 +26,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use agenturm_kernel::decision_delta::{
+    DecisionCurrentState, DecisionRevision, DecisionRevisions, DecisionSnapshotCoverage,
+    RecoveryIdentity, VerificationGapIdentity,
+};
 use agenturm_kernel::decision_incidents::{
-    DecisionIncident, DecisionIncidentReduction, reduce_decision_incidents,
+    DecisionIncident, DecisionIncidentReduction, IncidentResult, IncidentState,
+    reduce_decision_incidents,
 };
 use agenturm_kernel::decision_priority::{
     DecisionPriority, DecisionPriorityReduction, DecisionReason, DecisionTask, MonitorHealth,
     reduce_decision_priorities,
 };
 use agenturm_kernel::decision_verdict::{
-    DecisionVerdict, DecisionVerdictReduction, reduce_decision_verdicts,
+    DecisionCheckChronology, DecisionVerdict, DecisionVerdictReduction, reduce_decision_verdicts,
 };
 use agenturm_kernel::evidence_contracts::{CaptureCoverage, EvidenceReference};
 use agenturm_kernel::exception_candidates::{
@@ -42,7 +47,7 @@ use agenturm_kernel::exception_candidates::{
     reduce_exception_candidates,
 };
 use agenturm_kernel::revision_verification::{
-    RevisionVerificationReduction, reduce_revision_verification,
+    RevisionVerdict, RevisionVerificationReduction, reduce_revision_verification,
 };
 use agenturm_kernel::turn_lifecycle::TurnLifecycle;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
@@ -53,15 +58,28 @@ use agenturm_kernel::{
 };
 use agenturm_store::{SessionPage, SessionPosition, SessionQuery, SessionSummary};
 use agenturm_ui::RecordedSession;
+use agenturm_ui::decision_visits::VisitState;
+use agenturm_ui::evidence_inbox::decision_copy::{DecisionCopy, DecisionInput};
+use agenturm_ui::evidence_inbox::decision_home::{DecisionHomeFacts, DecisionHomeInput};
+use agenturm_ui::evidence_inbox::decision_review::{
+    DecisionAnswerStatus, DecisionReviewInput, ReviewAttemptInput, ReviewCheckInput,
+    ReviewIncidentInput,
+};
 use agenturm_ui::evidence_inbox::{
-    InboxActionKind, InboxAvailability, InboxCatalog, InboxFilter, InboxOwner, InboxOwnerKey,
-    InboxRouteLookup, InboxState,
+    InboxOwner, InboxOwnerKey, InboxRouteLookup, InboxState,
+};
+use agenturm_ui::evidence_inbox::{
+    InboxActionKind, InboxAvailability, InboxCatalog, InboxFilter,
 };
 
 use crate::decision_health::{DecisionHealthLabels, project_decision_health};
 use crate::decision_loader::{
     DecisionFailure, DecisionFailureKind, DecisionObservationCursor, DecisionObservationWindow,
     DecisionPageRequest, DecisionSessionCursor, DecisionSourceScope,
+};
+use crate::decision_visits::{DecisionVisits, VisitAckOutcome, VisitCatalog, VisitOwnerLabel, VisitUndoOutcome};
+use crate::session_evidence::decision_brief::{
+    BriefIncident, CompletionBriefStatus, ReviewedArtifactMatch, project_completion_brief,
 };
 use crate::evidence_inbox_page::{
     INBOX_OBSERVATION_LIMIT, MAX_INBOX_SESSIONS, project_label, runtime_label, safe_worker_name,
@@ -524,7 +542,16 @@ pub(crate) fn load_decision_page(
         let summary = &entry.session;
         let observations = &entry.observations;
         observations_truncated |= observations.has_more;
-        all_observations.extend(observations.observations.iter().cloned());
+        // Home presents one row per exact source/session/worker owner; checks
+        // and tool/edit facts from providers are often session-scoped (turn
+        // absent) while lifecycle records carry a turn. Normalize the owner
+        // view to the owner scope so chronology and verification stay exact
+        // to the owner without inventing a turn association. Detailed turn
+        // review still uses the original turn-scoped kernel routes.
+        all_observations.extend(observations.observations.iter().cloned().map(|mut row| {
+            row.identity.turn_id = None;
+            row
+        }));
 
         let mut specs = owner_lifecycles(row, summary, observations);
         specs.entry(None).or_insert(None);
@@ -555,7 +582,7 @@ pub(crate) fn load_decision_page(
                 owner_label.clone(),
             );
             owners_map.insert(owner_key.clone(), owner_label);
-            let refs: Vec<&Observation> = observations
+            let refs_owned: Vec<Observation> = observations
                 .observations
                 .iter()
                 .filter(|observation| {
@@ -566,7 +593,13 @@ pub(crate) fn load_decision_page(
                         && clean_optional_ref(observation.identity.worker_id.as_deref())
                             == worker.as_deref()
                 })
+                .cloned()
+                .map(|mut observation| {
+                    observation.identity.turn_id = None;
+                    observation
+                })
                 .collect();
+            let refs: Vec<&Observation> = refs_owned.iter().collect();
             let summary =
                 project_session_summary(&owner_row, &refs, None, session_truncated_for_summary);
             let owner_lifecycles =
@@ -801,6 +834,433 @@ pub(crate) fn build_saved_inbox_state(
     load_decision_page(store, db, &options, &AtomicBool::new(false)).map(|page| page.state)
 }
 
+fn owner_key_for_scope(scope: &ExceptionScope) -> Option<InboxOwnerKey> {
+    let session = scope.session_id.as_ref()?.trim();
+    if session.is_empty() {
+        return None;
+    }
+    Some(InboxOwnerKey::new(
+        scope.source_id.as_str(),
+        session.to_owned(),
+        scope.worker_id.as_deref(),
+    ))
+}
+
+fn outcome_scope_for_exception(scope: &ExceptionScope) -> Option<OutcomeScopeKey> {
+    let session = scope.session_id.as_ref()?.trim();
+    if session.is_empty() {
+        return None;
+    }
+    Some(OutcomeScopeKey {
+        source_id: scope.source_id.clone(),
+        session_id: session.to_owned(),
+        worker_id: scope.worker_id.clone(),
+        turn_id: scope.turn_id.clone(),
+    })
+}
+
+/// Build the typed input for the C5 decision-first Home presenter from the
+/// bounded C2 page. Safe owner labels and exact candidate identities stay
+/// separate; no raw path/payload text enters the presenter.
+pub(crate) fn decision_page_truncated(page: &DecisionPageModel) -> bool {
+    page.sessions_truncated
+        || page.observations_truncated
+        || page.owners_truncated
+        || page.tasks_truncated
+        || !page.source_failures.is_empty()
+}
+
+pub(crate) fn decision_home_input(page: &DecisionPageModel) -> DecisionHomeInput {
+    let mut input =
+        DecisionHomeInput::new(page.state.queue().clone(), page.state.availability().clone());
+    for candidate in &page.candidates {
+        let owner = owner_key_for_scope(&candidate.scope);
+        let mut facts =
+            DecisionHomeFacts::new().with_history_truncated(decision_page_truncated(page));
+        if let Some(change) = owner
+            .as_ref()
+            .and_then(|owner| page.change_evidence.get(owner))
+        {
+            facts = facts.with_change_evidence(change.clone());
+        }
+        input = input.with_candidate_facts(candidate.clone(), facts);
+    }
+    input
+        .with_owners(page.owners.clone())
+        .with_source_label(page.mode_label())
+        .with_history_truncated(decision_page_truncated(page))
+        .with_refresh_pending(false)
+}
+
+/// Compact safe Home notice for a recovered attempt. This is shown as a
+/// supplementary line, never as a replacement for the primary wait/gap rows.
+pub(crate) fn decision_home_notice(page: &DecisionPageModel) -> Option<String> {
+    let item = page.state.selected_item()?;
+    let scope = outcome_scope_for_exception(&item.scope)?;
+    let brief = project_completion_brief(
+        &scope,
+        &page.verdicts,
+        &page.incidents,
+        &page.revision_verification,
+        None,
+        decision_page_truncated(page),
+    );
+    if !brief.recovered_attempts.is_empty()
+        && !matches!(
+            brief.status,
+            CompletionBriefStatus::LaterChangeWarning | CompletionBriefStatus::Failed
+        )
+    {
+        return Some("Recovered attempt · earlier failed attempt has a linked later pass".into());
+    }
+    None
+}
+
+/// Build one answer-first decision review input per exact visible queue row.
+/// This combines C1 completion brief facts, C2 bounded page references and B2
+/// plain-language copy. It is safe to send to the UI; technical references are
+/// kept only inside the C6 `#` provenance view.
+pub(crate) fn decision_reviews(
+    page: &DecisionPageModel,
+) -> BTreeMap<ExceptionCandidateId, DecisionReviewInput> {
+    let mut reviews = BTreeMap::new();
+    for item in page.state.queue().items() {
+        let Some(candidate) = page.candidates.iter().find(|candidate| candidate.id == item.id)
+        else {
+            reviews.insert(item.id.clone(), DecisionReviewInput::from_item(item.clone()));
+            continue;
+        };
+        let owner = owner_key_for_scope(&item.scope);
+        let change = owner
+            .as_ref()
+            .and_then(|owner| page.change_evidence.get(owner));
+        let mut copy_input =
+            DecisionInput::new(candidate).with_truncated_history(decision_page_truncated(page));
+        if let Some(change) = change {
+            copy_input = copy_input.with_change_evidence(change.clone());
+        }
+        let copy = DecisionCopy::from_input(&copy_input);
+        let Some(scope) = outcome_scope_for_exception(&item.scope) else {
+            reviews.insert(item.id.clone(), DecisionReviewInput::from_item(item.clone()));
+            continue;
+        };
+        let brief = project_completion_brief(
+            &scope,
+            &page.verdicts,
+            &page.incidents,
+            &page.revision_verification,
+            None,
+            decision_page_truncated(page),
+        );
+        let status = answer_status(brief.status);
+        let fallback = "No live terminal route was verified.";
+        let headline = if item.kind == ExceptionKind::PendingRequest {
+            format!("{} · {fallback}", item.reason)
+        } else if brief.status == CompletionBriefStatus::LaterChangeWarning {
+            format!(
+                "{} · The later change is not a confirmed write and the pass does not cover it.",
+                copy.reason
+            )
+        } else if !brief.recovered_attempts.is_empty() {
+            format!("Recovered attempt · {} · {}", copy.reason, brief.headline)
+        } else if matches!(
+            brief.status,
+            CompletionBriefStatus::LaterChangeWarning
+                | CompletionBriefStatus::Failed
+                | CompletionBriefStatus::UnknownOrdering
+                | CompletionBriefStatus::ConflictingClaims
+                | CompletionBriefStatus::PartialCapture
+        ) || matches!(
+            item.kind,
+            ExceptionKind::AgentCompleted | ExceptionKind::AgentCompletedWithStaleCheck
+        ) {
+            if brief.status == CompletionBriefStatus::LaterChangeWarning {
+                format!(
+                    "{} · The later change is not a confirmed write and the pass does not cover it.",
+                    copy.reason
+                )
+            } else {
+                combine_headline(&brief.headline, &copy.reason)
+            }
+        } else if matches!(
+            item.kind,
+            ExceptionKind::AgentFailed
+                | ExceptionKind::AgentInterrupted
+                | ExceptionKind::RecordedCheckFailed
+                | ExceptionKind::RecordedToolFailed
+        ) {
+            combine_headline(&copy.reason, &brief.headline)
+        } else {
+            item.reason.clone()
+        };
+        let recommended = if item.kind == ExceptionKind::PendingRequest
+            || brief.next_step.text.trim().is_empty()
+        {
+            copy.next_step.clone()
+        } else {
+            brief.next_step.text.clone()
+        };
+        let mut review = DecisionReviewInput::from_item(item.clone())
+            .with_status(status)
+            .with_headline(headline)
+            .with_recorded_at(item.observed_at_unix_ns)
+            .with_recommended_check(None, recommended)
+            .with_review_available(item.scope.session_id.is_some())
+            .with_work_log_available(item.scope.session_id.is_some())
+            .with_coverage(
+                decision_page_truncated(page),
+                Some("bounded history page"),
+            );
+        if let Some(cause) = &brief.missing_cause {
+            review = review.with_missing_cause(cause.kind.label(), cause.explanation.clone());
+        }
+        review = review.with_checks(brief.checks.iter().map(review_check).collect());
+        review = review.with_incidents(brief.incidents.iter().map(review_incident).collect());
+        reviews.insert(item.id.clone(), review);
+    }
+    reviews
+}
+
+fn combine_headline(primary: &str, secondary: &str) -> String {
+    let primary = primary.trim();
+    let secondary = secondary.trim();
+    if primary.is_empty() {
+        return secondary.to_owned();
+    }
+    if secondary.is_empty() || primary.contains(secondary) {
+        return primary.to_owned();
+    }
+    format!("{primary} · {secondary}")
+}
+
+fn answer_status(status: CompletionBriefStatus) -> DecisionAnswerStatus {
+    match status {
+        CompletionBriefStatus::NoEvidence => DecisionAnswerStatus::NoEvidence,
+        CompletionBriefStatus::Failed => DecisionAnswerStatus::Failed,
+        CompletionBriefStatus::LaterChangeWarning => DecisionAnswerStatus::LaterChangeWarning,
+        CompletionBriefStatus::UnknownOrdering => DecisionAnswerStatus::UnknownOrdering,
+        CompletionBriefStatus::ChecksUnsupported => DecisionAnswerStatus::ChecksUnsupported,
+        CompletionBriefStatus::PartialCapture => DecisionAnswerStatus::PartialCapture,
+        CompletionBriefStatus::NoApplicableCheck => DecisionAnswerStatus::NoApplicableCheck,
+        CompletionBriefStatus::ConflictingClaims => DecisionAnswerStatus::ConflictingClaims,
+        CompletionBriefStatus::RecordedRevisionPass => DecisionAnswerStatus::RecordedRevisionPass,
+        CompletionBriefStatus::Unverified => DecisionAnswerStatus::Unverified,
+    }
+}
+
+fn review_check(
+    check: &crate::session_evidence::decision_brief::BriefCheck,
+) -> ReviewCheckInput {
+    let mut review = ReviewCheckInput::new(
+        check.category.clone(),
+        check.result,
+        check.observed_at_unix_ns,
+        check.binding,
+    )
+    .with_stale(check.stale || check.chronology == DecisionCheckChronology::LaterReportedEdit)
+    .with_ordering_unknown(check.ordering_unknown)
+    .with_latest(check.latest);
+    match &check.artifact_match {
+        ReviewedArtifactMatch::Exact { reviewed, .. } => {
+            review = review.with_artifact_label(reviewed.label());
+        }
+        ReviewedArtifactMatch::DifferentRevision {
+            linked: Some(linked),
+            ..
+        } => {
+            review = review.with_artifact_label(linked.label());
+        }
+        _ => {}
+    }
+    review
+}
+
+fn review_incident(incident: &BriefIncident) -> ReviewIncidentInput {
+    let attempts = incident
+        .later_attempts
+        .iter()
+        .map(|attempt| {
+            ReviewAttemptInput::new(
+                attempt.outcome,
+                attempt.observed_at_unix_ns,
+                attempt.plain_language.clone(),
+            )
+        })
+        .collect();
+    ReviewIncidentInput::new(
+        incident.state,
+        incident.original_outcome,
+        incident.original_fact.clone(),
+    )
+    .with_observed_at(incident.observed_at_unix_ns)
+    .with_original_plain_language(incident.plain_language.clone())
+    .with_later_attempts(attempts)
+    .with_later_attempts_truncated(incident.later_attempts_truncated)
+    .with_evidence(incident.evidence.clone())
+    .with_evidence_truncated(incident.evidence_truncated)
+}
+
+fn visit_catalog(page: &DecisionPageModel) -> VisitCatalog {
+    let mut catalog = VisitCatalog::default();
+    for (key, owner) in &page.owners {
+        catalog.insert_source(key.source_id.clone(), owner.runtime.clone());
+        catalog.insert_owner(
+            key.source_id.clone(),
+            key.session_id.clone(),
+            key.worker_id.as_deref(),
+            VisitOwnerLabel::new(
+                owner.task.clone(),
+                owner.project.clone(),
+                owner.runtime.clone(),
+                owner.worker_name.clone(),
+            ),
+        );
+    }
+    catalog
+}
+
+/// Project the bounded page into the A7 current-view input for C3 while-away
+/// comparisons. Stable sequence uses the durable read watermark; no wall
+/// clock or title participates.
+pub(crate) fn decision_current_state(page: &DecisionPageModel) -> DecisionCurrentState {
+    let sequence = page.snapshot_id.watermark();
+    let mut revisions = DecisionRevisions::default();
+    for candidate in &page.candidates {
+        let revision = DecisionRevision::from_exception_candidate(candidate, sequence);
+        match candidate.kind {
+            ExceptionKind::PendingRequest => revisions.new_waits.push(revision),
+            ExceptionKind::AgentCompleted
+            | ExceptionKind::AgentCompletedWithStaleCheck
+            | ExceptionKind::AgentFailed
+            | ExceptionKind::AgentInterrupted
+            | ExceptionKind::RecordedCheckFailed
+            | ExceptionKind::RecordedToolFailed => revisions.finishes.push(revision),
+            ExceptionKind::AgentRunning
+            | ExceptionKind::IncompleteSummaryCoverage
+            | ExceptionKind::IncompleteCaptureCoverage => {}
+        }
+    }
+    for incident in &page.incidents.incidents {
+        if incident.state != IncidentState::Recovered {
+            continue;
+        }
+        for attempt in &incident.later_attempts {
+            if attempt.outcome != IncidentResult::Passed {
+                continue;
+            }
+            let Some(identity) =
+                RecoveryIdentity::from_fact(&attempt.fact, attempt.fact.operation_id.clone())
+            else {
+                continue;
+            };
+            revisions.recoveries.push(DecisionRevision::new(
+                identity,
+                sequence,
+                u64::from(attempt.fact.revision),
+                attempt.observed_at_unix_ns,
+            ));
+        }
+    }
+    for scope in &page.revision_verification.scopes {
+        if matches!(scope.verdict, RevisionVerdict::PassedForRecordedRevision) {
+            continue;
+        }
+        let identity = VerificationGapIdentity::new(
+            scope.scope.clone(),
+            scope.checks.first().map(|check| check.key.clone()),
+            scope.verdict,
+            scope.coverage.reasons.first().copied(),
+        );
+        revisions.verification_gaps.push(DecisionRevision::new(
+            identity,
+            sequence,
+            0,
+            Some(scope.last_observed_at_unix_ns),
+        ));
+    }
+    DecisionCurrentState {
+        history_identity: page
+            .history_identity
+            .clone()
+            .unwrap_or_else(|| "unavailable".into()),
+        snapshot_id: page.snapshot_id,
+        coverage: DecisionSnapshotCoverage {
+            page_truncated: decision_page_truncated(page),
+            collection_truncated: page.sessions_truncated
+                || page.observations_truncated
+                || page.owners_truncated
+                || page.tasks_truncated,
+            history_partial: decision_page_truncated(page),
+            retained_floor_sequence: None,
+        },
+        revisions,
+    }
+}
+
+/// Read-only While-away summary for Home. On a live first visit with no
+/// displayed changes the current baseline is recorded once (never clearing
+/// changes or altering evidence) so the next new arrival can be shown as new.
+pub(crate) fn decision_visit_state(page: &DecisionPageModel, db: &Path) -> Option<VisitState> {
+    let current = decision_current_state(page);
+    let catalog = visit_catalog(page);
+    let visits = DecisionVisits::open(db).ok()?;
+    let state = visits.state(&current, &catalog);
+    if state.coverage.status
+        == agenturm_kernel::decision_delta::DecisionDeltaStatus::FirstVisit
+        && state.availability.is_ready()
+        && state.counts.total() == 0
+    {
+        let request = agenturm_ui::decision_visits::VisitActionRequest {
+            scope: agenturm_ui::decision_visits::VisitAckScope::DisplayedChanges,
+            displayed: state.displayed.clone(),
+        };
+        if let VisitAckOutcome::Applied { state, .. } =
+            visits.acknowledge(&request, &current, &catalog)
+        {
+            return Some(state);
+        }
+    }
+    Some(state)
+}
+
+pub(crate) fn decision_visit_ack(
+    page: &DecisionPageModel,
+    db: &Path,
+    request: &agenturm_ui::decision_visits::VisitActionRequest,
+) -> Option<VisitState> {
+    let current = decision_current_state(page);
+    let catalog = visit_catalog(page);
+    let visits = DecisionVisits::open(db).ok()?;
+    let state = match visits.acknowledge(request, &current, &catalog) {
+        VisitAckOutcome::Applied { state, .. }
+        | VisitAckOutcome::Stale { state, .. }
+        | VisitAckOutcome::Rejected { state, .. }
+        | VisitAckOutcome::ReadOnly { state }
+        | VisitAckOutcome::Damaged { state }
+        | VisitAckOutcome::Unavailable { state } => state,
+    };
+    Some(state)
+}
+
+pub(crate) fn decision_visit_undo(
+    page: &DecisionPageModel,
+    db: &Path,
+    request: &agenturm_ui::decision_visits::VisitUndoRequest,
+) -> Option<VisitState> {
+    let current = decision_current_state(page);
+    let catalog = visit_catalog(page);
+    let visits = DecisionVisits::open(db).ok()?;
+    let state = match visits.undo(request, &current, &catalog) {
+        VisitUndoOutcome::Applied { state, .. }
+        | VisitUndoOutcome::Stale { state, .. }
+        | VisitUndoOutcome::NotFound { state }
+        | VisitUndoOutcome::ReadOnly { state }
+        | VisitUndoOutcome::Damaged { state }
+        | VisitUndoOutcome::Unavailable { state } => state,
+    };
+    Some(state)
+}
+
 struct OwnerEvidence {
     row: RecordedSession,
     session: SessionSummary,
@@ -1031,9 +1491,9 @@ fn owner_scoped_row(
     let mut row = base.clone();
     row.worker_id = worker.map(str::to_owned);
     let base_matches_owner = base.worker_id.as_deref() == worker;
-    row.turn_id = lifecycle
-        .and_then(|meta| meta.turn_id.clone())
-        .or_else(|| base_matches_owner.then(|| base.turn_id.clone()).flatten());
+    // Owner rows are keyed by source/session/worker; keep the Home projection
+    // turn-free so provider session-scoped checks can join the owner lifecycle.
+    row.turn_id = None;
     if let Some(meta) = lifecycle {
         row.state = Some(meta.state.clone());
         row.reason = meta.reason_code.clone();

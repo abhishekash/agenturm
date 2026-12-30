@@ -1089,27 +1089,43 @@ fn row_lines(row: &PresentedRow, width: usize, selected: bool) -> Vec<Line<'stat
             let rest = reason_parts.drain(1..).collect::<Vec<_>>().join(" ");
             reason_parts.push(theme::clip_cells(&rest, reason_budget));
         }
-        let first = reason_parts.first().cloned().unwrap_or_default();
-        let first_width = UnicodeWidthStr::width(first.as_str());
-        let padding = " ".repeat(inner_width.saturating_sub(first_width + action_width));
-        let mut spans = vec![
-            Span::styled("  ", plain),
-            Span::styled(first, primary),
-            Span::styled(padding, plain),
-        ];
-        spans.extend(action_spans(row, key_fg, action_fg));
-        lines.push(Line::from(spans).style(line_base));
-        for part in reason_parts.into_iter().skip(1) {
-            let part_width = UnicodeWidthStr::width(part.as_str());
-            let padding = " ".repeat(inner_width.saturating_sub(part_width));
-            lines.push(
-                Line::from(vec![
-                    Span::styled("  ", plain),
-                    Span::styled(part, primary),
-                    Span::styled(padding, plain),
-                ])
-                .style(line_base),
-            );
+        if reason_parts.len() == 1 {
+            let first = reason_parts.first().cloned().unwrap_or_default();
+            let first_width = UnicodeWidthStr::width(first.as_str());
+            let padding = " ".repeat(inner_width.saturating_sub(first_width + action_width));
+            let mut spans = vec![
+                Span::styled("  ", plain),
+                Span::styled(first, primary),
+                Span::styled(padding, plain),
+            ];
+            spans.extend(action_spans(row, key_fg, action_fg));
+            lines.push(Line::from(spans).style(line_base));
+        } else {
+            // Keep a wrapped reason contiguous in reading order; an inline
+            // action between its lines would break phrase scanning and make
+            // the reason harder to read at 60 columns.
+            let mut full_parts = theme::wrap_cells(&row.reason, inner_width);
+            if full_parts.len() > 2 {
+                let rest = full_parts.drain(1..).collect::<Vec<_>>().join(" ");
+                full_parts.push(theme::clip_cells(&rest, inner_width));
+            }
+            for part in full_parts {
+                let part_width = UnicodeWidthStr::width(part.as_str());
+                let padding = " ".repeat(inner_width.saturating_sub(part_width));
+                lines.push(
+                    Line::from(vec![
+                        Span::styled("  ", plain),
+                        Span::styled(part, primary),
+                        Span::styled(padding, plain),
+                    ])
+                    .style(line_base),
+                );
+            }
+            let mut spans = vec![Span::styled("  ", plain)];
+            spans.extend(action_spans(row, key_fg, action_fg));
+            let padding = " ".repeat(inner_width.saturating_sub(action_width));
+            spans.push(Span::styled(padding, plain));
+            lines.push(Line::from(spans).style(line_base));
         }
     } else {
         let mut reason_parts = theme::wrap_cells(&row.reason, inner_width);

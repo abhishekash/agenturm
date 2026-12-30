@@ -298,14 +298,31 @@ impl Picker {
         );
         self.bounds = area;
         frame.render_widget(Clear, area);
-        let panel = Style::default().bg(colors.panel).fg(colors.text);
-        let focus = panel.fg(colors.primary).add_modifier(Modifier::BOLD);
-        let muted = panel.fg(colors.muted);
+        let colors_enabled = crate::colors();
+        let panel = if colors_enabled {
+            Style::default().bg(colors.panel).fg(colors.text)
+        } else {
+            Style::default()
+        };
+        let focus = if colors_enabled {
+            panel.fg(colors.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
+        let muted = if colors_enabled {
+            panel.fg(colors.muted)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
         frame.render_widget(
             Block::default()
                 .borders(Borders::ALL)
                 .title(" Local tracing ")
-                .border_style(panel.fg(colors.primary))
+                .border_style(if colors_enabled {
+                    panel.fg(colors.primary)
+                } else {
+                    Style::default()
+                })
                 .style(panel),
             area,
         );

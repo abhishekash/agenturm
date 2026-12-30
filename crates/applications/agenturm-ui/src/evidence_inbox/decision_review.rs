@@ -71,7 +71,7 @@ const MAX_SUBJECT_CELLS: usize = 96;
 const MAX_TEXT_CELLS: usize = 240;
 const MAX_LABEL_CELLS: usize = 96;
 pub const WORKTREE_LIMITATION: &str =
-    "Retained evidence only · current worktree not verified";
+    "Retained evidence only · checkout not verified";
 
 /// Plain-language decision answer status from the C1 completion brief.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -941,6 +941,11 @@ impl DecisionReviewState {
 
     pub fn handle_key(&mut self, key: KeyCode) -> DecisionReviewEvent {
         match key {
+            KeyCode::Esc if self.show_provenance => {
+                self.show_provenance = false;
+                self.scroll = 0;
+                DecisionReviewEvent::None
+            }
             KeyCode::Esc => DecisionReviewEvent::ReturnToOrigin {
                 origin: Box::new(self.origin.clone()),
             },
@@ -962,6 +967,9 @@ impl DecisionReviewState {
                 .unwrap_or(DecisionReviewEvent::None),
             KeyCode::Char('#') => {
                 self.show_provenance = !self.show_provenance;
+                if self.show_provenance {
+                    self.scroll = self.provenance_scroll();
+                }
                 self.scroll = self.scroll.min(self.max_scroll());
                 DecisionReviewEvent::None
             }
@@ -1037,6 +1045,18 @@ impl DecisionReviewState {
         lines.saturating_sub(self.inner_height())
     }
 
+    fn provenance_scroll(&self) -> usize {
+        let lines = self.content_lines(self.inner_width());
+        lines
+            .iter()
+            .position(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("References · technical provenance"))
+            })
+            .unwrap_or_else(|| lines.len().saturating_sub(self.inner_height()))
+    }
+
     fn content_lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(1);
         let review = &self.review;
@@ -1061,6 +1081,22 @@ impl DecisionReviewState {
             width,
         ));
         lines.extend(field_lines("", "Recorded", &review.human_time, width));
+        if width < 70
+            && let Some(incident) = review.incidents.iter().find(|incident| {
+                incident
+                    .later_attempts
+                    .iter()
+                    .any(|attempt| attempt.outcome == IncidentResult::Passed)
+            })
+        {
+            let _ = incident;
+            lines.extend(field_lines(
+                "",
+                "Attempts",
+                "failed · passed · recovered attempt",
+                width,
+            ));
+        }
         lines.extend(field_lines(
             "",
             "Recovery",
@@ -1152,12 +1188,7 @@ impl DecisionReviewState {
                     incident.original_plain_language
                 );
                 lines.extend(field_lines("    ", "Failure", &failure_value, width));
-                lines.extend(field_lines(
-                    "    ",
-                    "Recovery",
-                    &incident.recovery,
-                    width,
-                ));
+                lines.extend(field_lines("    ", "Recovery", &incident.recovery, width));
                 for (attempt_index, attempt) in incident.later_attempts.iter().enumerate() {
                     let value = format!(
                         "{} · {} · {}",
@@ -1641,6 +1672,21 @@ fn build_provenance(
             "complete"
         },
     );
+    // Exact technical references are deliberately behind the explicit `#`
+    // provenance action (the ordinary view never paints them). Raw identifiers
+    // here are the retained source/session/worker/turn/event references the
+    // operator explicitly requested; no payload text is added.
+    for reference in &input.item.technical_references {
+        let label = reference.label.trim();
+        let value = reference.value.trim();
+        if label.is_empty() && value.is_empty() {
+            continue;
+        }
+        entries.push(ProvenanceEntryView {
+            label: safe_label(label, &[], "Reference", 64),
+            value: safe_label(value, &[], "not recorded", MAX_TEXT_CELLS),
+        });
+    }
     for entry in &input.provenance {
         push_provenance(
             &mut entries,
@@ -2593,7 +2639,7 @@ mod tests {
             "src/lib.rs",
             "timing only",
             "Re-run test after the latest change.",
-            "current worktree not verified",
+            "checkout not verified",
         ] {
             assert!(narrow.contains(expected), "60x18 missing {expected:?}: {narrow}");
         }
@@ -2697,23 +2743,41 @@ mod tests {
         let ordinary = rendered(&state, 80, 24);
         state.handle_key(KeyCode::Char('#'));
         let provenance = rendered(&state, 80, 24);
-        for text in [&ordinary, &provenance] {
-            let flat_text = flat(text);
-            for forbidden in [
-                "source-raw-secret-9",
-                "session-raw-secret-8",
-                "worker-raw-secret-7",
-                "turn-raw-secret-6",
-                "event-raw-secret-5",
-                "op-raw-secret",
-                uuid,
-                hex,
-            ] {
-                assert!(
-                    !flat_text.contains(forbidden),
-                    "raw identifier {forbidden:?} leaked: {flat_text}"
-                );
-            }
+        for forbidden in [
+            "source-raw-secret-9",
+            "session-raw-secret-8",
+            "worker-raw-secret-7",
+            "turn-raw-secret-6",
+            "event-raw-secret-5",
+            "op-raw-secret",
+            uuid,
+            hex,
+        ] {
+            assert!(
+                !flat(&ordinary).contains(forbidden),
+                "raw identifier {forbidden:?} leaked into ordinary view: {}",
+                flat(&ordinary)
+            );
+        }
+        // The explicit `#` technical-references view exposes retained exact
+        // technical references supplied for provenance (never ordinary-view
+        // content), while input headline/cause/provenance secrets and opaque
+        // UUID/hex tokens stay withheld.
+        let provenance_flat = flat(&provenance);
+        assert!(provenance_flat.contains("event-raw-secret-5"));
+        for forbidden in [
+            "source-raw-secret-9",
+            "session-raw-secret-8",
+            "worker-raw-secret-7",
+            "turn-raw-secret-6",
+            "op-raw-secret",
+            uuid,
+            hex,
+        ] {
+            assert!(
+                !provenance_flat.contains(forbidden),
+                "raw identifier {forbidden:?} leaked: {provenance_flat}"
+            );
         }
     }
 
@@ -2823,7 +2887,7 @@ mod tests {
         assert!(text.contains("recovered by 1 linked later passing attempt"));
         assert!(text.contains("Recovered"));
         assert!(text.contains("Recorded check passed"));
-        assert!(text.contains("current worktree not verified"));
+        assert!(text.contains("checkout not verified"));
         assert!(!text.contains("current worktree verified"));
         assert!(text.contains("Exact retained failure available"));
     }

@@ -2473,34 +2473,9 @@ fn workspace_response_with_sources(
             .with_filter(filter);
             let page = crate::decision_page::load_decision_page(store, db, &options, stop)
                 .map_err(|failure| failure.message)?;
-            let mut input =
-                agenturm_ui::evidence_inbox::decision_home::DecisionHomeInput::new(
-                    page.state.queue().clone(),
-                    page.state.availability().clone(),
-                );
-            for candidate in &page.candidates {
-                let owner = candidate.scope.session_id.as_ref().map(|session| {
-                    agenturm_ui::evidence_inbox::InboxOwnerKey::new(
-                        candidate.scope.source_id.as_str(),
-                        session.clone(),
-                        candidate.scope.worker_id.as_deref(),
-                    )
-                });
-                let mut facts =
-                    agenturm_ui::evidence_inbox::decision_home::DecisionHomeFacts::new();
-                if let Some(change) = owner
-                    .as_ref()
-                    .and_then(|owner| page.change_evidence.get(owner))
-                {
-                    facts = facts.with_change_evidence(change.clone());
-                }
-                input = input.with_candidate_facts(candidate.clone(), facts);
-            }
-            input = input
-                .with_owners(page.owners.clone())
-                .with_source_label(page.mode_label())
-                .with_history_truncated(page.is_partial())
-                .with_refresh_pending(false);
+            let input = crate::decision_page::decision_home_input(&page);
+            let reviews = crate::decision_page::decision_reviews(&page);
+            let visits = crate::decision_page::decision_visit_state(&page, db);
             let selected_owner = page.selected_owner();
             let source_failed = !page.source_failures.is_empty();
             let sessions_loaded = page.sessions_loaded;
@@ -2509,20 +2484,45 @@ fn workspace_response_with_sources(
             let notice = if page.selected_owner_missing {
                 Some("The selected run left this page; kept the nearest recorded row.".into())
             } else {
-                None
+                crate::decision_page::decision_home_notice(&page)
             };
             Ok(WorkspaceResponse::DecisionHome(Box::new(
                 agenturm_ui::DecisionHomePage {
                     input,
                     selected_owner,
                     health,
-                    visits: None,
+                    visits,
+                    reviews,
                     notice,
                     sessions_loaded,
                     source_failed,
                     saved,
                 },
             )))
+        }
+        WorkspaceRequest::DecisionVisitAck { saved, request } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            };
+            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
+                .map_err(|failure| failure.message)?;
+            crate::decision_page::decision_visit_ack(&page, db, &request)
+                .map(|state| WorkspaceResponse::DecisionVisitState(Box::new(state)))
+                .ok_or_else(|| "Review state is unavailable".into())
+        }
+        WorkspaceRequest::DecisionVisitUndo { saved, request } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            };
+            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
+                .map_err(|failure| failure.message)?;
+            crate::decision_page::decision_visit_undo(&page, db, &request)
+                .map(|state| WorkspaceResponse::DecisionVisitState(Box::new(state)))
+                .ok_or_else(|| "Review state is unavailable".into())
         }
         WorkspaceRequest::ReviewVisibility(value) => Ok(WorkspaceResponse::ReviewVisibility(value)),
         WorkspaceRequest::MetricHistory(query) => store
