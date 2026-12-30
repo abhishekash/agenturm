@@ -47,7 +47,7 @@ def private_free(text):
 
 @contextmanager
 def cockpit(fixture, size, *, live=False, monochrome=False, verify_exit=False):
-    with terminal(fixture, *size, live=live, monochrome=monochrome) as send:
+    with terminal(fixture, *size, live=live, monochrome=monochrome, classic=True) as send:
         def key(value):
             send("key", key=value)
             if value == "\x1b":

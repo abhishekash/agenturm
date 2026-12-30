@@ -50,7 +50,7 @@ def dated_roster(root, binaries):
 
 def replay_roster(fixture, size):
     failed_runs = "E Failed/interrupted runs"
-    with terminal(fixture, *size) as send:
+    with terminal(fixture, *size, classic=True) as send:
         def frame(*tokens, absent=()):
             return send("wait", present=tokens, absent=absent)
 
@@ -121,7 +121,7 @@ def replay_roster(fixture, size):
 
 def replay_evidence(fixture):
     # Keep the read scope and draft/cancel behavior distinct from Agents' live search.
-    with terminal(fixture, 120, 36) as send:
+    with terminal(fixture, 120, 36, classic=True) as send:
         def key(value):
             send("key", key=value)
 

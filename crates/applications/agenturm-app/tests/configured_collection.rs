@@ -687,8 +687,13 @@ fn standalone_provider_failure_reaches_selected_task() {
     let rows = execute_inspect(&db).unwrap().observations;
     assert!(rows.iter().any(|row|matches!(&row.kind,agenturm_kernel::ObservationKind::Lifecycle{reason_code:Some(code),..} if code=="provider_http_429_retry_ms_90000")));
     if std::env::var_os("AGENTURM_TEST_PYTHON").is_some() {
-        let mut ui =
-            cockpit_pty::Cockpit::launch(env!("CARGO_BIN_EXE_agenturm"), &root, Some(&db), 140, 36);
+        let mut ui = cockpit_pty::Cockpit::launch_classic(
+            env!("CARGO_BIN_EXE_agenturm"),
+            &root,
+            Some(&db),
+            140,
+            36,
+        );
         ui.wait(
             &[
                 "Provider rate limit (HTTP 429)",

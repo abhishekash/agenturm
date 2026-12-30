@@ -3825,7 +3825,10 @@ impl Workspace {
         if self.inspect_picker.is_open() {
             return self.inspect_picker_key(sender, key);
         }
-        if (self.home.active || self.privacy.details_open()) && self.privacy.handle_key(key) {
+        if self.candidate_home
+            && (self.home.active || self.privacy.details_open())
+            && self.privacy.handle_key(key)
+        {
             return false;
         }
         // Explicit shell navigation must remain available while an inline
@@ -7551,7 +7554,9 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         workspace.pointer.clear_frame();
         workspace.inspect_picker.draw(frame, &mut workspace.pointer);
     }
-    workspace.privacy.draw(frame);
+    if workspace.candidate_home {
+        workspace.privacy.draw(frame);
+    }
     if workspace.help.is_open() || workspace.palette.is_open() {
         workspace.pointer.clear_frame();
     }

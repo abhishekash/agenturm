@@ -771,7 +771,7 @@ mod observability_demo {
 
     #[cfg(unix)]
     fn open_cockpit_home(scratch: &Scratch) -> crate::cockpit_pty::Cockpit {
-        let mut cockpit = crate::cockpit_pty::Cockpit::launch(
+        let mut cockpit = crate::cockpit_pty::Cockpit::launch_classic(
             env!("CARGO_BIN_EXE_agenturm"),
             &scratch.0,
             None,

@@ -7,6 +7,7 @@ Exit 0: sampled gates clear; 1: reproducible UX findings; 2: invalid/incomplete 
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -47,7 +48,7 @@ def require(condition, reason):
 
 
 @contextmanager
-def terminal(f, width, height, *, live=False, monochrome=False, evidence_inbox=False):
+def terminal(f, width, height, *, live=False, monochrome=False, evidence_inbox=False, classic=False):
     args = [sys.executable, DRIVER, f.bin / "agenturm", f.home, str(width), str(height)]
     if not live:
         args.append(f.db)
@@ -55,11 +56,16 @@ def terminal(f, width, height, *, live=False, monochrome=False, evidence_inbox=F
         args.append("--monochrome")
     if evidence_inbox:
         args.append("--evidence-inbox")
+    env = None
+    if classic:
+        env = dict(os.environ)
+        env["AGENTURM_CLASSIC_HOME"] = "1"
     with subprocess.Popen(
         args,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env=env,
     ) as driver:
 
         def reply():
@@ -111,7 +117,7 @@ FIXED = {
 
 def replay(f, width, height, save_cells, check_fixed):
     samples = []
-    with terminal(f, width, height) as send:
+    with terminal(f, width, height, classic=True) as send:
 
         def key(value):
             send("key", key=value)
@@ -367,7 +373,7 @@ def empty_screens(f, width, height):
         ("9", "No recorded operations"),
         ("U", "Unreported"),
     ]
-    with terminal(f, width, height) as send:
+    with terminal(f, width, height, classic=True) as send:
         for key, marker in paths:
             if key:
                 send("key", key=key)

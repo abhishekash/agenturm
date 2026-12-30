@@ -105,7 +105,7 @@ def story(root, binaries, fixture_adapter):
         f.cli("collect", "--config", config)
 
     def screen(present, absent=(), size=(120, 36)):
-        with terminal(f, *size) as send:
+        with terminal(f, *size, classic=True) as send:
             return send(
                 "wait",
                 present=["command center", *present],
@@ -173,13 +173,13 @@ def story(root, binaries, fixture_adapter):
                 "follow": {"targets": follow, "sessions_per_harness": 1},
             },
         )
-        with terminal(f, 120, 36, live=True) as send:
+        with terminal(f, 120, 36, live=True, classic=True) as send:
             send("wait", present=["Enable local OpenTelemetry tracing"], absent=[])
             send("key", key="S")
             send("wait", present=["Agents"], absent=["Local tracing"])
             send("wait", present=["Balance stock", "Check refunds"], absent=[CANARY, "Fix tax rounding"])
         # Name an actually unnamed session without opening private prompts or typing an ID.
-        with terminal(f, 120, 36) as send:
+        with terminal(f, 120, 36, classic=True) as send:
             send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
             send("key", key="/tests failed")
             send("wait", present=["Pi session · storefront", "Tests failed", "Next"], absent=["Fix tax rounding", CANARY])
