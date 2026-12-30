@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
+use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::{MetricRow, Observation, ObservationKind};
+
+use crate::review_receipt::revision::{self, RevisionScopePresentation};
 
 use super::{describe_observation, lifecycle, metric, observation_order, timestamp, turn_end};
 
@@ -9,6 +12,7 @@ pub(crate) struct Review {
     pub entries: Vec<ReviewEntry>,
     pub selected: Option<usize>,
     pub reported_state: Option<String>,
+    pub revision: Option<RevisionScopePresentation>,
 }
 
 pub(crate) struct ReviewEntry {
@@ -69,6 +73,14 @@ pub(super) fn chronological<'a>(evidence: &[&'a Observation]) -> Vec<&'a Observa
 
 /// The caller supplies admitted observations for one exact turn and its owner.
 pub(crate) fn project(evidence: &[&Observation], coverage: Coverage) -> Review {
+    project_with_scope(evidence, None, coverage)
+}
+
+pub(crate) fn project_with_scope(
+    evidence: &[&Observation],
+    scope: Option<&OutcomeScopeKey>,
+    coverage: Coverage,
+) -> Review {
     let partial = !coverage.is_complete();
     let mut entries = Vec::new();
     let mut failures = BTreeMap::<_, Vec<&Observation>>::new();
@@ -178,12 +190,29 @@ pub(crate) fn project(evidence: &[&Observation], coverage: Coverage) -> Review {
         .or(terminal.map(|(index, ..)| index))
         .or_else(|| entries.len().checked_sub(1));
 
-    Review {
+    let owned: Vec<Observation> = evidence.iter().map(|row| (*row).clone()).collect();
+    let derived_scope = scope
+        .cloned()
+        .or_else(|| owned.iter().find_map(OutcomeScopeKey::from_observation));
+    let revision = derived_scope
+        .map(|scope| revision::present_for_scope(&owned, &scope, None, !coverage.is_complete()));
+    let has_artifact_evidence = owned
+        .iter()
+        .any(|row| matches!(row.kind, ObservationKind::ArtifactRevision(_)));
+    let mut review = Review {
         summary,
         entries,
         selected,
         reported_state: terminal.map(|(_, state, reason)| lifecycle(state, reason)),
+        revision,
+    };
+    if has_artifact_evidence && let Some(revision) = &review.revision {
+        if !review.summary.is_empty() {
+            review.summary.push_str(" · ");
+        }
+        review.summary.push_str(revision.verdict);
     }
+    review
 }
 
 #[derive(Default)]

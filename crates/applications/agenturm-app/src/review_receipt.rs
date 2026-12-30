@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub(crate) mod revision;
+#[cfg(test)]
+mod revision_tests;
+
 const TITLE: &str = "Review receipt";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,12 +133,13 @@ pub(super) fn render(
     });
     let parts = classify(&page["observations"]);
     let has_more = page["has_more"].as_bool().unwrap_or(false);
+    let request_available = parts.request.is_some();
     page["summary"] = json!({
         "records": parts.checks.len() + parts.edits.len() + parts.errors.len(),
         "checks": check_counts(&parts.checks),
         "has_more": has_more,
         "next_step": guidance(&parts.checks, has_more),
-        "request_available": parts.request.is_some(),
+        "request_available": request_available,
         "usage_reported": !parts.usage.is_empty(),
     });
     page["excerpts"] =
@@ -151,6 +156,20 @@ pub(super) fn render(
                 ))
                 .collect::<Vec<_>>()
         );
+    let typed_observations = revision::observations_from_page(&page["observations"]);
+    let revision_presentation = revision::receipt_presentation(
+        &typed_observations,
+        revision::ScopeFilter {
+            source_id: scope.harness_id,
+            session_id: scope.session_id,
+            worker_id: scope.worker_id,
+            turn_id: scope.turn_id,
+        },
+        Some(snapshot_id),
+        has_more || scope.historical,
+        scope.historical,
+    );
+    page["revision_verification"] = revision_presentation.to_json(snapshot_id, request_available);
     if output.format == Some(ReviewFormat::Json) && output.directory.is_none() {
         return encode(&page);
     }
@@ -179,6 +198,27 @@ pub(super) fn render(
     let mut sections = vec![("Scope", scope_summary)];
     sections.push(("Summary", summary(&parts, has_more)));
     sections.push(("Coverage", coverage_note.to_owned()));
+    sections.push((
+        "Evidence handoff",
+        revision_presentation.handoff_text(request_available, snapshot_id),
+    ));
+    sections.push((
+        "Recorded checks and changes in order",
+        revision_presentation.sequence_text(),
+    ));
+    sections.push((
+        "Artifact-link evidence",
+        revision_presentation.artifact_evidence_text(),
+    ));
+    sections.push((
+        "Remaining unverified work",
+        revision_presentation.remaining_text(),
+    ));
+    sections.push(("Revision coverage", revision_presentation.coverage_text()));
+    sections.push((
+        "Next human action",
+        revision_presentation.next_action_text(),
+    ));
     sections.push((
         "Latest captured request",
         parts.request.clone().unwrap_or_else(|| {

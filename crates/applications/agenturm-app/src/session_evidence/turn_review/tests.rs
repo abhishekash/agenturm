@@ -1,4 +1,8 @@
 use super::*;
+use agenturm_kernel::artifact_revision::{
+    ArtifactRevisionLink, ArtifactRevisionObservation, ArtifactRevisionValue,
+    ObservationArtifactRevisionOrigin,
+};
 use agenturm_kernel::{ExtensionId, FileChange, FileEdit, ObservationIdentity};
 
 fn project(evidence: &[&Observation], partial: bool) -> Review {
@@ -250,4 +254,122 @@ fn a_dated_record_cannot_hide_undated_check_or_change_evidence() {
         assert!(review.summary.contains("Check/change order unknown"));
         assert!(!review.summary.contains("No later check"));
     }
+}
+
+fn artifact_revision(
+    at: u64,
+    token: char,
+    origin: ObservationArtifactRevisionOrigin,
+    linked_event: Option<(&str, Option<&str>)>,
+) -> Observation {
+    event(
+        at,
+        ObservationKind::ArtifactRevision(ArtifactRevisionObservation {
+            artifact_kind: "workspace".into(),
+            revision: ArtifactRevisionValue::Known(format!(
+                "sha256:{}",
+                token.to_string().repeat(64)
+            )),
+            origin,
+            linked_fact: linked_event.map(|(event_id, operation)| ArtifactRevisionLink {
+                event_id: event_id.into(),
+                revision: 0,
+                operation_id: operation.map(str::to_owned),
+            }),
+        }),
+    )
+}
+
+#[test]
+fn artifact_revision_verdict_is_exposed_without_changing_chronology_summary() {
+    let pass = check(2, "test", "passed", Some("op"));
+    let artifact = artifact_revision(
+        1,
+        'e',
+        ObservationArtifactRevisionOrigin::ProducerDeclared,
+        Some(("event-2", Some("op"))),
+    );
+    let end = completed(3);
+    let review = project(&[&end, &artifact, &pass], false);
+    let revision = review.revision.as_ref().expect("revision presentation");
+    assert_eq!(revision.verdict, "passed_for_recorded_revision");
+    assert_eq!(revision.scope.worker_id, None);
+    assert_eq!(review.summary, "test passed · passed_for_recorded_revision");
+    assert!(!review.summary.contains("Current worktree"));
+    assert_eq!(
+        review
+            .entries
+            .iter()
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        ["Check", "Lifecycle"]
+    );
+
+    let failed = check(2, "test", "failed", Some("op"));
+    let failed_artifact = artifact_revision(
+        1,
+        'f',
+        ObservationArtifactRevisionOrigin::ProducerDeclared,
+        Some(("event-2", Some("op"))),
+    );
+    let review = project(&[&failed_artifact, &failed, &end], false);
+    assert_eq!(
+        review.revision.as_ref().unwrap().verdict,
+        "failed_for_recorded_revision"
+    );
+    assert!(review.summary.contains("failed_for_recorded_revision"));
+}
+
+#[test]
+fn chronological_or_partial_turn_evidence_never_claims_exact_revision_proof() {
+    let pass = check(2, "test", "passed", None);
+    let later = event(
+        3,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+    let review = project(&[&pass, &later], false);
+    assert_eq!(
+        review.summary,
+        "Reported change after the test passed · No later check recorded in this scope."
+    );
+    let revision = review.revision.as_ref().unwrap();
+    assert_eq!(revision.verdict, "passed_before_later_change");
+    assert_ne!(revision.verdict, "passed_for_recorded_revision");
+    assert!(!review.summary.contains("passed_for_recorded_revision"));
+    assert!(revision.next_human_action.contains("later recorded change"));
+    assert!(!review.summary.contains("Current worktree"));
+
+    let unlinked = project(&[&pass], false);
+    assert_eq!(
+        unlinked.revision.as_ref().unwrap().verdict,
+        "revision_or_coverage_unknown"
+    );
+    assert_eq!(unlinked.summary, "test passed");
+
+    let end = completed(3);
+    let artifact = artifact_revision(
+        1,
+        'e',
+        ObservationArtifactRevisionOrigin::ProducerDeclared,
+        Some(("event-2", Some("op"))),
+    );
+    let exact_pass = check(2, "test", "passed", Some("op"));
+    let partial = project(&[&artifact, &exact_pass, &end], true);
+    assert_eq!(
+        partial.revision.as_ref().unwrap().verdict,
+        "revision_or_coverage_unknown"
+    );
+    assert!(partial.summary.contains("partial evidence"));
+    assert!(partial.summary.contains("revision_or_coverage_unknown"));
+    assert!(!partial.summary.contains("passed_for_recorded_revision"));
+
+    let completed_only = project(&[&end], false);
+    assert_eq!(
+        completed_only.revision.as_ref().unwrap().verdict,
+        "no_applicable_check_recorded"
+    );
+    assert_eq!(completed_only.summary, "Turn completed · No check recorded");
 }
