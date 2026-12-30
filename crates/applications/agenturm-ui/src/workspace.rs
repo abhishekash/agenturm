@@ -1781,13 +1781,21 @@ impl Workspace {
             return false;
         }
         if !completion.finished {
+            eprintln!("DBG accept_read intermediate");
             let Ok(WorkspaceResponse::DecisionHome(page)) = completion.result else {
+                eprintln!("DBG accept_read not decision home");
                 return false;
             };
+            eprintln!(
+                "DBG accept_read progressive={} pending_match={}",
+                page.progressive,
+                matches!(self.pending, Some(Change::DecisionHome))
+            );
             if !page.progressive || !matches!(self.pending, Some(Change::DecisionHome)) {
                 return false;
             }
             self.apply_decision_home_progress(*page);
+            eprintln!("DBG accept_read applied progress");
             return true;
         }
         self.foreground_read = None;
@@ -7243,6 +7251,8 @@ fn run_workspace_internal(
             let mut workspace = Workspace::new();
             workspace.source = source;
             workspace.candidate_home = decision_home_enabled;
+            workspace.readers = readers;
+            workspace.include_reviews = include_reviews;
             // The documented opt-in must open the review inbox directly. A
             // hidden palette step was a usability dead end, not a feature.
             if evidence_inbox_opt_in() {
@@ -7277,8 +7287,6 @@ fn run_workspace_internal(
             let mut tracing = controls
                 .tracing
                 .map(|s| crate::tracing_setup::Picker::start(scope, s));
-            workspace.readers = readers;
-            workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
             let idle_poll = Duration::from_millis(80);
