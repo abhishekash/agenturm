@@ -14,6 +14,7 @@ use agenturm_ui::{
 };
 
 pub(crate) mod capture_quality;
+pub(crate) mod decision_brief;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
