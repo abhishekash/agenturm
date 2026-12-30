@@ -1,0 +1,6 @@
+{
+  "contract_version": 1,
+  "plugin_id": "fixture.artifact-revision",
+  "capability_id": "capability.artifact-revision",
+  "source_id": "harness.zeta-artifact-revision"
+}

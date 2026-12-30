@@ -178,6 +178,7 @@ impl<'de> Deserialize<'de> for ObservationRecord {
             SessionDiscovered,
             Lifecycle,
             Check,
+            ArtifactRevision,
             PullRequestRaised,
             Relationship,
             WorkerSpawn,
@@ -223,6 +224,9 @@ impl<'de> Deserialize<'de> for ObservationRecord {
             }
             FactKind::Lifecycle => serde_json::from_str(payload).map(ObservationFact::Lifecycle),
             FactKind::Check => serde_json::from_str(payload).map(ObservationFact::Check),
+            FactKind::ArtifactRevision => {
+                serde_json::from_str(payload).map(ObservationFact::ArtifactRevision)
+            }
             FactKind::PullRequestRaised => {
                 serde_json::from_str(payload).map(ObservationFact::PullRequestRaised)
             }
@@ -298,12 +302,156 @@ pub enum ObservationFact {
     SessionDiscovered(SessionDiscovered),
     Lifecycle(Lifecycle),
     Check(Check),
+    ArtifactRevision(ArtifactRevisionObservation),
     PullRequestRaised(PullRequestRaised),
     Relationship(Relationship),
     WorkerSpawn(WorkerSpawn),
     WorkerLaunch(WorkerLaunch),
     Message(Message),
     Diagnostic(Diagnostic),
+}
+
+/// Bounded artifact/revision observation metadata. It carries an opaque
+/// artifact kind and revision token plus provenance only: no filesystem paths,
+/// working directories, commands, diffs, prompts or content bodies.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRevisionObservation {
+    pub artifact_kind: String,
+    #[serde(default)]
+    pub revision: ArtifactRevisionValue,
+    #[serde(default)]
+    pub origin: ArtifactRevisionOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_fact: Option<ArtifactRevisionLink>,
+}
+
+/// Retention state of an opaque artifact revision token. Missing, partial,
+/// withheld and absent values stay explicit and never become exact.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "state",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ArtifactRevisionValue {
+    Known(String),
+    Absent,
+    #[default]
+    Unknown,
+    Withheld,
+    Partial(String),
+    NotApplicable,
+}
+
+impl ArtifactRevisionValue {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Known(token) | Self::Partial(token) => {
+                valid_artifact_token(token, MAX_ARTIFACT_REVISION_BYTES)
+            }
+            Self::Absent | Self::Unknown | Self::Withheld | Self::NotApplicable => true,
+        }
+    }
+
+    pub fn known_token(&self) -> Option<&str> {
+        match self {
+            Self::Known(token) => Some(token),
+            _ => None,
+        }
+    }
+}
+
+/// How an artifact revision observation was obtained.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactRevisionOrigin {
+    /// Explicitly reported by the producer for this exact fact.
+    ProducerDeclared,
+    /// Captured from an explicitly selected, authorized workspace observation.
+    AuthorizedWorkspaceCapture,
+    /// The origin is not retained for this observation.
+    #[default]
+    Unknown,
+    /// The origin exists but is withheld at this boundary.
+    Withheld,
+}
+
+impl ArtifactRevisionOrigin {
+    pub fn is_recorded(self) -> bool {
+        matches!(
+            self,
+            Self::ProducerDeclared | Self::AuthorizedWorkspaceCapture
+        )
+    }
+}
+
+/// Explicit producer link from an artifact revision observation to one exact
+/// admitted fact in the same source/session/worker/turn scope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRevisionLink {
+    pub event_id: String,
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+impl ArtifactRevisionLink {
+    pub fn is_valid(&self) -> bool {
+        valid_artifact_event_id(&self.event_id)
+            && self.revision <= i32::MAX as u32
+            && self
+                .operation_id
+                .as_deref()
+                .is_none_or(|value| valid_artifact_identity_part(value, 512))
+    }
+}
+
+pub const MAX_ARTIFACT_KIND_BYTES: usize = 64;
+pub const MAX_ARTIFACT_REVISION_BYTES: usize = 256;
+
+impl ArtifactRevisionObservation {
+    pub fn is_valid(&self) -> bool {
+        valid_artifact_token(&self.artifact_kind, MAX_ARTIFACT_KIND_BYTES)
+            && self.revision.is_valid()
+            && self
+                .linked_fact
+                .as_ref()
+                .is_none_or(ArtifactRevisionLink::is_valid)
+    }
+}
+
+fn valid_artifact_token(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        && !value.contains("..")
+}
+
+fn valid_artifact_event_id(value: &str) -> bool {
+    valid_artifact_identity_part(value, 256)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+}
+
+fn valid_artifact_identity_part(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
 }
 
 /// A validated native header established an identity, without execution state.
@@ -1104,4 +1252,136 @@ pub struct Diagnostic {
     pub code: String,
     /// `info`, `warning`, or `error`.
     pub severity: String,
+}
+
+#[cfg(test)]
+mod artifact_revision_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record_payload() -> serde_json::Value {
+        json!({
+            "artifact_kind": "workspace",
+            "revision": {
+                "state": "known",
+                "value": format!("sha256:{}", "a".repeat(64))
+            },
+            "origin": "producer_declared",
+            "linked_fact": {
+                "event_id": "check-pass-a",
+                "revision": 0
+            }
+        })
+    }
+
+    #[test]
+    fn artifact_revision_wire_payload_roundtrips_without_private_fields() {
+        let batch = json!({
+            "type": "batch",
+            "protocol": 1,
+            "source_id": "harness.fixture.artifact",
+            "cursor": "cursor",
+            "records": [{
+                "event_id": "artifact-rev-a",
+                "revision": 0,
+                "kind": "artifact_revision",
+                "time_ns": "100",
+                "identity": {"session_id": "session", "worker_id": "worker"},
+                "payload": record_payload()
+            }]
+        });
+        let decoded: ObservationBatch = serde_json::from_value(batch.clone()).unwrap();
+        assert_eq!(decoded.records.len(), 1);
+        let ObservationFact::ArtifactRevision(artifact) = &decoded.records[0].fact else {
+            panic!("expected artifact revision fact");
+        };
+        assert!(artifact.is_valid());
+        assert_eq!(artifact.origin, ArtifactRevisionOrigin::ProducerDeclared);
+        let expected = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(artifact.revision.known_token(), Some(expected.as_str()));
+
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        let roundtrip: ObservationBatch = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            roundtrip.records[0].fact,
+            ObservationFact::ArtifactRevision(_)
+        ));
+    }
+
+    #[test]
+    fn artifact_revision_wire_payload_rejects_paths_unknown_fields_and_bad_states() {
+        let base = record_payload();
+        let mut invalid_payloads = vec![
+            json!({"artifact_kind": "../private", "revision": {"state": "unknown"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "known", "value": "/tmp/private"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "known", "value": "two..dots"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "partial"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown", "value": "sha256:a"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown"}, "origin": "inferred"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown"}, "origin": "unknown", "path": "PRIVATE_PATH_SENTINEL"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown"}, "origin": "unknown", "linked_fact": {"event_id": "../private", "revision": 0}}),
+        ];
+        let mut nested = base.clone();
+        nested["revision"]["raw_payload"] = json!("PRIVATE_PAYLOAD_SENTINEL");
+        invalid_payloads.push(nested);
+        // Wire deserialization may retain raw strings for the host validation
+        // boundary, but rejected values must never be accepted as valid
+        // bounded metadata and unknown fields must fail closed.
+        for payload in invalid_payloads {
+            let record = json!({
+                "type": "batch",
+                "protocol": 1,
+                "source_id": "harness.fixture.artifact",
+                "cursor": "cursor",
+                "records": [{
+                    "event_id": "artifact-rev-a",
+                    "revision": 0,
+                    "kind": "artifact_revision",
+                    "time_ns": "100",
+                    "identity": {"session_id": "session"},
+                    "payload": payload
+                }]
+            });
+            match serde_json::from_value::<ObservationBatch>(record) {
+                Ok(batch) => {
+                    let ObservationFact::ArtifactRevision(artifact) = &batch.records[0].fact else {
+                        panic!("expected artifact revision fact");
+                    };
+                    assert!(
+                        !artifact.is_valid(),
+                        "invalid artifact revision metadata passed validation: {artifact:?}"
+                    );
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(!message.contains("PRIVATE"));
+                    assert!(!message.contains("private"));
+                    assert!(!message.contains("/tmp"));
+                }
+            }
+        }
+        for payload in [
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown", "raw_payload": "PRIVATE_PAYLOAD_SENTINEL"}, "origin": "unknown"}),
+            json!({"artifact_kind": "workspace", "revision": {"state": "unknown"}, "origin": "unknown", "raw_path": "PRIVATE_PATH_SENTINEL"}),
+        ] {
+            let record = json!({
+                "type": "batch",
+                "protocol": 1,
+                "source_id": "harness.fixture.artifact",
+                "cursor": "cursor",
+                "records": [{
+                    "event_id": "artifact-rev-a",
+                    "revision": 0,
+                    "kind": "artifact_revision",
+                    "time_ns": "100",
+                    "identity": {"session_id": "session"},
+                    "payload": payload
+                }]
+            });
+            let error = serde_json::from_value::<ObservationBatch>(record)
+                .expect_err("unknown artifact revision fields must fail closed");
+            let message = error.to_string();
+            assert!(!message.contains("PRIVATE"));
+        }
+    }
 }

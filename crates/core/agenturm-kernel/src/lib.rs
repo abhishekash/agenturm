@@ -299,6 +299,7 @@ pub enum ObservationKind {
     },
     ReportedCost(ReportedCost),
     SpanTokenUsage(SpanTokenUsage),
+    ArtifactRevision(ArtifactRevisionObservation),
 }
 
 /// Returns whether a source lifecycle state can be admitted and stored.
@@ -329,10 +330,10 @@ pub use agenturm_protocol::host::{
 pub use agenturm_protocol::metric;
 pub use agenturm_protocol::metric::{MetricDescriptor, MetricPoint, is_metric_source};
 pub use agenturm_protocol::observation::{
-    BackfillPhase, BackfillProgress, BackfillState, FileChange, FileEdit, McpMethod,
-    NANOCREDITS_PER_CREDIT, NANOUNITS_PER_CURRENCY_UNIT, NativeCostBasis, RelationshipKind,
-    ReportedCost, SpanTokenUsage, TraceProgress, TraceSpan, TraceSpanIdentity, TraceStatus,
-    WorkerLaunch, WorkerSpawn, claude_file_edit_summary, is_github_pull_request,
+    ArtifactRevisionObservation, BackfillPhase, BackfillProgress, BackfillState, FileChange,
+    FileEdit, McpMethod, NANOCREDITS_PER_CREDIT, NANOUNITS_PER_CURRENCY_UNIT, NativeCostBasis,
+    RelationshipKind, ReportedCost, SpanTokenUsage, TraceProgress, TraceSpan, TraceSpanIdentity,
+    TraceStatus, WorkerLaunch, WorkerSpawn, claude_file_edit_summary, is_github_pull_request,
     is_valid_mcp_metadata, mcp_tool_labels, opencode_patch_change, parse_currency_nanounits,
     pi_file_change,
 };
@@ -1771,6 +1772,16 @@ fn validate_raw_observation_slice(
         {
             return Err("check observation category or result is invalid".into());
         }
+        if let ObservationKind::ArtifactRevision(artifact) = &row.kind
+            && (row.identity.scope != ObservationScope::Session
+                || row.identity.session_id.as_deref().is_none_or(str::is_empty)
+                || !artifact.is_valid())
+        {
+            return Err(
+                "artifact revision observation requires exact session identity and bounded metadata"
+                    .into(),
+            );
+        }
         if let ObservationKind::PullRequestRaised { repository, number } = &row.kind
             && !is_anchored_pull_request(repository, *number, &row.identity)
         {
@@ -3115,6 +3126,7 @@ mod tests {
     }
 }
 
+pub mod artifact_revision;
 pub mod evidence_contracts;
 pub mod operation_lifecycle;
 pub mod retained_history;

@@ -7,10 +7,10 @@ use agenturm_kernel::ObservationKind;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use v2_kind::{
-    EncodedObservationKind, HotQueryMetadata, KIND_CODE_ACTIVITY, KIND_CODE_CHECK,
-    KIND_CODE_CREDIT_USAGE, KIND_CODE_DIAGNOSTIC, KIND_CODE_FILE_CHANGE, KIND_CODE_FILE_EDIT,
-    KIND_CODE_HOST_SAMPLE, KIND_CODE_INTERNAL_REVIEW, KIND_CODE_LIFECYCLE, KIND_CODE_MCP_CALL,
-    KIND_CODE_MESSAGE, KIND_CODE_METRIC_DESCRIPTOR, KIND_CODE_METRIC_POINT,
+    EncodedObservationKind, HotQueryMetadata, KIND_CODE_ACTIVITY, KIND_CODE_ARTIFACT_REVISION,
+    KIND_CODE_CHECK, KIND_CODE_CREDIT_USAGE, KIND_CODE_DIAGNOSTIC, KIND_CODE_FILE_CHANGE,
+    KIND_CODE_FILE_EDIT, KIND_CODE_HOST_SAMPLE, KIND_CODE_INTERNAL_REVIEW, KIND_CODE_LIFECYCLE,
+    KIND_CODE_MCP_CALL, KIND_CODE_MESSAGE, KIND_CODE_METRIC_DESCRIPTOR, KIND_CODE_METRIC_POINT,
     KIND_CODE_NATIVE_REQUEST, KIND_CODE_OTLP_ACTIVITY_LOG, KIND_CODE_OTLP_ERROR_LOG,
     KIND_CODE_PERMISSION_DECISION, KIND_CODE_PULL_REQUEST_RAISED, KIND_CODE_RELATIONSHIP,
     KIND_CODE_REPORTED_COST, KIND_CODE_SESSION_ENDED, KIND_CODE_SESSION_STARTED,
@@ -24,7 +24,7 @@ use v2_kind::{
     lifecycle_state_name, state_code, state_spec,
 };
 
-const HARD_CODED_KINDS: [(&str, i64); 30] = [
+const HARD_CODED_KINDS: [(&str, i64); 31] = [
     ("activity", 1),
     ("check", 2),
     ("credit_usage", 3),
@@ -55,6 +55,7 @@ const HARD_CODED_KINDS: [(&str, i64); 30] = [
     ("usage", 28),
     ("worker_launch", 29),
     ("worker_spawn", 30),
+    ("artifact_revision", 31),
 ];
 
 fn kind_from_value(value: Value) -> ObservationKind {
@@ -408,6 +409,23 @@ fn kind_fixtures() -> Vec<(ObservationKind, i64, Option<i64>)> {
             KIND_CODE_SPAN_TOKEN_USAGE,
             None,
         ),
+        (
+            json!({
+                "kind": "artifact_revision",
+                "artifact_kind": "workspace",
+                "revision": {
+                    "state": "known",
+                    "value": format!("sha256:{}", "a".repeat(64))
+                },
+                "origin": "producer_declared",
+                "linked_fact": {
+                    "event_id": "check-pass-a",
+                    "revision": 0
+                }
+            }),
+            KIND_CODE_ARTIFACT_REVISION,
+            None,
+        ),
     ];
     fixtures
         .into_iter()
@@ -659,7 +677,7 @@ fn v2_c04_stable() {
     assert_eq!(OBSERVATION_CODE_VERSION, 1);
     assert_eq!(KIND_CODE_UNKNOWN, 0);
     assert_eq!(STATE_CODE_UNKNOWN, 0);
-    let hard_coded_constants: [(i64, i64, &str); 30] = [
+    let hard_coded_constants: [(i64, i64, &str); 31] = [
         (KIND_CODE_ACTIVITY, 1, "activity"),
         (KIND_CODE_CHECK, 2, "check"),
         (KIND_CODE_CREDIT_USAGE, 3, "credit_usage"),
@@ -690,6 +708,7 @@ fn v2_c04_stable() {
         (KIND_CODE_USAGE, 28, "usage"),
         (KIND_CODE_WORKER_LAUNCH, 29, "worker_launch"),
         (KIND_CODE_WORKER_SPAWN, 30, "worker_spawn"),
+        (KIND_CODE_ARTIFACT_REVISION, 31, "artifact_revision"),
     ];
     let mut hard_coded_codes = BTreeSet::new();
     for (constant, expected_code, name) in hard_coded_constants {

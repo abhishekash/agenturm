@@ -1857,6 +1857,11 @@ fn action_from_observation(
             ActionResult::Recorded,
             "recorded activity",
         ),
+        ObservationKind::ArtifactRevision(_) => (
+            WorkActionKind::Activity,
+            ActionResult::Recorded,
+            "recorded artifact revision",
+        ),
     };
     ActionSummary {
         kind,

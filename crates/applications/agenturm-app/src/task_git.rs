@@ -1,7 +1,50 @@
 //! Capture bounded local Git workspace metadata for an explicitly selected task.
 
+use agenturm_protocol::observation::{
+    ArtifactRevisionObservation, ArtifactRevisionOrigin, ArtifactRevisionValue,
+};
 use agenturm_store::{WorkspaceGitDiff, WorkspaceGitSnapshot};
 use std::path::Path;
+
+#[allow(dead_code)] // Exposed for explicit orchestrator wiring; nothing invokes it implicitly.
+const WORKSPACE_REVISION_ARTIFACT_KIND: &str = "git_commit";
+
+/// Explicit consent to observe a selected Git workspace revision. Without
+/// this opt-in no Git process is run and no workspace metadata is read.
+#[allow(dead_code)] // Exposed for explicit orchestrator wiring; nothing invokes it implicitly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorkspaceObservationOptIn {
+    Explicit,
+}
+
+/// Observe the current revision of one explicitly selected workspace after an
+/// explicit opt-in, using the existing bounded Git safety controls. The result
+/// carries no path and no inferred link to any earlier command or check: a
+/// later checkout observation can never retroactively validate an old fact.
+#[allow(dead_code)] // Exposed for explicit orchestrator wiring; nothing invokes it implicitly.
+pub(super) fn capture_artifact_revision(
+    selected_workspace: &Path,
+    opt_in: Option<WorkspaceObservationOptIn>,
+) -> Result<ArtifactRevisionObservation, String> {
+    if opt_in != Some(WorkspaceObservationOptIn::Explicit) {
+        return Err("Explicit opt-in is required to observe a selected Git workspace".into());
+    }
+    let snapshot = capture(selected_workspace)?;
+    let revision = match snapshot.head_commit {
+        Some(head) => ArtifactRevisionValue::Known(head),
+        None => ArtifactRevisionValue::Unknown,
+    };
+    let observation = ArtifactRevisionObservation {
+        artifact_kind: WORKSPACE_REVISION_ARTIFACT_KIND.into(),
+        revision,
+        origin: ArtifactRevisionOrigin::AuthorizedWorkspaceCapture,
+        linked_fact: None,
+    };
+    if !observation.is_valid() {
+        return Err("Captured workspace revision metadata is invalid".into());
+    }
+    Ok(observation)
+}
 
 pub(super) fn capture(directory: &Path) -> Result<WorkspaceGitSnapshot, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1040,6 +1083,77 @@ mod unix {
 
         fn canonical(path: &Path) -> PathBuf {
             fs::canonicalize(path).unwrap()
+        }
+
+        #[test]
+        fn workspace_revision_capture_requires_explicit_opt_in_and_keeps_path_private() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let repo = fixture.0.join("selected workspace – synthetic");
+            init_repo(&repo, "fixture");
+            commit_file(&repo, "tracked.txt", "synthetic\n", "initial");
+            let head = git_text(&repo, &["rev-parse", "HEAD"]);
+            let tree_before = tree_state(&repo);
+            let status_before = status_bytes(&repo);
+
+            let refused = super::super::capture_artifact_revision(&repo, None).unwrap_err();
+            assert!(refused.contains("opt-in"), "{refused}");
+            let refused_explicit_false =
+                super::super::capture_artifact_revision(Path::new("relative-workspace"), None)
+                    .unwrap_err();
+            assert!(
+                refused_explicit_false.contains("opt-in"),
+                "{refused_explicit_false}"
+            );
+
+            let observed = super::super::capture_artifact_revision(
+                &repo,
+                Some(super::super::WorkspaceObservationOptIn::Explicit),
+            )
+            .unwrap();
+            assert_eq!(observed.artifact_kind, "git_commit");
+            assert_eq!(
+                observed.origin,
+                ArtifactRevisionOrigin::AuthorizedWorkspaceCapture
+            );
+            assert_eq!(
+                observed.revision,
+                ArtifactRevisionValue::Known(head.clone())
+            );
+            assert!(observed.linked_fact.is_none());
+            let encoded = serde_json::to_string(&observed).unwrap();
+            assert!(encoded.contains(&head));
+            assert!(!encoded.contains("selected workspace"));
+            assert!(!encoded.contains("tracked.txt"));
+            assert!(!encoded.contains(&fixture.0.to_string_lossy().to_string()));
+            assert_eq!(tree_state(&repo), tree_before);
+            assert_eq!(status_bytes(&repo), status_before);
+
+            let relative = super::super::capture_artifact_revision(
+                Path::new("relative-workspace"),
+                Some(super::super::WorkspaceObservationOptIn::Explicit),
+            )
+            .unwrap_err();
+            assert!(relative.contains("absolute"), "{relative}");
+        }
+
+        #[test]
+        fn workspace_revision_capture_keeps_unborn_revision_unknown() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let repo = fixture.0.join("unborn workspace");
+            init_repo(&repo, "trunk");
+            let observed = super::super::capture_artifact_revision(
+                &repo,
+                Some(super::super::WorkspaceObservationOptIn::Explicit),
+            )
+            .unwrap();
+            assert_eq!(observed.artifact_kind, "git_commit");
+            assert_eq!(
+                observed.origin,
+                ArtifactRevisionOrigin::AuthorizedWorkspaceCapture
+            );
+            assert_eq!(observed.revision, ArtifactRevisionValue::Unknown);
+            assert_eq!(observed.revision.known_token(), None);
+            assert!(observed.linked_fact.is_none());
         }
 
         #[test]

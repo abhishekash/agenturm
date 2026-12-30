@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use agenturm_protocol::observation::ArtifactRevisionObservation;
 use agenturm_protocol::{MAX_FRAME_BYTES, read_frame, write_frame};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +122,18 @@ struct SourceRow {
     turn_id: Option<String>,
     #[serde(default, deserialize_with = "no_null")]
     operation_id: Option<String>,
+    #[serde(default, deserialize_with = "no_null")]
+    artifact_kind: Option<String>,
+    #[serde(default, deserialize_with = "no_null")]
+    artifact_revision: Option<String>,
+    #[serde(default, deserialize_with = "no_null")]
+    artifact_origin: Option<String>,
+    #[serde(default, deserialize_with = "no_null")]
+    linked_event_id: Option<String>,
+    #[serde(default, deserialize_with = "no_null")]
+    linked_revision: Option<u32>,
+    #[serde(default, deserialize_with = "no_null")]
+    linked_operation_id: Option<String>,
 }
 
 fn identity(value: &str) -> bool {
@@ -171,12 +184,19 @@ fn source_record(raw: &[u8]) -> Result<Value> {
         && row.usage.is_none()
         && row.parent_session_id.is_none()
         && row.relationship_kind.is_none();
+    let no_artifact_fields = row.artifact_kind.is_none()
+        && row.artifact_revision.is_none()
+        && row.artifact_origin.is_none()
+        && row.linked_event_id.is_none()
+        && row.linked_revision.is_none()
+        && row.linked_operation_id.is_none();
     let payload = match row.kind.as_str() {
         "lifecycle"
             if row.usage.is_none()
                 && row.parent_session_id.is_none()
                 && row.relationship_kind.is_none()
-                && no_activity_fields =>
+                && no_activity_fields
+                && no_artifact_fields =>
         {
             let state = row.state.as_deref().ok_or("missing lifecycle state")?;
             if !matches!(
@@ -203,7 +223,8 @@ fn source_record(raw: &[u8]) -> Result<Value> {
                 && row.reason_code.is_none()
                 && row.parent_session_id.is_none()
                 && row.relationship_kind.is_none()
-                && no_activity_fields =>
+                && no_activity_fields
+                && no_artifact_fields =>
         {
             let usage = row.usage.ok_or("missing usage")?;
             if !usage.valid() {
@@ -215,7 +236,8 @@ fn source_record(raw: &[u8]) -> Result<Value> {
             if row.state.is_none()
                 && row.reason_code.is_none()
                 && row.usage.is_none()
-                && no_activity_fields =>
+                && no_activity_fields
+                && no_artifact_fields =>
         {
             let parent = row.parent_session_id.ok_or("missing parent session")?;
             let kind = row.relationship_kind.ok_or("missing relationship kind")?;
@@ -224,14 +246,19 @@ fn source_record(raw: &[u8]) -> Result<Value> {
             }
             json!({"parent_session_id": parent, "kind": kind})
         }
-        "message" if no_other_fields && row.category.is_none() && row.result.is_none() => {
+        "message"
+            if no_other_fields
+                && no_artifact_fields
+                && row.category.is_none()
+                && row.result.is_none() =>
+        {
             let role = row.role.ok_or("missing message role")?;
             if !matches!(role.as_str(), "user" | "assistant") {
                 return Err(invalid("invalid message role"));
             }
             json!({"role": role})
         }
-        "tool" if no_other_fields && row.role.is_none() => {
+        "tool" if no_other_fields && no_artifact_fields && row.role.is_none() => {
             let category = row.category.ok_or("missing tool category")?;
             let result = row.result.ok_or("missing tool result")?;
             if !matches!(category.as_str(), "shell" | "file" | "mcp" | "other")
@@ -244,7 +271,7 @@ fn source_record(raw: &[u8]) -> Result<Value> {
             }
             json!({"category": category, "result": result})
         }
-        "check" if no_other_fields && row.role.is_none() => {
+        "check" if no_other_fields && no_artifact_fields && row.role.is_none() => {
             let category = row.category.ok_or("missing check category")?;
             let result = row.result.ok_or("missing check result")?;
             if !matches!(
@@ -255,6 +282,52 @@ fn source_record(raw: &[u8]) -> Result<Value> {
                 return Err(invalid("invalid check metadata"));
             }
             json!({"category": category, "result": result})
+        }
+        "artifact_revision"
+            if row.state.is_none()
+                && row.reason_code.is_none()
+                && row.usage.is_none()
+                && row.parent_session_id.is_none()
+                && row.relationship_kind.is_none()
+                && no_activity_fields =>
+        {
+            let artifact_kind = row.artifact_kind.ok_or("missing artifact kind")?;
+            let revision = match row.artifact_revision {
+                Some(token) => json!({"state": "known", "value": token}),
+                None => json!({"state": "unknown"}),
+            };
+            let origin = row.artifact_origin.unwrap_or_else(|| "unknown".into());
+            let mut payload = json!({
+                "artifact_kind": artifact_kind,
+                "revision": revision,
+                "origin": origin,
+            });
+            match (row.linked_event_id, row.linked_revision) {
+                (Some(event_id), Some(revision)) => {
+                    if !identity(&event_id) {
+                        return Err(invalid("invalid linked fact identity"));
+                    }
+                    let mut link = json!({
+                        "event_id": format!("rust-sample:{event_id}"),
+                        "revision": revision,
+                    });
+                    if let Some(operation) = row.linked_operation_id {
+                        if !identity(&operation) {
+                            return Err(invalid("invalid linked operation identity"));
+                        }
+                        link["operation_id"] = json!(operation);
+                    }
+                    payload["linked_fact"] = link;
+                }
+                (None, None) if row.linked_operation_id.is_none() => {}
+                _ => return Err(invalid("incomplete artifact revision link")),
+            }
+            let typed: ArtifactRevisionObservation = serde_json::from_value(payload.clone())
+                .map_err(|_| invalid("invalid artifact revision metadata"))?;
+            if !typed.is_valid() {
+                return Err(invalid("invalid artifact revision metadata"));
+            }
+            payload
         }
         _ => return Err(invalid("unsupported source record kind or fields")),
     };
@@ -709,6 +782,104 @@ mod tests {
         ] {
             assert!(source_record(bad.as_bytes()).is_err(), "accepted {bad}");
         }
+    }
+
+    const ARTIFACT_REVISION_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../test-support/fixtures/artifact_revision/native_record.jsonl"
+    ));
+
+    #[test]
+    fn artifact_revision_native_fixture_is_bounded_and_linked() {
+        let scratch = Scratch::new();
+        let path = scratch.source();
+        fs::write(&path, ARTIFACT_REVISION_FIXTURE).unwrap();
+        let response = poll(&path, "fixture", "", 256, MAX_FRAME_BYTES).unwrap();
+        let records = response["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event_id"], "rust-sample:check-1");
+        assert_eq!(records[0]["kind"], "check");
+        assert_eq!(records[1]["event_id"], "rust-sample:artifact-rev-1");
+        assert_eq!(records[1]["kind"], "artifact_revision");
+        assert_eq!(records[1]["identity"]["session_id"], "synthetic-session");
+        assert_eq!(records[1]["identity"]["turn_id"], "turn-1");
+        assert_eq!(records[1]["payload"]["artifact_kind"], "workspace");
+        assert_eq!(
+            records[1]["payload"]["revision"]["value"],
+            format!("sha256:{}", "b".repeat(64))
+        );
+        assert_eq!(records[1]["payload"]["origin"], "producer_declared");
+        assert_eq!(
+            records[1]["payload"]["linked_fact"],
+            json!({
+                "event_id": "rust-sample:check-1",
+                "revision": 0
+            })
+        );
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(!encoded.contains("PRIVATE"));
+        assert!(!encoded.contains("/tmp"));
+        let wire: agenturm_protocol::observation::ObservationBatch =
+            serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(wire.records.len(), 2);
+        assert!(wire.records.iter().any(|record| matches!(
+            &record.fact,
+            agenturm_protocol::observation::ObservationFact::ArtifactRevision(artifact)
+                if artifact.is_valid()
+                    && artifact.linked_fact.as_ref().is_some_and(|link| {
+                        link.event_id == "rust-sample:check-1"
+                    })
+        )));
+
+        for bad in [
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"../private","artifact_revision":"sha256:aaaa"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","artifact_revision":"/tmp/private"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","artifact_origin":"inferred"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_revision":"sha256:aaaa"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","linked_event_id":"check-1"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","linked_event_id":"../private","linked_revision":0}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","path":"/private/sentinel"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"check","category":"test","result":"passed","artifact_kind":"workspace"}"#,
+            r#"{"id":"x","session":"child","at_ns":"1","kind":"check","category":"test","result":"passed","linked_operation_id":"op-1"}"#,
+        ] {
+            assert!(source_record(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn artifact_revision_correction_preserves_event_and_new_revision() {
+        let scratch = Scratch::new();
+        let path = scratch.source();
+        append(
+            &path,
+            r#"{"id":"artifact-rev-1","session":"one","at_ns":"1","kind":"artifact_revision","artifact_kind":"workspace","artifact_revision":"sha256:aaaa"}"#,
+        );
+        let first = poll(&path, "fixture", "", 256, MAX_FRAME_BYTES).unwrap();
+        assert_eq!(first["records"][0]["revision"], 0);
+        let cursor = first["cursor"].as_str().unwrap();
+        append(
+            &path,
+            r#"{"id":"artifact-rev-1","session":"one","at_ns":"1","kind":"artifact_revision","revision":1,"artifact_kind":"workspace","artifact_revision":"sha256:bbbb"}"#,
+        );
+        let corrected = poll(&path, "fixture", cursor, 256, MAX_FRAME_BYTES).unwrap();
+        assert_eq!(
+            corrected["records"][0]["event_id"],
+            "rust-sample:artifact-rev-1"
+        );
+        assert_eq!(corrected["records"][0]["revision"], 1);
+        assert_eq!(
+            corrected["records"][0]["payload"]["revision"]["value"],
+            "sha256:bbbb"
+        );
+        let repeated = poll(
+            &path,
+            "fixture",
+            corrected["cursor"].as_str().unwrap(),
+            256,
+            MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        assert_eq!(repeated["records"], json!([]));
     }
 
     #[test]
