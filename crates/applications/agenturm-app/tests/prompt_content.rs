@@ -940,6 +940,7 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     cockpit
         .args(["cockpit", "--db", db])
         .env("AGENTURM_CONTENT_CONFIG", config)
+        .env("AGENTURM_CLASSIC_HOME", "1")
         .env("TERM", "xterm-256color")
         .stdin(child.try_clone().unwrap())
         .stdout(child.try_clone().unwrap())
