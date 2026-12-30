@@ -3800,7 +3800,10 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         env!("CARGO_BIN_EXE_agenturm"),
         &home,
         &["cockpit", "--db", db_arg],
-        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        &[
+            ("AGENTURM_CONTENT_CONFIG", config_arg),
+            ("AGENTURM_CLASSIC_HOME", "1"),
+        ],
         132,
         38,
     );
@@ -3868,7 +3871,10 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         env!("CARGO_BIN_EXE_agenturm"),
         &home,
         &["cockpit", "--db", db_arg],
-        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        &[
+            ("AGENTURM_CONTENT_CONFIG", config_arg),
+            ("AGENTURM_CLASSIC_HOME", "1"),
+        ],
         100,
         28,
     );
@@ -3928,7 +3934,10 @@ fn pty_prompt_history_switches_all_five_providers_and_clears_stale_or_mutated_so
         env!("CARGO_BIN_EXE_agenturm"),
         &home,
         &["cockpit", "--db", db_arg],
-        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        &[
+            ("AGENTURM_CONTENT_CONFIG", config_arg),
+            ("AGENTURM_CLASSIC_HOME", "1"),
+        ],
         132,
         38,
     );

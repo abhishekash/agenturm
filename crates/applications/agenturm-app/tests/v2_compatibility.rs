@@ -760,7 +760,10 @@ fn v2_h01_leak_private_sentinels_stay_out_of_cli_and_tui() {
         env!("CARGO_BIN_EXE_agenturm"),
         &home,
         &["cockpit", "--db", db_arg],
-        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        &[
+            ("AGENTURM_CONTENT_CONFIG", config_arg),
+            ("AGENTURM_CLASSIC_HOME", "1"),
+        ],
         132,
         38,
     );
