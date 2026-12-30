@@ -1,0 +1,20 @@
+{
+  "plugin_id": "fixture.capability-report.configured",
+  "display_name": "Synthetic configured provider",
+  "origin": "configured",
+  "dimensions": [
+    {"dimension": "prompts", "provenance": "synthetic_only"},
+    {"dimension": "checks", "provenance": "synthetic_only"},
+    {"dimension": "edits", "provenance": "unknown"},
+    {"dimension": "errors", "provenance": "unsupported"},
+    {"dimension": "approvals", "provenance": "synthetic_only", "limitations": ["requests-without-decision"]},
+    {"dimension": "workers", "provenance": "unknown"},
+    {"dimension": "usage", "provenance": "synthetic_only"},
+    {"dimension": "revision_evidence", "provenance": "unknown"},
+    {"dimension": "terminal_handoff", "provenance": "unsupported"},
+    {"dimension": "local_collection", "provenance": "synthetic_only"},
+    {"dimension": "broker_collection", "provenance": "unknown"},
+    {"dimension": "linux_platform", "provenance": "synthetic_only"},
+    {"dimension": "macos_platform", "provenance": "unknown"}
+  ]
+}

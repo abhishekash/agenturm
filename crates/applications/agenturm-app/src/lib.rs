@@ -14,6 +14,7 @@ mod backfill;
 pub use attention_native::NativeOptions as NativeAttentionOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod broker_cli;
+pub mod capability_report;
 mod cockpit_host;
 mod cockpit_startup;
 mod cockpit_workflows;

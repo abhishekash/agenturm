@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agenturm provider evidence capability matrix</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+body { margin: 2rem auto; padding: 0 1rem 2rem; max-width: 72rem; }
+code { overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; margin: 1rem 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: .45rem .6rem; border-bottom: 1px solid GrayText; text-align: left; vertical-align: top; }
+th { white-space: nowrap; }
+td { white-space: nowrap; }
+td:last-child { white-space: normal; }
+</style>
+</head>
+<body>
+<main>
+<h1>Agenturm provider evidence capability matrix</h1>
+<p><strong>Schema:</strong> <code>agenturm-capability-matrix/1</code> · <strong>Providers:</strong> 6 · <strong>Cells:</strong> 78 · <strong>Live-qualified cells:</strong> 0</p>
+<p><strong>Scope:</strong> registered provider descriptors only. This report is metadata only: it does not probe provider installations, run adapters, or read operator configuration. <code>synthetic-only</code> is never <code>live-qualified</code>.</p>
+<h2>Qualification provenance</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Provenance</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>live-qualified</code></td><td>Explicit live qualification recorded for this dimension; never inferred from synthetic fixtures</td></tr>
+<tr><td><code>synthetic-only</code></td><td>Exercised only with synthetic fixtures or descriptors; not live qualification</td></tr>
+<tr><td><code>unsupported</code></td><td>Registered descriptor explicitly does not provide this dimension</td></tr>
+<tr><td><code>unknown</code></td><td>Not established by the registered descriptor</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Summary</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Provenance</th><th scope="col">Cells</th></tr></thead>
+<tbody>
+<tr><td><code>live-qualified</code></td><td>0</td></tr>
+<tr><td><code>synthetic-only</code></td><td>48</td></tr>
+<tr><td><code>unsupported</code></td><td>15</td></tr>
+<tr><td><code>unknown</code></td><td>15</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Evidence capabilities</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Provider</th><th scope="col">Origin</th><th scope="col">Prompts</th><th scope="col">Checks</th><th scope="col">Edits</th><th scope="col">Errors</th><th scope="col">Approvals</th><th scope="col">Workers</th><th scope="col">Usage</th><th scope="col">Revision evidence</th><th scope="col">Terminal handoff</th></tr></thead>
+<tbody>
+<tr><td><strong>Claude Code</strong><br><code>example.rust-claude-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+</tr>
+<tr><td><strong>Codex</strong><br><code>example.rust-codex-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+</tr>
+<tr><td><strong>Kiro</strong><br><code>example.rust-kiro-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+</tr>
+<tr><td><strong>OpenCode</strong><br><code>example.rust-opencode-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>unsupported</code></td>
+</tr>
+<tr><td><strong>Pi</strong><br><code>example.rust-pi-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unsupported</code></td>
+<td><code>unsupported</code></td>
+</tr>
+<tr><td><strong>Synthetic configured provider</strong><br><code>fixture.capability-report.configured</code></td><td>configured</td>
+<td><code>synthetic-only</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>unsupported</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>unsupported</code></td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>Transport and platform</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Provider</th><th scope="col">Origin</th><th scope="col">Local collection</th><th scope="col">Broker collection</th><th scope="col">Linux platform</th><th scope="col">macOS platform</th></tr></thead>
+<tbody>
+<tr><td><strong>Claude Code</strong><br><code>example.rust-claude-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+<tr><td><strong>Codex</strong><br><code>example.rust-codex-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+<tr><td><strong>Kiro</strong><br><code>example.rust-kiro-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+<tr><td><strong>OpenCode</strong><br><code>example.rust-opencode-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+<tr><td><strong>Pi</strong><br><code>example.rust-pi-harness</code></td><td>bundled</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+<tr><td><strong>Synthetic configured provider</strong><br><code>fixture.capability-report.configured</code></td><td>configured</td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+<td><code>synthetic-only</code></td>
+<td><code>unknown</code></td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>Recorded limitations</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Provider</th><th scope="col">Dimension</th><th scope="col">Limitation</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td>Claude Code (<code>example.rust-claude-harness</code>)</td><td>Terminal handoff</td><td>Locate requires Linux</td><td>Verified live terminal locate is available on Linux only</td></tr>
+<tr><td>Codex (<code>example.rust-codex-harness</code>)</td><td>Approvals</td><td>Requests without decision</td><td>Requests or closures are recorded, but no explicit decision is captured</td></tr>
+<tr><td>Codex (<code>example.rust-codex-harness</code>)</td><td>Workers</td><td>Relationship only</td><td>Worker relationship or identity only; spawn and launch facts are not captured</td></tr>
+<tr><td>Codex (<code>example.rust-codex-harness</code>)</td><td>Terminal handoff</td><td>Locate requires Linux</td><td>Verified live terminal locate is available on Linux only</td></tr>
+<tr><td>Kiro (<code>example.rust-kiro-harness</code>)</td><td>Approvals</td><td>Requests without decision</td><td>Requests or closures are recorded, but no explicit decision is captured</td></tr>
+<tr><td>Kiro (<code>example.rust-kiro-harness</code>)</td><td>Workers</td><td>Relationship only</td><td>Worker relationship or identity only; spawn and launch facts are not captured</td></tr>
+<tr><td>Kiro (<code>example.rust-kiro-harness</code>)</td><td>Usage</td><td>Credit usage only</td><td>Records credit usage only; token usage is not captured</td></tr>
+<tr><td>Kiro (<code>example.rust-kiro-harness</code>)</td><td>Terminal handoff</td><td>Locate requires Linux</td><td>Verified live terminal locate is available on Linux only</td></tr>
+<tr><td>Kiro (<code>example.rust-kiro-harness</code>)</td><td>Terminal handoff</td><td>No copy-resume command</td><td>No verified native resume command is offered for copy fallback</td></tr>
+<tr><td>OpenCode (<code>example.rust-opencode-harness</code>)</td><td>Workers</td><td>Relationship only</td><td>Worker relationship or identity only; spawn and launch facts are not captured</td></tr>
+<tr><td>Pi (<code>example.rust-pi-harness</code>)</td><td>Workers</td><td>Relationship only</td><td>Worker relationship or identity only; spawn and launch facts are not captured</td></tr>
+<tr><td>Synthetic configured provider (<code>fixture.capability-report.configured</code>)</td><td>Approvals</td><td>Requests without decision</td><td>Requests or closures are recorded, but no explicit decision is captured</td></tr>
+</tbody>
+</table>
+</div>
+<p>Descriptors describe registered reader capability at this repository revision. <code>unsupported</code> means the registered descriptor does not implement that evidence class; it is not a claim about every possible provider output.</p>
+</main>
+</body>
+</html>
