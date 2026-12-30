@@ -2497,6 +2497,7 @@ fn workspace_response_with_sources(
                     sessions_loaded,
                     source_failed,
                     saved,
+                    progressive: false,
                 },
             )))
         }

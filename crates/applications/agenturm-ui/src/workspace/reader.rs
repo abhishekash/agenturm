@@ -40,6 +40,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    #[allow(dead_code)] // Kept for non-progressive reader callers and tests.
     pub(super) fn spawn<'scope>(
         scope: &'scope std::thread::Scope<'scope, '_>,
         mut load: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String>

@@ -347,6 +347,8 @@ pub struct DecisionHomePage {
     pub sessions_loaded: usize,
     pub source_failed: bool,
     pub saved: bool,
+    /// True for the bounded first-paint projection; false for complete evidence.
+    pub progressive: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1664,6 +1666,16 @@ impl Workspace {
             })
         {
             return false;
+        }
+        if !completion.finished {
+            let Ok(WorkspaceResponse::DecisionHome(page)) = completion.result else {
+                return false;
+            };
+            if !page.progressive || !matches!(self.pending, Some(Change::DecisionHome)) {
+                return false;
+            }
+            self.apply_decision_home_progress(*page);
+            return true;
         }
         self.foreground_read = None;
         self.finish(completion.result);
@@ -5910,6 +5922,7 @@ impl Workspace {
             sessions_loaded,
             source_failed,
             saved,
+            progressive: _,
         } = page;
         self.decision_health = health;
         self.decision_visits = visits;
@@ -5946,6 +5959,55 @@ impl Workspace {
             health.set_model_origin(origin.map(decision_health::ModelOrigin::new));
         }
         self.message = notice;
+    }
+
+    fn apply_decision_home_progress(&mut self, page: DecisionHomePage) {
+        let DecisionHomePage {
+            input,
+            selected_owner,
+            health,
+            visits,
+            reviews,
+            notice,
+            sessions_loaded,
+            source_failed,
+            saved,
+            progressive: _,
+        } = page;
+        if self.decision_home.is_some() {
+            if let Some(presenter) = self.decision_home.as_mut() {
+                presenter.update(input);
+            }
+            if health.is_some() {
+                self.decision_health = health;
+            }
+            if visits.is_some() {
+                self.decision_visits = visits;
+            }
+            self.decision_reviews = reviews;
+        } else {
+            self.decision_health = health;
+            self.decision_visits = visits;
+            self.decision_reviews = reviews;
+            let mut presenter = evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+            presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
+            if let Some(owner) = selected_owner
+                && let Some(row) = presenter
+                    .view()
+                    .rows()
+                    .iter()
+                    .find(|row| row.owner_key == owner)
+            {
+                let id = row.candidate_id.clone();
+                presenter.select_id(&id);
+            }
+            self.decision_home = Some(presenter);
+        }
+        self.decision_home_notice = notice;
+        self.decision_sessions_loaded = sessions_loaded;
+        self.decision_source_failed = source_failed;
+        self.decision_saved = saved;
+        self.decision_loaded = true;
     }
 
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
@@ -6904,7 +6966,13 @@ pub fn run_workspace_with_roster_signal(
 }
 
 type ReadLoader<'a> = Box<
-    dyn FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send + 'a,
+    dyn FnMut(
+            WorkspaceRequest,
+            Arc<AtomicBool>,
+            &mut dyn FnMut(WorkspaceResponse) -> bool,
+        ) -> Result<WorkspaceResponse, String>
+        + Send
+        + 'a,
 >;
 
 type RefreshLoader<'a> = Box<
@@ -6976,6 +7044,42 @@ pub fn run_workspace_with_tracing(
     source: WorkspaceSource,
     controls: WorkspaceControls<'_>,
 ) -> io::Result<WorkspaceExit> {
+    let mut read = read;
+    run_workspace_internal(
+        load,
+        Some((
+            Box::new(move |request, cancel, _publish| read(request, cancel)),
+            Box::new(progressive_refresh),
+        )),
+        stop,
+        roster_changed,
+        source,
+        controls,
+    )
+}
+
+/// Run with progressive foreground and background readers. The foreground
+/// lane may publish real first-paint progress before returning its final
+/// response; stale progress is fenced by the UI ticket and generation checks.
+pub fn run_workspace_with_progressive_tracing(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    read: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
+    progressive_refresh: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
+    stop: Arc<AtomicBool>,
+    roster_changed: Option<Arc<RosterWakeSignal>>,
+    source: WorkspaceSource,
+    controls: WorkspaceControls<'_>,
+) -> io::Result<WorkspaceExit> {
     run_workspace_internal(
         load,
         Some((Box::new(read), Box::new(progressive_refresh))),
@@ -7017,7 +7121,7 @@ fn run_workspace_internal(
             });
         });
         let readers = readers.map(|(read, refresh)| WorkspaceReaders {
-            foreground: reader::Reader::spawn(scope, read),
+            foreground: reader::Reader::spawn_progressive(scope, read),
             refresh: reader::Reader::spawn_progressive(scope, refresh),
         });
         let backfill = controls.backfill.map(|read| {
