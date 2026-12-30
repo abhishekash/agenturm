@@ -21,6 +21,7 @@ pub trait Setup: Send {
 }
 enum Command {
     List(u64),
+    Offer,
     Apply(Vec<(String, bool)>),
     Skip,
 }
@@ -53,18 +54,22 @@ pub(crate) struct Picker {
     saved: bool,
     generation: u64,
     select_available: bool,
+    offer_requested: bool,
 }
 impl Picker {
     pub(crate) fn start<'s>(scope: &'s std::thread::Scope<'s, '_>, setup: Box<dyn Setup>) -> Self {
         let (command, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         scope.spawn(move || {
-            if setup.first_launch() {
-                let _ = send.send(Reply::Offer);
-            }
             for request in requests {
                 let reply = match request {
                     Command::List(gen_id) => Reply::Rows(gen_id, setup.list()),
+                    Command::Offer => {
+                        if setup.first_launch() {
+                            let _ = send.send(Reply::Offer);
+                        }
+                        continue;
+                    }
                     Command::Skip => Reply::Skipped(setup.remember()),
                     Command::Apply(changes) => {
                         let results: Vec<_> = changes
@@ -99,10 +104,20 @@ impl Picker {
             saved: false,
             generation: 0,
             select_available: false,
+            offer_requested: false,
         }
     }
     pub(crate) fn active(&self) -> bool {
         self.page != Page::Closed
+    }
+    /// Ask the worker once whether this launch still needs the optional
+    /// first-launch tracing offer. Startup never calls this automatically;
+    /// the caller waits until useful status/content has been presented.
+    pub(crate) fn offer(&mut self) {
+        if !self.offer_requested {
+            self.offer_requested = true;
+            let _ = self.command.send(Command::Offer);
+        }
     }
     pub(crate) fn open(&mut self) {
         self.message = None;
@@ -400,6 +415,8 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     fn fixture() -> (Picker, mpsc::Receiver<Command>, mpsc::Sender<Reply>) {
         let (command, requests) = mpsc::channel();
@@ -417,6 +434,7 @@ mod tests {
                 saved: false,
                 generation: 0,
                 select_available: false,
+                offer_requested: false,
             },
             requests,
             send,
@@ -553,5 +571,330 @@ mod tests {
         key(&mut p, KeyCode::Char(' '));
         key(&mut p, KeyCode::Esc);
         assert!(!p.active() && requests.try_recv().is_err());
+    }
+
+    #[derive(Clone)]
+    struct FakeState {
+        first_launch: bool,
+        remembers: usize,
+        list_calls: usize,
+        applies: Vec<(String, bool)>,
+        rows: Vec<HarnessRow>,
+        fail_remaining: usize,
+    }
+    struct FakeSetup(Arc<Mutex<FakeState>>);
+    impl Setup for FakeSetup {
+        fn first_launch(&self) -> bool {
+            self.0.lock().unwrap().first_launch
+        }
+        fn remember(&self) -> Result<(), String> {
+            let mut state = self.0.lock().unwrap();
+            state.remembers += 1;
+            state.first_launch = false;
+            Ok(())
+        }
+        fn list(&self) -> Vec<HarnessRow> {
+            let mut state = self.0.lock().unwrap();
+            state.list_calls += 1;
+            state.rows.clone()
+        }
+        fn apply(&self, id: &str, enabled: bool) -> Result<HarnessRow, String> {
+            let mut state = self.0.lock().unwrap();
+            state.applies.push((id.into(), enabled));
+            if id == "bad" && state.fail_remaining > 0 {
+                state.fail_remaining -= 1;
+                return Err("Could not write".into());
+            }
+            let Some(row) = state.rows.iter_mut().find(|row| row.id == id) else {
+                return Err("Unknown harness".into());
+            };
+            row.enabled = enabled;
+            row.upgrade = false;
+            row.status = if enabled {
+                "Configured · next session".into()
+            } else {
+                "Off".into()
+            };
+            Ok(row.clone())
+        }
+    }
+    fn fake(
+        rows: Vec<HarnessRow>,
+        first_launch: bool,
+        fail_remaining: usize,
+    ) -> (FakeSetup, Arc<Mutex<FakeState>>) {
+        let state = Arc::new(Mutex::new(FakeState {
+            first_launch,
+            remembers: 0,
+            list_calls: 0,
+            applies: vec![],
+            rows,
+            fail_remaining,
+        }));
+        (FakeSetup(Arc::clone(&state)), state)
+    }
+    fn settle(picker: &mut Picker) {
+        for _ in 0..15 {
+            let _ = picker.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn wait_for(picker: &mut Picker, condition: impl Fn(&Picker) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let _ = picker.poll();
+            if condition(picker) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for picker");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn rendered(picker: &mut Picker, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| picker.draw(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn startup_never_offers_tracing_before_useful_content() {
+        let (setup, state) = fake(vec![row("one")], true, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            settle(&mut picker);
+            assert!(!picker.active(), "startup must not open a tracing modal");
+            let log = state.lock().unwrap();
+            assert_eq!(log.list_calls, 0);
+            assert_eq!(log.remembers, 0);
+            assert!(log.applies.is_empty());
+            drop(log);
+
+            picker.offer();
+            wait_for(&mut picker, |picker| picker.page == Page::Offer);
+            assert!(picker.active());
+            assert!(rendered(&mut picker, 80, 24).contains("Enable local OpenTelemetry tracing"));
+            let log = state.lock().unwrap();
+            assert_eq!(log.list_calls, 0, "the offer itself only reads preference");
+            assert_eq!(log.remembers, 0);
+            assert!(log.applies.is_empty(), "no settings write without consent");
+        });
+    }
+
+    #[test]
+    fn skip_remembers_only_the_preference_without_writing_harness_settings() {
+        let (setup, state) = fake(vec![row("one")], true, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.offer();
+            wait_for(&mut picker, |picker| picker.page == Page::Offer);
+            key(&mut picker, KeyCode::Char('s'));
+            wait_for(&mut picker, |picker| !picker.active());
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.remembers, 1);
+                assert!(!state.first_launch);
+                assert!(
+                    state.applies.is_empty(),
+                    "skip must not write harness settings"
+                );
+            }
+            {
+                let mut second = Picker::start(scope, Box::new(FakeSetup(Arc::clone(&state))));
+                second.offer();
+                settle(&mut second);
+                assert!(!second.active(), "remembered preference suppresses offer");
+                second.open();
+                wait_for(&mut second, |picker| picker.page == Page::List);
+                assert_eq!(state.lock().unwrap().list_calls, 1);
+            }
+            let state = state.lock().unwrap();
+            assert_eq!(state.remembers, 1);
+            assert!(state.applies.is_empty());
+        });
+    }
+
+    #[test]
+    fn later_closes_without_remembering_and_reoffers_on_the_next_launch() {
+        let (setup, state) = fake(vec![row("one")], true, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.offer();
+            wait_for(&mut picker, |picker| picker.page == Page::Offer);
+            key(&mut picker, KeyCode::Esc);
+            assert!(!picker.active());
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.remembers, 0, "later is not remembered");
+                assert!(state.first_launch);
+                assert!(state.applies.is_empty());
+            }
+            {
+                let mut next = Picker::start(scope, Box::new(FakeSetup(Arc::clone(&state))));
+                next.offer();
+                wait_for(&mut next, |picker| picker.page == Page::Offer);
+                assert!(next.active(), "later may offer again on the next launch");
+            }
+            let state = state.lock().unwrap();
+            assert_eq!(state.remembers, 0);
+            assert!(state.applies.is_empty());
+        });
+    }
+
+    #[test]
+    fn existing_preferences_suppress_offer_but_keep_the_explicit_picker() {
+        let mut configured = row("configured");
+        configured.enabled = true;
+        configured.status = "Configured · next session".into();
+        let (setup, state) = fake(vec![configured], false, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.offer();
+            settle(&mut picker);
+            assert!(!picker.active());
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.list_calls, 0);
+                assert_eq!(state.remembers, 0);
+                assert!(state.applies.is_empty());
+            }
+            picker.open();
+            wait_for(&mut picker, |picker| picker.page == Page::List);
+            assert!(picker.rows[0].0.enabled);
+            assert!(picker.rows[0].1);
+            assert!(rendered(&mut picker, 80, 24).contains("Configured · next session"));
+            key(&mut picker, KeyCode::Esc);
+            assert!(!picker.active());
+            let state = state.lock().unwrap();
+            assert_eq!(state.remembers, 0);
+            assert!(state.applies.is_empty());
+        });
+    }
+
+    #[test]
+    fn diagnostics_render_without_writing_settings() {
+        let mut unsupported = row("unsupported");
+        unsupported.available = false;
+        unsupported.status = "Verified with 9.9".into();
+        let mut conflict = row("conflict");
+        conflict.status = "Existing telemetry environment".into();
+        let (setup, state) = fake(vec![unsupported, conflict], true, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.open();
+            wait_for(&mut picker, |picker| picker.page == Page::List);
+            let screen = rendered(&mut picker, 80, 24);
+            assert!(screen.contains("Verified with 9.9"), "{screen}");
+            assert!(
+                screen.contains("Existing telemetry environment"),
+                "{screen}"
+            );
+            key(&mut picker, KeyCode::Esc);
+            let state = state.lock().unwrap();
+            assert!(state.applies.is_empty());
+            assert_eq!(state.remembers, 0);
+        });
+    }
+
+    #[test]
+    fn no_source_lists_no_harnesses_and_never_writes_harness_settings() {
+        let (setup, state) = fake(vec![], true, 0);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.open();
+            wait_for(&mut picker, |picker| picker.page == Page::List);
+            let screen = rendered(&mut picker, 80, 24);
+            assert!(screen.contains("No harnesses detected"), "{screen}");
+            assert!(screen.contains("Enter  Done"), "{screen}");
+            key(&mut picker, KeyCode::Enter);
+            wait_for(&mut picker, |picker| !picker.active());
+            let state = state.lock().unwrap();
+            assert!(state.applies.is_empty(), "no harness settings were written");
+            assert_eq!(
+                state.remembers, 1,
+                "Done on no-source records preference only"
+            );
+            assert_eq!(state.rows.len(), 0);
+        });
+    }
+
+    #[test]
+    fn apply_retries_only_failed_rows_after_explicit_consent() {
+        let (setup, state) = fake(vec![row("good"), row("bad")], true, 1);
+        std::thread::scope(|scope| {
+            let mut picker = Picker::start(scope, Box::new(setup));
+            picker.offer();
+            wait_for(&mut picker, |picker| picker.page == Page::Offer);
+            key(&mut picker, KeyCode::Char('E'));
+            wait_for(&mut picker, |picker| picker.page == Page::List);
+            {
+                let state = state.lock().unwrap();
+                assert!(
+                    state.applies.is_empty(),
+                    "opening the list does not write settings"
+                );
+                assert_eq!(state.remembers, 0);
+            }
+            key(&mut picker, KeyCode::Enter);
+            wait_for(&mut picker, |picker| {
+                picker
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("Enter to retry"))
+            });
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.applies, [("good".into(), true), ("bad".into(), true)]);
+                assert_eq!(state.remembers, 0, "partial failure is not remembered");
+                assert!(
+                    state
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "good")
+                        .unwrap()
+                        .enabled
+                );
+                assert!(
+                    !state
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "bad")
+                        .unwrap()
+                        .enabled
+                );
+            }
+            key(&mut picker, KeyCode::Enter);
+            wait_for(&mut picker, |picker| picker.saved);
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(
+                    state.applies,
+                    [
+                        ("good".into(), true),
+                        ("bad".into(), true),
+                        ("bad".into(), true)
+                    ]
+                );
+                assert_eq!(state.remembers, 1);
+                assert!(
+                    state
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "bad")
+                        .unwrap()
+                        .enabled
+                );
+            }
+            key(&mut picker, KeyCode::Esc);
+            assert!(!picker.active());
+            let state = state.lock().unwrap();
+            assert_eq!(state.remembers, 1);
+            assert_eq!(state.applies.len(), 3);
+        });
     }
 }
