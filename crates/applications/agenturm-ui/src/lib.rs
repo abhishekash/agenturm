@@ -10,6 +10,7 @@ mod components;
 mod decision_commands;
 pub mod decision_health;
 pub mod decision_privacy;
+pub mod decision_visits;
 mod display_title;
 pub mod evidence_inbox;
 mod evidence_view;
