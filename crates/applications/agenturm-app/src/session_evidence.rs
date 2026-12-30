@@ -13,6 +13,7 @@ use agenturm_ui::{
     RecordedSession, SessionView,
 };
 
+pub(crate) mod capture_quality;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
