@@ -57,6 +57,7 @@ mod automatic_retention;
 mod backup;
 mod bounded_retention;
 pub mod cleanup_preview;
+pub mod decision_bookmarks;
 mod content_grant;
 mod eval_detail;
 mod eval_inventory;
