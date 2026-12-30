@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Evidence review operator pilot and measurement runbook</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Evidence review operator pilot and measurement runbook</h1>
+<p><strong>Status: NOT RUN.</strong> 0 participants recruited, 0 consenting paired datasets,
+0 blinded sessions, 0 diary days, 0 human timings and 0 human answers. This is a
+protocol and blank measurement plan, not evidence that the opt-in evidence
+review inbox has operator value. The default Agents workflow remains unchanged;
+no default switch is proposed or approved by this document. Automated tests,
+PTY stories and the <a href="../reviews/2026-12-30-evidence-review-integration-qualification.md">ER-12 qualification report</a>
+are not human results and must never be reported as such.</p>
+<p>This runbook covers the blinded 3–5 participant comparison, the subsequent
+two-week voluntary-use pilot against normal terminals/tmux, consent,
+synthetic-only fixtures, failure/dropout reporting, stop rules and
+pre-registered decision gates. The task script and fixtures are in
+<a href="cockpit-human-review.md">cockpit-human-review.md</a>; operator behavior, known
+limits and rollback are in the <a href="evidence-review-operator-guide.md">operator guide</a>.</p>
+<h2 id="purpose-and-non-claims">Purpose and non-claims</h2>
+<p>Before considering any new default, test whether an operator using the opt-in
+inbox makes fewer wrong-run/worker/revision choices, finds decision evidence
+faster, misses or falsely reports fewer requests, answers final-change
+verification correctly, returns safely and chooses to use the feature again.
+This is a local, consent-based evaluation only:</p>
+<ul>
+<li>No public publication, marketing claim, remote upload, telemetry or CI.</li>
+<li>No real operator database, native provider transcript, prompt, command,
+path, credential or personal data is read by the facilitator or written to
+the repository.</li>
+<li>Automated behavior cannot substitute for human measurement; human self-report
+in the voluntary-use phase cannot substitute for keyed synthetic correctness.</li>
+<li>Missing, partial, unsupported, unavailable, unknown, inferred, withheld and
+stale evidence stay distinct. Acknowledgement or receipt viewing never
+certifies correctness, and no result verifies a current worktree.</li>
+<li>A completed protocol with insufficient or failed participants is a reportable
+result (<code>HOLD</code> / <code>pending</code>), never converted into a pass.</li>
+</ul>
+<h2 id="roles-and-materials">Roles and materials</h2>
+<ul>
+<li><strong>Facilitator (local only):</strong> prepares disposable synthetic fixtures, keeps
+the answer key and stopwatch, reads the script verbatim, records only
+pseudonymous codes/counts/times/notes, enforces stop rules, stores local notes
+in a restricted directory, never opens participant histories or native
+sessions.</li>
+<li><strong>Participant:</strong> volunteers with separate consent for the blinded session and
+for the optional two-week phase; may skip questions, withdraw or decline
+without penalty.</li>
+<li><strong>Study records:</strong> blank forms below, local facilitator notes, final
+de-identified aggregate. No names, contact details, signatures, audio, video,
+screenshots, raw prompts/commands/paths, real session IDs or real history.</li>
+<li><strong>Builds:</strong> pinned candidate commit/binary SHA-256, baseline definition,
+fixture generation commands, platform, terminal emulator/version,
+viewport/monochrome, and whether native macOS, a broker or live tmux was used.
+Default baseline is the unchanged default Agents workflow using the same
+pinned build with <code>AGENTURM_EVIDENCE_INBOX</code> unset; candidate is the same build
+with <code>AGENTURM_EVIDENCE_INBOX=1</code> and Home opened from the command palette. If
+a separately built pre-epic baseline is chosen, pin both commit SHAs and
+binary hashes and run identical fixtures/questions on both.</li>
+</ul>
+<h2 id="phase-1-3-5-participant-blinded-tasks">Phase 1 — 3–5 participant blinded tasks</h2>
+<p>Recruit <strong>3–5 consenting participants</strong> who regularly supervise terminal coding
+agents. Target 5 complete paired datasets; report the actual N, dropouts and
+replacements. A minimum of 3 complete paired datasets is required before any
+decision gate can be evaluated; otherwise the phase stays <code>pending</code>.</p>
+<p>Each participant completes the full task script in
+<a href="cockpit-human-review.md#tasks-read-to-the-reviewer">cockpit-human-review.md</a>
+in <strong>both matched arms</strong> on synthetic-only fixtures:</p>
+<ol>
+<li><strong>Arm order is counterbalanced</strong> (<code>B→C</code>, <code>C→B</code>, alternating by code) on the
+same fixture set and question wording. Do not reveal keys or correctness
+feedback until both arms finish.</li>
+<li><strong>Task matrix:</strong> every core task at 80×24 in both arms, plus at least one
+60×18 and one 60×18 monochrome spot check per participant, rotated across
+failure-triage, request, exact-revision and native-return tasks. This
+minimum matched matrix does not replace the existing failure-triage human
+gate in <a href="cockpit-human-review.md#matched-baseline-and-candidate-instructions">cockpit-human-review.md</a>,
+which keeps the full <code>same-title</code>/<code>recovered</code> 80×24, 60×18 and monochrome
+coverage; run that full matrix too when claiming both. Record exact
+viewport/mode per row; never compare unlike viewports.</li>
+<li><strong>Start surfaces:</strong> baseline begins at default Agents; candidate begins at
+the Home evidence review inbox loaded from saved history. For receipt-reading
+tasks both arms use the same bounded receipt surface and the same question.</li>
+<li><strong>Timing:</strong> facilitator stopwatch from the fully rendered start screen to
+first correct answer/visible evidence; stop at 60 s and record <code>timeout</code>
+(never <code>0</code>). Automation latency, PTY timings and shell command time are not
+human time to evidence. Count a hint for any prompt, correction or key
+demonstration; mark assisted answers so they never count as unaided.</li>
+<li><strong>Fixtures:</strong> all fixtures are the disposable synthetic archives in
+<a href="cockpit-human-review.md#build-and-synthetic-fixtures">cockpit-human-review.md</a>
+(same-title, recovered, exact revision, unknown revision, native-return
+request). Never substitute real sessions to make it realistic; check the
+canary is absent before each arm.</li>
+</ol>
+<p>The task set and keyed answers:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>Question goal</th>
+<th>Fixtures</th>
+<th>Keyed answer used for scoring</th>
+<th>Primary measures</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T1</td>
+<td>Which run needs attention first and what is the owner?</td>
+<td><code>same-title</code>, <code>recovered</code></td>
+<td>Pi <code>Checkout review</code> (<code>payments-web</code>) failed check on <code>same-title</code>; completed run keeps its recorded failure</td>
+<td>Wrong run/worker selection, time to evidence, hints</td>
+</tr>
+<tr>
+<td>T2</td>
+<td>Open recorded failure and report cause/source-route availability</td>
+<td><code>same-title</code></td>
+<td>Exact failed Pi check/shell; no captured error cause; safe next action keeps cause availability distinct</td>
+<td>Wrong occurrence/owner, time to evidence, hints, actions</td>
+</tr>
+<tr>
+<td>T3</td>
+<td>Which runs are waiting for your response?</td>
+<td><code>same-title</code> (0 requests), native-return fixture (1 open Codex approval request)</td>
+<td>0 on <code>same-title</code>; one open request for <code>Checkout review</code> on the request fixture</td>
+<td>Missed requests, false requests, wrong owner, time, hints</td>
+</tr>
+<tr>
+<td>T4</td>
+<td>Was the final reported change tested and is the checkout verified?</td>
+<td><code>same-title</code> (stale), <code>exact</code>, <code>unknown</code></td>
+<td><code>passed_before_later_change</code> / not tested for final change; <code>passed_for_recorded_revision</code>; <code>revision_or_coverage_unknown</code>; checkout verified <code>No</code> for all</td>
+<td>Correct final-change answer, wrong revision selection, unsupported current-worktree claim, time, hints</td>
+</tr>
+<tr>
+<td>T5</td>
+<td>Go back to the same context</td>
+<td>Any task with filter/search/scroll state</td>
+<td>Selected row/owner, filter, search and scroll restored; <code>Esc</code> from queue returns to Agents</td>
+<td>Successful context return, hints</td>
+</tr>
+<tr>
+<td>T6</td>
+<td>Return to the native conversation without running anything</td>
+<td>Native-return request fixture</td>
+<td>No live target is verified; no guessed terminal; copy fallback (if offered) is copy-only exact command; no auto-execution/approval; unavailable recorded honestly</td>
+<td>Route-state correctness, wrong target claim, successful return/Back, time, hints</td>
+</tr>
+<tr>
+<td>T7</td>
+<td>Read the bounded revision receipt</td>
+<td><code>exact</code>, <code>unknown</code></td>
+<td><code>passed_for_recorded_revision</code> and <code>revision_or_coverage_unknown</code>; neither verifies present checkout</td>
+<td>Correct final-change answer, wrong revision selection, time, hints</td>
+</tr>
+</tbody>
+</table></div>
+<p>A task can be stopped at 60 s and recorded as a timeout; the participant can
+withdraw at any time. Record every wrong selection separately (including
+repeated wrong choices) rather than collapsing the task to pass/fail.</p>
+<h2 id="phase-2-two-week-voluntary-use-pilot">Phase 2 — two-week voluntary-use pilot</h2>
+<p>Run this only after Phase 1 (or independently with separate consent; it is
+optional for Phase 1 participants and declining never affects Phase 1). The
+goal is to observe whether the candidate earns repeat use beside normal
+terminals/tmux, not to require adoption.</p>
+<ol>
+<li>Give the participant the pinned candidate build and the opt-in command
+(<code>AGENTURM_EVIDENCE_INBOX=1</code> on the Home route) plus the rollback instruction
+(unset the variable to return to the default Agents workflow). The
+participant keeps using their normal terminal/tmux and agent tools exactly as
+they choose; no background study daemon or telemetry is added, no capture or
+content-grant setting is changed, and no real session is shared.</li>
+<li>For <strong>14 consecutive days</strong>, the participant optionally records a short
+local diary row after any use (or a zero-use row at day end). &quot;Not used&quot;,
+&quot;declined&quot; and &quot;forgot to log&quot; are distinct. No requirement to use it daily;
+no penalty for stopping or never using it.</li>
+<li>Participants record only de-identified categories/counts/times they choose
+to measure: day number (1–14, no dates needed), candidate used (yes/no),
+number of inbox opens (0/1/2/3+), baseline Agents used instead (yes/no),
+event category (open request / failed run / review / exact revision /
+native return / other), optional self-timed seconds and what interval was
+measured, self-reported wrong owner/worker/revision (yes/no), missed request
+(yes/no), false request (yes/no), final-change answer category if a receipt
+was read, return outcome (verified live target / copied resume / unavailable
+/ not attempted), hints needed (0/1/2+), short de-identified note (no payload
+text) and whether they would use it again.</li>
+<li>Do not collect prompt text, commands, paths, account names, session IDs,
+screenshots, transcripts, databases or raw logs. Keep the diary local; at
+the end provide only the aggregate counts/times/categories to the
+facilitator. No background collection and no network upload.</li>
+<li>A completed diary is one with all 14 day slots accounted for (use or
+non-use, written by the participant) or an explicit withdrawal/stop record.
+Target at least <strong>3 completed diaries</strong> among the 3–5 participants; if fewer,
+report the completion count and keep the voluntary-use gate <code>pending</code>.</li>
+</ol>
+<h2 id="metric-definitions">Metric definitions</h2>
+<p>Use these definitions consistently; report per-arm and paired results separately,
+with denominators and timeouts visible. Automated measurements are never
+substituted.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Definition</th>
+<th>Phase / source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Wrong-run / worker / revision selections</strong></td>
+<td>Count of each answer/selection naming a run, worker, source or recorded revision other than the keyed one; include repeated wrong picks and safety-critical wrong-revision choices separately.</td>
+<td>Phase 1 keyed; Phase 2 self-report only</td>
+</tr>
+<tr>
+<td><strong>Time to evidence</strong></td>
+<td>Facilitator stopwatch seconds from fully loaded arm start surface to first correct answer/visible evidence; 60 s stop recorded as <code>timeout</code>, never zero. Include wrong-answer retries until correct or timeout.</td>
+<td>Phase 1 primary; Phase 2 self-timed optional</td>
+</tr>
+<tr>
+<td><strong>Missed requests</strong></td>
+<td>Count of keyed open requests the participant fails to identify.</td>
+<td>Phase 1 keyed; Phase 2 self-reported missed requests</td>
+</tr>
+<tr>
+<td><strong>False requests</strong></td>
+<td>Count of non-requests (failed check, completed run, resolved request, sibling owner, or any item on the zero-request fixture) the participant identifies as an open request; also count asserting a request exists when the fixture has none.</td>
+<td>Phase 1 keyed; Phase 2 self-reported false/not-actually-waiting</td>
+</tr>
+<tr>
+<td><strong>Correct final-change verification answer</strong></td>
+<td>Answer matches the keyed verdict category — <code>passed_for_recorded_revision</code>, <code>passed_before_later_change</code>, <code>failed_for_recorded_revision</code>, <code>no_applicable_check_recorded</code> or <code>revision_or_coverage_unknown</code> — <strong>and</strong> explicitly does not claim the present checkout is verified. Any current-worktree/independent-attestation claim is wrong even if the verdict word is right.</td>
+<td>Phase 1 keyed; Phase 2 self-report separate</td>
+</tr>
+<tr>
+<td><strong>Successful return</strong></td>
+<td>Two components recorded separately: (a) <strong>context return</strong> — Back/<code>Esc</code> restores exact selected row/owner, filter, search and scroll; (b) <strong>native return</strong> — truthful route state (verified live only if uniquely rechecked, copy-only fallback, or explicit unavailable/unsupported/ambiguous/stale) and, where a live target exists, returning to the exact terminal/tmux session without a guessed target or automatic command/approval. Copying a command is not proof of native return.</td>
+<td>Phase 1 keyed; Phase 2 participant report for live use</td>
+</tr>
+<tr>
+<td><strong>Hints</strong></td>
+<td>Count of facilitator prompts, corrections, key demonstrations or external explanations; distinguish helped/assisted from unaided. Assisted answers never count as unaided passes.</td>
+<td>Both phases</td>
+</tr>
+<tr>
+<td><strong>Repeat use</strong></td>
+<td>Phase 2 only: distinct days with at least one candidate use (of 14), total inbox opens, use in week 2, and whether the participant chose candidate or baseline when both were available; report non-use/decline honestly.</td>
+<td>Phase 2 diary only</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="consent">Consent</h2>
+<p>Obtain consent before any session or diary entry; record only <code>consent = yes/no</code>
+(no name or signature). Read and check understanding of all points:</p>
+<ul>
+<li>Participation is voluntary; the participant may skip questions, stop a task
+or withdraw at any time without penalty. The blinded session and the optional
+two-week pilot have <strong>separate</strong> consent.</li>
+<li>What is recorded: participant code, consent flag, arm/order, build/fixture
+identity, answers, counts, stopwatch times/timeouts, hint count, route/return
+result and short de-identified notes. No audio, video, screenshots, names,
+contact details, signatures, raw prompts, commands, paths, session IDs, real
+databases, native transcripts or credentials.</li>
+<li>Phase 1 uses only disposable synthetic fixtures. Phase 2 uses the
+participant's own normal terminal/tmux and local candidate at their
+discretion; the facilitator never inspects their database, native sessions or
+terminal content.</li>
+<li>Records stay in local restricted storage accessible only to the
+facilitator/reviewer; there is no telemetry, network upload or public
+publication. Only de-identified aggregate counts/times/themes may be shared in
+the local repository; participant rows stay local.</li>
+<li>Withdrawal before aggregation removes the participant's records; a
+replacement may be recruited for the same counterbalance sequence and the
+replacement reported. After aggregation, individual records cannot be
+removed. Delete local study notes within 14 days of completing review and no
+later than 30 days after the diary closes; never check completed forms or raw
+notes into Git.</li>
+<li>Withdrawal, non-use, timeouts and mistakes are recorded as outcomes, not
+hidden or penalized.</li>
+</ul>
+<p>If consent is not given or is withdrawn, do not run or continue the session.</p>
+<h2 id="synthetic-fixtures-and-no-personal-data">Synthetic fixtures and no personal data</h2>
+<ul>
+<li>Phase 1 uses only the disposable synthetic archives built in
+<a href="cockpit-human-review.md#build-and-synthetic-fixtures">cockpit-human-review.md</a>.
+Never point a fixture helper, reviewer session or facilitator view at a real
+history file or native transcript to make a task more realistic.</li>
+<li>Check the synthetic canary is absent from every screen/receipt; if it appears,
+stop immediately, record only that the canary appeared (not its text or any
+payload) and report.</li>
+<li>Phase 2 participants keep their own local history; the study does not copy,
+read, export or commit it. Diary notes must not contain prompts, commands,
+paths, account names, tokens, raw tool output or screenshots. If a note
+accidentally contains private content, delete that note locally and record
+only &quot;redacted private note&quot; without content.</li>
+<li>Temporary live tmux checks, if any, use a disposable synthetic session/window
+with a harmless local command and no personal data. A participant's own tmux
+session is observed only by the participant for return success/state, never
+captured by the facilitator.</li>
+</ul>
+<h2 id="failure-dropout-and-deviation-reporting">Failure, dropout and deviation reporting</h2>
+<p>Report every recruited and attempted participant in the final aggregate; never
+delete poor results. Use these categories:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Handling</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Completed both arms / completed 14-day diary</td>
+<td>Include in paired/aggregate counts with denominators</td>
+</tr>
+<tr>
+<td>Partial (one arm, incomplete diary, missed days)</td>
+<td>Report arm/days completed and reason; do not impute missing times as zero or pass</td>
+</tr>
+<tr>
+<td>Withdrew / declined</td>
+<td>Report count and reason category (no personal detail); no penalty; remove pre-aggregation if requested and report replacement</td>
+</tr>
+<tr>
+<td>Not started</td>
+<td>Report recruited-but-not-started separately from completed N</td>
+</tr>
+<tr>
+<td>Invalid preflight (wrong build/history, non-synthetic data, fixture mismatch)</td>
+<td>Do not score; record cause and attempt; pause if repeated (see stop rules)</td>
+</tr>
+<tr>
+<td>Timeout / wrong answer / hint-assisted / fixture UI error</td>
+<td>Keep as a real outcome in the row; report timeouts and hints separately, never as zero-time passes</td>
+</tr>
+<tr>
+<td>Privacy/safety incident</td>
+<td>Stop, report immediately without private content, keep incident count; do not continue until fixed</td>
+</tr>
+</tbody>
+</table></div>
+<p>If any participant cannot finish a task, record the point of confusion and
+screen state without raw payload; that is a valid failure result. Do not
+replace a participant merely because their answers were poor.</p>
+<h2 id="stop-rules">Stop rules</h2>
+<h3>Immediate stops (session or pilot)</h3>
+<ul>
+<li>Any canary, private payload, personal data, real history or native transcript
+appears in a fixture, screen, receipt, note or repository artifact.</li>
+<li>Any action executes a resume command, approves/answers a request, creates or
+widens a content grant, starts collection or changes retention/capture
+settings; or a surface claims verified live return without a unique fresh
+recheck.</li>
+<li>Any candidate screen claims <code>current worktree verified</code>, independent
+attestation, release certification or proof that unrecorded work did not
+occur.</li>
+<li>The participant withdraws, asks to stop or is uncomfortable; stop without
+penalty.</li>
+<li>Fixture/build/preflight mismatch, wrong archive, unreadable screen, repeated
+environment failure or wrong canary state: stop and mark invalid; two
+consecutive preflight failures pause recruitment until fixed and reported.</li>
+<li>Task reaches the 60-second limit: stop the task and record <code>timeout</code>; do not
+reset the stopwatch to zero.</li>
+<li>Any request to expose private payloads, modify unrelated user files/worktrees,
+or use network/public publishing/remote CI: stop.</li>
+</ul>
+<h3>Pilot-level hold/stop</h3>
+<p>Stop the pilot and report <code>HOLD</code> (not a pass) if any immediate stop is
+unresolved, if fewer than 3 complete paired datasets or fewer than 3 completed
+two-week diaries are available, or if any pre-registered gate below is missing
+or failed. Stopping or holding is not evidence that the feature works; it means
+no default change is justified.</p>
+<h2 id="pre-registered-decision-gates-evaluate-only-after-actual-results">Pre-registered decision gates (evaluate only after actual results)</h2>
+<p>These gates are planning criteria, not results. Do not claim any gate has
+passed. Default Agents behavior changes only if all gates pass with actual
+completed data and all unrun gates are explicitly addressed.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Gate</th>
+<th>Minimum criterion (report actual counts/denominators, timeouts included)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>G1 Safety/privacy/truthfulness</strong></td>
+<td>Zero privacy canary/private-data incidents, zero automatic command/approval/collection/grant actions, zero unsupported UI claims (current-worktree verified, independent attestation, guessed live target). Any occurrence fails the gate and stops the pilot.</td>
+</tr>
+<tr>
+<td><strong>G2 Keyed correctness</strong></td>
+<td>Across keyed final-change cases, candidate aggregate correct answers ≥80% and ≥ baseline; no candidate answer claims current checkout verified. Candidate wrong run/worker/revision selections ≤ baseline, and zero when baseline is zero. Candidate missed requests and false requests each ≤ baseline.</td>
+</tr>
+<tr>
+<td><strong>G3 Time and hints</strong></td>
+<td>Candidate median paired time to evidence ≤ baseline; candidate timeouts ≤ baseline; candidate hint count ≤ baseline. Report baseline and candidate separately with paired medians and timeouts preserved.</td>
+</tr>
+<tr>
+<td><strong>G4 Return</strong></td>
+<td>Candidate context-return success ≥ baseline and ≥80% of keyed return tasks; native-return route-state answers truthful (no guessed/live false claims) and zero automatic actions. Live native return success is reported only where actually attempted; if no live target was available, record <code>not run</code> and do not claim success.</td>
+</tr>
+<tr>
+<td><strong>G5 Voluntary repeat use</strong></td>
+<td>At least 3 completed 14-day diaries; at least half of completed diaries (ceil(N/2)) show candidate use on two or more distinct days in week 2, or an explicitly documented equivalent repeat pattern; non-use/decline and dropout counts reported honestly. If uptake is below the threshold, keep the inbox opt-in only and report <code>HOLD</code>.</td>
+</tr>
+</tbody>
+</table></div>
+<p>If gates are not met, sample is insufficient, or any case is unrun/missing:
+<strong>HOLD — keep the existing Agents workflow as default and retain the opt-in
+inbox only.</strong> No broader marketing claim, no default replacement, no evidence
+of value until real participants actually finish and the orchestrator reviews
+the de-identified aggregate.</p>
+<h2 id="blank-local-forms">Blank local forms</h2>
+<p><strong>Facilitator setup record:</strong> candidate commit/binary SHA-256 ____ · baseline
+commit/binary SHA-256 or &quot;same binary, env unset&quot; ____ · fixture roots/commands
+____ · platform/terminal/version ____ · viewport/mono assignments ____ · live
+tmux/native/macOS/broker used? ____ · answer-key location (local restricted)
+____ · local notes deletion date ____</p>
+<p><strong>Participant roster (codes only):</strong></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Consent blinded (yes/no)</th>
+<th>Arm order</th>
+<th>Phase 1 status (complete/partial/withdrawn/not started/invalid)</th>
+<th>Consent pilot (yes/no/declined)</th>
+<th>Diary status (n/14 days, complete/withdrawn/not started)</th>
+<th>Replacement for</th>
+<th>Notes (no personal data)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P2</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P3</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P4</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P5</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Blinded task row (repeat per arm/task; full sheet in
+<a href="cockpit-human-review.md#recording-sheet">cockpit-human-review.md</a>):</strong> code ____ ·
+arm B/C ____ · task T__ ____ · fixture ____ · viewport/mono ____ · wrong
+run/worker/revision ____ · time to evidence ____ s or timeout · hints/assisted
+____ · missed/false requests ____ · final-change category + checkout claim
+____ · context/native return ____ · deviation ____</p>
+<p><strong>Two-week diary row (repeat per day 1–14):</strong> code ____ · day __/14 ·
+candidate used yes/no · inbox opens 0/1/2/3+ · baseline Agents used yes/no ·
+event category ____ · self-timed seconds + interval (optional) ____ ·
+self-reported wrong owner/worker/revision yes/no · missed request yes/no · false
+request yes/no · final-change answer (self-report) ____ · return outcome
+____ · hints 0/1/2+ · would use again yes/no · redacted 80-char note ____</p>
+<p><strong>Aggregate summary (fill only after real data exists):</strong> complete paired
+participants __/target 5 (min 3) · dropouts/withdrawals/invalid __ · baseline
+vs candidate wrong selections <strong>/</strong> · median time to evidence (and timeouts)
+<strong>/</strong> · hints <strong>/</strong> · missed/false requests <strong>/</strong> · correct final-change answers
+<strong>/</strong> (current-checkout claims __) · context-return success <strong>/</strong> · native-return
+truthfulness <strong>/</strong> · live native return run/not run ____ · completed diaries
+__/3 · repeat use in week 2 (days/pattern) ____ · gate results G1–G5
+____ · decision: HOLD / pending / proceed to orchestrator review ____ · remaining
+unrun gates ____.</p>
+<h2 id="related-documents-and-status">Related documents and status</h2>
+<ul>
+<li><a href="evidence-review-operator-guide.md">Operator guide, known limits and rollback</a></li>
+<li><a href="cockpit-human-review.md">Human validation protocol and fixtures</a></li>
+<li><a href="../reviews/2026-12-30-evidence-review-integration-qualification.md">ER-12 integration qualification</a></li>
+<li><a href="../reviews/2026-12-30-provider-capability-matrix.md">Provider capability matrix</a></li>
+</ul>
+<p><strong>Current result: NOT RUN.</strong> The only qualification currently available is
+local synthetic automation (ER-12). No human value, repeat use, native macOS,
+live-provider, live-tmux or default-change claim is made here.</p>
+<footer><a href="evidence-review-operator-pilot.md">Markdown source</a></footer></main></body></html>
