@@ -2729,7 +2729,7 @@ impl Workspace {
                     .agents
                     .catalog
                     .as_ref()
-                    .and_then(|catalog| catalog.local_history_file.clone());
+                    .and_then(|catalog| catalog.local_history_file);
                 let investigation = Investigation::recorded_failures(
                     anchor,
                     history_identity,
