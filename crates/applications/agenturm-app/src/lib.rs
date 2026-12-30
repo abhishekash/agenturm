@@ -3081,6 +3081,29 @@ trait HistoryReader: ObservationStore {
     ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
         Ok(None)
     }
+    /// Bounded indexed lifecycle summary for the decision Home summary page.
+    /// Readers backed by a local `Store` reuse its optimized summary query;
+    /// other readers return `None` and callers keep summary rows pending.
+    fn query_decision_summary(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionSummaryQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionSummaryPage>, String> {
+        match self.session_title_store() {
+            Some(store) => store
+                .query_decision_summary(query)
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
+    }
+    /// Optional batched decision observation window. Default readers return
+    /// `None`, preserving their existing bounded per-session read and failure
+    /// isolation path.
+    fn query_decision_observation_window(
+        &self,
+        _query: &agenturm_store::decision_summary::DecisionWindowQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionWindowPage>, String> {
+        Ok(None)
+    }
     fn review_ledger(
         &self,
         marker: &std::path::Path,
@@ -3196,6 +3219,18 @@ impl HistoryReader for Store {
         query: &agenturm_store::request_index_page::RequestQuery,
     ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
         Store::query_pending_requests(self, query, None).map_err(|error| error.to_string())
+    }
+    fn query_decision_summary(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionSummaryQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionSummaryPage>, String> {
+        Store::query_decision_summary(self, query).map_err(|error| error.to_string())
+    }
+    fn query_decision_observation_window(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionWindowQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionWindowPage>, String> {
+        Store::query_decision_observation_window(self, query).map_err(|error| error.to_string())
     }
     fn review_ledger(
         &self,

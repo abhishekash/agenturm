@@ -59,6 +59,7 @@ mod bounded_retention;
 pub mod cleanup_preview;
 mod content_grant;
 pub mod decision_bookmarks;
+pub mod decision_summary;
 mod eval_detail;
 mod eval_inventory;
 mod eval_outcome;

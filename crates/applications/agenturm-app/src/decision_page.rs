@@ -54,11 +54,15 @@ use agenturm_kernel::turn_lifecycle::TurnLifecycle;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{ChangeEvidence, SummaryValue, WorkSummary};
 use agenturm_kernel::{
-    ExtensionFailure, ExtensionId, ExtensionStage, Observation, ObservationPage, ObservationQuery,
-    ObservationScope, ReadSnapshot, Snapshot, is_lifecycle_state,
+    ExtensionFailure, ExtensionId, ExtensionStage, Observation, ObservationPage,
+    ObservationPosition, ObservationQuery, ObservationScope, ReadSnapshot, Snapshot,
+    is_lifecycle_state,
 };
-use agenturm_store::{SessionPosition, SessionQuery, SessionSummary};
-use agenturm_ui::RecordedSession;
+use agenturm_store::decision_summary::{
+    DecisionSummaryQuery, DecisionWindowQuery, MAX_DECISION_LIFECYCLES_PER_SESSION,
+};
+use agenturm_store::request_index_page::RequestQuery;
+use agenturm_store::{SessionKey, SessionPage, SessionPosition, SessionQuery, SessionSummary};
 use agenturm_ui::decision_visits::VisitState;
 use agenturm_ui::evidence_inbox::decision_copy::{DecisionCopy, DecisionInput};
 use agenturm_ui::evidence_inbox::decision_home::{DecisionHomeFacts, DecisionHomeInput};
@@ -68,6 +72,7 @@ use agenturm_ui::evidence_inbox::decision_review::{
 };
 use agenturm_ui::evidence_inbox::{InboxActionKind, InboxAvailability, InboxCatalog, InboxFilter};
 use agenturm_ui::evidence_inbox::{InboxOwner, InboxOwnerKey, InboxRouteLookup, InboxState};
+use agenturm_ui::{ProjectOrigin, RecordedSession, RequestEntry, RequestProof, WorkAnchor};
 
 use crate::decision_health::{DecisionHealthLabels, project_decision_health};
 use crate::decision_loader::{
@@ -303,6 +308,9 @@ pub(crate) struct DecisionPageModel {
     pub monitor_health: MonitorHealth,
     pub tasks_truncated: bool,
     pub selected_owner_missing: bool,
+    /// True for the bounded indexed summary page: rows and lifecycle facts are
+    /// real, but check/verification/incident evidence has not been loaded yet.
+    pub evidence_pending: bool,
     pub candidates: Vec<ExceptionCandidate>,
     pub owners: BTreeMap<InboxOwnerKey, InboxOwner>,
     pub change_evidence: BTreeMap<InboxOwnerKey, ChangeEvidence>,
@@ -358,6 +366,7 @@ impl DecisionPageModel {
             || self.owners_truncated
             || !self.source_failures.is_empty()
             || self.tasks_truncated
+            || self.evidence_pending
             || self.state.queue().coverage().is_partial()
     }
 
@@ -421,19 +430,14 @@ impl DecisionPageModel {
     }
 }
 
-/// Load one bounded decision page. Call this only from the off-thread reader
-/// lane; it performs bounded store reads and pure projections, never UI work.
-pub(crate) fn load_decision_page(
+/// Query the bounded decision roster page with the same pagination,
+/// source-scope and snapshot-drift checks used by both full and summary reads.
+fn load_decision_roster_page(
     store: &impl HistoryReader,
-    db: &Path,
     options: &DecisionPageOptions,
-    cancel: &AtomicBool,
-) -> Result<DecisionPageModel, DecisionFailure> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(cancelled_failure(None));
-    }
+) -> Result<SessionPage, DecisionFailure> {
     let source_id = options.source.harness_id().map(str::to_owned);
-    let mut page = match &options.page {
+    let page = match &options.page {
         DecisionPageRequest::Newest => {
             let mut query = SessionQuery::latest(MAX_INBOX_SESSIONS);
             query.harness_id = source_id.clone();
@@ -469,22 +473,14 @@ pub(crate) fn load_decision_page(
         return Err(snapshot_drift_failure(
             Some(page.snapshot_id),
             Some(next.snapshot_id),
-            source_id.clone(),
+            source_id,
         ));
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err(cancelled_failure(source_id));
-    }
-    let snapshot_id = page.snapshot_id;
-    let history_identity = store.workspace_history_identity();
-    let mut catalog = basic_session_catalog(store, &page);
-    enrich_session_catalog(store, db, &mut page, &mut catalog, false, None);
-    if cancel.load(Ordering::Acquire) {
-        return Err(cancelled_failure(source_id));
-    }
+    Ok(page)
+}
 
-    let session_summaries: BTreeMap<(String, String), SessionSummary> = page
-        .sessions
+fn decision_session_summaries(page: &SessionPage) -> BTreeMap<(String, String), SessionSummary> {
+    page.sessions
         .iter()
         .cloned()
         .map(|summary| {
@@ -496,21 +492,55 @@ pub(crate) fn load_decision_page(
                 summary,
             )
         })
-        .collect();
+        .collect()
+}
+
+fn decision_next_sessions(
+    page: &SessionPage,
+    options: &DecisionPageOptions,
+    history_identity: Option<&String>,
+) -> Option<DecisionSessionCursor> {
+    page.next_before
+        .as_ref()
+        .map(|position: &SessionPosition| DecisionSessionCursor {
+            source: options.source.clone(),
+            position: position.clone(),
+            history_identity: history_identity.cloned(),
+        })
+}
+
+/// Load one bounded decision page. Call this only from the off-thread reader
+/// lane; it performs bounded store reads and pure projections, never UI work.
+pub(crate) fn load_decision_page(
+    store: &impl HistoryReader,
+    db: &Path,
+    options: &DecisionPageOptions,
+    cancel: &AtomicBool,
+) -> Result<DecisionPageModel, DecisionFailure> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(None));
+    }
+    let source_id = options.source.harness_id().map(str::to_owned);
+    let mut page = load_decision_roster_page(store, options)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(source_id));
+    }
+    let snapshot_id = page.snapshot_id;
+    let history_identity = store.workspace_history_identity();
+    let mut catalog = basic_session_catalog(store, &page);
+    enrich_session_catalog(store, db, &mut page, &mut catalog, false, None);
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(source_id));
+    }
+
+    let session_summaries = decision_session_summaries(&page);
     let sessions_truncated_by_bound = catalog.sessions.len() > MAX_INBOX_SESSIONS;
     let sessions: Vec<RecordedSession> = catalog
         .sessions
         .into_iter()
         .take(MAX_INBOX_SESSIONS)
         .collect();
-    let next_sessions =
-        page.next_before
-            .as_ref()
-            .map(|position: &SessionPosition| DecisionSessionCursor {
-                source: options.source.clone(),
-                position: position.clone(),
-                history_identity: history_identity.clone(),
-            });
+    let next_sessions = decision_next_sessions(&page, options, history_identity.as_ref());
     let sessions_truncated = sessions_truncated_by_bound || next_sessions.is_some();
 
     let (evidence, source_failures) =
@@ -518,11 +548,92 @@ pub(crate) fn load_decision_page(
     if cancel.load(Ordering::Acquire) {
         return Err(cancelled_failure(source_id));
     }
+    Ok(assemble_decision_page(
+        options,
+        snapshot_id,
+        history_identity,
+        &sessions,
+        sessions_truncated,
+        next_sessions,
+        evidence,
+        source_failures,
+        false,
+    ))
+}
 
+/// Load the bounded indexed summary page for the decision Home.
+///
+/// Rows come from the bounded session catalog, the indexed request summary
+/// and recorded lifecycle facts only. Check, verification and incident evidence
+/// is explicitly pending (`evidence_pending = true`); nothing is inferred,
+/// fabricated or reported as verified/all-clear. Call only from the off-thread
+/// reader lane.
+pub(crate) fn load_decision_summary_page(
+    store: &impl HistoryReader,
+    db: &Path,
+    options: &DecisionPageOptions,
+    cancel: &AtomicBool,
+) -> Result<DecisionPageModel, DecisionFailure> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(None));
+    }
+    let source_id = options.source.harness_id().map(str::to_owned);
+    let page = load_decision_roster_page(store, options)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(source_id));
+    }
+    let snapshot_id = page.snapshot_id;
+    let history_identity = store.workspace_history_identity();
+    let mut catalog = basic_session_catalog(store, &page);
+    enrich_decision_summary_catalog(store, db, &page, &mut catalog);
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(source_id));
+    }
+
+    let session_summaries = decision_session_summaries(&page);
+    let sessions_truncated_by_bound = catalog.sessions.len() > MAX_INBOX_SESSIONS;
+    let sessions: Vec<RecordedSession> = catalog
+        .sessions
+        .into_iter()
+        .take(MAX_INBOX_SESSIONS)
+        .collect();
+    let next_sessions = decision_next_sessions(&page, options, history_identity.as_ref());
+    let sessions_truncated = sessions_truncated_by_bound || next_sessions.is_some();
+
+    let (evidence, source_failures) =
+        collect_summary_observations(store, &sessions, &session_summaries, snapshot_id, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(source_id));
+    }
+    Ok(assemble_decision_page(
+        options,
+        snapshot_id,
+        history_identity,
+        &sessions,
+        sessions_truncated,
+        next_sessions,
+        evidence,
+        source_failures,
+        true,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_decision_page(
+    options: &DecisionPageOptions,
+    snapshot_id: ReadSnapshot,
+    history_identity: Option<String>,
+    sessions: &[RecordedSession],
+    sessions_truncated: bool,
+    next_sessions: Option<DecisionSessionCursor>,
+    evidence: Vec<OwnerEvidence>,
+    source_failures: Vec<DecisionFailure>,
+    evidence_pending: bool,
+) -> DecisionPageModel {
     let mut labels = InboxCatalog::default();
     let mut owners_map: BTreeMap<InboxOwnerKey, InboxOwner> = BTreeMap::new();
     let mut health_labels = DecisionHealthLabels::new();
-    for row in &sessions {
+    for row in sessions {
         let runtime = runtime_label(row);
         labels.insert_source(row.harness_id.clone(), runtime.clone());
         health_labels.insert_recorded_session(row);
@@ -555,7 +666,8 @@ pub(crate) fn load_decision_page(
         let mut specs = owner_lifecycles(row, summary, observations);
         specs.entry(None).or_insert(None);
 
-        let session_truncated_for_summary = observations.has_more || sessions_truncated;
+        let session_truncated_for_summary =
+            observations.has_more || sessions_truncated || evidence_pending;
         for (worker, lifecycle) in specs {
             if owners_loaded >= MAX_INBOX_OWNERS {
                 owners_truncated = true;
@@ -605,36 +717,48 @@ pub(crate) fn load_decision_page(
                 project_session_turn_lifecycles(&owner_row, &refs, session_truncated_for_summary);
             lifecycles.extend(owner_lifecycles);
             summaries.push(summary);
-            let loaded = if worker.is_none() {
-                observations.observations.len()
-            } else {
-                refs.len()
-            };
-            observation_windows.push(DecisionObservationWindow {
-                owner: owner_key,
-                loaded,
-                limit: INBOX_OBSERVATION_LIMIT,
-                has_more: observations.has_more,
-                next: observations
-                    .older_position()
-                    .map(|before| DecisionObservationCursor {
-                        owner: InboxOwnerKey::new(
-                            row.harness_id.clone(),
-                            row.session_id.clone(),
-                            worker.as_deref(),
-                        ),
-                        snapshot_id: observations.snapshot_id,
-                        before,
-                    }),
-            });
+            if !evidence_pending {
+                let loaded = if worker.is_none() {
+                    entry.page_len
+                } else {
+                    entry
+                        .worker_counts
+                        .get(&worker)
+                        .copied()
+                        .unwrap_or(refs.len())
+                };
+                observation_windows.push(DecisionObservationWindow {
+                    owner: owner_key,
+                    loaded,
+                    limit: INBOX_OBSERVATION_LIMIT,
+                    has_more: observations.has_more,
+                    next: entry
+                        .older_position
+                        .clone()
+                        .map(|before| DecisionObservationCursor {
+                            owner: InboxOwnerKey::new(
+                                row.harness_id.clone(),
+                                row.session_id.clone(),
+                                worker.as_deref(),
+                            ),
+                            snapshot_id: observations.snapshot_id,
+                            before,
+                        }),
+                });
+            }
         }
     }
     // Sort windows deterministically by exact owner while preserving the
     // per-session evidence order for summary/lifecycle projection.
     observation_windows.sort_by(|left, right| left.owner.cmp(&right.owner));
 
-    let source_coverage =
-        build_source_coverage(&sessions, &evidence, &source_failures, &options.source);
+    let source_coverage = build_source_coverage(
+        sessions,
+        &evidence,
+        &source_failures,
+        &options.source,
+        evidence_pending,
+    );
 
     let mut snapshot_failures = Vec::new();
     let mut capture_sources = Vec::new();
@@ -670,6 +794,7 @@ pub(crate) fn load_decision_page(
         observations: all_observations,
         observations_truncated: observations_truncated
             || sessions_truncated
+            || evidence_pending
             || !source_failures.is_empty(),
         history_snapshot_id: snapshot_id,
         failures: snapshot_failures,
@@ -677,7 +802,7 @@ pub(crate) fn load_decision_page(
     };
     let diagnostics = CaptureDiagnostics {
         sources: capture_sources,
-        collection_truncated: sessions_truncated || owners_truncated,
+        collection_truncated: sessions_truncated || owners_truncated || evidence_pending,
         ..CaptureDiagnostics::default()
     };
     let quality = project_capture_quality(&snapshot, &diagnostics);
@@ -686,7 +811,8 @@ pub(crate) fn load_decision_page(
     let page_truncated = sessions_truncated
         || observations_truncated
         || owners_truncated
-        || !source_failures.is_empty();
+        || !source_failures.is_empty()
+        || evidence_pending;
     let health = project_decision_health(&snapshot, &diagnostics, &summaries, &health_labels);
     let mut change_evidence: BTreeMap<InboxOwnerKey, ChangeEvidence> = BTreeMap::new();
     for summary in &summaries {
@@ -771,7 +897,7 @@ pub(crate) fn load_decision_page(
         build_details(&state, snapshot_id, &verdicts, &incidents);
     let ranked = build_ranked(&priority, &details_by_candidate, &details_by_owner);
 
-    Ok(DecisionPageModel {
+    DecisionPageModel {
         mode: options.mode,
         state,
         snapshot_id,
@@ -791,6 +917,7 @@ pub(crate) fn load_decision_page(
         monitor_health: priority.monitor_health,
         tasks_truncated: priority.tasks_truncated,
         selected_owner_missing,
+        evidence_pending,
         candidates: reduction.candidates,
         owners: owners_map,
         change_evidence,
@@ -800,7 +927,7 @@ pub(crate) fn load_decision_page(
         incidents,
         details_by_candidate,
         details_by_owner,
-    })
+    }
 }
 
 /// Convenience entry point for a saved-history page (no live collection).
@@ -866,6 +993,7 @@ pub(crate) fn decision_page_truncated(page: &DecisionPageModel) -> bool {
         || page.observations_truncated
         || page.owners_truncated
         || page.tasks_truncated
+        || page.evidence_pending
         || !page.source_failures.is_empty()
 }
 
@@ -890,12 +1018,15 @@ pub(crate) fn decision_home_input(page: &DecisionPageModel) -> DecisionHomeInput
         .with_owners(page.owners.clone())
         .with_source_label(page.mode_label())
         .with_history_truncated(decision_page_truncated(page))
-        .with_refresh_pending(false)
+        .with_refresh_pending(page.evidence_pending)
 }
 
 /// Compact safe Home notice for a recovered attempt. This is shown as a
 /// supplementary line, never as a replacement for the primary wait/gap rows.
 pub(crate) fn decision_home_notice(page: &DecisionPageModel) -> Option<String> {
+    if page.evidence_pending {
+        return Some("Evidence check pending · showing indexed summary rows.".into());
+    }
     let item = page.state.selected_item()?;
     let scope = outcome_scope_for_exception(&item.scope)?;
     let brief = project_completion_brief(
@@ -933,7 +1064,7 @@ pub(crate) fn decision_reviews(
         else {
             reviews.insert(
                 item.id.clone(),
-                DecisionReviewInput::from_item(item.clone()),
+                pending_review(DecisionReviewInput::from_item(item.clone()), page),
             );
             continue;
         };
@@ -950,7 +1081,7 @@ pub(crate) fn decision_reviews(
         let Some(scope) = outcome_scope_for_exception(&item.scope) else {
             reviews.insert(
                 item.id.clone(),
-                DecisionReviewInput::from_item(item.clone()),
+                pending_review(DecisionReviewInput::from_item(item.clone()), page),
             );
             continue;
         };
@@ -1023,9 +1154,29 @@ pub(crate) fn decision_reviews(
         }
         review = review.with_checks(brief.checks.iter().map(review_check).collect());
         review = review.with_incidents(brief.incidents.iter().map(review_incident).collect());
-        reviews.insert(item.id.clone(), review);
+        reviews.insert(item.id.clone(), pending_review(review, page));
     }
     reviews
+}
+
+/// Summary rows have real lifecycle/pending facts but checks, verification and
+/// incidents are still pending. Keep review copy explicitly non-certifying and
+/// pending instead of letting a lifecycle-only reduction look complete.
+fn pending_review(
+    mut review: DecisionReviewInput,
+    page: &DecisionPageModel,
+) -> DecisionReviewInput {
+    if page.evidence_pending {
+        review = review
+            .with_status(DecisionAnswerStatus::Unverified)
+            .with_coverage(true, Some("pending evidence check"))
+            .with_checks(Vec::new())
+            .with_incidents(Vec::new())
+            .with_limitation(
+                "Evidence checks are still loading; lifecycle rows come from indexed summaries.",
+            );
+    }
+    review
 }
 
 fn combine_headline(primary: &str, secondary: &str) -> String {
@@ -1194,7 +1345,8 @@ pub(crate) fn decision_current_state(page: &DecisionPageModel) -> DecisionCurren
             collection_truncated: page.sessions_truncated
                 || page.observations_truncated
                 || page.owners_truncated
-                || page.tasks_truncated,
+                || page.tasks_truncated
+                || page.evidence_pending,
             history_partial: decision_page_truncated(page),
             retained_floor_sequence: None,
         },
@@ -1269,6 +1421,16 @@ struct OwnerEvidence {
     row: RecordedSession,
     session: SessionSummary,
     observations: ObservationPage,
+    /// Visible current-revision rows in the bounded observation page (before
+    /// decision-kind filtering). Preserves observation-window and coverage
+    /// counts from the full read contract.
+    page_len: usize,
+    /// Explicit continuation position for the bounded observation page. The
+    /// filtered decision rows may no longer start with the oldest page row.
+    older_position: Option<ObservationPosition>,
+    /// Exact worker row counts within the bounded full page, when the batched
+    /// store read supplied them.
+    worker_counts: BTreeMap<Option<String>, usize>,
 }
 
 fn read_session_observations(
@@ -1290,7 +1452,7 @@ fn read_session_observations(
     }
 }
 
-fn collect_session_observations(
+fn collect_session_observations_per_session(
     store: &impl HistoryReader,
     sessions: &[RecordedSession],
     session_summaries: &BTreeMap<(String, String), SessionSummary>,
@@ -1319,10 +1481,15 @@ fn collect_session_observations(
                         Some(row.harness_id.clone()),
                     ));
                 }
+                let page_len = page.observations.len();
+                let older_position = page.older_position();
                 evidence.push(OwnerEvidence {
                     row: row.clone(),
                     session,
                     observations: page,
+                    page_len,
+                    older_position,
+                    worker_counts: BTreeMap::new(),
                 });
             }
             Err(error) if is_snapshot_error(&error) => {
@@ -1341,6 +1508,268 @@ fn collect_session_observations(
         }
     }
     Ok((evidence, failures.into_values().collect()))
+}
+
+fn collect_session_observations(
+    store: &impl HistoryReader,
+    sessions: &[RecordedSession],
+    session_summaries: &BTreeMap<(String, String), SessionSummary>,
+    snapshot_id: ReadSnapshot,
+    cancel: &AtomicBool,
+) -> Result<(Vec<OwnerEvidence>, Vec<DecisionFailure>), DecisionFailure> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(None));
+    }
+    let query = DecisionWindowQuery {
+        sessions: sessions
+            .iter()
+            .map(|row| SessionKey {
+                harness_id: row.harness_id.clone(),
+                session_id: row.session_id.clone(),
+            })
+            .collect(),
+        snapshot_id: Some(snapshot_id),
+        limit: INBOX_OBSERVATION_LIMIT,
+    };
+    match store.query_decision_observation_window(&query) {
+        Ok(Some(page)) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(cancelled_failure(None));
+            }
+            if page.snapshot_id != snapshot_id {
+                return Err(snapshot_drift_failure(
+                    Some(snapshot_id),
+                    Some(page.snapshot_id),
+                    None,
+                ));
+            }
+            let mut windows: BTreeMap<(String, String), _> = page
+                .sessions
+                .into_iter()
+                .map(|window| {
+                    (
+                        (window.harness_id.clone(), window.session_id.clone()),
+                        window,
+                    )
+                })
+                .collect();
+            let mut evidence = Vec::new();
+            for row in sessions {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(cancelled_failure(None));
+                }
+                let key = (row.harness_id.clone(), row.session_id.clone());
+                let Some(session) = session_summaries.get(&key).cloned() else {
+                    continue;
+                };
+                let (observations, has_more, loaded, older_position, worker_counts) =
+                    match windows.remove(&key) {
+                        Some(window) => (
+                            window.observations,
+                            window.has_more,
+                            window.loaded,
+                            window.oldest_page,
+                            window.worker_counts,
+                        ),
+                        None => (Vec::new(), false, 0, None, BTreeMap::new()),
+                    };
+                evidence.push(OwnerEvidence {
+                    row: row.clone(),
+                    session,
+                    observations: ObservationPage {
+                        observations,
+                        has_more,
+                        snapshot_id,
+                    },
+                    page_len: loaded,
+                    older_position,
+                    worker_counts,
+                });
+            }
+            Ok((evidence, Vec::new()))
+        }
+        Ok(None) => collect_session_observations_per_session(
+            store,
+            sessions,
+            session_summaries,
+            snapshot_id,
+            cancel,
+        ),
+        Err(error) if is_snapshot_error(&error) => {
+            Err(snapshot_drift_failure(Some(snapshot_id), None, None))
+        }
+        // Keep the existing per-source failure isolation path for a batched
+        // read failure instead of turning one source fault into a page fault.
+        Err(_) => collect_session_observations_per_session(
+            store,
+            sessions,
+            session_summaries,
+            snapshot_id,
+            cancel,
+        ),
+    }
+}
+
+fn collect_summary_observations(
+    store: &impl HistoryReader,
+    sessions: &[RecordedSession],
+    session_summaries: &BTreeMap<(String, String), SessionSummary>,
+    snapshot_id: ReadSnapshot,
+    cancel: &AtomicBool,
+) -> Result<(Vec<OwnerEvidence>, Vec<DecisionFailure>), DecisionFailure> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_failure(None));
+    }
+    let query = DecisionSummaryQuery {
+        sessions: sessions
+            .iter()
+            .map(|row| SessionKey {
+                harness_id: row.harness_id.clone(),
+                session_id: row.session_id.clone(),
+            })
+            .collect(),
+        snapshot_id: Some(snapshot_id),
+        lifecycle_limit: MAX_DECISION_LIFECYCLES_PER_SESSION,
+    };
+    if query.sessions.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let lifecycles = match store.query_decision_summary(&query) {
+        Ok(Some(page)) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(cancelled_failure(None));
+            }
+            if page.snapshot_id != snapshot_id {
+                return Err(snapshot_drift_failure(
+                    Some(snapshot_id),
+                    Some(page.snapshot_id),
+                    None,
+                ));
+            }
+            page.sessions
+                .into_iter()
+                .map(|session| ((session.harness_id, session.session_id), session.lifecycles))
+                .collect::<BTreeMap<_, _>>()
+        }
+        Ok(None) => BTreeMap::new(),
+        Err(error) if is_snapshot_error(&error) => {
+            return Err(snapshot_drift_failure(Some(snapshot_id), None, None));
+        }
+        Err(_) => return Err(source_read_failure(None, None)),
+    };
+    let mut lifecycles = lifecycles;
+    let mut evidence = Vec::new();
+    for row in sessions {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_failure(None));
+        }
+        let key = (row.harness_id.clone(), row.session_id.clone());
+        let Some(session) = session_summaries.get(&key).cloned() else {
+            continue;
+        };
+        let observations = lifecycles.remove(&key).unwrap_or_default();
+        let page_len = observations.len();
+        evidence.push(OwnerEvidence {
+            row: row.clone(),
+            session,
+            observations: ObservationPage {
+                observations,
+                has_more: false,
+                snapshot_id,
+            },
+            page_len,
+            older_position: None,
+            worker_counts: BTreeMap::new(),
+        });
+    }
+    Ok((evidence, Vec::new()))
+}
+
+/// Enrich a summary catalog with bounded indexed/task metadata without reading
+/// observation history. Pending requests are read once in a bounded page;
+/// titles and project roots reuse the existing ledger contracts.
+fn enrich_decision_summary_catalog(
+    store: &impl HistoryReader,
+    db: &Path,
+    page: &SessionPage,
+    catalog: &mut agenturm_ui::SessionCatalog,
+) {
+    if page.sessions.is_empty() {
+        return;
+    }
+    const SUMMARY_PENDING_LIMIT: usize = 200;
+    let history_identity = store.workspace_history_identity();
+    let proof = RequestProof {
+        snapshot_id: page.snapshot_id,
+        history_identity,
+    };
+    let mut pending_entries = Vec::<RequestEntry>::new();
+    let mut pending_status_known = false;
+    let query = RequestQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: Some(page.snapshot_id),
+        after: None,
+        limit: SUMMARY_PENDING_LIMIT,
+    };
+    match store.query_pending_requests(&query) {
+        Ok(Some(pending)) if pending.snapshot_id == page.snapshot_id => {
+            pending_status_known = !pending.partial && pending.next.is_none();
+            pending_entries.extend(pending.pending.into_iter().map(|row| {
+                let owner = WorkAnchor {
+                    source: row.owner.harness_id.as_str().to_owned(),
+                    session: row.owner.session_id,
+                    worker: row.owner.worker_id,
+                    turn: row.owner.turn_id,
+                };
+                RequestEntry {
+                    owner,
+                    event_id: row.event_id,
+                    revision: row.revision,
+                    timestamp: row.timestamp,
+                    reason: row.reason,
+                    kind: Some(row.kind),
+                    command: None,
+                    seen: false,
+                    proof: proof.clone(),
+                }
+            }));
+        }
+        Ok(Some(_)) | Ok(None) | Err(_) => {}
+    }
+    if !pending_entries.is_empty() {
+        match store.workspace_ledger(db) {
+            Ok(ledger) => {
+                if crate::cockpit_workflows::apply_seen(&ledger, &mut pending_entries).is_err() {
+                    pending_status_known = false;
+                }
+            }
+            Err(_) => pending_status_known = false,
+        }
+    }
+    let mut pending_by_session: BTreeMap<(String, String), Vec<RequestEntry>> = BTreeMap::new();
+    for entry in pending_entries {
+        pending_by_session
+            .entry((entry.owner.source.clone(), entry.owner.session.clone()))
+            .or_default()
+            .push(entry);
+    }
+    let mut titles = crate::session_titles::load(store, db, page);
+    let mut projects = crate::session_projects::load(store.session_title_store(), db, page);
+    for (row, session) in catalog.sessions.iter_mut().zip(&page.sessions) {
+        let key = crate::native_session_context::SessionKey::for_page_session(session);
+        row.task_title = titles.remove(&key).map(String::into_boxed_str);
+        if let Some(path) = projects.remove(&key) {
+            row.project_path = Some(path.into_boxed_str());
+            row.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+        }
+        row.pending_requests = pending_by_session
+            .remove(&(row.harness_id.clone(), row.session_id.clone()))
+            .unwrap_or_default();
+        row.pending_status_known = pending_status_known;
+        row.review_status_known = false;
+        row.reviewed = false;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1531,6 +1960,7 @@ fn build_source_coverage(
     evidence: &[OwnerEvidence],
     source_failures: &[DecisionFailure],
     requested: &DecisionSourceScope,
+    evidence_pending: bool,
 ) -> Vec<DecisionSourceCoverage> {
     let mut coverage: BTreeMap<String, DecisionSourceCoverage> = BTreeMap::new();
     for row in sessions {
@@ -1549,8 +1979,17 @@ fn build_source_coverage(
     }
     for entry in evidence {
         if let Some(source) = coverage.get_mut(&entry.row.harness_id) {
-            source.observations_loaded += entry.observations.observations.len();
+            source.observations_loaded += entry.page_len;
             source.observations_truncated |= entry.observations.has_more;
+        }
+    }
+    if evidence_pending {
+        for source in coverage.values_mut() {
+            if source.state == DecisionSourceState::Loaded {
+                source.observations_truncated = true;
+                source.message =
+                    Some("Evidence check pending; indexed lifecycle facts only.".into());
+            }
         }
     }
     for failure in source_failures {
@@ -2686,6 +3125,527 @@ mod tests {
         assert_eq!(live.mode(), DecisionPageMode::Live);
         assert!(live.is_live());
         assert_eq!(live.mode_label(), "Live");
+    }
+
+    #[test]
+    fn decision_page_batched_window_preserves_revisions_and_source_isolation() {
+        let scratch = Scratch::new("revision-isolation");
+        let source_a = ExtensionId::parse("harness.synthetic-rev-a").unwrap();
+        let source_b = ExtensionId::parse("harness.synthetic-rev-b").unwrap();
+        commit(
+            &scratch.path,
+            &source_a,
+            &[lifecycle(
+                &source_a,
+                "shared-session",
+                None,
+                "turn-a",
+                "shared-event",
+                "running",
+                10,
+            )],
+        );
+        let mut corrected = lifecycle(
+            &source_a,
+            "shared-session",
+            None,
+            "turn-a",
+            "shared-event",
+            "failed",
+            30,
+        );
+        corrected.revision = 1;
+        commit(&scratch.path, &source_a, &[corrected]);
+        commit(
+            &scratch.path,
+            &source_b,
+            &[lifecycle(
+                &source_b,
+                "shared-session",
+                None,
+                "turn-b",
+                "other-event",
+                "running",
+                20,
+            )],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let page = build_saved_page(&store, &scratch.path, &DecisionPageOptions::saved()).unwrap();
+        assert!(!page.evidence_pending);
+        let owner_a = InboxOwnerKey::new(source_a.as_str(), "shared-session", None);
+        let owner_b = InboxOwnerKey::new(source_b.as_str(), "shared-session", None);
+        assert!(page.owners.contains_key(&owner_a));
+        assert!(page.owners.contains_key(&owner_b));
+        let row_a = page
+            .ranked
+            .iter()
+            .find(|row| row.owner == owner_a)
+            .expect("source A owner ranked");
+        assert!(
+            !row_a.reasons.iter().any(|reason| {
+                matches!(
+                    reason.kind,
+                    agenturm_kernel::decision_priority::DecisionReasonKind::Exception(
+                        ExceptionKind::AgentRunning
+                    )
+                )
+            }),
+            "superseded revision 0 must not remain active"
+        );
+        let row_b = page
+            .ranked
+            .iter()
+            .find(|row| row.owner == owner_b)
+            .expect("source B owner ranked");
+        assert_eq!(row_b.priority, DecisionPriority::Working);
+        let detail_a = page.detail_for_owner(&owner_a).expect("source A detail");
+        assert_eq!(detail_a.scope.source_id, source_a);
+        assert_eq!(detail_a.kind, ExceptionKind::AgentFailed);
+        let detail_b = page.detail_for_owner(&owner_b).expect("source B detail");
+        assert_eq!(detail_b.scope.source_id, source_b);
+        assert_eq!(detail_b.kind, ExceptionKind::AgentRunning);
+
+        let one = build_saved_page(
+            &store,
+            &scratch.path,
+            &DecisionPageOptions::saved()
+                .with_source(DecisionSourceScope::One(source_a.as_str().to_owned())),
+        )
+        .unwrap();
+        assert!(one.ranked.iter().all(|row| row.owner == owner_a));
+        assert!(one.owners.get(&owner_b).is_none());
+    }
+
+    /// Reader wrapper that fails closed on any observation-history read while
+    /// delegating the bounded roster/request/ledger contracts. Used to prove
+    /// the summary page never falls back to the 500-observation fan-out.
+    struct SummaryOnlyReader<'a> {
+        inner: &'a Store,
+    }
+
+    impl ObservationStore for SummaryOnlyReader<'_> {
+        fn source_cursor(&self, source_id: &str) -> Result<Option<String>, String> {
+            ObservationStore::source_cursor(self.inner, source_id)
+        }
+
+        fn load_observations(&self, limit: usize) -> Result<ObservationPage, String> {
+            ObservationStore::load_observations(self.inner, limit)
+        }
+
+        fn commit(
+            &mut self,
+            _source_id: &str,
+            _expected_cursor: Option<&str>,
+            _next_cursor: &str,
+            _rows: &[Observation],
+        ) -> Result<agenturm_kernel::StoreCommit, String> {
+            Err("test reader is read-only".into())
+        }
+
+        fn query_observations(&self, _query: &ObservationQuery) -> Result<ObservationPage, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+    }
+
+    impl HistoryReader for SummaryOnlyReader<'_> {
+        fn query_review_history(
+            &self,
+            _query: &ObservationQuery,
+            _turn: Option<&str>,
+            _worker: Option<Option<&str>>,
+        ) -> Result<Option<ObservationPage>, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn query_pending_requests(
+            &self,
+            query: &RequestQuery,
+        ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+            HistoryReader::query_pending_requests(self.inner, query)
+        }
+
+        fn review_ledger(
+            &self,
+            path: &std::path::Path,
+            session: &RecordedSession,
+        ) -> Result<crate::ReviewLedger, String> {
+            HistoryReader::review_ledger(self.inner, path, session)
+        }
+
+        fn query_selected_evals(
+            &self,
+            source: &ExtensionId,
+            query: &agenturm_store::SelectedEvalQuery,
+        ) -> Result<Option<agenturm_store::SelectedEvalPage>, String> {
+            HistoryReader::query_selected_evals(self.inner, source, query)
+        }
+
+        fn workspace_history_identity(&self) -> Option<String> {
+            HistoryReader::workspace_history_identity(self.inner)
+        }
+
+        fn session_title_store(&self) -> Option<&Store> {
+            HistoryReader::session_title_store(self.inner)
+        }
+
+        fn workspace_ledger(
+            &self,
+            marker: &std::path::Path,
+        ) -> Result<agenturm_store::WorkspaceLedger, String> {
+            HistoryReader::workspace_ledger(self.inner, marker)
+        }
+
+        fn query_execution_clocks(
+            &self,
+            query: &agenturm_store::native_attention::ExecutionClockQuery,
+        ) -> Result<agenturm_store::native_attention::ExecutionClockPage, String> {
+            HistoryReader::query_execution_clocks(self.inner, query)
+        }
+
+        fn query_native_attention(
+            &self,
+            query: &agenturm_store::native_attention::NativeAttentionQuery,
+        ) -> Result<agenturm_store::native_attention::NativeAttentionPage, String> {
+            HistoryReader::query_native_attention(self.inner, query)
+        }
+
+        fn query_standalone_trace(
+            &self,
+            _query: &agenturm_store::StandaloneTraceQuery,
+        ) -> Result<ObservationPage, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn query_projected_history(
+            &self,
+            _query: &ObservationQuery,
+            _projection: &agenturm_kernel::retained_history::HistoryProjection,
+            _turn: Option<&str>,
+            _worker: Option<Option<&str>>,
+        ) -> Result<ObservationPage, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn query_mcp_traces(
+            &self,
+            _query: &agenturm_store::McpTraceQuery,
+        ) -> Result<Option<ObservationPage>, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn query_metric_history(
+            &self,
+            query: &agenturm_kernel::retained_history::MetricHistoryQuery,
+        ) -> Result<agenturm_kernel::retained_history::MetricHistoryPage, String> {
+            HistoryReader::query_metric_history(self.inner, query)
+        }
+
+        fn query_usage_history(
+            &self,
+            query: &agenturm_kernel::retained_history::UsageHistoryQuery,
+        ) -> Result<agenturm_kernel::retained_history::UsageHistoryPage, String> {
+            HistoryReader::query_usage_history(self.inner, query)
+        }
+
+        fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage, String> {
+            HistoryReader::query_roster_sessions(self.inner, query)
+        }
+
+        fn query_roster_sessions(&self, query: &SessionQuery) -> Result<SessionPage, String> {
+            HistoryReader::query_roster_sessions(self.inner, query)
+        }
+
+        fn query_linked_traces(
+            &self,
+            _query: &ObservationQuery,
+        ) -> Result<ObservationPage, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn query_linked_turn_traces(
+            &self,
+            _query: &ObservationQuery,
+            _turn_id: &str,
+            _worker_id: Option<&str>,
+        ) -> Result<ObservationPage, String> {
+            Err("observation read is forbidden on the summary path".into())
+        }
+
+        fn review_trace_turn(
+            &self,
+            query: &crate::TraceReviewQuery,
+        ) -> Result<Option<crate::ResolvedTraceReview>, String> {
+            HistoryReader::review_trace_turn(self.inner, query)
+        }
+    }
+
+    #[test]
+    fn decision_summary_page_uses_indexed_rows_and_pending_evidence_without_observations() {
+        let scratch = Scratch::new("summary-indexed");
+        let source = ExtensionId::parse("harness.synthetic-summary").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[
+                lifecycle(
+                    &source,
+                    "session-summary",
+                    Some("worker-summary"),
+                    "turn-summary",
+                    "summary-running",
+                    "running",
+                    10,
+                ),
+                request_observation(
+                    &source,
+                    "session-summary",
+                    Some("worker-summary"),
+                    "turn-summary",
+                    "summary-wait",
+                    20,
+                ),
+            ],
+        );
+        let anchor = agenturm_store::WorkspaceAnchor {
+            harness_id: source.clone(),
+            session_id: "session-summary".into(),
+            worker_id: None,
+            turn_id: None,
+        };
+        agenturm_store::WorkspaceLedger::open(&scratch.path)
+            .unwrap()
+            .create_task(Some(&anchor), "Review the indexed summary task", "")
+            .unwrap();
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = SummaryOnlyReader { inner: &store };
+        let worker = InboxOwnerKey::new(source.as_str(), "session-summary", Some("worker-summary"));
+        let options = DecisionPageOptions::saved().with_selected_owner(Some(worker.clone()));
+        let page =
+            load_decision_summary_page(&reader, &scratch.path, &options, &AtomicBool::new(false))
+                .unwrap();
+        assert!(page.evidence_pending);
+        assert!(decision_page_truncated(&page));
+        assert!(page.is_partial());
+        assert!(page.observation_windows.is_empty());
+        assert_eq!(page.sessions_loaded, 1);
+        assert_eq!(page.selected_owner(), Some(worker.clone()));
+        assert!(!page.selected_owner_missing);
+        let owner = page.owners.get(&worker).expect("real worker owner label");
+        assert_eq!(
+            owner.task.as_deref(),
+            Some("Review the indexed summary task")
+        );
+        assert!(page.candidates.iter().any(|candidate| {
+            candidate.kind == ExceptionKind::AgentRunning
+                && candidate.scope.worker_id.as_deref() == Some("worker-summary")
+        }));
+        assert!(
+            page.state
+                .queue()
+                .items()
+                .any(|item| item.kind == ExceptionKind::PendingRequest
+                    && item.scope.worker_id.as_deref() == Some("worker-summary"))
+        );
+        let ranked = page
+            .ranked
+            .iter()
+            .find(|row| row.owner == worker)
+            .expect("worker summary ranked");
+        assert_eq!(ranked.priority, DecisionPriority::ExplicitWait);
+        assert!(ranked.reasons.len() >= 2);
+        assert!(
+            page.verdicts
+                .verdicts
+                .iter()
+                .all(|verdict| verdict.verification.checks.is_empty())
+        );
+        assert!(page.incidents.incidents.is_empty());
+        let input = decision_home_input(&page);
+        assert!(input.history_truncated);
+        assert!(
+            decision_home_notice(&page)
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("pending")
+        );
+        let reviews = decision_reviews(&page);
+        assert!(!reviews.is_empty());
+        for review in reviews.values() {
+            assert_eq!(review.status, DecisionAnswerStatus::Unverified);
+            assert!(review.checks.is_empty());
+            assert!(review.incidents.is_empty());
+            assert!(review.coverage_partial);
+            assert_eq!(
+                review.coverage_note.as_deref(),
+                Some("pending evidence check")
+            );
+            assert!(!review.limitations.is_empty());
+        }
+        assert!(!page.monitor_health.is_clear());
+        assert!(page.health.model().coverage_limited());
+    }
+
+    #[test]
+    fn decision_summary_page_never_invents_check_success() {
+        let scratch = Scratch::new("summary-no-success");
+        let source = ExtensionId::parse("harness.synthetic-summary-pass").unwrap();
+        commit(
+            &scratch.path,
+            &source,
+            &[
+                lifecycle(
+                    &source,
+                    "session-pass",
+                    None,
+                    "turn-pass",
+                    "pass-running",
+                    "running",
+                    10,
+                ),
+                lifecycle(
+                    &source,
+                    "session-pass",
+                    None,
+                    "turn-pass",
+                    "pass-completed",
+                    "completed",
+                    11,
+                ),
+                check_observation(
+                    &source,
+                    "session-pass",
+                    None,
+                    "turn-pass",
+                    "pass-check",
+                    "passed",
+                    12,
+                ),
+            ],
+        );
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let page = load_decision_summary_page(
+            &store,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(page.evidence_pending);
+        let completed = page
+            .candidates
+            .iter()
+            .find(|candidate| candidate.kind == ExceptionKind::AgentCompleted)
+            .expect("recorded lifecycle completion remains visible");
+        match &completed.detail {
+            agenturm_kernel::exception_candidates::ExceptionDetail::Completed {
+                verification,
+                ..
+            } => assert_ne!(
+                *verification,
+                agenturm_kernel::work_summary::VerificationStatus::Passed
+            ),
+            other => panic!("unexpected completed detail: {other:?}"),
+        }
+        assert!(
+            page.verdicts
+                .verdicts
+                .iter()
+                .all(|verdict| verdict.verification.checks.is_empty())
+        );
+        assert!(page.incidents.incidents.is_empty());
+        assert!(!page.monitor_health.is_clear());
+        assert!(page.health.model().coverage_limited());
+        let review = page
+            .state
+            .queue()
+            .items()
+            .find(|item| item.kind == ExceptionKind::AgentCompleted)
+            .and_then(|item| decision_reviews(&page).remove(&item.id))
+            .expect("completed review exists");
+        assert_eq!(review.status, DecisionAnswerStatus::Unverified);
+        assert!(review.checks.is_empty());
+    }
+
+    #[test]
+    fn decision_summary_page_continuation_reaches_25th_session_without_observations() {
+        let scratch = Scratch::new("summary-continuation");
+        let source = ExtensionId::parse("harness.synthetic-summary-25").unwrap();
+        let rows: Vec<_> = (1..=25)
+            .map(|index| {
+                lifecycle(
+                    &source,
+                    &format!("session-{index:02}"),
+                    None,
+                    &format!("turn-{index:02}"),
+                    &format!("event-{index:02}"),
+                    "running",
+                    100 - index as u64,
+                )
+            })
+            .collect();
+        commit(&scratch.path, &source, &rows);
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let reader = SummaryOnlyReader { inner: &store };
+        let options = DecisionPageOptions::saved();
+        let first =
+            load_decision_summary_page(&reader, &scratch.path, &options, &AtomicBool::new(false))
+                .unwrap();
+        assert!(first.evidence_pending);
+        assert_eq!(first.sessions_loaded, 24);
+        assert!(first.sessions_truncated);
+        assert!(first.has_more_sessions());
+        let cursor = first.next_sessions.clone().expect("25th session cursor");
+        let second = load_decision_summary_page(
+            &reader,
+            &scratch.path,
+            &options.with_page(DecisionPageRequest::AfterSessions(cursor)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(second.snapshot_id, first.snapshot_id);
+        assert_eq!(second.sessions_loaded, 1);
+        assert!(!second.has_more_sessions());
+        assert!(
+            second
+                .ranked
+                .iter()
+                .any(|row| row.owner.session_id == "session-25")
+        );
+        assert!(second.evidence_pending);
+    }
+
+    #[test]
+    fn decision_summary_page_respects_cancel_and_empty_source() {
+        let scratch = Scratch::new("summary-cancel-empty");
+        let source = ExtensionId::parse("harness.synthetic-summary-empty").unwrap();
+        commit(&scratch.path, &source, &[]);
+        let store = Store::open_read_only(&scratch.path).unwrap();
+        let cancel = AtomicBool::new(true);
+        let failure = load_decision_summary_page(
+            &store,
+            &scratch.path,
+            &DecisionPageOptions::saved(),
+            &cancel,
+        )
+        .expect_err("cancelled summary fails closed");
+        assert_eq!(failure.kind, DecisionFailureKind::Cancelled);
+
+        let page = load_decision_summary_page(
+            &store,
+            &scratch.path,
+            &DecisionPageOptions::saved()
+                .with_source(DecisionSourceScope::One(source.as_str().to_owned())),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(page.evidence_pending);
+        assert!(page.ranked.is_empty());
+        assert!(
+            page.source(source.as_str())
+                .is_some_and(|coverage| coverage.is_empty())
+        );
+        assert!(!page.monitor_health.is_clear());
+        assert!(page.health.model().coverage_limited());
     }
 
     #[test]
