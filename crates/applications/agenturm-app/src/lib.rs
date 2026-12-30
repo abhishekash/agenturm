@@ -23,6 +23,7 @@ mod content_preview;
 mod decision_dispatch;
 mod decision_health;
 mod decision_loader;
+mod decision_page;
 mod decision_visits;
 mod discovery;
 mod doctor;
