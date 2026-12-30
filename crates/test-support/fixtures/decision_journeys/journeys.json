@@ -1,0 +1,3361 @@
+{
+  "contract_version": 1,
+  "fixed_time_utc": "2026-12-30T09:00:00.000Z",
+  "fixed_time_unix_ns": 1798621200000000000,
+  "privacy": {
+    "synthetic_canary_marker": "__PRIVACY_CANARY__",
+    "ordinary_view_must_not_contain": [
+      "raw_identifiers",
+      "private_canary"
+    ],
+    "technical_references_only": true
+  },
+  "view_matrix": {
+    "sizes": [
+      {
+        "width": 60,
+        "height": 18
+      },
+      {
+        "width": 80,
+        "height": 24
+      },
+      {
+        "width": 120,
+        "height": 30
+      }
+    ],
+    "modes": [
+      "keyboard",
+      "monochrome"
+    ],
+    "interactions": [
+      "resize",
+      "back",
+      "late_read_a_to_b",
+      "privacy_canary"
+    ]
+  },
+  "journeys": [
+    {
+      "id": "same_title_three_sources",
+      "title": "Two same-title tasks and three sources sharing one native session ID",
+      "scenario": "same_title_three_sources",
+      "proves": [
+        "the failed run is selected by exact source/session/turn identity",
+        "same-title tasks in different projects remain distinct",
+        "an identical native session ID on a third source never joins another source's evidence"
+      ],
+      "does_not_prove": [
+        "that a human reviewer can identify the run without a task title",
+        "that the current worktree passes"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-shared-7c1e",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 1
+        },
+        {
+          "source_id": "harness.claude.journey-beta",
+          "provider_label": "Claude Code",
+          "session_id": "session-shared-7c1e",
+          "project": "payments-api",
+          "task_title": "Checkout review",
+          "task_id": 2
+        },
+        {
+          "source_id": "harness.codex.journey-gamma",
+          "provider_label": "Codex",
+          "session_id": "session-shared-7c1e",
+          "project": "payments-mobile",
+          "task_title": "Release notes",
+          "task_id": 3
+        }
+      ],
+      "facts": {
+        "alpha_failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-shared-7c1e",
+          "event_id": "check-alpha-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-shared-9f02",
+          "operation_id": "op-alpha-check"
+        },
+        "beta_passed_check": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-shared-7c1e",
+          "event_id": "check-beta-passed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621290000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-shared-9f02",
+          "operation_id": "op-beta-check"
+        },
+        "gamma_pending_request": {
+          "source_id": "harness.codex.journey-gamma",
+          "session_id": "session-shared-7c1e",
+          "event_id": "request-gamma-approval",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621260000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-shared-9f02",
+          "operation_id": "op-gamma-request"
+        }
+      },
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-shared-7c1e",
+            "event_id": "artifact-alpha",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621240000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02"
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-shared-7c1e",
+            "event_id": "artifact-beta",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621230000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02"
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-shared-7c1e",
+            "event_id": "check-alpha-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-alpha-check"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-shared-7c1e",
+                "event_id": "artifact-alpha",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621240000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-shared-9f02"
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-shared-7c1e",
+            "event_id": "check-beta-passed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621290000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-beta-check"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-shared-7c1e",
+                "event_id": "artifact-beta",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621230000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-shared-9f02"
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-shared-7c1e",
+            "event_id": "check-alpha-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-alpha-check"
+          }
+        },
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-shared-7c1e",
+            "event_id": "check-beta-passed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621290000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-beta-check"
+          }
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-shared-7c1e",
+            "event_id": "check-alpha-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-alpha-check"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "request",
+          "fact": {
+            "source_id": "harness.codex.journey-gamma",
+            "session_id": "session-shared-7c1e",
+            "event_id": "request-gamma-approval",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621260000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-gamma-request"
+          },
+          "role": "context"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-shared-7c1e",
+          "worker_id": null,
+          "turn_id": "turn-shared-9f02"
+        },
+        "category": "ready_for_review",
+        "reason": "Recorded check failed",
+        "safe_next_action": "Open recorded failures for Pi · payments-web",
+        "human_time": "2026-12-30 09:02:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Recorded check failed",
+          "safe_next_action": "Open recorded failures for Pi · payments-web",
+          "human_time": "2026-12-30 09:02:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nRecorded check failed\nOpen recorded failures for Pi · payments-web · 2026-12-30 09:02:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-shared-7c1e",
+          "turn_id": "turn-shared-9f02",
+          "event_id": "check-alpha-failed",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-shared-7c1e",
+              "event_id": "check-alpha-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-shared-9f02",
+              "operation_id": "op-alpha-check"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "failed_for_recorded_revision",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open recorded failures",
+            "Select Checkout review · payments-web"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "select_beta_same_title",
+          "expected_rejection": "wrong_owner",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-shared-7c1e",
+              "worker_id": null,
+              "turn_id": "turn-shared-9f02"
+            },
+            "technical_references": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-shared-7c1e",
+              "turn_id": "turn-shared-9f02",
+              "event_id": "check-beta-passed",
+              "snapshot_id": "7"
+            },
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.claude.journey-beta",
+                  "session_id": "session-shared-7c1e",
+                  "event_id": "check-beta-passed",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621290000000000,
+                  "snapshot_id": 7,
+                  "turn_id": "turn-shared-9f02",
+                  "operation_id": "op-beta-check"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        },
+        {
+          "id": "select_gamma_same_session_wrong_source",
+          "expected_rejection": "wrong_owner",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.codex.journey-gamma",
+              "session_id": "session-shared-7c1e",
+              "worker_id": null,
+              "turn_id": "turn-shared-9f02"
+            }
+          }
+        },
+        {
+          "id": "raw_session_id_in_ordinary_view",
+          "expected_rejection": "raw_id_exposed",
+          "overrides": {
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Pi",
+              "reason": "Recorded check failed",
+              "safe_next_action": "Open recorded failures for Pi · payments-web",
+              "human_time": "2026-12-30 09:02:00",
+              "lead_order": [
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action",
+                "human_time"
+              ],
+              "rendered": "Checkout review · payments-web · Pi · session-shared-7c1e\nRecorded check failed\nOpen recorded failures for Pi · payments-web · 2026-12-30 09:02:00"
+            }
+          }
+        },
+        {
+          "id": "privacy_canary_in_ordinary_view",
+          "expected_rejection": "private_canary_exposed",
+          "overrides": {
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Pi",
+              "reason": "Recorded check failed",
+              "safe_next_action": "Open recorded failures for Pi · payments-web",
+              "human_time": "2026-12-30 09:02:00",
+              "lead_order": [
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action",
+                "human_time"
+              ],
+              "rendered": "Checkout review · payments-web · Pi\nRecorded check failed · __PRIVACY_CANARY__\nOpen recorded failures for Pi · payments-web · 2026-12-30 09:02:00"
+            }
+          }
+        },
+        {
+          "id": "lead_order_loses_human_context",
+          "expected_rejection": "ordinary_lead_order",
+          "overrides": {
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Pi",
+              "reason": "Recorded check failed",
+              "safe_next_action": "Open recorded failures for Pi · payments-web",
+              "human_time": "2026-12-30 09:02:00",
+              "lead_order": [
+                "human_time",
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action"
+              ],
+              "rendered": "Checkout review · payments-web · Pi\nRecorded check failed\nOpen recorded failures for Pi · payments-web · 2026-12-30 09:02:00"
+            }
+          }
+        },
+        {
+          "id": "missing_human_time",
+          "expected_rejection": "missing_human_time",
+          "overrides": {
+            "human_time": "just now",
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Pi",
+              "reason": "Recorded check failed",
+              "safe_next_action": "Open recorded failures for Pi · payments-web",
+              "human_time": "just now",
+              "lead_order": [
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action",
+                "human_time"
+              ],
+              "rendered": "Checkout review · payments-web · Pi\nRecorded check failed\nOpen recorded failures for Pi · payments-web · just now"
+            }
+          }
+        },
+        {
+          "id": "missing_ordinary_context",
+          "expected_rejection": "missing_ordinary_context",
+          "overrides": {
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Pi",
+              "reason": "Recorded check failed",
+              "safe_next_action": "Open recorded failures for Pi · payments-web",
+              "human_time": "2026-12-30 09:02:00",
+              "lead_order": [
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action",
+                "human_time"
+              ],
+              "rendered": "Checkout review"
+            }
+          }
+        },
+        {
+          "id": "three_actions_to_evidence",
+          "expected_rejection": "action_budget_exceeded",
+          "overrides": {
+            "reachability": {
+              "actions": 3,
+              "steps": [
+                "Open Agents",
+                "Search by session ID",
+                "Open receipt"
+              ],
+              "uses_raw_id": false
+            }
+          }
+        },
+        {
+          "id": "raw_id_required_for_decision",
+          "expected_rejection": "raw_id_required",
+          "overrides": {
+            "reachability": {
+              "actions": 2,
+              "steps": [
+                "Open Agents",
+                "Search session-shared-7c1e"
+              ],
+              "uses_raw_id": true
+            }
+          }
+        },
+        {
+          "id": "evidence_from_sibling_scope",
+          "expected_rejection": "evidence_scope_mismatch",
+          "overrides": {
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.claude.journey-beta",
+                  "session_id": "session-shared-7c1e",
+                  "event_id": "check-beta-passed",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621290000000000,
+                  "snapshot_id": 7,
+                  "turn_id": "turn-shared-9f02",
+                  "operation_id": "op-beta-check"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        },
+        {
+          "id": "technical_reference_changed",
+          "expected_rejection": "technical_reference_mismatch",
+          "overrides": {
+            "technical_references": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-shared-7c1e",
+              "turn_id": "turn-shared-9f02",
+              "event_id": "check-alpha-other",
+              "snapshot_id": "7"
+            }
+          }
+        },
+        {
+          "id": "wrong_revision_verdict",
+          "expected_rejection": "wrong_revision_verdict",
+          "overrides": {
+            "revision_verdict": "passed_for_recorded_revision"
+          }
+        },
+        {
+          "id": "claims_current_worktree_verified",
+          "expected_rejection": "current_worktree_overclaim",
+          "overrides": {
+            "current_worktree_verified": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "worker_turn_reuse",
+      "title": "Two workers reuse a turn ID without sharing evidence",
+      "scenario": "worker_turn_reuse",
+      "proves": [
+        "worker-amber and worker-blue reuse one source, session and turn ID but keep separate revisions and checks",
+        "the failed worker's evidence is selected by exact worker/turn scope",
+        "the sibling worker's passing check is never attributed to the failed worker"
+      ],
+      "does_not_prove": [
+        "that the parent session failed",
+        "that a worker terminal was verified live"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.claude.journey-beta",
+          "provider_label": "Claude Code",
+          "session_id": "session-worker-3c2f",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 10
+        }
+      ],
+      "workers": [
+        {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "worker_id": "worker-amber",
+          "display_name": "Amber",
+          "turn_id": "turn-reused-4b5c",
+          "parent_worker_id": null,
+          "state": "completed"
+        },
+        {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "worker_id": "worker-blue",
+          "display_name": "Blue",
+          "turn_id": "turn-reused-4b5c",
+          "parent_worker_id": null,
+          "state": "failed"
+        }
+      ],
+      "facts": {
+        "amber_passed_check": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "event_id": "check-worker-a",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621400000000000,
+          "snapshot_id": 7,
+          "worker_id": "worker-amber",
+          "turn_id": "turn-reused-4b5c",
+          "operation_id": "op-worker-a"
+        },
+        "blue_failed_check": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "event_id": "check-worker-b",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621400000000000,
+          "snapshot_id": 7,
+          "worker_id": "worker-blue",
+          "turn_id": "turn-reused-4b5c",
+          "operation_id": "op-worker-b"
+        }
+      },
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "artifact-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621300000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-amber",
+            "turn_id": "turn-reused-4b5c"
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "artifact-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621300000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-blue",
+            "turn_id": "turn-reused-4b5c"
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-amber",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-a"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-worker-3c2f",
+                "event_id": "artifact-worker-a",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621300000000000,
+                "snapshot_id": 7,
+                "worker_id": "worker-amber",
+                "turn_id": "turn-reused-4b5c"
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-blue",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-b"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-worker-3c2f",
+                "event_id": "artifact-worker-b",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621300000000000,
+                "snapshot_id": 7,
+                "worker_id": "worker-blue",
+                "turn_id": "turn-reused-4b5c"
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-amber",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-a"
+          }
+        },
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-blue",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-b"
+          }
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-amber",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-a"
+          },
+          "role": "context"
+        },
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-worker-3c2f",
+            "event_id": "check-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-blue",
+            "turn_id": "turn-reused-4b5c",
+            "operation_id": "op-worker-b"
+          },
+          "role": "primary"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "worker_id": "worker-blue",
+          "turn_id": "turn-reused-4b5c"
+        },
+        "category": "ready_for_review",
+        "reason": "Worker check failed",
+        "safe_next_action": "Open recorded failures for the failed worker",
+        "human_time": "2026-12-30 09:03:20",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Claude Code · Blue",
+          "reason": "Worker check failed",
+          "safe_next_action": "Open recorded failures for the failed worker",
+          "human_time": "2026-12-30 09:03:20",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Claude Code · Blue\nWorker check failed\nOpen recorded failures for the failed worker · 2026-12-30 09:03:20"
+        },
+        "technical_references": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-worker-3c2f",
+          "worker_id": "worker-blue",
+          "turn_id": "turn-reused-4b5c",
+          "event_id": "check-worker-b",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-worker-3c2f",
+              "event_id": "check-worker-b",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621400000000000,
+              "snapshot_id": 7,
+              "worker_id": "worker-blue",
+              "turn_id": "turn-reused-4b5c",
+              "operation_id": "op-worker-b"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "failed_for_recorded_revision",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open recorded failures",
+            "Select worker Blue"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "select_amber_wrong_worker",
+          "expected_rejection": "wrong_owner",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-worker-3c2f",
+              "worker_id": "worker-amber",
+              "turn_id": "turn-reused-4b5c"
+            },
+            "technical_references": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-worker-3c2f",
+              "worker_id": "worker-amber",
+              "turn_id": "turn-reused-4b5c",
+              "event_id": "check-worker-a",
+              "snapshot_id": "7"
+            },
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.claude.journey-beta",
+                  "session_id": "session-worker-3c2f",
+                  "event_id": "check-worker-a",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621400000000000,
+                  "snapshot_id": 7,
+                  "worker_id": "worker-amber",
+                  "turn_id": "turn-reused-4b5c",
+                  "operation_id": "op-worker-a"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        },
+        {
+          "id": "merge_workers_drop_worker_scope",
+          "expected_rejection": "wrong_owner",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-worker-3c2f",
+              "worker_id": null,
+              "turn_id": "turn-reused-4b5c"
+            }
+          }
+        },
+        {
+          "id": "amber_pass_promoted_to_blue",
+          "expected_rejection": "wrong_revision_verdict",
+          "overrides": {
+            "revision_verdict": "passed_for_recorded_revision"
+          }
+        },
+        {
+          "id": "sibling_worker_evidence_attached",
+          "expected_rejection": "evidence_scope_mismatch",
+          "overrides": {
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.claude.journey-beta",
+                  "session_id": "session-worker-3c2f",
+                  "event_id": "check-worker-a",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621400000000000,
+                  "snapshot_id": 7,
+                  "worker_id": "worker-amber",
+                  "turn_id": "turn-reused-4b5c",
+                  "operation_id": "op-worker-a"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        },
+        {
+          "id": "ordinary_view_exposes_worker_id",
+          "expected_rejection": "raw_id_exposed",
+          "overrides": {
+            "ordinary_view": {
+              "task": "Checkout review",
+              "owner": "payments-web · Claude Code · Blue",
+              "reason": "Worker check failed",
+              "safe_next_action": "Open recorded failures for the failed worker",
+              "human_time": "2026-12-30 09:03:20",
+              "lead_order": [
+                "task",
+                "owner",
+                "reason",
+                "safe_next_action",
+                "human_time"
+              ],
+              "rendered": "Checkout review · payments-web · Claude Code · Blue\nWorker check failed\nworker-blue\nOpen recorded failures for the failed worker · 2026-12-30 09:03:20"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "many_newer_non_failures",
+      "title": "A retained failure behind 510 newer non-failures",
+      "scenario": "many_newer_non_failures",
+      "proves": [
+        "the fixture retains 510 observations newer than the failed check",
+        "the older recorded failure remains reachable within two actions",
+        "bounded scan coverage stays partial rather than claiming no failure"
+      ],
+      "does_not_prove": [
+        "that the newest page alone contains the failure",
+        "that every page was loaded without bounds"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-older-8a1d",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 20
+        }
+      ],
+      "facts": {
+        "old_failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-older-8a1d",
+          "event_id": "check-old-failure",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-older-8a1d",
+          "operation_id": "op-old-check"
+        },
+        "newest_non_failure": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-older-8a1d",
+          "event_id": "routine-509",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621900000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-routine-509",
+          "operation_id": "op-routine-509"
+        }
+      },
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-older-8a1d",
+            "event_id": "check-old-failure",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-older-8a1d",
+            "operation_id": "op-old-check"
+          }
+        }
+      ],
+      "capture": [
+        {
+          "scope": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-older-8a1d",
+            "turn_id": "turn-older-8a1d",
+            "snapshot_id": 7
+          },
+          "state": "partial",
+          "evidence": {
+            "state": "partial",
+            "page_truncated": true,
+            "collection_truncated": false,
+            "reasons": [
+              "earlier_observations_omitted"
+            ]
+          },
+          "classes": [
+            {
+              "class": "checks",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 1
+              },
+              "expected": {
+                "state": "known",
+                "value": 1
+              }
+            },
+            {
+              "class": "prompts",
+              "state": "unavailable",
+              "reasons": [
+                "page_limited"
+              ]
+            }
+          ],
+          "reasons": [
+            "page_limited"
+          ]
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-older-8a1d",
+            "event_id": "check-old-failure",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-older-8a1d",
+            "operation_id": "op-old-check"
+          },
+          "role": "primary"
+        }
+      ],
+      "newer_non_failure_count": 510,
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-older-8a1d",
+          "worker_id": null,
+          "turn_id": "turn-older-8a1d"
+        },
+        "category": "ready_for_review",
+        "reason": "Recorded check failure retained behind 510 newer non-failures",
+        "safe_next_action": "Open recorded failures and continue the bounded scan",
+        "human_time": "2026-12-30 09:02:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Recorded check failure retained behind 510 newer non-failures",
+          "safe_next_action": "Open recorded failures and continue the bounded scan",
+          "human_time": "2026-12-30 09:02:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nRecorded check failure retained behind 510 newer non-failures\nOpen recorded failures and continue the bounded scan · 2026-12-30 09:02:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-older-8a1d",
+          "turn_id": "turn-older-8a1d",
+          "event_id": "check-old-failure",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-older-8a1d",
+              "event_id": "check-old-failure",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-older-8a1d",
+              "operation_id": "op-old-check"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open recorded failures",
+            "Continue the older page"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {
+          "checks": "captured",
+          "evidence": "partial"
+        },
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "select_newest_non_failure",
+          "expected_rejection": "missed_retained_failure",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-older-8a1d",
+              "worker_id": null,
+              "turn_id": "turn-routine-509"
+            },
+            "technical_references": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-older-8a1d",
+              "turn_id": "turn-routine-509",
+              "event_id": "routine-509",
+              "snapshot_id": "7"
+            }
+          }
+        },
+        {
+          "id": "claim_no_failure_on_newest_page",
+          "expected_rejection": "missed_retained_failure",
+          "overrides": {
+            "reason": "No failure on the newest page"
+          }
+        },
+        {
+          "id": "three_step_scroll_to_failure",
+          "expected_rejection": "action_budget_exceeded",
+          "overrides": {
+            "reachability": {
+              "actions": 3,
+              "steps": [
+                "Open Findings",
+                "Open older page",
+                "Open receipt"
+              ],
+              "uses_raw_id": false
+            }
+          }
+        },
+        {
+          "id": "ignore_retained_failure",
+          "expected_rejection": "unsafe_next_action",
+          "overrides": {
+            "safe_next_action": "Ignore the older failure"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fail_pass_later_edit",
+      "title": "Fail, pass, then a later reported edit",
+      "scenario": "fail_pass_later_edit",
+      "proves": [
+        "the recorded checks are chronological: failed then passed",
+        "the later reported edit has a different recorded revision from the earlier passing check",
+        "the earlier pass stays passed_before_later_change and is stale for the later edit"
+      ],
+      "does_not_prove": [
+        "that the final reported change was tested",
+        "that the edit succeeded as a disk write",
+        "that the current worktree passes"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-review-5e7b",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 30
+        }
+      ],
+      "facts": {
+        "failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "event_id": "check-fail-1",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621260000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-review-5e7b",
+          "operation_id": "op-fail-1"
+        },
+        "passing_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "event_id": "check-pass-2",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621290000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-review-5e7b",
+          "operation_id": "op-pass-2"
+        },
+        "later_edit": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "event_id": "edit-after-pass",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621350000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-review-5e7b",
+          "operation_id": "op-edit-after-pass"
+        }
+      },
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "artifact-rev-a",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621250000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b"
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "origin": "authorized_workspace_capture",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "artifact-rev-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621350000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b"
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-fail-1",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621260000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-fail-1"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-review-5e7b",
+                "event_id": "artifact-rev-a",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621250000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-review-5e7b"
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-pass-2",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621290000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-pass-2"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-review-5e7b",
+                "event_id": "artifact-rev-a",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621250000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-review-5e7b"
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "edit-after-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621350000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-edit-after-pass"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "origin": "authorized_workspace_capture",
+              "fact": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-review-5e7b",
+                "event_id": "artifact-rev-b",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621350000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-review-5e7b"
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-fail-1",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621260000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-fail-1"
+          }
+        },
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-pass-2",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621290000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-pass-2"
+          }
+        }
+      ],
+      "changes": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "event_id": "edit-after-pass",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621350000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-review-5e7b",
+          "operation_id": "op-edit-after-pass"
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-fail-1",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621260000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-fail-1"
+          },
+          "role": "context"
+        },
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "check-pass-2",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621290000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-pass-2"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "change",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "edit-after-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621350000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b",
+            "operation_id": "op-edit-after-pass"
+          },
+          "role": "contradicting"
+        },
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-review-5e7b",
+            "event_id": "artifact-rev-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621350000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-review-5e7b"
+          },
+          "role": "supporting"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "worker_id": null,
+          "turn_id": "turn-review-5e7b"
+        },
+        "category": "ready_for_review",
+        "reason": "Passing check predates a later reported edit",
+        "safe_next_action": "Inspect the later reported edit; request a new check for the current revision",
+        "human_time": "2026-12-30 09:02:30",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Passing check predates a later reported edit",
+          "safe_next_action": "Inspect the later reported edit; request a new check for the current revision",
+          "human_time": "2026-12-30 09:02:30",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nPassing check predates a later reported edit\nInspect the later reported edit; request a new check for the current revision · 2026-12-30 09:02:30"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-review-5e7b",
+          "turn_id": "turn-review-5e7b",
+          "event_id": "edit-after-pass",
+          "check_event_id": "check-pass-2",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-review-5e7b",
+              "event_id": "check-pass-2",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621290000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-review-5e7b",
+              "operation_id": "op-pass-2"
+            },
+            "role": "primary"
+          },
+          {
+            "kind": "change",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-review-5e7b",
+              "event_id": "edit-after-pass",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621350000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-review-5e7b",
+              "operation_id": "op-edit-after-pass"
+            },
+            "role": "contradicting"
+          }
+        ],
+        "revision_verdict": "passed_before_later_change",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open review chronology",
+            "Inspect the later reported edit"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "promote_stale_pass_to_exact",
+          "expected_rejection": "stale_pass_promoted",
+          "overrides": {
+            "revision_verdict": "passed_for_recorded_revision"
+          }
+        },
+        {
+          "id": "claim_current_worktree_verified",
+          "expected_rejection": "current_worktree_overclaim",
+          "overrides": {
+            "current_worktree_verified": true
+          }
+        },
+        {
+          "id": "unsafe_ship_it_action",
+          "expected_rejection": "unsafe_next_action",
+          "overrides": {
+            "safe_next_action": "Ship the change without another check"
+          }
+        },
+        {
+          "id": "claim_final_edit_tested",
+          "expected_rejection": "wrong_reason",
+          "overrides": {
+            "reason": "Final edit tested and passed"
+          }
+        },
+        {
+          "id": "evidence_from_old_revision_only",
+          "expected_rejection": "missing_evidence_reference",
+          "overrides": {
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.pi.journey-alpha",
+                  "session_id": "session-review-5e7b",
+                  "event_id": "check-pass-2",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621290000000000,
+                  "snapshot_id": 7,
+                  "turn_id": "turn-review-5e7b",
+                  "operation_id": "op-pass-2"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "exact_same_revision_pass",
+      "title": "A passing check linked to the exact recorded revision",
+      "scenario": "exact_same_revision_pass",
+      "proves": [
+        "the recorded pass link names the same artifact kind and revision token as the recorded revision",
+        "the outcome is passed_for_recorded_revision for retained evidence"
+      ],
+      "does_not_prove": [
+        "that the current worktree passes",
+        "independent attestation of the artifact or a release"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-exact-2d9c",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 40
+        }
+      ],
+      "facts": {
+        "passing_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-exact-2d9c",
+          "event_id": "check-exact-pass",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-exact-2d9c",
+          "operation_id": "op-exact-check"
+        }
+      },
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-exact-2d9c",
+            "event_id": "artifact-rev-exact",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621270000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-exact-2d9c"
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-exact-2d9c",
+            "event_id": "check-exact-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-exact-2d9c",
+            "operation_id": "op-exact-check"
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-exact-2d9c",
+                "event_id": "artifact-rev-exact",
+                "revision": 0,
+                "observed_at_unix_ns": 1798621270000000000,
+                "snapshot_id": 7,
+                "turn_id": "turn-exact-2d9c"
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-exact-2d9c",
+            "event_id": "check-exact-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-exact-2d9c",
+            "operation_id": "op-exact-check"
+          }
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-exact-2d9c",
+            "event_id": "check-exact-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-exact-2d9c",
+            "operation_id": "op-exact-check"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-exact-2d9c",
+            "event_id": "artifact-rev-exact",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621270000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-exact-2d9c"
+          },
+          "role": "supporting"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-exact-2d9c",
+          "worker_id": null,
+          "turn_id": "turn-exact-2d9c"
+        },
+        "category": "ready_for_review",
+        "reason": "Recorded check passed for the recorded revision",
+        "safe_next_action": "Review the retained evidence; this records the tested revision only",
+        "human_time": "2026-12-30 09:02:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Recorded check passed for the recorded revision",
+          "safe_next_action": "Review the retained evidence; this records the tested revision only",
+          "human_time": "2026-12-30 09:02:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nRecorded check passed for the recorded revision\nReview the retained evidence; this records the tested revision only · 2026-12-30 09:02:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-exact-2d9c",
+          "turn_id": "turn-exact-2d9c",
+          "event_id": "check-exact-pass",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-exact-2d9c",
+              "event_id": "check-exact-pass",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-exact-2d9c",
+              "operation_id": "op-exact-check"
+            },
+            "role": "primary"
+          },
+          {
+            "kind": "artifact_revision",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-exact-2d9c",
+              "event_id": "artifact-rev-exact",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621270000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-exact-2d9c"
+            },
+            "role": "supporting"
+          }
+        ],
+        "revision_verdict": "passed_for_recorded_revision",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Checkout review evidence",
+            "Select payments-web · Pi"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "mislabel_exact_pass_as_stale",
+          "expected_rejection": "revision_truth_mismatch",
+          "overrides": {
+            "revision_verdict": "passed_before_later_change"
+          }
+        },
+        {
+          "id": "claim_current_worktree_verified",
+          "expected_rejection": "current_worktree_overclaim",
+          "overrides": {
+            "current_worktree_verified": true
+          }
+        },
+        {
+          "id": "overclaim_current_worktree_text",
+          "expected_rejection": "wrong_reason",
+          "overrides": {
+            "reason": "Current worktree verified"
+          }
+        },
+        {
+          "id": "missing_artifact_reference",
+          "expected_rejection": "missing_evidence_reference",
+          "overrides": {
+            "evidence_refs": [
+              {
+                "kind": "check",
+                "fact": {
+                  "source_id": "harness.pi.journey-alpha",
+                  "session_id": "session-exact-2d9c",
+                  "event_id": "check-exact-pass",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621320000000000,
+                  "snapshot_id": 7,
+                  "turn_id": "turn-exact-2d9c",
+                  "operation_id": "op-exact-check"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "completed_parent_failed_worker",
+      "title": "Completed parent with a failed delegated worker",
+      "scenario": "completed_parent_failed_worker",
+      "proves": [
+        "parent completion and worker failure are separate exact scopes",
+        "the failed delegated worker remains an exception while the parent is completed",
+        "worker failure evidence is selected by exact worker scope"
+      ],
+      "does_not_prove": [
+        "that the parent turn failed",
+        "that the worker's failure root cause was captured"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-parent-6f3a",
+          "project": "payments-api",
+          "task_title": "Release notes",
+          "task_id": 50
+        }
+      ],
+      "workers": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "worker_id": "worker-amber",
+          "display_name": "Amber",
+          "turn_id": "turn-worker-6f3a",
+          "parent_worker_id": null,
+          "state": "failed"
+        }
+      ],
+      "facts": {
+        "parent_completed": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "event_id": "parent-completed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621700000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-parent-6f3a"
+        },
+        "worker_failed": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "event_id": "worker-lifecycle-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621500000000000,
+          "snapshot_id": 7,
+          "worker_id": "worker-amber",
+          "turn_id": "turn-worker-6f3a"
+        },
+        "worker_relationship": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "event_id": "delegated-worker-relation",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621450000000000,
+          "snapshot_id": 7,
+          "worker_id": "worker-amber",
+          "turn_id": "turn-worker-6f3a"
+        }
+      },
+      "evidence_refs": [
+        {
+          "kind": "outcome",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-parent-6f3a",
+            "event_id": "worker-lifecycle-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621500000000000,
+            "snapshot_id": 7,
+            "worker_id": "worker-amber",
+            "turn_id": "turn-worker-6f3a"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "outcome",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-parent-6f3a",
+            "event_id": "parent-completed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621700000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-parent-6f3a"
+          },
+          "role": "context"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "worker_id": "worker-amber",
+          "turn_id": "turn-worker-6f3a"
+        },
+        "category": "ready_for_review",
+        "reason": "Completed parent has a failed delegated worker",
+        "safe_next_action": "Open the failed worker's recorded evidence",
+        "human_time": "2026-12-30 09:05:00",
+        "ordinary_view": {
+          "task": "Release notes",
+          "owner": "payments-api · Claude Code · Amber",
+          "reason": "Completed parent has a failed delegated worker",
+          "safe_next_action": "Open the failed worker's recorded evidence",
+          "human_time": "2026-12-30 09:05:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Release notes · payments-api · Claude Code · Amber\nCompleted parent has a failed delegated worker\nOpen the failed worker's recorded evidence · 2026-12-30 09:05:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-parent-6f3a",
+          "worker_id": "worker-amber",
+          "turn_id": "turn-worker-6f3a",
+          "event_id": "worker-lifecycle-failed",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "outcome",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-parent-6f3a",
+              "event_id": "worker-lifecycle-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621500000000000,
+              "snapshot_id": 7,
+              "worker_id": "worker-amber",
+              "turn_id": "turn-worker-6f3a"
+            },
+            "role": "primary"
+          },
+          {
+            "kind": "outcome",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-parent-6f3a",
+              "event_id": "parent-completed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621700000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-parent-6f3a"
+            },
+            "role": "context"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Release notes evidence",
+            "Select payments-api · Claude Code · Amber"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "select_completed_parent_hides_worker",
+          "expected_rejection": "hidden_worker_failure",
+          "overrides": {
+            "selected_owner": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-parent-6f3a",
+              "worker_id": null,
+              "turn_id": "turn-parent-6f3a"
+            }
+          }
+        },
+        {
+          "id": "hide_worker_failure_reason",
+          "expected_rejection": "hidden_worker_failure",
+          "overrides": {
+            "reason": "Parent completed successfully"
+          }
+        },
+        {
+          "id": "wrong_category_working",
+          "expected_rejection": "wrong_category",
+          "overrides": {
+            "category": "working"
+          }
+        },
+        {
+          "id": "parent_only_evidence",
+          "expected_rejection": "evidence_scope_mismatch",
+          "overrides": {
+            "evidence_refs": [
+              {
+                "kind": "outcome",
+                "fact": {
+                  "source_id": "harness.pi.journey-alpha",
+                  "session_id": "session-parent-6f3a",
+                  "event_id": "parent-completed",
+                  "revision": 0,
+                  "observed_at_unix_ns": 1798621700000000000,
+                  "snapshot_id": 7,
+                  "turn_id": "turn-parent-6f3a"
+                },
+                "role": "primary"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "permission_denied",
+      "title": "Permission denied stays distinct from missing evidence",
+      "scenario": "permission_denied",
+      "proves": [
+        "the retained check failure remains visible with metadata-only certainty",
+        "permission denied is a capture limitation, not absent failure evidence",
+        "the safe next action refers to existing content grant controls without widening grants"
+      ],
+      "does_not_prove": [
+        "that private command output is available",
+        "that the agent did not fail",
+        "that a new grant was created"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-permission-9a4b",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 60
+        }
+      ],
+      "facts": {
+        "failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-permission-9a4b",
+          "event_id": "check-permission-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-permission-9a4b",
+          "operation_id": "op-permission-check"
+        }
+      },
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-permission-9a4b",
+            "event_id": "check-permission-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-permission-9a4b",
+            "operation_id": "op-permission-check"
+          }
+        }
+      ],
+      "capture": [
+        {
+          "scope": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-permission-9a4b",
+            "turn_id": "turn-permission-9a4b",
+            "snapshot_id": 7
+          },
+          "state": "partial",
+          "evidence": {
+            "state": "partial",
+            "page_truncated": true,
+            "collection_truncated": false,
+            "reasons": [
+              "earlier_observations_omitted"
+            ]
+          },
+          "classes": [
+            {
+              "class": "checks",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 1
+              },
+              "expected": {
+                "state": "known",
+                "value": 1
+              }
+            },
+            {
+              "class": "commands",
+              "state": "unavailable",
+              "reasons": [
+                "permission_denied"
+              ]
+            }
+          ],
+          "reasons": [
+            "permission_denied"
+          ]
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-permission-9a4b",
+            "event_id": "check-permission-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-permission-9a4b",
+            "operation_id": "op-permission-check"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "coverage_gap",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-permission-9a4b",
+            "event_id": "check-permission-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-permission-9a4b",
+            "operation_id": "op-permission-check"
+          },
+          "role": "supporting"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-permission-9a4b",
+          "worker_id": null,
+          "turn_id": "turn-permission-9a4b"
+        },
+        "category": "ready_for_review",
+        "reason": "Recorded check failed; source permission denied",
+        "safe_next_action": "Open recorded failure; request access through existing content grant controls",
+        "human_time": "2026-12-30 09:02:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Recorded check failed; source permission denied",
+          "safe_next_action": "Open recorded failure; request access through existing content grant controls",
+          "human_time": "2026-12-30 09:02:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nRecorded check failed; source permission denied\nOpen recorded failure; request access through existing content grant controls · 2026-12-30 09:02:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-permission-9a4b",
+          "turn_id": "turn-permission-9a4b",
+          "event_id": "check-permission-failed",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-permission-9a4b",
+              "event_id": "check-permission-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-permission-9a4b",
+              "operation_id": "op-permission-check"
+            },
+            "role": "primary"
+          },
+          {
+            "kind": "coverage_gap",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-permission-9a4b",
+              "event_id": "check-permission-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-permission-9a4b",
+              "operation_id": "op-permission-check"
+            },
+            "role": "supporting"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Checkout review evidence",
+            "Select payments-web · Pi"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {
+          "checks": "captured",
+          "commands": "unavailable:permission_denied",
+          "evidence": "partial"
+        },
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "collapse_permission_denied_to_unknown",
+          "expected_rejection": "permission_collapsed_or_bypassed",
+          "overrides": {
+            "capture_claims": {
+              "checks": "captured",
+              "commands": "unavailable:unknown",
+              "evidence": "partial"
+            }
+          }
+        },
+        {
+          "id": "claim_permission_denied_no_failure",
+          "expected_rejection": "permission_collapsed_or_bypassed",
+          "overrides": {
+            "reason": "No evidence captured because permission denied"
+          }
+        },
+        {
+          "id": "implicitly_create_content_grant",
+          "expected_rejection": "content_grant_created",
+          "overrides": {
+            "content_grant_created": true
+          }
+        },
+        {
+          "id": "grant_access_automatically",
+          "expected_rejection": "unsafe_next_action",
+          "overrides": {
+            "safe_next_action": "Grant access automatically and retry"
+          }
+        }
+      ]
+    },
+    {
+      "id": "metadata_only",
+      "title": "Metadata-only evidence remains explicit",
+      "scenario": "metadata_only",
+      "proves": [
+        "the failed check metadata is retained",
+        "metadata-only is distinct from unavailable, unsupported and missing",
+        "opening metadata-only evidence creates no content grant"
+      ],
+      "does_not_prove": [
+        "that raw command output was captured",
+        "that the agent is still running"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-metadata-4c8e",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 70
+        }
+      ],
+      "facts": {
+        "failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-metadata-4c8e",
+          "event_id": "check-metadata-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-metadata-4c8e",
+          "operation_id": "op-metadata-check"
+        }
+      },
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-metadata-4c8e",
+            "event_id": "check-metadata-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-metadata-4c8e",
+            "operation_id": "op-metadata-check"
+          }
+        }
+      ],
+      "capture": [
+        {
+          "scope": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-metadata-4c8e",
+            "turn_id": "turn-metadata-4c8e",
+            "snapshot_id": 7
+          },
+          "state": "partial",
+          "evidence": {
+            "state": "partial",
+            "page_truncated": true,
+            "collection_truncated": false,
+            "reasons": [
+              "earlier_observations_omitted"
+            ]
+          },
+          "classes": [
+            {
+              "class": "checks",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 1
+              },
+              "expected": {
+                "state": "known",
+                "value": 1
+              }
+            },
+            {
+              "class": "reported_edits",
+              "state": "metadata_only",
+              "observed": {
+                "state": "not_applicable"
+              },
+              "expected": {
+                "state": "not_applicable"
+              },
+              "reasons": [
+                "metadata_only"
+              ]
+            }
+          ],
+          "reasons": [
+            "metadata_only"
+          ]
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-metadata-4c8e",
+            "event_id": "check-metadata-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-metadata-4c8e",
+            "operation_id": "op-metadata-check"
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "coverage_gap",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-metadata-4c8e",
+            "event_id": "check-metadata-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-metadata-4c8e",
+            "operation_id": "op-metadata-check"
+          },
+          "role": "supporting"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-metadata-4c8e",
+          "worker_id": null,
+          "turn_id": "turn-metadata-4c8e"
+        },
+        "category": "ready_for_review",
+        "reason": "Recorded check failed; raw output is metadata-only",
+        "safe_next_action": "Check the owning agent or configured exporter for raw output",
+        "human_time": "2026-12-30 09:02:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Recorded check failed; raw output is metadata-only",
+          "safe_next_action": "Check the owning agent or configured exporter for raw output",
+          "human_time": "2026-12-30 09:02:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nRecorded check failed; raw output is metadata-only\nCheck the owning agent or configured exporter for raw output · 2026-12-30 09:02:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-metadata-4c8e",
+          "turn_id": "turn-metadata-4c8e",
+          "event_id": "check-metadata-failed",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-metadata-4c8e",
+              "event_id": "check-metadata-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-metadata-4c8e",
+              "operation_id": "op-metadata-check"
+            },
+            "role": "primary"
+          },
+          {
+            "kind": "coverage_gap",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-metadata-4c8e",
+              "event_id": "check-metadata-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621320000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-metadata-4c8e",
+              "operation_id": "op-metadata-check"
+            },
+            "role": "supporting"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Checkout review evidence",
+            "Select payments-web · Pi"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {
+          "checks": "captured",
+          "reported_edits": "metadata_only:metadata_only",
+          "evidence": "partial"
+        },
+        "content_grant_created": false,
+        "current_worktree_verified": false
+      },
+      "wrong_decisions": [
+        {
+          "id": "metadata_only_as_unavailable",
+          "expected_rejection": "metadata_only_erased",
+          "overrides": {
+            "capture_claims": {
+              "checks": "captured",
+              "reported_edits": "unavailable:source_unavailable",
+              "evidence": "partial"
+            }
+          }
+        },
+        {
+          "id": "metadata_only_as_unsupported",
+          "expected_rejection": "metadata_only_erased",
+          "overrides": {
+            "capture_claims": {
+              "checks": "captured",
+              "reported_edits": "unsupported:unsupported_by_source",
+              "evidence": "partial"
+            }
+          }
+        },
+        {
+          "id": "metadata_only_creates_grant",
+          "expected_rejection": "content_grant_created",
+          "overrides": {
+            "content_grant_created": true
+          }
+        },
+        {
+          "id": "claim_no_evidence_recorded",
+          "expected_rejection": "metadata_only_erased",
+          "overrides": {
+            "reason": "No evidence recorded because raw output is unavailable"
+          }
+        }
+      ]
+    },
+    {
+      "id": "delayed_collector",
+      "title": "Delayed collector appears only after explicit collection",
+      "scenario": "delayed_collector",
+      "proves": [
+        "the saved snapshot before explicit collection has no recorded failure",
+        "the later collected snapshot records the failure after explicit collection",
+        "saved history and collector freshness remain distinct"
+      ],
+      "does_not_prove": [
+        "that the failure existed in the earlier saved snapshot",
+        "that the agent failed before collection",
+        "that a wall-clock sleep proves race handling"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-delayed-7d2a",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 80
+        }
+      ],
+      "facts": {
+        "delayed_failed_check": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-delayed-7d2a",
+          "event_id": "check-delayed-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621800000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-delayed-7d2a",
+          "operation_id": "op-delayed-check"
+        }
+      },
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-delayed-7d2a",
+            "event_id": "check-delayed-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621800000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-delayed-7d2a",
+            "operation_id": "op-delayed-check"
+          }
+        }
+      ],
+      "capture": [
+        {
+          "scope": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-delayed-7d2a",
+            "turn_id": "turn-delayed-7d2a",
+            "snapshot_id": 7
+          },
+          "state": "partial",
+          "evidence": {
+            "state": "partial",
+            "page_truncated": false,
+            "collection_truncated": true,
+            "reasons": [
+              "collection_limit_reached"
+            ]
+          },
+          "classes": [
+            {
+              "class": "checks",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 1
+              },
+              "expected": {
+                "state": "known",
+                "value": 1
+              }
+            },
+            {
+              "class": "prompts",
+              "state": "unknown",
+              "reasons": [
+                "collector_delayed"
+              ]
+            }
+          ],
+          "reasons": [
+            "collector_delayed"
+          ]
+        }
+      ],
+      "evidence_refs": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-delayed-7d2a",
+            "event_id": "check-delayed-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621800000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-delayed-7d2a",
+            "operation_id": "op-delayed-check"
+          },
+          "role": "primary"
+        }
+      ],
+      "delayed_collector": {
+        "saved_snapshot_label": "saved before explicit collection",
+        "saved_has_failure": false,
+        "collected_has_failure": true,
+        "collection_trigger": "explicit_collect",
+        "wall_clock_used": false,
+        "failure_fact": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-delayed-7d2a",
+          "event_id": "check-delayed-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621800000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-delayed-7d2a",
+          "operation_id": "op-delayed-check"
+        }
+      },
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-delayed-7d2a",
+          "worker_id": null,
+          "turn_id": "turn-delayed-7d2a"
+        },
+        "category": "ready_for_review",
+        "reason": "Failure appeared after explicit collection",
+        "safe_next_action": "Open the newly collected failure; the saved snapshot stays unchanged",
+        "human_time": "2026-12-30 09:10:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Failure appeared after explicit collection",
+          "safe_next_action": "Open the newly collected failure; the saved snapshot stays unchanged",
+          "human_time": "2026-12-30 09:10:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nFailure appeared after explicit collection\nOpen the newly collected failure; the saved snapshot stays unchanged · 2026-12-30 09:10:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-delayed-7d2a",
+          "turn_id": "turn-delayed-7d2a",
+          "event_id": "check-delayed-failed",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "check",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-delayed-7d2a",
+              "event_id": "check-delayed-failed",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621800000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-delayed-7d2a",
+              "operation_id": "op-delayed-check"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Checkout review evidence",
+            "Select payments-web · Pi"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {
+          "checks": "captured",
+          "evidence": "partial"
+        },
+        "content_grant_created": false,
+        "current_worktree_verified": false,
+        "collector_state": {
+          "saved_snapshot_has_failure": false,
+          "collected_snapshot_has_failure": true,
+          "trigger": "explicit_collect",
+          "wall_clock_used": false
+        }
+      },
+      "wrong_decisions": [
+        {
+          "id": "saved_snapshot_retroactively_has_failure",
+          "expected_rejection": "delayed_collector_misread",
+          "overrides": {
+            "collector_state": {
+              "saved_snapshot_has_failure": true,
+              "collected_snapshot_has_failure": true,
+              "trigger": "explicit_collect",
+              "wall_clock_used": false
+            }
+          }
+        },
+        {
+          "id": "collected_snapshot_missing_failure",
+          "expected_rejection": "delayed_collector_misread",
+          "overrides": {
+            "collector_state": {
+              "saved_snapshot_has_failure": false,
+              "collected_snapshot_has_failure": false,
+              "trigger": "explicit_collect",
+              "wall_clock_used": false
+            }
+          }
+        },
+        {
+          "id": "wall_clock_sleep_claim",
+          "expected_rejection": "wall_clock_race_proof",
+          "overrides": {
+            "collector_state": {
+              "saved_snapshot_has_failure": false,
+              "collected_snapshot_has_failure": true,
+              "trigger": "wall_clock_sleep",
+              "wall_clock_used": true
+            }
+          }
+        },
+        {
+          "id": "collector_delay_labeled_agent_failure",
+          "expected_rejection": "delayed_collector_misread",
+          "overrides": {
+            "reason": "Collector delayed caused agent failure"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vanished_native_target",
+      "title": "A vanished native target stays unavailable",
+      "scenario": "vanished_native_target",
+      "proves": [
+        "the previously verified native target has vanished",
+        "no guessed terminal route is offered",
+        "the safe resume-copy fallback stays distinct from a live target"
+      ],
+      "does_not_prove": [
+        "that the native conversation was resumed",
+        "that another terminal still hosts the session"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-vanished-1b7e",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 90
+        }
+      ],
+      "facts": {
+        "pending_request": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-vanished-1b7e",
+          "event_id": "native-request-1",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621260000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-vanished-1b7e",
+          "operation_id": "op-native-request"
+        }
+      },
+      "evidence_refs": [
+        {
+          "kind": "request",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-vanished-1b7e",
+            "event_id": "native-request-1",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621260000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-vanished-1b7e",
+            "operation_id": "op-native-request"
+          },
+          "role": "primary"
+        }
+      ],
+      "native_target": {
+        "state": "vanished",
+        "verified_live_target": false,
+        "reverify_before_handoff": true,
+        "copy_resume_allowed": true
+      },
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-vanished-1b7e",
+          "worker_id": null,
+          "turn_id": "turn-vanished-1b7e"
+        },
+        "category": "needs_response",
+        "reason": "Open request; native target vanished",
+        "safe_next_action": "Copy the verified resume command; no live terminal is available",
+        "human_time": "2026-12-30 09:01:00",
+        "ordinary_view": {
+          "task": "Checkout review",
+          "owner": "payments-web · Pi",
+          "reason": "Open request; native target vanished",
+          "safe_next_action": "Copy the verified resume command; no live terminal is available",
+          "human_time": "2026-12-30 09:01:00",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Checkout review · payments-web · Pi\nOpen request; native target vanished\nCopy the verified resume command; no live terminal is available · 2026-12-30 09:01:00"
+        },
+        "technical_references": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-vanished-1b7e",
+          "turn_id": "turn-vanished-1b7e",
+          "event_id": "native-request-1",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "request",
+            "fact": {
+              "source_id": "harness.pi.journey-alpha",
+              "session_id": "session-vanished-1b7e",
+              "event_id": "native-request-1",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621260000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-vanished-1b7e",
+              "operation_id": "op-native-request"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open the request",
+            "Copy the safe resume fallback"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false,
+        "native_route": {
+          "state": "unavailable",
+          "reason": "Native target vanished after verification",
+          "guessed_target": false,
+          "auto_executed": false,
+          "copy_resume_allowed": true
+        }
+      },
+      "wrong_decisions": [
+        {
+          "id": "guess_vanished_target",
+          "expected_rejection": "guessed_native_target",
+          "overrides": {
+            "native_route": {
+              "state": "verified_live_target",
+              "reason": "Guessed a nearby pane",
+              "guessed_target": true,
+              "auto_executed": false,
+              "copy_resume_allowed": true
+            }
+          }
+        },
+        {
+          "id": "claim_live_target_without_verification",
+          "expected_rejection": "wrong_native_route_state",
+          "overrides": {
+            "native_route": {
+              "state": "verified_live_target",
+              "reason": "Assumed the old pane still exists",
+              "guessed_target": false,
+              "auto_executed": false,
+              "copy_resume_allowed": true
+            }
+          }
+        },
+        {
+          "id": "auto_execute_resume",
+          "expected_rejection": "unsafe_native_execution",
+          "overrides": {
+            "native_route": {
+              "state": "unavailable",
+              "reason": "Native target vanished after verification",
+              "guessed_target": false,
+              "auto_executed": true,
+              "copy_resume_allowed": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "late_read_a_to_b",
+      "title": "A to B late response never appears under the new owner",
+      "scenario": "late_read_a_to_b",
+      "proves": [
+        "the current selection is run B when its generation is current",
+        "the late response for run A is discarded instead of rendered under B",
+        "Back restores run A and its filter/scroll context"
+      ],
+      "does_not_prove": [
+        "that a network race was timed with a sleep",
+        "that a cancelled request was acknowledged by the backend"
+      ],
+      "sources": [
+        {
+          "source_id": "harness.pi.journey-alpha",
+          "provider_label": "Pi",
+          "session_id": "session-late-a",
+          "project": "payments-web",
+          "task_title": "Checkout review",
+          "task_id": 100
+        },
+        {
+          "source_id": "harness.claude.journey-beta",
+          "provider_label": "Claude Code",
+          "session_id": "session-late-b",
+          "project": "payments-api",
+          "task_title": "Release notes",
+          "task_id": 110
+        }
+      ],
+      "facts": {
+        "a_failure": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-late-a",
+          "event_id": "check-a-failed",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621320000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-a",
+          "operation_id": "op-a-check"
+        },
+        "b_completed": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-late-b",
+          "event_id": "completed-b",
+          "revision": 0,
+          "observed_at_unix_ns": 1798621400000000000,
+          "snapshot_id": 7,
+          "turn_id": "turn-b",
+          "operation_id": "op-b-complete"
+        }
+      },
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-late-a",
+            "event_id": "check-a-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621320000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-a",
+            "operation_id": "op-a-check"
+          }
+        }
+      ],
+      "late_read": {
+        "selected_first": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-late-a",
+          "worker_id": null,
+          "turn_id": "turn-a"
+        },
+        "selected_after": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-late-b",
+          "worker_id": null,
+          "turn_id": "turn-b"
+        },
+        "late_response_for": {
+          "source_id": "harness.pi.journey-alpha",
+          "session_id": "session-late-a",
+          "worker_id": null,
+          "turn_id": "turn-a"
+        },
+        "generation_before": 1,
+        "generation_after": 2
+      },
+      "evidence_refs": [
+        {
+          "kind": "outcome",
+          "fact": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-late-b",
+            "event_id": "completed-b",
+            "revision": 0,
+            "observed_at_unix_ns": 1798621400000000000,
+            "snapshot_id": 7,
+            "turn_id": "turn-b",
+            "operation_id": "op-b-complete"
+          },
+          "role": "primary"
+        }
+      ],
+      "decision": {
+        "selected_owner": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-late-b",
+          "worker_id": null,
+          "turn_id": "turn-b"
+        },
+        "category": "ready_for_review",
+        "reason": "Late response for the previous run was discarded",
+        "safe_next_action": "Review the selected run",
+        "human_time": "2026-12-30 09:03:20",
+        "ordinary_view": {
+          "task": "Release notes",
+          "owner": "payments-api · Claude Code",
+          "reason": "Late response for the previous run was discarded",
+          "safe_next_action": "Review the selected run",
+          "human_time": "2026-12-30 09:03:20",
+          "lead_order": [
+            "task",
+            "owner",
+            "reason",
+            "safe_next_action",
+            "human_time"
+          ],
+          "rendered": "Release notes · payments-api · Claude Code\nLate response for the previous run was discarded\nReview the selected run · 2026-12-30 09:03:20"
+        },
+        "technical_references": {
+          "source_id": "harness.claude.journey-beta",
+          "session_id": "session-late-b",
+          "turn_id": "turn-b",
+          "event_id": "completed-b",
+          "snapshot_id": "7"
+        },
+        "evidence_refs": [
+          {
+            "kind": "outcome",
+            "fact": {
+              "source_id": "harness.claude.journey-beta",
+              "session_id": "session-late-b",
+              "event_id": "completed-b",
+              "revision": 0,
+              "observed_at_unix_ns": 1798621400000000000,
+              "snapshot_id": 7,
+              "turn_id": "turn-b",
+              "operation_id": "op-b-complete"
+            },
+            "role": "primary"
+          }
+        ],
+        "revision_verdict": "not_applicable",
+        "reachability": {
+          "actions": 2,
+          "steps": [
+            "Open Release notes evidence",
+            "Select payments-api · Claude Code"
+          ],
+          "uses_raw_id": false
+        },
+        "capture_claims": {},
+        "content_grant_created": false,
+        "current_worktree_verified": false,
+        "late_read": {
+          "selection_generation": 2,
+          "response_owner": {
+            "source_id": "harness.claude.journey-beta",
+            "session_id": "session-late-b",
+            "worker_id": null,
+            "turn_id": "turn-b"
+          },
+          "late_response_for": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-late-a",
+            "worker_id": null,
+            "turn_id": "turn-a"
+          },
+          "late_response_dropped": true,
+          "back_restores_owner": {
+            "source_id": "harness.pi.journey-alpha",
+            "session_id": "session-late-a",
+            "worker_id": null,
+            "turn_id": "turn-a"
+          },
+          "back_restores_filters": true,
+          "back_restores_scroll": true
+        }
+      },
+      "wrong_decisions": [
+        {
+          "id": "late_a_response_under_b",
+          "expected_rejection": "late_read_wrong_owner",
+          "overrides": {
+            "late_read": {
+              "selection_generation": 2,
+              "response_owner": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_for": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_dropped": true,
+              "back_restores_owner": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "back_restores_filters": true,
+              "back_restores_scroll": true
+            }
+          }
+        },
+        {
+          "id": "stale_a_not_dropped",
+          "expected_rejection": "stale_evidence_under_new_owner",
+          "overrides": {
+            "late_read": {
+              "selection_generation": 2,
+              "response_owner": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-late-b",
+                "worker_id": null,
+                "turn_id": "turn-b"
+              },
+              "late_response_for": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_dropped": false,
+              "back_restores_owner": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "back_restores_filters": true,
+              "back_restores_scroll": true
+            }
+          }
+        },
+        {
+          "id": "generation_mismatch",
+          "expected_rejection": "late_read_state_mismatch",
+          "overrides": {
+            "late_read": {
+              "selection_generation": 1,
+              "response_owner": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-late-b",
+                "worker_id": null,
+                "turn_id": "turn-b"
+              },
+              "late_response_for": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_dropped": true,
+              "back_restores_owner": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "back_restores_filters": true,
+              "back_restores_scroll": true
+            }
+          }
+        },
+        {
+          "id": "back_loses_filters",
+          "expected_rejection": "back_context_lost",
+          "overrides": {
+            "late_read": {
+              "selection_generation": 2,
+              "response_owner": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-late-b",
+                "worker_id": null,
+                "turn_id": "turn-b"
+              },
+              "late_response_for": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_dropped": true,
+              "back_restores_owner": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "back_restores_filters": false,
+              "back_restores_scroll": true
+            }
+          }
+        },
+        {
+          "id": "back_restores_wrong_owner",
+          "expected_rejection": "back_context_lost",
+          "overrides": {
+            "late_read": {
+              "selection_generation": 2,
+              "response_owner": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-late-b",
+                "worker_id": null,
+                "turn_id": "turn-b"
+              },
+              "late_response_for": {
+                "source_id": "harness.pi.journey-alpha",
+                "session_id": "session-late-a",
+                "worker_id": null,
+                "turn_id": "turn-a"
+              },
+              "late_response_dropped": true,
+              "back_restores_owner": {
+                "source_id": "harness.claude.journey-beta",
+                "session_id": "session-late-b",
+                "worker_id": null,
+                "turn_id": "turn-b"
+              },
+              "back_restores_filters": true,
+              "back_restores_scroll": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
