@@ -1,0 +1,6 @@
+{
+  "contract_version": 1,
+  "plugin_id": "fixture.decision-home.configured",
+  "capability_id": "capability.decision-home.configured",
+  "source_id": "harness.zeta-decision-home.configured"
+}
