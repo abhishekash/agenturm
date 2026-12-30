@@ -30,64 +30,28 @@ strong { font-weight:650; }
 <p>This addendum records the local, orchestrator-owned wiring added after that qualification. It does not replace ER-12&#x27;s independent report, and no public remote, PR, CI, publication, or Beads remote was touched.</p>
 <h2>Wiring commits</h2>
 <ul>
-<li><code>09d006d4</code> — <strong>ER-10 shared CLI entrypoint.</strong> Adds</li>
-</ul>
-<p><code>agenturm capture-diagnostics --db &lt;path&gt; [--json] [--limit &lt;1..16384&gt;]</code>. The command opens saved history read-only, projects bounded ER-03 capture quality from one page, includes the bundled ER-07 capability summary, and renders the metadata-only ER-10 report. It never starts collection, enables capture, creates or widens a content grant, or infers source-to-provider links. Default limit is 2048; maximum is 16384.</p>
-<ul>
-<li><code>986af4cf</code> — <strong>ER-09 opt-in UI route.</strong> When <code>AGENTURM_EVIDENCE_INBOX=1</code>,</li>
-</ul>
-<p>entering the existing opt-in Home route requests <code>WorkspaceRequest::EvidenceInbox</code>. The app builds bounded per-session ER-02 work summaries and ER-03 capture coverage from saved history for at most 24 sessions × 500 observations, then reduces them into the ER-09 inbox. The shell renders the inbox, forwards queue/inspector keys (<code>j/k</code>, arrows, <code>PgUp/PgDn</code>, <code>f</code>, <code>0-4</code>, <code>#</code>, <code>Enter</code>, <code>Esc</code>), supports <code>R</code> reload, and returns to Agents on exit. Actions route to existing request detail, exact turn review, recorded-failures investigation, or the collection diagnostics view where those destinations exist. Default Agents behavior and the Home route with the variable unset are unchanged.</p>
-<ul>
+<li><code>09d006d4</code> — <strong>ER-10 shared CLI entrypoint.</strong> Adds <code>agenturm capture-diagnostics --db &lt;path&gt; [--json] [--limit &lt;1..16384&gt;]</code>. The command opens saved history read-only, projects bounded ER-03 capture quality from one page, includes the bundled ER-07 capability summary, and renders the metadata-only ER-10 report. It never starts collection, enables capture, creates or widens a content grant, or infers source-to-provider links. Default limit is 2048; maximum is 16384.</li>
+<li><code>986af4cf</code> — <strong>ER-09 opt-in UI route.</strong> When <code>AGENTURM_EVIDENCE_INBOX=1</code>, entering the existing opt-in Home route requests <code>WorkspaceRequest::EvidenceInbox</code>. The app builds bounded per-session ER-02 work summaries and ER-03 capture coverage from saved history for at most 24 sessions × 500 observations, then reduces them into the ER-09 inbox. The shell renders the inbox, forwards queue/inspector keys (<code>j/k</code>, arrows, <code>PgUp/PgDn</code>, <code>f</code>, <code>0-4</code>, <code>#</code>, <code>Enter</code>, <code>Esc</code>), supports <code>R</code> reload, and returns to Agents on exit. Actions route to existing request detail, exact turn review, recorded-failures investigation, or the collection diagnostics view where those destinations exist. Default Agents behavior and the Home route with the variable unset are unchanged.</li>
 <li><code>c1e552af</code> — clippy cleanup (<code>clone_on_copy</code>) in the inbox action path.</li>
-<li><code>f6ff4150</code> — local merge of ER-13 (<code>2551c408</code>), the operator guide, matched</li>
+<li><code>f6ff4150</code> — local merge of ER-13 (<code>2551c408</code>), the operator guide, matched human-review protocol extension, pilot runbook, and self-contained HTML.</li>
 </ul>
-<p>human-review protocol extension, pilot runbook, and self-contained HTML.</p>
 <h2>Validation after wiring</h2>
 <ul>
 <li><code>cargo fmt --all -- --check</code> — passed.</li>
-<li><code>cargo clippy --workspace --all-targets --locked --offline -- -D warnings</code></li>
+<li><code>cargo clippy --workspace --all-targets --locked --offline -- -D warnings</code> — passed.</li>
+<li><code>cargo test --workspace --locked --offline</code> — <strong>2682 passed, 0 failed, 30 ignored.</strong> This includes the new wiring tests: - <code>evidence_inbox_page::tests::opt_in_inbox_builds_bounded_queue_from_saved_history</code> - <code>workspace::inbox_route_tests::opt_in_inbox_renders_in_home_route_and_esc_returns_to_agents</code> - <code>workspace::inbox_route_tests::opt_in_inbox_keys_filter_and_request_reload_without_leaving_shell</code> - <code>tests::capture_diagnostics_cli_parses_bounded_saved_history_options</code> - <code>capture_diagnostics::tests::cli_report_reads_saved_history_and_never_claims_global_health</code></li>
+<li>Real-cockpit PTY smoke with <code>AGENTURM_EVIDENCE_INBOX=1</code> on the synthetic configured-adapter archive: Home displayed the evidence review inbox with 10 candidates, separated ready-for-review and collection-attention rows, showed task/runtime/reason/next action/human time without raw identifiers, opened the run detail inspector, and activated into the existing exact-turn review.</li>
+<li><code>python3 -B scripts/usability/render_docs.py</code> reproduced the committed ER-13 HTML with no diff.</li>
+<li>Existing ER-12 automated contract/qualification tests remained green in the full workspace run above. The ER-12 PTY matrix was re-run after wiring with the opt-in environment unset: <strong>48 sessions passed</strong> (8 stories × 3 sizes × 2 modes), exit 0, confirmation that default-mode behavior is unchanged.</li>
 </ul>
-<p>— passed.</p>
-<ul>
-<li><code>cargo test --workspace --locked --offline</code> — **2682 passed, 0 failed,</li>
-</ul>
-<p>30 ignored.** This includes the new wiring tests: - <code>evidence_inbox_page::tests::opt_in_inbox_builds_bounded_queue_from_saved_history</code> - <code>workspace::inbox_route_tests::opt_in_inbox_renders_in_home_route_and_esc_returns_to_agents</code> - <code>workspace::inbox_route_tests::opt_in_inbox_keys_filter_and_request_reload_without_leaving_shell</code> - <code>tests::capture_diagnostics_cli_parses_bounded_saved_history_options</code> - <code>capture_diagnostics::tests::cli_report_reads_saved_history_and_never_claims_global_health</code></p>
-<ul>
-<li>Real-cockpit PTY smoke with <code>AGENTURM_EVIDENCE_INBOX=1</code> on the synthetic</li>
-</ul>
-<p>configured-adapter archive: Home displayed the evidence review inbox with 10 candidates, separated ready-for-review and collection-attention rows, showed task/runtime/reason/next action/human time without raw identifiers, opened the run detail inspector, and activated into the existing exact-turn review.</p>
-<ul>
-<li><code>python3 -B scripts/usability/render_docs.py</code> reproduced the committed ER-13</li>
-</ul>
-<p>HTML with no diff.</p>
-<ul>
-<li>Existing ER-12 automated contract/qualification tests remained green in the</li>
-</ul>
-<p>full workspace run above. Default-mode PTY behavior was rechecked with the ER-12 matrix; see the final orchestration handoff for the recorded result.</p>
 <h2>Honest limits after wiring</h2>
 <ul>
-<li>**Verified live native return is not attached to this read-only inbox</li>
+<li><strong>Verified live native return is not attached to this read-only inbox snapshot.</strong> The inbox builds no live route lookup, so native-return states remain explicit unknown/unavailable and activation reports that no command was executed. Verified live return continues to use the existing Agents / request route path; the inbox does not guess or execute a resume command.</li>
+<li><strong>ER-10 source-to-provider links are not inferred.</strong> The CLI includes the bundled capability qualification summary but leaves per-source provider links empty unless an explicit caller-owned mapping exists. The existing in-cockpit collection diagnostics overlay still shows its prior notice/backfill view; the full metadata-only ER-10 report is available through the new CLI.</li>
+<li><strong>ER-09 inbox is opt-in only.</strong> The default Agents experience is unchanged; enabling <code>AGENTURM_EVIDENCE_INBOX=1</code> is required to route Home to the inbox.</li>
+<li><strong>Not run / not qualified:</strong> human operator review and two-week pilot (<code>NOT RUN</code>), native macOS app/terminal/launchd/menu-bar/GUI gates, live provider installations/transcripts, live tmux/remote-broker qualification, CI/packaging/publication, and the 30 ignored Rust tests.</li>
+<li>The local Beads epic <code>agenturm-1jr</code> remains open pending human/native gates; all 13 implementation/qualification child tickets are closed locally.</li>
+<li>No evidence in this addendum asserts current-worktree correctness, release certification, or operator value.</li>
 </ul>
-<p>snapshot.** The inbox builds no live route lookup, so native-return states remain explicit unknown/unavailable and activation reports that no command was executed. Verified live return continues to use the existing Agents / request route path; the inbox does not guess or execute a resume command.</p>
-<ul>
-<li><strong>ER-10 source-to-provider links are not inferred.</strong> The CLI includes the</li>
-</ul>
-<p>bundled capability qualification summary but leaves per-source provider links empty unless an explicit caller-owned mapping exists. The existing in-cockpit collection diagnostics overlay still shows its prior notice/backfill view; the full metadata-only ER-10 report is available through the new CLI.</p>
-<ul>
-<li><strong>ER-09 inbox is opt-in only.</strong> The default Agents experience is unchanged;</li>
-</ul>
-<p>enabling <code>AGENTURM_EVIDENCE_INBOX=1</code> is required to route Home to the inbox.</p>
-<ul>
-<li><strong>Not run / not qualified:</strong> human operator review and two-week pilot</li>
-</ul>
-<p>(<code>NOT RUN</code>), native macOS app/terminal/launchd/menu-bar/GUI gates, live provider installations/transcripts, live tmux/remote-broker qualification, CI/packaging/publication, and the 30 ignored Rust tests.</p>
-<ul>
-<li>The local Beads epic <code>agenturm-1jr</code> remains open pending human/native gates;</li>
-</ul>
-<p>all 13 implementation/qualification child tickets are closed locally.</p>
-<ul>
-<li>No evidence in this addendum asserts current-worktree correctness, release</li>
-</ul>
-<p>certification, or operator value.</p>
 </article></main></body>
 </html>
