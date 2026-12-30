@@ -1072,6 +1072,13 @@ pub(crate) fn decision_reviews(
 ) -> BTreeMap<ExceptionCandidateId, DecisionReviewInput> {
     let mut reviews = BTreeMap::new();
     for item in page.state.queue().items() {
+        if page.evidence_pending {
+            reviews.insert(
+                item.id.clone(),
+                pending_review(DecisionReviewInput::from_item(item.clone()), page),
+            );
+            continue;
+        }
         let Some(candidate) = page
             .candidates
             .iter()

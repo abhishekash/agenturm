@@ -125,8 +125,8 @@ impl Store {
             return self.query_compact_decision_summary(query, &keys);
         }
         let transaction = self.connection.unchecked_transaction()?;
-        let (snapshot_id, watermark) =
-            retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
+        let (snapshot_id, watermark, current) =
+            retention::resolve_read_snapshot_with_currentness(&transaction, query.snapshot_id)?;
         if keys.is_empty() {
             transaction.commit()?;
             return Ok(Some(DecisionSummaryPage {
@@ -134,10 +134,23 @@ impl Store {
                 sessions: Vec::new(),
             }));
         }
+        let retired_empty = transaction.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM agenturm_retired_observations)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let sql = match (current, retired_empty) {
+            (true, true) => CURRENT_SUMMARY_SQL_NO_RETIRED,
+            (true, false) => CURRENT_SUMMARY_SQL,
+            (false, true) => PINNED_SUMMARY_SQL_NO_RETIRED,
+            (false, false) => PINNED_SUMMARY_SQL,
+        };
         // One fixed statement is prepared once and seeks each explicit
-        // session through the sparse lifecycle index. Building a 40 KB
-        // per-session UNION costs more to compile than the bounded read itself.
-        let mut statement = transaction.prepare(SUMMARY_SESSION_SQL)?;
+        // session through the sparse lifecycle index. On a current snapshot
+        // every visible observation belongs to a batch at or below the head,
+        // so the history-batch rechecks are provably redundant; pinned
+        // snapshots and nonempty retirement tables keep the full checks.
+        let mut statement = transaction.prepare(sql)?;
         let bound = query.lifecycle_limit as i64 + 1;
         let mut sessions = Vec::with_capacity(keys.len());
         for key in &keys {
@@ -154,15 +167,22 @@ impl Store {
                     kind_json: row.get(7)?,
                 })
             };
-            let rows = statement.query_map(
-                rusqlite::params![
-                    key.harness_id.as_str(),
-                    key.session_id.as_str(),
-                    watermark,
-                    bound
-                ],
-                map,
-            )?;
+            let rows = if current {
+                statement.query_map(
+                    rusqlite::params![key.harness_id.as_str(), key.session_id.as_str(), bound],
+                    map,
+                )?
+            } else {
+                statement.query_map(
+                    rusqlite::params![
+                        key.harness_id.as_str(),
+                        key.session_id.as_str(),
+                        watermark,
+                        bound
+                    ],
+                    map,
+                )?
+            };
             let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             let truncated = rows.len() > query.lifecycle_limit;
             rows.truncate(query.lifecycle_limit);
@@ -749,7 +769,43 @@ fn validate_keys(keys: &[SessionKey]) -> Result<Vec<SessionKey>> {
     Ok(validated)
 }
 
-const SUMMARY_SESSION_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+const CURRENT_SUMMARY_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_observations correction
+         WHERE correction.source_id = o.source_id
+           AND correction.event_id = o.event_id
+           AND correction.revision > o.revision
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_retired_observations retired
+         WHERE retired.source_id = o.source_id
+           AND retired.event_id = o.event_id
+           AND retired.revision > o.revision
+       )
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?3";
+
+const CURRENT_SUMMARY_SQL_NO_RETIRED: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_observations correction
+         WHERE correction.source_id = o.source_id
+           AND correction.event_id = o.event_id
+           AND correction.revision > o.revision
+       )
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?3";
+
+const PINNED_SUMMARY_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
             o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
      FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
      JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
@@ -771,6 +827,26 @@ const SUMMARY_SESSION_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.wor
          WHERE retired.source_id = o.source_id
            AND retired.event_id = o.event_id
            AND retired.revision > o.revision
+       )
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?4";
+
+const PINNED_SUMMARY_SQL_NO_RETIRED: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+       AND h.sequence <= ?3
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_observations correction
+         JOIN agenturm_history_batches correction_batch
+           ON correction_batch.request_id = correction.request_id
+         WHERE correction.source_id = o.source_id
+           AND correction.event_id = o.event_id
+           AND correction.revision > o.revision
+           AND correction_batch.sequence <= ?3
        )
      ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
      LIMIT ?4";

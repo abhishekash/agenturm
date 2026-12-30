@@ -7548,6 +7548,15 @@ fn run_workspace_internal(
                     .prompt_nav
                     .as_ref()
                     .is_some_and(|nav| nav.read_pending() && !nav.reader_open());
+                // The first decision Home projection is a bounded local read
+                // whose summary must surface before the full follow-up can
+                // occupy the UI poll interval. Keep that initial wait short;
+                // once the full page has loaded, normal idle backoff resumes.
+                let first_decision_home = !workspace.decision_full_loaded
+                    && matches!(workspace.pending, Some(Change::DecisionHome));
+                if first_decision_home {
+                    result_poll = Duration::from_millis(1);
+                }
                 let wait = prompt_body_wait(prompt_shell_frame, Instant::now(), awaiting_body)
                     .unwrap_or_else(|| {
                         next_poll_wait(prompt_waiting, waiting, result_poll, idle_poll)

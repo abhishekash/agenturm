@@ -63,8 +63,11 @@ impl Reader {
         let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let worker = Arc::clone(&mailbox);
         // Do not hold up newer deliveries or queue private frames on an
-        // unbounded results channel. The UI accepts only a matching ticket.
-        let (send, results) = mpsc::sync_channel(1);
+        // unbounded results channel. A rendezvous slot makes a progressive
+        // publish wait for the UI to accept the first frame before the worker
+        // starts heavier follow-up reads, so the summary paint does not
+        // compete with the full read. The UI accepts only a matching ticket.
+        let (send, results) = mpsc::sync_channel(0);
         scope.spawn(move || {
             loop {
                 let job = {
