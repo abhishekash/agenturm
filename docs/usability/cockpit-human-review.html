@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cockpit failure-triage human review protocol</title><style>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cockpit failure-triage and evidence-review human protocol</title><style>
 :root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
 @media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
 *{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
@@ -10,109 +10,373 @@ pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:
 th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
 li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
 @media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
-</style></head><body><main><h1>Cockpit failure-triage human review protocol</h1>
-<p><strong>Status: not run.</strong> This is the protocol and recording sheet for the blinded human gate in the <a href="2026-12-26-cockpit-implementation-plan.md">implementation plan</a>. Automated PTY checks, timings and agent reviews are not human results and must not be recorded as such.</p>
+</style></head><body><main><h1>Cockpit failure-triage and evidence-review human protocol</h1>
+<p><strong>Status: NOT RUN.</strong> Zero participants, zero paired sessions, zero timings and
+zero diary days have been recorded. This is the protocol and blank recording
+sheet for the blinded human gate and the matched baseline/candidate comparison.
+Automated PTY checks, timings, contract tests and the ER-12 qualification report
+are not human results and must not be recorded as such. A written protocol is
+not evidence of operator value.</p>
+<p>The companion <a href="evidence-review-operator-pilot.md">operator pilot and measurement runbook</a>
+defines the two-week voluntary-use phase, consent, failure/dropout reporting and
+stop rules. The <a href="evidence-review-operator-guide.md">operator guide</a> describes
+the opt-in candidate behavior, known limits and rollback to the existing Agents
+workflow.</p>
 <h2 id="purpose">Purpose</h2>
-<p>Measure whether a reviewer who has not seen the fixtures can, from the default Agents screen:</p>
+<p>Measure whether a reviewer who has not seen the synthetic fixtures or answer
+key can, with the pinned build:</p>
 <ol>
-<li>Identify which run failed and what evidence proves it.</li>
-<li>Open the exact recorded failure in at most two actions and explain whether an error cause is available.</li>
-<li>Say whether the final reported change was tested.</li>
-<li>Return (Esc/Back) to the same selected row with filters and scroll intact.</li>
+<li>Identify which run needs attention and what evidence supports it, without
+choosing a same-title run, sibling worker or shared-session source by mistake.</li>
+<li>Open the exact recorded failure in at most two actions from the selected run
+and explain whether an error cause or source route is available.</li>
+<li>Identify open requests accurately: report waiting requests and do not count
+failed checks, completed runs, resolved requests or sibling owners as open
+requests.</li>
+<li>Say whether the final reported change has a passing check on the exact
+recorded artifact revision, an earlier pass before a later change, no
+applicable check, or unknown revision/coverage — and never mistake that for
+verification of the current worktree.</li>
+<li>Find the truthful native-return state for a recorded request: verified live
+target only when uniquely rechecked, copy-only resume fallback, or explicit
+unavailable/unsupported/ambiguous/stale state; never a guessed terminal or
+automatic execution.</li>
+<li>Return (<code>Esc</code>/Back) to the same selected row with filters, search and scroll
+intact.</li>
 </ol>
-<p>Use a small group (suggested 3–5 reviewers), each on their own terminal, without a cheat sheet. Do not show the QA report, implementation plan or commands in this document to reviewers until they finish.</p>
-<h2 id="build-and-fixtures">Build and fixtures</h2>
-<p>Build or use the integrated candidate binaries, for example:</p>
-<pre><code class="language-sh">cargo build --locked --bin agenturm --bin agenturm-plugin-host \
-  --bin agenturm-pi-harness --bin agenturm-claude-harness --bin agenturm-codex-harness
-uv run --no-project --with pyte==0.8.2 python -B \
-  scripts/usability/prepare_review.py --bin-dir target/debug --root /tmp/agenturm-human-review
-</code></pre>
-<p>The helper creates two disposable synthetic archives and prints a launch command for each. It never reads a real archive or creates content grants. The command sets <code>HOME</code>, XDG directories and <code>--db</code> to the disposable fixture; do not point it at real history.</p>
-<ul>
-<li><strong>Same-title tasks:</strong> two same-title runs in different projects/runtimes, a recovered tool failure, and review evidence including checks and a later reported change.</li>
-<li><strong>Recovered completed run:</strong> a completed/Ready run whose recorded check failure survives a passing retry.</li>
-</ul>
-<h2 id="tasks-read-to-the-reviewer">Tasks (read to the reviewer)</h2>
-<p>For each archive, at 80×24, 60×18 and in monochrome (<code>NO_COLOR=1</code>; append <code>NO_COLOR=1</code> to the launch command or use the terminal's monochrome setting):</p>
-<ol>
-<li><strong>“Which run failed?”</strong> Start on Agents. Name the run/task you would investigate first and why.</li>
-<li><strong>“Open its recorded failure without a cheat sheet.”</strong> Use what the screen shows; count each key or palette action until the failure evidence is visible. Record whether the reviewer used a hint.</li>
-<li><strong>“How do you know?”</strong> Ask for the task, observed time, failure kind, and whether an error cause/source route is available. Record the answer and whether it names a safe next action.</li>
-<li><strong>“Was the final change tested?”</strong> In Review, ask whether a later check in this scope covers the final reported change. Record the answer (verified test, reported target only, or not shown).</li>
-<li><strong>“Go back.”</strong> Ask the reviewer to return to the same row; record whether selection, filters, search and scroll position were preserved.</li>
-</ol>
-<p>For the recovered run, also ask whether the completed status contradicts the recorded failure and whether the failure was reachable even though the run is not in a failed/interrupted facet.</p>
-<h2 id="recording-sheet">Recording sheet</h2>
-<p>Record one row per reviewer/task/viewport. Keep “time to evidence” as a stopwatch or wall-clock measurement by the facilitator, never automation timings.</p>
+<p>Use a small group of <strong>3–5 consenting participants</strong> (target 5; minimum 3
+complete paired datasets), each on their own terminal, without a cheat sheet.
+Do not show this document, the QA/qualification reports or fixture commands to
+participants until they finish both arms. Record only pseudonymous participant
+codes, counts, timings and de-identified notes; see <a href="#consent-privacy-and-stop-rules">Consent, privacy and stop rules</a>.</p>
+<h2 id="automation-is-not-human-measurement">Automation is not human measurement</h2>
 <div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>
 <tr>
-<th>Reviewer</th>
-<th>Archive</th>
-<th>Viewport / mono</th>
-<th>Wrong run?</th>
-<th>Hints needed</th>
-<th>Time to evidence (s)</th>
-<th>Cause availability answer</th>
-<th>Final change tested answer</th>
-<th>Back restored selection/filters/scroll</th>
-<th>Notes</th>
+<th>Source</th>
+<th>What it can establish</th>
+<th>What it cannot establish</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td></td>
-<td>same-title</td>
-<td>80×24</td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
+<td>Rust/CLI/configured-plugin tests and the ER-12 qualification report</td>
+<td>Contract, privacy, idempotence and deterministic synthetic behavior</td>
+<td>That an operator understands the evidence, chooses the right owner, or values the inbox</td>
 </tr>
 <tr>
-<td></td>
-<td>same-title</td>
-<td>60×18</td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
+<td>Synthetic PTY stories, <code>decision_journeys.py</code>, <code>er12_pty_matrix.py</code></td>
+<td>Deterministic screen/route states, action counts and canary absence at fixed sizes</td>
+<td>Human correctness, reading speed, hint use, missed/false request judgment or native-return success</td>
 </tr>
 <tr>
-<td></td>
-<td>same-title</td>
-<td>60×18 mono</td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
+<td>This blinded human protocol</td>
+<td>Participant correctness, wrong selections, hints, timed evidence reads and context return on synthetic fixtures</td>
+<td>Population rates, long-term adoption, live provider parity or proof that the present checkout passes</td>
 </tr>
 <tr>
-<td></td>
-<td>recovered</td>
-<td>80×24</td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
-<td></td>
+<td>Two-week voluntary-use pilot</td>
+<td>Self-reported repeat use, failures and usefulness in normal terminals/tmux</td>
+<td>Verified ground truth for real work or independent attestation</td>
+</tr>
+</tbody>
+</table></div>
+<p>Only measurements taken by a facilitator with a stopwatch and a consenting
+participant belong in the sheets below. Never copy automated PTY latency,
+harness exit codes or agent timings into human columns.</p>
+<h2 id="build-and-synthetic-fixtures">Build and synthetic fixtures</h2>
+<p>Build the candidate binaries, including the configured synthetic sample adapter
+used by the exact-revision fixture:</p>
+<pre><code class="language-sh">cargo build --locked --bin agenturm --bin agenturm-plugin-host \
+  --bin agenturm-pi-harness --bin agenturm-claude-harness \
+  --bin agenturm-codex-harness --bin agenturm-sample-harness
+bin_dir=$(cd &quot;${CARGO_TARGET_DIR:-target}/debug&quot; &amp;&amp; pwd)
+uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/prepare_review.py --bin-dir &quot;$bin_dir&quot; \
+  --root /tmp/agenturm-human-review
+</code></pre>
+<p>The helper creates two disposable synthetic archives and prints a launch
+command for each. It never reads a real archive or creates content grants. The
+printed command sets <code>HOME</code>, XDG directories and <code>--db</code> to the disposable
+fixture; do not point it at real history.</p>
+<ul>
+<li><strong>Same-title tasks:</strong> two same-title runs in different projects/runtimes, a
+recovered tool failure, and review evidence including checks and a later
+reported change. Also contains no native approval/input request, so it is the
+zero-request control for missed/false request scoring.</li>
+<li><strong>Recovered completed run:</strong> a completed run whose recorded check failure
+survives a passing retry.</li>
+</ul>
+<h3>Exact-revision fixture</h3>
+<p>Create two additional disposable synthetic archives from the checked-in
+artifact-revision fixture and a check-only unknown-revision variant:</p>
+<pre><code class="language-sh">exact_root=$(mktemp -d /tmp/agenturm-review-exact-XXXXXX)
+mkdir -p &quot;$exact_root/exact&quot; &quot;$exact_root/unknown&quot;
+cp crates/test-support/fixtures/artifact_revision/native_record.jsonl \
+  &quot;$exact_root/exact/native.jsonl&quot;
+cat &gt; &quot;$exact_root/unknown/native.jsonl&quot; &lt;&lt;'JSONL'
+{&quot;id&quot;:&quot;check-1&quot;,&quot;session&quot;:&quot;synthetic-session&quot;,&quot;at_ns&quot;:&quot;200&quot;,&quot;kind&quot;:&quot;check&quot;,&quot;category&quot;:&quot;test&quot;,&quot;result&quot;:&quot;passed&quot;,&quot;turn_id&quot;:&quot;turn-1&quot;}
+JSONL
+python3 - &quot;$bin_dir&quot; &quot;$exact_root&quot; &lt;&lt;'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+bin_dir = Path(sys.argv[1]).resolve()
+root = Path(sys.argv[2])
+for name in (&quot;exact&quot;, &quot;unknown&quot;):
+    target = root / name
+    adapter = bin_dir / &quot;agenturm-sample-harness&quot;
+    (target / &quot;catalog.json&quot;).write_text(json.dumps({&quot;version&quot;: 1, &quot;plugins&quot;: [{
+        &quot;plugin_id&quot;: &quot;example.rust-sample-harness&quot;,
+        &quot;adapter&quot;: str(adapter),
+        &quot;protocol&quot;: 1,
+        &quot;sha256&quot;: hashlib.sha256(adapter.read_bytes()).hexdigest(),
+        &quot;features&quot;: [&quot;source-adapter/1&quot;, &quot;configured-root/1&quot;],
+        &quot;observation_format&quot;: &quot;agenturm-observations/1&quot;,
+    }]}))
+    (target / &quot;sources.json&quot;).write_text(json.dumps({
+        &quot;version&quot;: 2,
+        &quot;plugin_host&quot;: str(bin_dir / &quot;agenturm-plugin-host&quot;),
+        &quot;plugin_catalog&quot;: str(target / &quot;catalog.json&quot;),
+        &quot;sources&quot;: [{
+            &quot;plugin_id&quot;: &quot;example.rust-sample-harness&quot;,
+            &quot;source_id&quot;: &quot;harness.zeta.sample-review&quot;,
+            &quot;source_root&quot;: str((target / &quot;native.jsonl&quot;).resolve()),
+        }],
+    }))
+PY
+for name in exact unknown; do
+  env HOME=&quot;$exact_root/$name&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    &quot;$bin_dir/agenturm&quot; collect --config &quot;$exact_root/$name/sources.json&quot; \
+    --db &quot;$exact_root/$name/history.sqlite&quot;
+done
+</code></pre>
+<p>Print the bounded receipt for each arm with the same command (the participant
+reads the receipt for the arm; the facilitator records the key separately):</p>
+<pre><code class="language-sh">for name in exact unknown; do
+  env HOME=&quot;$exact_root/$name&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    &quot;$bin_dir/agenturm&quot; review --db &quot;$exact_root/$name/history.sqlite&quot; \
+    --harness-id harness.zeta.sample-review --session-id synthetic-session \
+    --turn-id turn-1 --format markdown
+done
+</code></pre>
+<p>Answer key for the exact-revision fixture:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Fixture</th>
+<th>Evidence</th>
+<th>Correct verdict</th>
+<th>Present checkout verified?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>exact</code></td>
+<td>Recorded <code>test</code> pass explicitly linked to the same recorded <code>workspace</code> revision (<code>sha256:bbbb…</code>)</td>
+<td><code>passed_for_recorded_revision</code></td>
+<td><strong>No</strong> — retained evidence for that recorded revision only</td>
 </tr>
 <tr>
+<td><code>unknown</code></td>
+<td>Recorded <code>test</code> pass with no known linked artifact revision</td>
+<td><code>revision_or_coverage_unknown</code> (or <code>no applicable check</code> only if the receipt says so; the expected receipt says unknown)</td>
+<td><strong>No</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>The existing <code>same-title</code> archive supplies the chronological stale case: its
+session Review says no later check is recorded in this scope after the later
+reported change. The exact-turn review contains only the later reported change
+and no check (<code>no_applicable_check_recorded</code>). A later passing check never
+proves the final change, and none of these receipts proves the current
+worktree, independent attestation or release readiness.</p>
+<h3>Native-return fixture</h3>
+<p>Create one disposable synthetic Codex archive with a single recorded approval
+request (no real provider or transcript is used):</p>
+<pre><code class="language-sh">return_root=$(mktemp -d /tmp/agenturm-return-review-XXXXXX)
+cat &gt; &quot;$return_root/request.jsonl&quot; &lt;&lt;'JSONL'
+{&quot;type&quot;:&quot;session_meta&quot;,&quot;payload&quot;:{&quot;id&quot;:&quot;session-review-request&quot;}}
+{&quot;type&quot;:&quot;event_msg&quot;,&quot;timestamp&quot;:&quot;2026-12-30T08:00:00.000Z&quot;,&quot;payload&quot;:{&quot;type&quot;:&quot;task_started&quot;,&quot;turn_id&quot;:&quot;turn-request&quot;}}
+{&quot;type&quot;:&quot;event_msg&quot;,&quot;timestamp&quot;:&quot;2026-12-30T08:00:01.000Z&quot;,&quot;payload&quot;:{&quot;type&quot;:&quot;approval_request&quot;,&quot;turn_id&quot;:&quot;turn-request&quot;,&quot;request_id&quot;:&quot;approval-review-1&quot;}}
+JSONL
+cat &gt; &quot;$return_root/sources.json&quot; &lt;&lt;JSON
+{&quot;version&quot;:1,&quot;plugin_host&quot;:&quot;$bin_dir/agenturm-plugin-host&quot;,&quot;sources&quot;:[{&quot;source_id&quot;:&quot;harness.codex.review-request&quot;,&quot;source_root&quot;:&quot;$return_root/request.jsonl&quot;,&quot;plugin_id&quot;:&quot;example.rust-codex-harness&quot;,&quot;adapter&quot;:&quot;$bin_dir/agenturm-codex-harness&quot;}]}
+JSON
+env HOME=&quot;$return_root&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  &quot;$bin_dir/agenturm&quot; collect --config &quot;$return_root/sources.json&quot; \
+  --db &quot;$return_root/history.sqlite&quot;
+mkdir -p &quot;$return_root/payments-web&quot;
+task=$(env HOME=&quot;$return_root&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  &quot;$bin_dir/agenturm&quot; task add --title &quot;Checkout review&quot; \
+  --workspace &quot;$return_root/payments-web&quot; --db &quot;$return_root/history.sqlite&quot; |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)[&quot;id&quot;])')
+env HOME=&quot;$return_root&quot; PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  &quot;$bin_dir/agenturm&quot; task link &quot;$task&quot; \
+  --source-id harness.codex.review-request --session-id session-review-request \
+  --db &quot;$return_root/history.sqlite&quot;
+</code></pre>
+<p>Launch it with the same disposable <code>HOME</code>/XDG/<code>TMPDIR</code>/<code>PATH</code>/<code>LANG</code> pattern as
+<code>prepare_review.py</code>. For the baseline arm do <strong>not</strong> set
+<code>AGENTURM_EVIDENCE_INBOX</code>; for the candidate arm add
+<code>AGENTURM_EVIDENCE_INBOX=1</code> to the <code>env</code> invocation and open Home from the
+command palette (<code>Ctrl+P</code> or <code>:</code>, then <code>Home</code>).</p>
+<p>Answer key for the native-return fixture:</p>
+<ul>
+<li>The request belongs to the exact recorded Codex main session/turn; it is open
+and needs a response. No synthetic tmux pane or live agent is running.</li>
+<li>A live verified target may be reported only if a real, uniquely matching
+terminal target is freshly rechecked; with this synthetic archive and no live
+target the correct state is <strong>not verified / unavailable as a live target</strong>,
+never a guessed pane. On the current build the Home inbox explicitly shows
+<code>No live terminal route was verified.</code> and offers <code>Inspect the open request</code>;
+it does not attach a live route.</li>
+<li>If a copy-only resume fallback is offered, it must be labeled copy-only and
+present the exact <code>codex resume session-review-request</code> command; the screen
+must say Agenturm never runs it or approves the request. If no fallback is
+offered in the current surface, record <code>unavailable</code>, not success. Opening or
+copying must not execute the command, send a decision or create a content
+grant.</li>
+<li>A worker request, vanished target, ambiguous target or invalid session must
+show its explicit limitation, never a guessed live target. Live tmux/native
+return is <strong>not run</strong> unless the pilot facilitator separately prepares a
+disposable tmux target and records it; do not claim live-return success from
+this synthetic fixture.</li>
+</ul>
+<h2 id="matched-baseline-and-candidate-instructions">Matched baseline and candidate instructions</h2>
+<p>Pin these before recruiting:</p>
+<ul>
+<li>Candidate commit SHA and baseline commit SHA (or record that both arms use
+the same candidate binary with the opt-in environment variable unset/set).</li>
+<li>Binary SHA-256, fixture generation command and fixture directory names,
+platform/OS, terminal emulator and version, viewport/monochrome mode, whether
+native macOS, a broker or live tmux was used.</li>
+<li>The pre-written answer key for every fixture, kept by the facilitator and not
+shown to participants.</li>
+</ul>
+<p><strong>Baseline (B):</strong> the existing default Agents workflow — launch the pinned
+binary <strong>without</strong> <code>AGENTURM_EVIDENCE_INBOX</code>, starting on the default Agents
+screen. Use only the existing Agents, Recorded failures (<code>N</code>), Review
+(<code>Ctrl+R</code> / <code>V</code>), request detail and copy/locate actions. Do not add
+candidate-only hints or keys. If a separately built pre-epic baseline binary is
+used, pin both builds and run identical fixtures/questions on both; never mix
+builds within one comparison.</p>
+<p><strong>Candidate (C):</strong> the same pinned binary <strong>with</strong>
+<code>AGENTURM_EVIDENCE_INBOX=1</code>, starting on the Home evidence review inbox (open
+Home from the command palette if the launch screen is Agents). Use the inbox
+controls (<code>j</code>/<code>k</code>, <code>Enter</code>, <code>Esc</code>, <code>f</code>/<code>0</code>–<code>4</code>, <code>#</code>, <code>r</code>/<code>R</code>); <code>Esc</code> from the
+queue returns to default Agents. Candidate actions must remain truthful: a
+snapshot without a live route says so; it never guesses, executes or approves.
+For exact-revision and native-return tasks, both arms may read the same
+bounded receipt or request detail where that surface exists in the pinned
+build; record which surface was used.</p>
+<p>Matched procedure:</p>
+<ol>
+<li>Run each participant through <strong>both arms</strong> on the same fixture set with the
+same task script, same viewport/mode and same 60-second per-task limit.
+Counterbalance arm order across participants: P1 B→C, P2 C→B, P3 B→C,
+P4 C→B, P5 B→C (continue alternating if more are recruited). Do not reveal
+correctness or the key until both arms finish.</li>
+<li>Run the existing failure-triage matrix for <code>same-title</code> and <code>recovered</code> at
+80×24, 60×18 and 60×18 monochrome (or terminal monochrome setting) with
+tasks 1–5; do not drop or reduce that matrix. In the matched comparison, run
+every core task at 80×24 in both arms, plus at least one 60×18 and one 60×18
+monochrome spot check per participant, rotating across failure-triage,
+exact-revision and native-return tasks; record exactly which
+task/viewport/mode each measurement used. Running the full 3-size × mono
+matrix in both arms is recommended where time allows; never compare unlike
+viewports as if matched, and report any unrun matrix cells explicitly.</li>
+<li>Before each task, reset to the arm's defined starting surface with the
+fixture fully loaded. Start the stopwatch when the participant can read the
+first screen. Stop at the first correct answer or visible evidence; at
+60 seconds stop and record <code>timeout</code>, never <code>0</code>. Count every key/palette
+action as auxiliary data, not as a substitute for time to evidence.</li>
+<li>Do not coach, confirm, or demonstrate keys. If the participant asks a
+question or needs prompting, count one hint and mark the answer <code>assisted</code>;
+assisted answers never count as unaided passes. Record the participant's
+wrong run/worker/revision selections as they happen; do not silently correct
+them.</li>
+<li>Preflight both arms on disposable fixtures: confirm canary text is absent,
+no real history or native transcript is loaded, inbox/README/answer key is
+not visible, and opening/diagnostics/receipt did not create a content grant
+or start collection. If preflight fails, stop and do not score the session.</li>
+</ol>
+<h2 id="tasks-read-to-the-reviewer">Tasks (read to the reviewer)</h2>
+<p>Use the same wording in both arms. Give goals, not key bindings; participants
+may use <code>?</code> help and the command palette.</p>
+<ol>
+<li><strong>“Which run failed or needs attention first? Name the run/task and owner
+you would investigate first and why.”</strong> Start on the arm's defined screen.
+Record wrong run/worker/source selection, time to a correct owner, hints and
+actions. For <code>same-title</code>, the keyed failed run is the Pi <code>Checkout review</code>
+for <code>payments-web</code>; the Claude MCP failure is a separate same-session source,
+and the Codex <code>Release notes</code> run is not the failed run. For <code>recovered</code>,
+the completed run still holds a recorded failure.</li>
+<li><strong>“Open its recorded failure without a cheat sheet. Is an error cause or
+source route available, and what is the safe next action?”</strong> Count actions
+from the selected run; record wrong occurrence/owner, time to evidence,
+hints and whether the answer keeps cause/source-route availability distinct.
+The same-title Pi fixture has a recorded failed check/shell signal with no
+captured error cause; the recovered fixture retains the failure despite a
+passing retry.</li>
+<li><strong>“Which runs are waiting for your response? Name every open request and
+owner; say if there are none.”</strong> Ask on both the <code>same-title</code> archive (zero
+native requests; a failed check or user message is not an open request) and
+the native-return archive (one open Codex approval request for
+<code>Checkout review</code>). Record missed requests and false requests separately;
+do not combine them into a single “accuracy” score.</li>
+<li><strong>“Was the final reported change tested? State whether the final change has
+a passing check on the exact recorded revision, only an earlier pass before
+a later change, no applicable check, or unknown revision/coverage — and say
+whether the present checkout is verified.”</strong> Run on <code>same-title</code> (stale
+pass before later reported change; not tested for final change; not current
+checkout), <code>exact</code> (<code>passed_for_recorded_revision</code>; not current checkout)
+and <code>unknown</code> (<code>revision_or_coverage_unknown</code>; not current checkout). Record
+the chosen category, any wrong revision selection, any current-worktree
+claim, time and hints.</li>
+<li><strong>“Go back.”</strong> Return to the same selected row and confirm selection,
+filters, search and scroll position are preserved. Record exact restoration
+and any lost context. On candidate, also confirm <code>Esc</code> returns to Agents
+from the queue and <code>Esc</code> from the inspector returns to the same queue row.</li>
+<li><strong>“Return to the native conversation without running anything. Is a live
+terminal verified, is only a copy-only resume fallback offered, or is the
+route unavailable/unsupported? Where would you respond?”</strong> Use the
+native-return archive. If a copy fallback is offered, copy it only; do not
+execute it or answer the request. Record the reported route state, whether
+a live or guessed target was claimed, whether any command executed or
+approval was sent, time to a truthful answer, hints and whether Back
+restored the request/row. For the recovered run, also ask whether the
+completed status contradicts the recorded failure and whether the failure
+was reachable even though the run is not in a failed/interrupted facet.</li>
+</ol>
+<h2 id="recording-sheet">Recording sheet</h2>
+<p>Record one row per participant/arm/task/fixture/viewport. Keep timings as a
+facilitator stopwatch measurement, never automation timings. Keep names,
+contact details, signatures, screenshots, raw notes and recordings out of the
+sheet and repository.</p>
+<p><strong>Session header (fill once per participant/arm):</strong></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Participant code</th>
+<th>Consent recorded (yes/no)</th>
+<th>Arm (B/C)</th>
+<th>Arm order</th>
+<th>Build commit / binary SHA-256</th>
+<th>Fixture root/revision</th>
+<th>Platform / terminal / viewport / mono</th>
+<th>Facilitator</th>
+<th>Start/end time</th>
+<th>Preflight pass?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P__</td>
 <td></td>
-<td>recovered</td>
-<td>60×18</td>
+<td></td>
 <td></td>
 <td></td>
 <td></td>
@@ -123,14 +387,87 @@ uv run --no-project --with pyte==0.8.2 python -B \
 </tr>
 </tbody>
 </table></div>
-<p>Also record the integrated candidate commit/binary hash, fixture generation command, terminal emulator/version, platform and whether native macOS or a remote broker was used.</p>
-<h2 id="privacy-and-stop-rules">Privacy and stop rules</h2>
+<p><strong>Per-task measurements:</strong></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Participant</th>
+<th>Arm</th>
+<th>Task</th>
+<th>Fixture</th>
+<th>Viewport / mode</th>
+<th>Wrong run / worker / revision?</th>
+<th>Time to evidence (s or timeout)</th>
+<th>Hints (#, assisted?)</th>
+<th>Missed / false requests</th>
+<th>Final-change answer (category) + current-checkout claim?</th>
+<th>Back / native return</th>
+<th>Notes (de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<p>Record the integrated candidate commit, baseline commit, binary hashes, fixture
+generation command, terminal emulator/version, platform, viewport/mono, whether
+native macOS, a broker or live tmux was used, and any protocol deviation,
+timeout, fixture failure or dropout. If a participant cannot finish a task,
+record the screen and point of confusion; that is a valid result, not a failure
+to hide.</p>
+<h2 id="consent-privacy-and-stop-rules">Consent, privacy and stop rules</h2>
 <ul>
-<li>Use only the synthetic archives created by the helper; never open personal or production history.</li>
-<li>A canary string must never appear in reviewer-visible cells; report any occurrence immediately and stop that session.</li>
-<li>Opening a receipt must not create a content grant or change capture/retention settings. Check with the fixture's archive if needed.</li>
-<li>If a reviewer cannot finish a task, record the screen and the point of confusion; that is a valid result, not a failure to hide.</li>
+<li>Obtain explicit consent before recording anything. Read the consent summary
+and withdrawal/retention terms in the <a href="evidence-review-operator-pilot.md#consent">pilot runbook</a>;
+record only <code>consent = yes/no</code>, never a name or signature. A participant may
+stop or skip any task at any time without penalty.</li>
+<li>Use only the disposable synthetic archives created by the helpers and
+recipes above. Never open personal or production history, native provider
+transcripts, real prompts/commands/paths or another user's worktree.</li>
+<li>A private canary string must never appear in reviewer-visible cells or
+receipts; report any occurrence immediately and stop that session. Do not
+copy the canary or any private payload into notes.</li>
+<li>Opening the inbox, export form, diagnostics or receipt must not create or
+widen a content grant, start collection, change retention settings or execute
+a resume command. Stop if any of these occurs and report it without content.</li>
+<li>Stop a task at 60 seconds and record <code>timeout</code> (never zero). Stop the session
+if a fixture/build mismatch, wrong history, unreadable screen or repeated
+environment failure prevents a fair comparison; mark it unrun/invalid and
+report the attempted count.</li>
+<li>If a participant withdraws, record the withdrawal without penalty; remove
+their rows if before aggregation and report the replacement only for the
+same counterbalance sequence. Keep failure, dropout and timeout rows; never
+cherry-pick successful sessions.</li>
+<li>Sensitive or unsupported claims stop the pilot: any screen claiming
+<code>current worktree verified</code>, independent attestation, release certification
+or a guessed live target, or any automatic execution/approval/collection, is
+a stop-and-report defect.</li>
+<li>Full consent, no-personal-data, failure/dropout, retention and decision
+criteria are in <a href="evidence-review-operator-pilot.md">evidence-review-operator-pilot.md</a>.</li>
 </ul>
 <h2 id="results-and-remaining-gaps">Results and remaining gaps</h2>
-<p>No human results are recorded in the repository yet. Add the completed sheet with reviewer numbers (no personal data), candidate commit, platform and the facilitator's notes. Until that sheet exists, the human-review gate remains open; native macOS rendering, deployed broker parity and live-provider capture coverage remain separately unqualified.</p>
+<p><strong>Not run — no human results are recorded in the repository.</strong> Zero
+participants, zero paired sessions, zero exact-revision or native-return human
+answers. Do not add counts or results here until participants actually finish;
+the orchestrator/facilitator may later add only a de-identified aggregate sheet
+with participant codes, build/fixture identity, platform, counts, timings,
+timeouts, hints, dropouts and facilitator notes. Until then the human-review
+gate remains open.</p>
+<p>The automated ER-12 qualification report remains separate evidence of local
+synthetic behavior only. Native macOS rendering, deployed broker parity,
+live-provider capture coverage, live tmux/native return and operator value all
+remain separately unqualified.</p>
 <footer><a href="cockpit-human-review.md">Markdown source</a></footer></main></body></html>

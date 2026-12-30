@@ -1,4 +1,4 @@
-"""Regenerate the self-contained audit and skill HTML. Requires markdown-it-py."""
+"""Regenerate the self-contained audit, cockpit, pilot and skill HTML. Requires markdown-it-py."""
 
 import re
 from html import escape
@@ -16,6 +16,8 @@ SOURCES = (
     "docs/usability/2026-12-26-cockpit-qa.md",
     "docs/usability/2026-12-26-cockpit-implementation-plan.md",
     "docs/usability/cockpit-human-review.md",
+    "docs/usability/evidence-review-operator-guide.md",
+    "docs/usability/evidence-review-operator-pilot.md",
     ".agents/skills/agenturm-inspect/SKILL.md",
 )
 CSS = """
