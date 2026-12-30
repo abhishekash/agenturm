@@ -8,6 +8,7 @@
 
 mod components;
 mod display_title;
+pub mod evidence_inbox;
 mod evidence_view;
 mod findings;
 mod help;
