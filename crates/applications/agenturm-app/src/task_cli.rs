@@ -1067,3 +1067,204 @@ fn anchor_json(anchor: &WorkspaceAnchor) -> Value {
 fn string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-task-cli-{name}-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(db: &Path, args: &[&str]) -> Result<Value, String> {
+        let mut args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        args.push("--db".into());
+        args.push(db.to_string_lossy().into_owned());
+        let options = parse(&args)?;
+        let mut output = Vec::new();
+        execute_task(&options, &mut output)?;
+        serde_json::from_slice(&output).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn task_cli_brief_decisions_and_unlink_keep_task_identity_and_other_runs() {
+        let scratch = Scratch::new("identity");
+        let db = scratch.0.join("history.sqlite");
+        {
+            use agenturm_kernel::{
+                ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+            };
+            let mut store = Store::open(&db).unwrap();
+            let observation = |session: &str| Observation {
+                harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+                event_id: format!("event-{session}"),
+                revision: 0,
+                identity: ObservationIdentity::session(session),
+                observed_at_unix_ns: 1,
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            };
+            store
+                .commit(
+                    "harness.fixture",
+                    None,
+                    "seed",
+                    &[observation("run-a"), observation("run-b")],
+                )
+                .unwrap();
+        }
+
+        let first = run(
+            &db,
+            &["add", "--title", "Checkout review", "--notes", "first task"],
+        )
+        .unwrap();
+        let second = run(
+            &db,
+            &[
+                "add",
+                "--title",
+                "Checkout review",
+                "--notes",
+                "second task",
+            ],
+        )
+        .unwrap();
+        assert_eq!(first["id"], 1);
+        assert_eq!(second["id"], 2);
+        assert_eq!(first["title"], second["title"]);
+        assert_ne!(
+            first["id"], second["id"],
+            "duplicate names remain distinct tasks"
+        );
+
+        let brief = run(
+            &db,
+            &[
+                "brief",
+                "1",
+                "--intent",
+                "Ship safely",
+                "--acceptance-criteria",
+                "Tests pass",
+                "--constraints",
+                "No schema changes",
+                "--open-questions",
+                "Retry budget?",
+                "--next-action",
+                "Finish the regression checks",
+            ],
+        )
+        .unwrap();
+        assert_eq!(brief["task_id"], 1);
+        let shown = run(&db, &["show", "1"]).unwrap();
+        assert_eq!(shown["task"]["id"], 1);
+        let decision = run(
+            &db,
+            &[
+                "decide",
+                "1",
+                "--kind",
+                "accepted",
+                "--text",
+                "Ship with the checklist",
+                "--rationale",
+                "Tests cover the retry path",
+                "--scope",
+                "Payments only",
+            ],
+        )
+        .unwrap();
+        assert_eq!(decision["task_id"], 1);
+        assert_eq!(decision["decision"]["text"], "Ship with the checklist");
+
+        let linked = run(
+            &db,
+            &[
+                "link",
+                "1",
+                "--source-id",
+                "harness.fixture",
+                "--session-id",
+                "run-a",
+            ],
+        )
+        .unwrap();
+        assert_eq!(linked["changed"], true);
+        run(
+            &db,
+            &[
+                "link",
+                "1",
+                "--source-id",
+                "harness.fixture",
+                "--session-id",
+                "run-b",
+            ],
+        )
+        .unwrap();
+        let unlinked = run(
+            &db,
+            &[
+                "unlink",
+                "1",
+                "--source-id",
+                "harness.fixture",
+                "--session-id",
+                "run-a",
+            ],
+        )
+        .unwrap();
+        assert_eq!(unlinked["changed"], true);
+        let shown = run(&db, &["show", "1"]).unwrap();
+        assert_eq!(
+            shown["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|link| link["session_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["run-b"],
+            "unlink removes only the selected run link"
+        );
+        let shown_second = run(&db, &["show", "2"]).unwrap();
+        assert_eq!(shown_second["links"], serde_json::json!([]));
+        assert_eq!(shown_second["task"]["title"], "Checkout review");
+
+        // Invalid input fails without overwriting saved work.
+        let before = std::fs::read(&db).unwrap();
+        assert!(run(&db, &["add", "--title", "   "]).is_err());
+        let missing = execute_task(
+            &parse(&[
+                "show".into(),
+                "999".into(),
+                "--db".into(),
+                db.to_string_lossy().into_owned(),
+            ])
+            .unwrap(),
+            &mut Vec::new(),
+        );
+        assert!(missing.is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+}
