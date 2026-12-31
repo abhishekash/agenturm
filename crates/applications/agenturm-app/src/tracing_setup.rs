@@ -1,6 +1,6 @@
 //! Trusted registration and filesystem boundary for local trace setup.
 use agenturm_protocol::tracing_setup::Harness;
-use agenturm_ui::tracing_setup::{HarnessRow, Setup};
+use agenturm_ui::tracing_setup::{HarnessRow, Setup, classify_issue};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -138,13 +138,19 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     }
     fs::read_to_string(path)
         .map(Some)
-        .map_err(|_| "Cannot read settings".into())
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => "Cannot read settings · permission denied".into(),
+            _ => "Cannot read settings".into(),
+        })
 }
 
 fn write(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let parent = path.parent().ok_or("Missing settings directory")?;
-    fs::create_dir_all(parent).map_err(|_| "Cannot create settings directory")?;
+    fs::create_dir_all(parent).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => "Cannot create settings directory · permission denied",
+        _ => "Cannot create settings directory",
+    })?;
     if before == after {
         return Ok(());
     }
@@ -161,12 +167,18 @@ fn write(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), S
         .create_new(true)
         .mode(0o600)
         .open(&temp)
-        .map_err(|_| "Cannot stage settings")?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => "Cannot stage settings · permission denied",
+            _ => "Cannot stage settings",
+        })?;
     let result = (|| {
         if let Some(after) = after {
             file.write_all(after.as_bytes())
                 .and_then(|_| file.sync_all())
-                .map_err(|_| "Cannot save settings")?;
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::PermissionDenied => "Cannot save settings · permission denied",
+                    _ => "Cannot save settings",
+                })?;
             if before.is_some() {
                 file.set_permissions(
                     path.metadata()
@@ -184,7 +196,10 @@ fn write(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), S
             (None, Some(_)) => fs::hard_link(&temp, path),
             (Some(_), Some(_)) => fs::rename(&temp, path),
         }
-        .map_err(|_| "Cannot publish settings".into())
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => "Cannot publish settings · permission denied".into(),
+            _ => "Cannot publish settings".into(),
+        })
     })();
     let _ = fs::remove_file(temp);
     result
@@ -202,6 +217,11 @@ impl LocalSetup {
         {
             return None;
         }
+        let endpoint = self
+            .port
+            .as_ref()
+            .ok()
+            .map(|port| format!("127.0.0.1:{port}"));
         let mut row = HarnessRow {
             id: h.executable.into(),
             name: h.name.into(),
@@ -209,6 +229,8 @@ impl LocalSetup {
             upgrade: false,
             available: false,
             status: String::new(),
+            endpoint,
+            issue: None,
         };
         let result = (|| -> Result<(), String> {
             let edit = h.edit.ok_or(h.unavailable)?;
@@ -305,7 +327,10 @@ impl LocalSetup {
             Ok(())
         })();
         if let Err(error) = result {
+            row.issue = classify_issue(&error);
             row.status = error;
+        } else {
+            row.issue = None;
         }
         Some(row)
     }
