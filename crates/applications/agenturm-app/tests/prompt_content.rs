@@ -3774,6 +3774,106 @@ fn configured_prompt_history_handles_write_after_cursor_missing_and_replaced_sou
     }
 }
 
+fn median_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    (median, samples[0], samples[samples.len() - 1])
+}
+
+#[test]
+#[ignore = "timing fixture: run with --ignored --nocapture and runtime binaries"]
+fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
+    let Some(binaries) = prompt_fixtures::built_pi_binaries() else {
+        eprintln!("skipping PTY prompt timing: no runtime plugin host and Pi adapter available");
+        return;
+    };
+    let fixture = macos_fixtures::FixtureRoot::build();
+    prompt_fixtures::write_many_prompts(&fixture, 256);
+    let (config, database) = prompt_fixtures::write_provider_collection(&fixture, "pi", &binaries);
+    let (config_arg, db_arg) = (
+        config.to_str().expect("UTF-8 timing config"),
+        database.to_str().expect("UTF-8 timing database"),
+    );
+    let home = fixture.home();
+    // The source reader advances a bounded window per collect tick; several
+    // ticks cover the 256-prompt synthetic transcript completely.
+    for _ in 0..4 {
+        let collected = checked(run_isolated(
+            &home,
+            &["collect", "--config", config_arg, "--db", db_arg],
+        ));
+        assert!(collected.contains("source checked") || collected.contains("ACK sent=true"));
+    }
+    prompt_fixtures::seed_unrelated_events(&database, 100_000);
+    let mut pty = prompt_pty::Pty::launch(
+        env!("CARGO_BIN_EXE_agenturm"),
+        &home,
+        &["cockpit", "--db", db_arg],
+        &[
+            ("AGENTURM_CONTENT_CONFIG", config_arg),
+            ("AGENTURM_CLASSIC_HOME", "1"),
+        ],
+        120,
+        36,
+    );
+    pty.wait(&["command center", "Pi explicit title"], &[]);
+    pty.key("\r");
+    pty.wait(&["Overview", "Prompts", "Session overview"], &[]);
+
+    // Key-to-useful index frame.
+    let started = Instant::now();
+    pty.key("\x1b[C");
+    pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
+    let index_cold = started.elapsed().as_secs_f64() * 1000.0;
+    let mut index_warm = Vec::new();
+    for _ in 0..5 {
+        pty.key("\x1b");
+        pty.wait(&["Session overview"], &[]);
+        let started = Instant::now();
+        pty.key("\x1b[C");
+        pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
+        index_warm.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    pty.key("\x1b");
+    pty.wait(&["Session overview"], &[]);
+
+    // Key P to verified prompt body: cold then five warm.
+    let latest = "TIMING_PROMPT_255";
+    let previous = "TIMING_PROMPT_254";
+    let started = Instant::now();
+    pty.key("P");
+    pty.wait(&[latest], &[]);
+    let body_cold = started.elapsed().as_secs_f64() * 1000.0;
+    let mut body_warm = Vec::new();
+    for _ in 0..5 {
+        pty.key("\x1b");
+        pty.wait(&["Session overview", "Overview"], &[latest]);
+        let started = Instant::now();
+        pty.key("P");
+        pty.wait(&[latest], &[]);
+        body_warm.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut adjacent = Vec::new();
+    for direction in ["[", "]", "[", "]", "["] {
+        let expected = if direction == "[" { previous } else { latest };
+        let other = if direction == "[" { latest } else { previous };
+        let started = Instant::now();
+        pty.key(direction);
+        pty.wait(&[expected], &[other]);
+        adjacent.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (warm_median, warm_min, warm_max) = median_ms(body_warm.clone());
+    let (index_median, index_min, index_max) = median_ms(index_warm.clone());
+    let (adjacent_median, adjacent_min, adjacent_max) = median_ms(adjacent.clone());
+    println!(
+        "prompt_timing_pty viewport=120x36 prompts=256 unrelated_events=100000 driver=rust_pty_wait_poll_ms_no_fixed_quiet_interval index_cold_ms={index_cold:.3} index_warm_samples={index_warm:?} index_median_ms={index_median:.3} index_range_ms={index_min:.3}..{index_max:.3} body_cold_ms={body_cold:.3} body_warm_samples={body_warm:?} body_median_ms={warm_median:.3} body_range_ms={warm_min:.3}..{warm_max:.3} adjacent_samples={adjacent:?} adjacent_median_ms={adjacent_median:.3} adjacent_range_ms={adjacent_min:.3}..{adjacent_max:.3} pty_only=true no_body_logged=true"
+    );
+    pty.key("\x1b");
+    pty.wait(&["Session overview"], &[]);
+    pty.key("\x1b");
+    pty.wait(&["command center"], &[]);
+}
+
 #[test]
 fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     let Some(binaries) = prompt_fixtures::runtime_binaries() else {
@@ -3812,11 +3912,16 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     pty.key("\r");
     pty.wait(&["Overview", "Prompts", "Session overview"], &[]);
     pty.key("\x1b[C");
-    pty.wait(&["Requests", "100 loaded"], &["101 loaded"]);
-    pty.key("\x1b[5~");
-    pty.wait(&["101 loaded"], &[]);
+    pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
+    pty.key("\x1b[H");
+    pty.wait(&["2026-11-20 12:00:01Z"], &[]);
+    pty.key("[");
+    pty.wait(&["2026-11-20 12:00:00Z"], &[]);
     pty.key("\x1b[H");
     let oldest = "synthetic prompt 000 PI_SENTINEL_55d0-000";
+    // Browsing alone reveals no body; Enter explicitly reads the selection.
+    pty.wait(&["Enter to read this prompt."], &[oldest]);
+    pty.key("\r");
     pty.wait(
         &[oldest],
         &[

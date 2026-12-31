@@ -10,6 +10,7 @@ use agenturm_ui::{OperationDetailKind, ReviewEditSelection};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
 
@@ -254,6 +255,20 @@ pub(crate) fn list_user_prompts(
     worker: Option<&str>,
     writer: Option<&Store>,
 ) -> Result<Vec<PromptReference>, String> {
+    list_user_prompts_cancellable(db, config, source, session, worker, writer, None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn list_user_prompts_cancellable(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+    session: &str,
+    worker: Option<&str>,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PromptReference>, String> {
+    check_preview_cancel(cancel)?;
     let opened;
     let store = if let Some(writer) = writer {
         writer
@@ -262,14 +277,140 @@ pub(crate) fn list_user_prompts(
         &opened
     };
     let registry = config.content_provider_registry();
-    agenturm_content::list_for_worker_with_registry(
+    agenturm_content::list_for_worker_with_registry_cancellable(
         &registry,
         store,
         &source_resolver(config),
         source,
         session,
         worker,
+        cancel,
     )
+}
+
+fn check_preview_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        Err("Prompt read cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Exact identity for one temporary preview result. Every component that can
+/// change authorization or retained content is part of the key.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreviewIdentity {
+    pub(crate) source: ExtensionId,
+    pub(crate) session: Option<String>,
+    pub(crate) worker: Option<String>,
+    pub(crate) event_id: String,
+    pub(crate) revision: u32,
+    pub(crate) snapshot_id: Option<ReadSnapshot>,
+    pub(crate) history_identity: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+impl PreviewIdentity {
+    pub(crate) fn of(source: &ExtensionId, selection: &PromptSelection<'_>) -> Self {
+        Self {
+            source: source.clone(),
+            session: Some(selection.session_id.to_owned()),
+            worker: selection.worker_id.map(str::to_owned),
+            event_id: selection.event_id.to_owned(),
+            revision: selection.revision,
+            snapshot_id: selection.snapshot_id,
+            history_identity: selection.history_identity.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PreviewGeneration(pub(crate) u64);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TemporaryPreview {
+    generation: PreviewGeneration,
+    grant_binding: [u8; 32],
+    text: String,
+}
+
+/// Temporary verified previews keyed to exact revision, scope, grant binding
+/// and generation. A revocation or source replacement increments the
+/// generation and removes matching entries so A -> B -> A cannot paint an old
+/// body.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub(crate) struct PreviewResults {
+    generation: PreviewGeneration,
+    entries: Vec<(PreviewIdentity, TemporaryPreview)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+impl PreviewResults {
+    pub(crate) fn generation(&self) -> PreviewGeneration {
+        self.generation
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        identity: PreviewIdentity,
+        grant_binding: [u8; 32],
+        text: String,
+    ) -> PreviewGeneration {
+        let entry = TemporaryPreview {
+            generation: self.generation,
+            grant_binding,
+            text,
+        };
+        if let Some((_, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == identity)
+        {
+            *existing = entry;
+        } else {
+            self.entries.push((identity, entry));
+        }
+        self.generation
+    }
+
+    pub(crate) fn get(
+        &self,
+        identity: &PreviewIdentity,
+        grant_binding: [u8; 32],
+        generation: PreviewGeneration,
+    ) -> Option<&str> {
+        let (_, entry) = self
+            .entries
+            .iter()
+            .find(|(candidate, _)| candidate == identity)?;
+        (entry.generation == generation
+            && entry.generation == self.generation
+            && entry.grant_binding == grant_binding)
+            .then_some(entry.text.as_str())
+    }
+
+    pub(crate) fn invalidate(&mut self) -> PreviewGeneration {
+        self.entries.clear();
+        self.generation = PreviewGeneration(self.generation.0.wrapping_add(1));
+        self.generation
+    }
+
+    pub(crate) fn revoke_source(&mut self, source: &ExtensionId) -> PreviewGeneration {
+        self.entries
+            .retain(|(identity, _)| &identity.source != source);
+        self.generation = PreviewGeneration(self.generation.0.wrapping_add(1));
+        self.generation
+    }
 }
 
 /// Sends an exact locally selected prompt after proving its source bytes.
@@ -327,15 +468,17 @@ fn reveal_prompt_selection(
     source_id: &ExtensionId,
     selection: agenturm_content::PromptSelection<'_>,
     output: &mut dyn Write,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let registry = config.content_provider_registry();
-    agenturm_content::reveal_selected_prompt_with_registry(
+    agenturm_content::reveal_selected_prompt_with_registry_cancellable(
         &registry,
         writer,
         &source_resolver(config),
         source_id,
         selection,
         output,
+        cancel,
     )
 }
 
@@ -347,8 +490,21 @@ pub(super) fn reveal_user_prompt(
     output: &mut dyn Write,
     writer: Option<&Store>,
 ) -> Result<(), String> {
+    reveal_user_prompt_cancellable(db, config, source_id, selection, output, writer, None)
+}
+
+pub(super) fn reveal_user_prompt_cancellable(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+    selection: PromptSelection<'_>,
+    output: &mut dyn Write,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        check_preview_cancel(cancel)?;
         let owned;
         let writer = if let Some(writer) = writer {
             writer
@@ -369,11 +525,12 @@ pub(super) fn reveal_user_prompt(
                 history_identity: selection.history_identity,
             },
             output,
+            cancel,
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (db, config, source_id, selection, output, writer);
+        let _ = (db, config, source_id, selection, output, writer, cancel);
         Err("Prompt preview is unavailable on this platform".into())
     }
 }
@@ -630,6 +787,7 @@ mod portable {
                         history_identity: None,
                     },
                     output,
+                    None,
                 )
             }
             _ => Err(

@@ -101,6 +101,7 @@ pub(crate) fn window(
     retained_cap: usize,
 ) -> PromptPage {
     let page = page.max(1);
+    let retained_cap = retained_cap.max(1);
     let mut references = references;
     references.sort_by(|left, right| {
         right
@@ -111,8 +112,15 @@ pub(crate) fn window(
     });
     references
         .dedup_by(|left, right| left.event_id == right.event_id && left.revision == right.revision);
+    // The adapter normally applies this bound already, but presentation paging
+    // must never return a 257th row while claiming a 256-row retained window.
+    // Newest references win; older rows are explicitly beyond retention.
+    let available = references.len();
+    let limited = available >= retained_cap;
+    if references.len() > retained_cap {
+        references.truncate(retained_cap);
+    }
     let retained = references.len();
-    let limited = retained >= retained_cap;
     let start = before.map_or(0, |cursor| {
         references
             .iter()
@@ -141,19 +149,16 @@ pub(crate) fn scoped_window(
     before: Option<&PromptCursor>,
     page: usize,
 ) -> PromptPage {
-    let limited = references.len() >= agenturm_store::MAX_PROMPT_REFERENCES;
     let references = references
         .into_iter()
         .filter(|reference| turn.is_none_or(|turn| reference.turn_id == turn))
         .collect();
-    let mut result = window(
+    window(
         references,
         before,
         page,
         agenturm_store::MAX_PROMPT_REFERENCES,
-    );
-    result.limited = limited;
-    result
+    )
 }
 
 /// Loads one prompt-history page from the exact local source.
@@ -307,6 +312,73 @@ mod tests {
         );
         assert_eq!(page.requests.len(), 2);
         assert!(!page.earlier_available());
+    }
+
+    #[test]
+    fn the_257th_oldest_request_is_explicitly_beyond_the_retained_window() {
+        let references = (0..257)
+            .map(|index| reference(index, u64::try_from(index).unwrap() + 1))
+            .collect::<Vec<_>>();
+        let first = window(references.clone(), None, 100, 256);
+        assert_eq!(first.retained, 256);
+        assert_eq!(first.retained_cap, 256);
+        assert!(first.limited);
+        assert_eq!(first.requests.len(), 100);
+        assert_eq!(first.requests[0].event_id, "event-256");
+
+        let second = window(references.clone(), first.older.as_ref(), 100, 256);
+        assert_eq!(second.requests.len(), 100);
+        assert_eq!(second.requests[0].event_id, "event-156");
+        let third = window(references, second.older.as_ref(), 100, 256);
+        assert_eq!(third.requests.len(), 56);
+        assert_eq!(third.requests[55].event_id, "event-001");
+        assert!(!third.earlier_available());
+        assert!(third.limited);
+        let retained_ids = first
+            .requests
+            .iter()
+            .chain(second.requests.iter())
+            .chain(third.requests.iter())
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>();
+        assert!(!retained_ids.contains(&"event-000"));
+        assert_eq!(retained_ids.len(), 256);
+    }
+
+    #[test]
+    fn crossing_the_100_101_page_boundary_is_lossless_in_both_directions() {
+        let references = (0..101)
+            .map(|index| reference(index, u64::try_from(index).unwrap()))
+            .collect::<Vec<_>>();
+        let first = window(references.clone(), None, 100, 256);
+        let second = window(references.clone(), first.older.as_ref(), 100, 256);
+        let forward = first
+            .requests
+            .iter()
+            .chain(second.requests.iter())
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>();
+        let expected = (0..101)
+            .rev()
+            .map(|index| format!("event-{index:03}"))
+            .collect::<Vec<_>>();
+        assert_eq!(forward, expected);
+        // Walking back from the oldest retained row to the newest uses the
+        // same sorted keys, so the boundary cannot skip or duplicate a row.
+        let mut backward = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = window(references.clone(), cursor.as_ref(), 1, 256);
+            if page.requests.is_empty() {
+                break;
+            }
+            backward.extend(page.requests.iter().map(|row| row.event_id.clone()));
+            cursor = page.older;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(backward, expected);
     }
 
     #[test]
