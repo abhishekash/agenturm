@@ -20,6 +20,7 @@ pub struct McpInventory {
     pub partial: bool,
 }
 
+#[derive(Clone, Debug)]
 pub struct OperationRow {
     pub time: String,
     pub server: Option<String>,
@@ -58,6 +59,225 @@ pub struct TraceOperationTarget {
     pub operation_id: String,
 }
 
+/// Exact session scope for one MCP calls view. `worker_id == None` means the
+/// main agent only, never every worker.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpScope {
+    pub source_id: String,
+    pub session_id: String,
+    pub worker_id: Option<String>,
+}
+
+/// One recorded MCP call shown inside a server/operation group. Result and
+/// latency belong to that call; `call_ref` is the exact retained event link
+/// required before a trace jump is offered.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpCallEntry {
+    pub time: String,
+    pub server: Option<String>,
+    pub operation: String,
+    pub result: Option<String>,
+    pub latency: Option<String>,
+    pub identity: Option<OperationIdentity>,
+    pub call_ref: Option<(String, String, u32)>,
+}
+
+#[allow(dead_code)]
+impl McpCallEntry {
+    /// Trace jump requires an exact recorded call link; a display label or a
+    /// shared operation id alone is never enough.
+    pub fn exact_call_link(&self) -> Option<&(String, String, u32)> {
+        self.call_ref.as_ref()
+    }
+}
+
+/// Calls grouped by server and operation, newest first inside each group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpCallGroup {
+    pub server: Option<String>,
+    pub operation: String,
+    pub calls: Vec<McpCallEntry>,
+}
+
+/// Observed or declared server summary. Counts are absent when no call was
+/// loaded (or no error occurred), so the UI never prints an empty zero.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpServerSummary {
+    pub server: Option<String>,
+    pub records: Option<usize>,
+    pub errors: Option<usize>,
+    pub origin: Vec<String>,
+}
+
+/// Display model for MCP calls. Calls, server inventory and search are
+/// separate collections; foreign sessions are excluded by exact scope.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct McpCalls {
+    groups: Vec<McpCallGroup>,
+    inventory: Vec<McpServerSummary>,
+    partial: bool,
+}
+
+#[allow(dead_code)]
+impl McpCalls {
+    pub fn new(
+        rows: &[OperationRow],
+        configured: Option<&McpInventory>,
+        scope: Option<&McpScope>,
+    ) -> Self {
+        let scoped: Vec<&OperationRow> = rows
+            .iter()
+            .filter(|row| match scope {
+                None => true,
+                Some(scope) => row.identity.as_ref().is_some_and(|identity| {
+                    identity.source_id == scope.source_id
+                        && identity.session_id == scope.session_id
+                        && identity.worker_id == scope.worker_id
+                }),
+            })
+            .collect();
+        let mut group_index: BTreeMap<(Option<String>, String), usize> = BTreeMap::new();
+        let mut groups: Vec<McpCallGroup> = Vec::new();
+        for row in &scoped {
+            let server = row.server.clone();
+            let operation = row.tool.clone();
+            let call = McpCallEntry {
+                time: row.time.clone(),
+                server: server.clone(),
+                operation: operation.clone(),
+                result: row.result.clone(),
+                latency: row.latency.clone(),
+                identity: row.identity.clone(),
+                call_ref: row.mcp_event.clone(),
+            };
+            let key = (server.clone(), operation.clone());
+            match group_index.get(&key) {
+                Some(&index) => groups[index].calls.push(call),
+                None => {
+                    let index = groups.len();
+                    group_index.insert(key, index);
+                    groups.push(McpCallGroup {
+                        server,
+                        operation,
+                        calls: vec![call],
+                    });
+                }
+            }
+        }
+        groups.sort_by(|left, right| {
+            left.server
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&right.server.as_deref().unwrap_or("").to_lowercase())
+                .then_with(|| {
+                    left.operation
+                        .to_lowercase()
+                        .cmp(&right.operation.to_lowercase())
+                })
+                .then_with(|| left.server.cmp(&right.server))
+                .then_with(|| left.operation.cmp(&right.operation))
+        });
+        let mut observed: BTreeMap<Option<String>, (usize, usize)> = BTreeMap::new();
+        for row in &scoped {
+            let (count, errors) = observed.entry(row.server.clone()).or_default();
+            *count += 1;
+            *errors += usize::from(matches!(row.result.as_deref(), Some("failed" | "error")));
+        }
+        let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for declaration in configured
+            .into_iter()
+            .flat_map(|inventory| &inventory.servers)
+        {
+            declared
+                .entry(declaration.name.clone())
+                .or_default()
+                .insert(format!("{} · {}", declaration.client, declaration.scope));
+        }
+        let names: BTreeSet<Option<String>> = declared
+            .keys()
+            .cloned()
+            .map(Some)
+            .chain(observed.keys().cloned())
+            .collect();
+        let inventory = names
+            .into_iter()
+            .map(|server| {
+                let counts = observed.get(&server).copied();
+                let origin = server
+                    .as_deref()
+                    .and_then(|name| declared.get(name))
+                    .map(|origins| origins.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_else(|| {
+                        if server.is_some() {
+                            vec!["Recorded on this page".into()]
+                        } else {
+                            Vec::new()
+                        }
+                    });
+                McpServerSummary {
+                    server,
+                    records: counts
+                        .map(|(records, _)| records)
+                        .filter(|count| *count > 0),
+                    errors: counts.map(|(_, errors)| errors).filter(|count| *count > 0),
+                    origin,
+                }
+            })
+            .collect();
+        Self {
+            groups,
+            inventory,
+            partial: configured.is_some_and(|inventory| inventory.partial),
+        }
+    }
+
+    pub fn groups(&self) -> &[McpCallGroup] {
+        &self.groups
+    }
+
+    pub fn calls(&self) -> impl Iterator<Item = &McpCallEntry> {
+        self.groups.iter().flat_map(|group| group.calls.iter())
+    }
+
+    /// Inventory is a separate collection, never embedded above calls.
+    pub fn inventory(&self) -> &[McpServerSummary] {
+        &self.inventory
+    }
+
+    #[allow(dead_code)]
+    pub fn partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Search matches call fields only (server, operation, result, latency,
+    /// time); inventory origins are not call content.
+    pub fn search(&self, query: &str) -> Vec<&McpCallEntry> {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|word| word.to_lowercase())
+            .collect();
+        if words.is_empty() {
+            return self.calls().collect();
+        }
+        self.calls()
+            .filter(|call| {
+                let text = format!(
+                    "{} {} {} {} {}",
+                    call.server.as_deref().unwrap_or(""),
+                    call.operation,
+                    call.result.as_deref().unwrap_or(""),
+                    call.latency.as_deref().unwrap_or(""),
+                    call.time
+                )
+                .to_lowercase();
+                words.iter().all(|word| text.contains(word))
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Browser {
     panes: BTreeMap<ExtensionId, OperationList>,
 }
@@ -94,15 +314,33 @@ impl Browser {
                     rows.reverse();
                     let selection =
                         TableState::default().with_selected((!rows.is_empty()).then_some(0));
-                    let inventory = matches!(
-                        id.as_str(),
-                        "app.workspace-mcp" | "app.session-mcp" | "app.turn-mcp"
-                    )
-                    .then(|| ServerInventory::new(&rows, inventory.as_ref()));
-                    let inventory_open = rows.is_empty()
-                        && inventory
-                            .as_ref()
-                            .is_some_and(|inventory| !inventory.rows.is_empty());
+                    // A session MCP view with zero recorded calls stays an
+                    // empty call list: it never borrows configured global
+                    // server scopes from another context.
+                    let show_inventory = match id.as_str() {
+                        "app.workspace-mcp" | "app.turn-mcp" => true,
+                        "app.session-mcp" => !rows.is_empty(),
+                        _ => false,
+                    };
+                    let inventory =
+                        show_inventory.then(|| ServerInventory::new(&rows, inventory.as_ref()));
+                    let inventory_open = false;
+                    if inventory.is_some() {
+                        // Group calls by server and operation while keeping the
+                        // newest call first inside each group. Inventory is
+                        // never auto-shown above the call list.
+                        rows.sort_by(|left, right| {
+                            let key = |row: &OperationRow| {
+                                (
+                                    row.server.as_deref().unwrap_or("").to_lowercase(),
+                                    row.tool.to_lowercase(),
+                                    row.server.clone().unwrap_or_default(),
+                                    row.tool.clone(),
+                                )
+                            };
+                            key(left).cmp(&key(right))
+                        });
+                    }
                     (
                         id,
                         OperationList {
@@ -243,23 +481,23 @@ impl OperationList {
     }
 
     pub(super) fn key_hint(&self) -> &'static str {
+        let exact_call = self
+            .selected_row()
+            .is_some_and(|row| row.mcp_event.is_some());
         if let Some(keys) = self.search.keys() {
             keys
         } else if self.inventory_open {
             "↑↓ servers · i calls · Esc back · ←→ views"
-        } else if self.expanded
-            && self.inventory.is_some()
-            && self
-                .selected_row()
-                .is_some_and(|row| row.mcp_event.is_some())
-        {
+        } else if self.expanded && self.inventory.is_some() && exact_call {
             "# references · t traces · m payload · Esc back"
         } else if self.expanded {
             "# references · ↑↓ scroll · Esc back"
         } else if self.rows.is_empty() && self.inventory.is_some() {
             "/ search · i servers · Esc back"
-        } else if self.inventory.is_some() {
+        } else if self.inventory.is_some() && exact_call {
             "/ search · f server · i inventory · Enter inspect · t trace"
+        } else if self.inventory.is_some() {
+            "/ search · f server · i inventory · Enter inspect"
         } else if self.search.active() {
             "↑↓ select · / edit filter · Esc clear · Enter inspect"
         } else {
@@ -357,7 +595,12 @@ impl OperationList {
                 return inventory.key(key);
             }
         }
-        if !self.expanded && !self.is_mcp() && self.search.active() && key == KeyCode::Esc {
+        if !self.expanded
+            && self.search.active()
+            && !self.search.editing()
+            && !self.retained_search
+            && key == KeyCode::Esc
+        {
             self.search = Filter::default();
             self.apply_filters();
             return true;
@@ -374,6 +617,7 @@ impl OperationList {
         }
         if key == KeyCode::Char('f')
             && !self.expanded
+            && self.is_mcp()
             && (!self.servers.is_empty() || self.server_filter.is_some())
         {
             let next = self.server_filter.as_ref().map_or(0, |current| {
@@ -419,74 +663,9 @@ impl OperationList {
             inventory.draw(frame, area);
             return;
         }
-        let content = if !self.expanded
-            && self.inventory.is_some()
-            && area.height >= 19
-            && area.width >= 96
-            && let Some(inventory) = self
-                .inventory
-                .as_mut()
-                .filter(|inventory| !inventory.rows.is_empty())
-        {
-            let [preview, calls] = Layout::vertical([
-                Constraint::Length((inventory.rows.len() as u16 + 3).min(6)),
-                Constraint::Min(1),
-            ])
-            .areas(area);
-            inventory.draw_table(frame, preview, false);
-            calls
-        } else if !self.expanded
-            && self.inventory.is_none()
-            && !self.servers.is_empty()
-            && area.height >= 19
-        {
-            let [inventory, note, content] = Layout::vertical([
-                Constraint::Length((self.servers.len() as u16 + 3).min(7)),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .areas(area);
-            let rows = self.servers.iter().enumerate().map(|(index, server)| {
-                let calls = self
-                    .rows
-                    .iter()
-                    .filter(|row| row.server.as_ref() == Some(server));
-                let count = calls.clone().count();
-                let errors = calls
-                    .filter(|row| matches!(row.result.as_deref(), Some("failed" | "error")))
-                    .count();
-                let style = if self.server_filter.as_ref() == Some(server) {
-                    selection_style()
-                } else {
-                    theme::row(index)
-                };
-                Row::new([visible_text(server), count.to_string(), errors.to_string()]).style(style)
-            });
-            frame.render_widget(
-                Table::new(
-                    rows,
-                    [
-                        Constraint::Fill(1),
-                        Constraint::Length(7),
-                        Constraint::Length(13),
-                    ],
-                )
-                .header(
-                    Row::new(["Observed server", "Records", "Error records"])
-                        .style(heading_style()),
-                )
-                .block(panel(" MCP servers on this page · f filter ")),
-                inventory,
-            );
-            frame.render_widget(
-                Paragraph::new("Counts are records · one invocation can have several")
-                    .style(theme::muted()),
-                note,
-            );
-            content
-        } else {
-            area
-        };
+        // Inventory is separate: it renders only when explicitly opened with
+        // `i`. Calls views never embed an unrelated server sidebar above rows.
+        let content = area;
         let content = if !self.expanded
             && let Some(field) = self.search.field(
                 if self.is_mcp() {
@@ -513,20 +692,16 @@ impl OperationList {
             (content, Rect::default())
         };
         if !list.is_empty() {
-            let filter = if self.servers.is_empty() && self.server_filter.is_none() {
-                String::new()
-            } else {
-                let server = self.server_filter.as_deref().unwrap_or("All servers");
-                format!(" · f {}", visible_text(server))
-            };
-            let block = panel(format!(
-                " {title} · {}{} on page{}{} ",
-                self.visible.len(),
-                if self.inventory.is_some() {
-                    " records"
+            let filter =
+                if !self.is_mcp() || (self.servers.is_empty() && self.server_filter.is_none()) {
+                    String::new()
                 } else {
-                    ""
-                },
+                    let server = self.server_filter.as_deref().unwrap_or("All servers");
+                    format!(" · f {}", visible_text(server))
+                };
+            let block = panel(format!(
+                " {title} · {} on page{}{} ",
+                self.visible.len(),
                 if self.inventory.is_some() {
                     " · i servers"
                 } else {
@@ -541,8 +716,10 @@ impl OperationList {
                     "No MCP calls recorded on this page."
                 } else if self.rows.is_empty() {
                     "No recorded operations on this page"
+                } else if self.is_mcp() {
+                    "No matching MCP calls on this page · Esc clears filter"
                 } else {
-                    "No matching operations on this page"
+                    "No matching operations on this page · Esc clears filter"
                 };
                 frame.render_widget(Paragraph::new(empty).block(block), list);
             } else {
@@ -631,22 +808,8 @@ impl OperationList {
                 Span::raw(visible_text(value)),
             ]));
         }
-        let has_worker = row
-            .identity
-            .as_ref()
-            .is_some_and(|id| id.worker_id.is_some());
-        if has_worker {
-            lines.push(Line::from("Worker    Recorded worker"));
-        }
-        let detail_note = if row.mcp_event.is_some() {
-            "Target    Call arguments not shown"
-        } else {
-            "Detail    Exact tool and target not shown"
-        };
-        lines.push(Line::from(detail_note));
-        if self.is_mcp() && row.mcp_event.is_some() {
-            lines.push(Line::from("t checks for a linked trace"));
-        }
+        // Conditional fields only: absent server, latency, worker or exact
+        // call link produce no placeholder rows or static warnings.
         if self.references {
             lines.push(Line::styled("Technical references", heading_style()));
             if let Some((source, event, revision)) = &row.mcp_event {
@@ -813,18 +976,24 @@ impl ServerInventory {
         let [table, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(area);
         self.draw_table(frame, table, true);
-        let origin = self
-            .selection
-            .selected()
-            .and_then(|index| self.rows.get(index))
-            .map(|row| {
-                format!(
-                    "{} · {}",
-                    visible_text(row.name()),
-                    visible_text(&row.provenance())
-                )
-            })
-            .unwrap_or_default();
+        let compact = area.width < 96;
+        let origin = if compact {
+            self.selection
+                .selected()
+                .and_then(|index| self.rows.get(index))
+                .map(|row| {
+                    format!(
+                        "{} · {}",
+                        visible_text(row.name()),
+                        visible_text(&row.provenance())
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            // The origin column already shows provenance at wide sizes; never
+            // repeat the same origin in a footer line.
+            String::new()
+        };
         let coverage = if self.partial {
             "Partial configuration · counts are loaded records"
         } else {
@@ -868,7 +1037,16 @@ impl ServerInventory {
             }
             let counts = row.counts.map_or_else(
                 || ("—".to_owned(), "—".to_owned()),
-                |(calls, errors)| (calls.to_string(), errors.to_string()),
+                |(calls, errors)| {
+                    (
+                        calls.to_string(),
+                        if errors == 0 {
+                            "—".to_owned()
+                        } else {
+                            errors.to_string()
+                        },
+                    )
+                },
             );
             cells.push(Cell::from(Line::from(counts.0).right_aligned()));
             cells.push(Cell::from(Line::from(counts.1).right_aligned()));
@@ -1022,7 +1200,7 @@ mod tests {
 
     #[test]
     fn filter_expand_and_return_keep_the_selected_occurrence() {
-        let id = ExtensionId::parse("test.operations").unwrap();
+        let id = ExtensionId::parse("app.workspace-mcp").unwrap();
         let rows = ["a", "b", "a"]
             .into_iter()
             .enumerate()
@@ -1042,13 +1220,15 @@ mod tests {
         let list = browser.panes.get_mut(&id).unwrap();
         assert!(list.key(KeyCode::Char('f')));
         assert_eq!(list.visible.len(), 2);
-        assert!(list.key(KeyCode::Down));
         assert_eq!(list.selected_row().unwrap().tool, "tool-0");
+        assert!(list.key(KeyCode::Down));
+        let selected = list.selected_row().unwrap().tool.clone();
         assert!(list.key(KeyCode::Enter));
         assert!(list.key(KeyCode::Down));
         assert!(list.key(KeyCode::Esc));
-        assert_eq!(list.selected_row().unwrap().tool, "tool-0");
+        assert_eq!(list.selected_row().unwrap().tool, selected);
         assert!(list.key(KeyCode::Char('f')));
+        assert_eq!(list.visible.len(), 1);
         assert_eq!(list.selected_row().unwrap().tool, "tool-1");
         assert!(list.key(KeyCode::Char('f')));
         assert_eq!(list.visible.len(), 3);
@@ -1088,14 +1268,15 @@ mod tests {
                 assert!(list.key(KeyCode::Enter));
             }
             let text = draw(list);
-            for fact in [
-                "search",
-                "12:34:56",
-                "failed",
-                "tools/call",
-                "Call arguments not shown",
-            ] {
+            for fact in ["search", "12:34:56", "failed", "tools/call"] {
                 assert!(text.contains(fact), "{text}");
+            }
+            for removed in [
+                "Call arguments not shown",
+                "Exact tool and target not shown",
+                "Recorded worker",
+            ] {
+                assert!(!text.contains(removed), "static warning remained: {text}");
             }
             assert!(!text.contains(key) && !text.contains("exact-event"));
         }
@@ -1200,7 +1381,8 @@ mod tests {
         assert!(!screen.contains("Unreported"));
         assert!(!screen.contains("Worker"));
         assert!(screen.contains("Filter page"));
-        assert!(screen.contains("Exact tool and target not shown"));
+        assert!(!screen.contains("Exact tool and target not shown"));
+        assert!(!screen.contains("Observed server"));
         let next_rows = ["tool-check", "tool-other"]
             .into_iter()
             .map(|tool| OperationRow {
@@ -1227,8 +1409,8 @@ mod tests {
     }
 
     #[test]
-    fn secondary_server_sidebar_uses_record_counts_at_wide_sizes() {
-        let pane = ExtensionId::parse("app.workspace-operations").unwrap();
+    fn secondary_server_sidebar_is_not_repeated_above_operations_or_mcp_calls() {
+        let operations = ExtensionId::parse("app.workspace-operations").unwrap();
         let rows = [
             ("github", "search_code", "started"),
             ("github", "search_code", "failed"),
@@ -1246,40 +1428,43 @@ mod tests {
             mcp_event: None,
             identity: None,
         })
-        .collect();
-        let mut browser = Browser::new([(pane.clone(), rows)].into(), None);
-        let list = browser.panes.get_mut(&pane).unwrap();
-        assert!(list.inventory.is_none() && !list.servers.is_empty());
-        for (width, height) in [(120, 30), (120, 36)] {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| list.draw(frame, frame.area(), "Operations"))
-                .unwrap();
-            let screen = terminal.backend().to_string();
-            for text in [
-                "Observed server",
-                "Records",
-                "Error records",
-                "Counts are records · one invocation can have several",
-            ] {
-                assert!(
-                    screen.contains(text),
-                    "missing {text} at {width}×{height}:\n{screen}"
-                );
+        .collect::<Vec<_>>();
+        let mut browser = Browser::new(
+            [
+                (operations.clone(), rows.clone()),
+                (ExtensionId::parse("app.workspace-mcp").unwrap(), rows),
+            ]
+            .into(),
+            None,
+        );
+        for (id, title) in [
+            (operations, "Operations"),
+            (ExtensionId::parse("app.workspace-mcp").unwrap(), "MCP"),
+        ] {
+            let list = browser.panes.get_mut(&id).unwrap();
+            for (width, height) in [(120, 30), (120, 36)] {
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                        .unwrap();
+                terminal
+                    .draw(|frame| list.draw(frame, frame.area(), title))
+                    .unwrap();
+                let screen = terminal.backend().to_string();
+                for absent in [
+                    "Observed server",
+                    "MCP servers on this page",
+                    "Counts are records",
+                    "Records",
+                    "Error records",
+                ] {
+                    assert!(
+                        !screen.contains(absent),
+                        "repeated inventory {absent} at {width}×{height}:\n{screen}"
+                    );
+                }
+                assert!(screen.contains("search_code"), "{screen}");
+                assert!(screen.contains("lookup"), "{screen}");
             }
-            assert!(
-                screen.lines().any(|line| {
-                    line.contains("github")
-                        && line
-                            .trim_matches('"')
-                            .split_whitespace()
-                            .rev()
-                            .take(2)
-                            .eq(["1", "2"])
-                }),
-                "{width}×{height}:\n{screen}"
-            );
         }
     }
 
@@ -1432,5 +1617,258 @@ mod tests {
             assert!(display.contains("No matching retained calls on this page"));
             assert!(display.contains("Search retained MCP"));
         }
+    }
+
+    fn scoped_call(
+        session: &str,
+        server: Option<&str>,
+        tool: &str,
+        result: &str,
+        latency: Option<&str>,
+        event: Option<&str>,
+    ) -> OperationRow {
+        OperationRow {
+            time: "2026-12-31 14:37:22Z".into(),
+            server: server.map(str::to_owned),
+            tool: tool.into(),
+            result: Some(result.into()),
+            latency: latency.map(str::to_owned),
+            activity: Vec::new(),
+            evidence: Vec::new(),
+            mcp_event: event.map(|event| ("harness.codex".into(), event.into(), 0)),
+            identity: Some(OperationIdentity {
+                source_id: "harness.codex".into(),
+                session_id: session.into(),
+                worker_id: None,
+                turn_id: Some("turn-1".into()),
+                operation_id: format!("call-{tool}-{event:?}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn mcp_groups_calls_by_server_and_operation_with_result_latency_and_exact_link() {
+        let scope = McpScope {
+            source_id: "harness.codex".into(),
+            session_id: "session-a".into(),
+            worker_id: None,
+        };
+        let rows = vec![
+            scoped_call(
+                "session-a",
+                Some("github"),
+                "search_code",
+                "started",
+                None,
+                Some("event-start"),
+            ),
+            scoped_call(
+                "session-a",
+                Some("github"),
+                "search_code",
+                "failed",
+                Some("420 ms"),
+                Some("event-failed"),
+            ),
+            scoped_call(
+                "session-a",
+                Some("docs"),
+                "lookup",
+                "succeeded",
+                Some("12 ms"),
+                Some("event-docs"),
+            ),
+            // Foreign session and unscoped row must not enter this view.
+            scoped_call(
+                "session-b",
+                Some("github"),
+                "search_code",
+                "failed",
+                Some("1 ms"),
+                Some("event-foreign"),
+            ),
+        ];
+        let configured = McpInventory {
+            servers: vec![ConfiguredMcpServer {
+                name: "github".into(),
+                client: "Codex".into(),
+                scope: "User".into(),
+                enabled: None,
+            }],
+            partial: false,
+        };
+        let calls = McpCalls::new(&rows, Some(&configured), Some(&scope));
+        let groups: Vec<_> = calls
+            .groups()
+            .iter()
+            .map(|group| {
+                (
+                    group.server.as_deref(),
+                    group.operation.as_str(),
+                    group
+                        .calls
+                        .iter()
+                        .map(|call| {
+                            (
+                                call.result.as_deref(),
+                                call.latency.as_deref(),
+                                call.exact_call_link().map(|link| link.1.as_str()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    Some("docs"),
+                    "lookup",
+                    vec![(Some("succeeded"), Some("12 ms"), Some("event-docs"))]
+                ),
+                (
+                    Some("github"),
+                    "search_code",
+                    vec![
+                        (Some("started"), None, Some("event-start")),
+                        (Some("failed"), Some("420 ms"), Some("event-failed")),
+                    ]
+                ),
+            ]
+        );
+        // Inventory is a separate collection; counts come only from scoped
+        // calls and empty error counts stay absent rather than zero.
+        let inventory: Vec<_> = calls
+            .inventory()
+            .iter()
+            .map(|server| {
+                (
+                    server.server.as_deref(),
+                    server.records,
+                    server.errors,
+                    server.origin.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            inventory,
+            [
+                (
+                    Some("docs"),
+                    1.into(),
+                    None,
+                    vec!["Recorded on this page".to_owned()]
+                ),
+                (
+                    Some("github"),
+                    2.into(),
+                    Some(1),
+                    vec!["Codex · User".to_owned()]
+                ),
+            ]
+        );
+        // Search matches call fields only, never the inventory origin.
+        assert_eq!(calls.search("github failed").len(), 1);
+        assert_eq!(
+            calls.search("github failed")[0].latency.as_deref(),
+            Some("420 ms")
+        );
+        assert!(calls.search("Codex User").is_empty());
+        assert!(calls.search("event-foreign").is_empty());
+        // Exact trace link requires a retained call event; calls without it
+        // offer no trace jump.
+        let unlinked = scoped_call("session-a", Some("docs"), "lookup", "failed", None, None);
+        let unlinked = McpCalls::new(&[unlinked], None, Some(&scope));
+        assert!(unlinked.calls().next().unwrap().exact_call_link().is_none());
+    }
+
+    #[test]
+    fn mcp_empty_session_has_no_foreign_calls_and_inventory_repeats_no_origin_or_zero() {
+        let scope = McpScope {
+            source_id: "harness.codex".into(),
+            session_id: "session-empty".into(),
+            worker_id: None,
+        };
+        let mut foreign = scoped_call(
+            "session-other",
+            Some("github"),
+            "search_code",
+            "failed",
+            Some("9 ms"),
+            Some("event-foreign"),
+        );
+        let mut unscoped = foreign.clone();
+        unscoped.identity = None;
+        unscoped.mcp_event = None;
+        if let Some(identity) = foreign.identity.as_mut() {
+            identity.operation_id = "foreign".into();
+        }
+        let configured = McpInventory {
+            servers: vec![ConfiguredMcpServer {
+                name: "github".into(),
+                client: "Codex".into(),
+                scope: "User".into(),
+                enabled: None,
+            }],
+            partial: false,
+        };
+        let calls = McpCalls::new(&[foreign, unscoped], Some(&configured), Some(&scope));
+        assert!(calls.groups().is_empty());
+        assert!(calls.calls().next().is_none());
+        assert!(calls.search("github").is_empty());
+        let inventory = calls.inventory();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].server.as_deref(), Some("github"));
+        assert_eq!(inventory[0].records, None);
+        assert_eq!(inventory[0].errors, None);
+        assert_eq!(inventory[0].origin, ["Codex · User"]);
+
+        // Render inventory at wide width: origin appears once (column), no
+        // repeated footer origin, and no "0" error count for an observed
+        // server with no failures.
+        let rows = vec![scoped_call(
+            "session-empty",
+            Some("github"),
+            "search_code",
+            "succeeded",
+            Some("7 ms"),
+            Some("event-ok"),
+        )];
+        let inventory_model = McpInventory {
+            servers: Vec::new(),
+            partial: false,
+        };
+        let mut browser = Browser::new(
+            [(ExtensionId::parse("app.workspace-mcp").unwrap(), rows)].into(),
+            Some(inventory_model),
+        );
+        let list = browser
+            .panes
+            .get_mut(&ExtensionId::parse("app.workspace-mcp").unwrap())
+            .unwrap();
+        assert!(list.key(KeyCode::Char('i')));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| list.draw(frame, frame.area(), "MCP"))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Recorded on this page"));
+        assert_eq!(
+            screen.matches("Recorded on this page").count(),
+            1,
+            "{screen}"
+        );
+        assert!(
+            !screen.lines().any(|line| {
+                line.trim_matches('"')
+                    .split_whitespace()
+                    .rev()
+                    .take(2)
+                    .eq(["0", "1"])
+            }),
+            "zero error count shown: {screen}"
+        );
     }
 }
