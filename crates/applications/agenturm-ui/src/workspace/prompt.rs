@@ -3729,7 +3729,7 @@ mod tests {
         };
         navigator.fail_read("denied source".into());
         assert!(!navigator.reader_open());
-        assert!(navigator.read_pending() == false);
+        assert!(!navigator.read_pending());
         assert!(navigator.bodies.is_empty());
         let framed = draw(&mut navigator, 120, 32);
         assert!(framed.contains("denied source"));

@@ -32,10 +32,5 @@ mod tests {
         };
         assert!(rows.is_empty());
         assert!(next.is_none());
-        assert!(agenturm_ui::metric_history::METRIC_PAGE_SIZE > 0);
-        assert!(
-            agenturm_ui::metric_history::METRIC_PAGE_SIZE
-                <= agenturm_kernel::retained_history::MAX_METRIC_HISTORY_PAGE
-        );
     }
 }

@@ -780,6 +780,7 @@ mod tests {
         assert_eq!(incident.id(), page.incidents[0].id());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_event(
         id: &str,
         at: u64,

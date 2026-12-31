@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn links_exact_request_and_later_transitive_checks_only_within_same_worker_and_turn() {
-        let rows = vec![
+        let rows = [
             obs(
                 "request",
                 Some("worker-a"),
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn links_later_exact_check_and_never_crosses_workers_on_the_same_path() {
-        let rows = vec![
+        let rows = [
             obs(
                 "request-a",
                 Some("worker-a"),

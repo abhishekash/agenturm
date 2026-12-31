@@ -1010,7 +1010,12 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             let output = entry.output_field();
             details.push(metric(output.label, output.value));
         }
-        WorkLogAction::Check => {}
+        WorkLogAction::Check => {
+            if let Some(category) = &entry.check_category {
+                details.push(metric("Check", category.clone()));
+            }
+            details.push(metric("Recorded result", entry.result.label()));
+        }
         WorkLogAction::Mcp => {
             if let Some(server) = &entry.mcp_server {
                 details.push(metric("Server", server.clone()));
@@ -3061,11 +3066,7 @@ mod tests {
         assert_eq!((started, failures, successes), (2, 1, 1));
         for entry in &projected.entries {
             assert_eq!(entry.id.operation_id.as_deref(), Some("call-same"));
-            if entry.result == WorkLogResult::Started {
-                assert!(entry.id.result.is_none());
-            } else {
-                assert!(entry.id.result.is_none());
-            }
+            assert!(entry.id.result.is_none());
         }
     }
 

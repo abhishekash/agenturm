@@ -255,7 +255,7 @@ fn facts_report_counts_and_digest_never_become_paths_or_line_totals() {
 #[test]
 fn facts_latest_revision_wins_and_tool_result_pairs_by_exact_operation() {
     let base_identity = identity(Some(WORKER), TURN, "op-write");
-    let observations = vec![
+    let observations = [
         Observation {
             harness_id: ExtensionId::parse(SOURCE).unwrap(),
             event_id: "edit".into(),

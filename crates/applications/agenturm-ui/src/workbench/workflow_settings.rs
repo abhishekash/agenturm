@@ -553,7 +553,6 @@ mod tests {
                 usd_nanos: 2_500_000_000,
                 duration_ns: 5 * MINUTE_NS,
             },
-            ..Default::default()
         };
         let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
         let mut settings = Settings::new(Box::new(base), authority.clone());

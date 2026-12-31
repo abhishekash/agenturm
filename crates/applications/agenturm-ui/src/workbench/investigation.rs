@@ -539,13 +539,17 @@ impl Investigation {
             self.references = Some(scroll.min(max_scroll));
             return;
         }
+        let kind = self.kind;
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(4),
+            Constraint::Length(if kind == InvestigationKind::Failures {
+                5
+            } else {
+                4
+            }),
             Constraint::Min(1),
             Constraint::Length(3),
         ])
         .areas(area);
-        let kind = self.kind;
         let scope = if !kind.is_private() && self.all_sources {
             "All authorized sources".to_owned()
         } else if let Some(owner) = &self.owner {
@@ -731,7 +735,9 @@ impl Investigation {
             ]
         };
         frame.render_widget(
-            Paragraph::new(header_lines).style(surface(theme::palette().surface)),
+            Paragraph::new(header_lines)
+                .wrap(Wrap { trim: true })
+                .style(surface(theme::palette().surface)),
             header,
         );
         let failure_mode = kind == InvestigationKind::Failures;

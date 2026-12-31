@@ -198,7 +198,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Home", [], "No open requests", "For review", "Working")
         sample("Exact-turn review", ["j", "\r"], "Review · exact turn", "Tool")
         roster()
-        sample("Workspace work log", "2", "Work log", "User request", "Action")
+        sample("Workspace work log", "2", "Work log", "Action", "Result")
         sample(
             "Work log entry", "\r", "Selected operation", "All agents"
         )

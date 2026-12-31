@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn group_observation_projection_keeps_unknown_paths_as_edit_activity_and_preserves_attempts() {
-        let rows = vec![
+        let rows = [
             observation(
                 "edit-1",
                 Some("worker-1"),

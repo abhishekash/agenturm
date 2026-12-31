@@ -1298,6 +1298,7 @@ impl HistoryView {
         if matches!(
             selection,
             HistorySelection::Session(_, SessionView::Activity)
+                | HistorySelection::All(WorkspaceView::Activity)
         ) {
             page.ui.select_latest_action();
         }
@@ -2287,6 +2288,7 @@ impl Workspace {
                 if matches!(
                     next.selection,
                     HistorySelection::Session(_, SessionView::Activity)
+                        | HistorySelection::All(WorkspaceView::Activity)
                 ) {
                     next.page.ui.select_latest_action();
                 }
@@ -17037,7 +17039,7 @@ mod workspace_overview_tests {
     #[test]
     fn workspace_overview_groups_by_project_and_links_exact_runs() {
         let (mut workspace, sender, receiver) = overview_fixture();
-        let mut terminal = terminal_render(&mut workspace, 120, 36);
+        let terminal = terminal_render(&mut workspace, 120, 36);
         assert!(terminal.contains("Workspace overview"), "{terminal}");
         assert!(terminal.contains("Needs you"), "{terminal}");
         assert!(terminal.contains("Failure"), "{terminal}");

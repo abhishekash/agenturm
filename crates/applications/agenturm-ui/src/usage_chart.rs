@@ -2108,9 +2108,7 @@ mod tests {
             start_unix_ns: 0,
             combined: agenturm_kernel::retained_history::CombinedUsageTotals {
                 tokens: UsageTotals {
-                    reports: (index == 0 || index == 1 || index == 3)
-                        .then_some(1)
-                        .unwrap_or(0),
+                    reports: if matches!(index, 0 | 1 | 3) { 1 } else { 0 },
                     input_tokens: match index {
                         0 => Some("5".into()),
                         1 => Some("6".into()),
@@ -2717,6 +2715,7 @@ mod tests {
         assert!(!screen.contains("Session summary"));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ranking_record(
         project: Option<&str>,
         source: &str,

@@ -297,15 +297,29 @@ pub(super) fn scan(
     {
         return Err("Failure cursor belongs to another reader; restart the search".into());
     }
-    let page = match (projected, turn) {
-        (Some(page), _) => page,
-        (None, Some(turn)) => history.query_worker_turn_observations(&query, turn, worker)?,
-        (None, None) => history.query_observations(&query)?,
+    let (page, incident_page) = match (projected, turn) {
+        (Some(page), None) => {
+            let raw = history.query_observations(&query)?;
+            (page, Some(raw))
+        }
+        (Some(page), Some(_)) => (page, None),
+        (None, Some(turn)) => (
+            history.query_worker_turn_observations(&query, turn, worker)?,
+            None,
+        ),
+        (None, None) => (history.query_observations(&query)?, None),
     };
     if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
         return Err("Failure reader returned a different snapshot".into());
     }
-    visit_page(&page.observations, page.has_more, page.snapshot_id);
+    if let Some(raw) = &incident_page {
+        if raw.snapshot_id != page.snapshot_id {
+            return Err("Failure reader returned a different snapshot".into());
+        }
+        visit_page(&raw.observations, raw.has_more, raw.snapshot_id);
+    } else {
+        visit_page(&page.observations, page.has_more, page.snapshot_id);
+    }
     let mut matched = 0;
     for row in page.observations.iter().rev() {
         let Some((kind, result, category)) = Kind::classify(&row.kind) else {
