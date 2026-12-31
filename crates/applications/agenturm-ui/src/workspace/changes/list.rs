@@ -30,6 +30,7 @@ pub enum ChangeOperation {
     Checkout,
     Commit,
     WorkspaceRevision,
+    Multiple,
     Unknown,
 }
 
@@ -49,6 +50,7 @@ impl ChangeOperation {
             Self::Checkout => "Checkout",
             Self::Commit => "Commit",
             Self::WorkspaceRevision => "Workspace revision",
+            Self::Multiple => "Multiple recorded operations",
             Self::Unknown => "Action not captured",
         }
     }
@@ -110,8 +112,39 @@ impl ChangeRow {
     pub fn path_label(&self) -> String {
         match self.path.as_deref().filter(|path| !path.trim().is_empty()) {
             Some(path) => path.to_owned(),
-            None => "Edit activity · path not captured".to_owned(),
+            None => match self.operation {
+                ChangeOperation::Commit => "Commit metadata · no file path".to_owned(),
+                ChangeOperation::Checkout => "Checkout activity · no file path".to_owned(),
+                ChangeOperation::WorkspaceRevision => {
+                    "Workspace revision · no file path".to_owned()
+                }
+                ChangeOperation::Read => "Read activity · no file path".to_owned(),
+                _ => "Edit activity · path not captured".to_owned(),
+            },
         }
+    }
+
+    /// Exact technical attribution for the References (`#`) toggle. Ordinary
+    /// details carry only safe role labels.
+    pub fn reference_rows(&self) -> Vec<(&'static str, String)> {
+        let mut rows = vec![
+            ("Source", self.scope.source.clone()),
+            ("Session", self.scope.session.clone()),
+        ];
+        if let Some(worker) = self.scope.worker.as_deref() {
+            rows.push(("Worker", worker.to_owned()));
+        }
+        for (index, attempt) in self.attempts.iter().enumerate() {
+            rows.push((
+                if index == 0 {
+                    "Attempt"
+                } else {
+                    "Attempt (continued)"
+                },
+                attempt.clone(),
+            ));
+        }
+        rows
     }
 
     pub fn detail_rows(&self) -> Vec<(&'static str, String)> {
@@ -399,6 +432,62 @@ mod tests {
         assert_eq!(
             labels.get("d").map(String::as_str),
             Some("Edit activity · path not captured")
+        );
+    }
+
+    #[test]
+    fn list_scope_attribution_uses_safe_labels_and_keeps_exact_keys_in_references() {
+        let row = ChangeRow {
+            id: "worker-row".into(),
+            scope: ChangeScope {
+                source: "legacy.source".into(),
+                session: "session-list".into(),
+                worker: Some("worker-7".into()),
+            },
+            path: Some("src/lib.rs".into()),
+            operation: ChangeOperation::Edit,
+            line_delta: None,
+            attempts: vec!["event-1:0".into(), "event-2:1".into()],
+            rename: None,
+        };
+        let details = row.detail_rows();
+        assert!(
+            details
+                .iter()
+                .any(|(label, value)| *label == "Scope" && value == "Worker")
+        );
+        assert!(!details.iter().any(|(_, value)| value.contains("worker-7")));
+        let references = row.reference_rows();
+        assert!(references.contains(&("Source", "legacy.source".into())));
+        assert!(references.contains(&("Session", "session-list".into())));
+        assert!(references.contains(&("Worker", "worker-7".into())));
+        assert!(references.contains(&("Attempt", "event-1:0".into())));
+        assert!(
+            references
+                .iter()
+                .any(|(label, value)| *label == "Attempt (continued)" && value == "event-2:1")
+        );
+    }
+
+    #[test]
+    fn list_commit_and_checkout_rows_without_paths_do_not_claim_edit_activity() {
+        let commit = row("commit", None, None, ChangeOperation::Commit, None);
+        assert_eq!(commit.path_label(), "Commit metadata · no file path");
+        let checkout = row("checkout", None, None, ChangeOperation::Checkout, None);
+        assert_eq!(checkout.path_label(), "Checkout activity · no file path");
+        let workspace = row(
+            "workspace",
+            None,
+            None,
+            ChangeOperation::WorkspaceRevision,
+            None,
+        );
+        assert_eq!(workspace.path_label(), "Workspace revision · no file path");
+        let edit = row("edit", None, None, ChangeOperation::ReportedEdit, None);
+        assert_eq!(edit.path_label(), "Edit activity · path not captured");
+        assert_eq!(
+            ChangeOperation::Multiple.label(),
+            "Multiple recorded operations"
         );
     }
 

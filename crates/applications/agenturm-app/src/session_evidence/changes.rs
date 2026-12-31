@@ -12,3 +12,4 @@ pub(crate) mod diff;
 pub(crate) mod facts;
 pub(crate) mod group;
 pub(crate) mod links;
+pub(crate) mod projection;

@@ -305,6 +305,25 @@ impl DiffView {
         format!("{} · {}", self.original_source_label, path)
     }
 
+    /// Plain lines ready for a modal/inspector renderer: header preserves the
+    /// original source label, authorized lines retain context/add/remove
+    /// markers, and fallback lines show only the safe specific message.
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut rendered = vec![self.display_header()];
+        match &self.state {
+            DiffState::Authorized { lines, note } => {
+                rendered.extend(lines.iter().map(|line| line.text.clone()));
+                if let Some(note) = note {
+                    rendered.push(format!("Note: {note}"));
+                }
+            }
+            DiffState::Fallback(fallback) => {
+                rendered.push(format!("{}: {}", fallback.label(), fallback.message()));
+            }
+        }
+        rendered
+    }
+
     /// Count a line delta only when a unified diff hunk and its context/add/
     /// remove lines are present and the verified detail was not truncated.
     /// Content-only or truncated details stay `None`; no total is invented.
@@ -536,6 +555,39 @@ mod tests {
     }
 
     #[test]
+    fn diff_multiple_context_hunks_resolve_header_path_and_count_only_proven_lines() {
+        let text = "Updated src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n@@ -10,2 +10,3 @@\n-old two\n+new two\n+added\n context two\n";
+        let view = DiffView::from_authorized_text(LABEL, None, text);
+        assert_eq!(view.fallback_reason(), None);
+        assert_eq!(view.path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(
+            view.lines()
+                .iter()
+                .filter(|line| line.kind == DiffLineKind::HunkHeader)
+                .count(),
+            2
+        );
+        assert_eq!(
+            view.lines()
+                .iter()
+                .filter(|line| line.kind == DiffLineKind::Context)
+                .count(),
+            2
+        );
+        assert_eq!(
+            view.proven_line_delta(),
+            Some(super::super::list::LineDelta {
+                added: 3,
+                removed: 2
+            })
+        );
+        // A different selected path rejects the whole view; no hunks leak.
+        let mismatch = DiffView::from_authorized_text(LABEL, Some("src/other.rs"), text);
+        assert_eq!(mismatch.fallback_reason(), Some(DiffFallback::Unavailable));
+        assert!(mismatch.lines().is_empty());
+    }
+
+    #[test]
     fn diff_revoked_and_missing_keep_safe_messages_without_payload() {
         for (fallback, expected) in [
             (DiffFallback::Revoked, "approval"),
@@ -548,7 +600,34 @@ mod tests {
             assert_eq!(view.lines(), &[]);
             assert_eq!(view.original_source_label, LABEL);
             assert!(!view.note().unwrap().contains("private"));
+            let rendered = view.render_lines();
+            assert_eq!(rendered.len(), 2);
+            assert!(rendered[0].contains(LABEL));
+            assert!(rendered[0].contains("src/lib.rs"));
+            assert!(rendered[1].to_lowercase().contains(expected));
+            assert!(!rendered.join("\n").contains("private"));
         }
+    }
+
+    #[test]
+    fn diff_render_lines_keeps_context_and_fallback_specificity() {
+        let view = DiffView::from_authorized_text(
+            LABEL,
+            Some("src/lib.rs"),
+            "Updated src/lib.rs\n@@ -1,3 +1,3 @@\n context\n-old\n+new\n more\n",
+        );
+        let rendered = view.render_lines();
+        assert!(rendered[0].contains(LABEL));
+        assert_eq!(
+            rendered
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["@@ -1,3 +1,3 @@", " context", "-old", "+new", " more"]
+        );
+        let oversized = DiffView::fallback(LABEL, Some("big.txt".into()), DiffFallback::Oversized);
+        assert!(oversized.render_lines()[1].to_lowercase().contains("limit"));
     }
 
     #[test]
