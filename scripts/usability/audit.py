@@ -106,7 +106,7 @@ FIXED = {
     "MCP inventory": ["Records", "Error records"],
     "MCP detail": ["search_code", "github"],
     "Finding occurrences": ["Observed", "Checkout review", "Pi"],
-    "Exact occurrence": ["2 for this operation", "Runtime"],
+    "Exact occurrence": ["Impact", "Runtime"],
     "Inspector tools": ["File operation", "Shell command", "UTC"],
     "Shell retry detail": ["Shell command", "succeeded"],
     "Shell failure detail": ["Shell command", "failed"],
@@ -229,16 +229,16 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Metric points", "\r", "Metric points", "17")
         sample("Metric point detail", "\r", "Metric point ", "Value 17", absent=("newest first",))
         sample("Findings", "7", "occurrences", "test · failed")
-        sample("Finding occurrences", "\r", "1 occurrence · test", "Observed", "Checkout review", "Pi")
-        sample("Exact occurrence", "\r", "Exact retained occurrence", "Signal", "2 for this operation")
+        sample("Finding occurrences", "\r", "Occurrences", "test · failed", "Observed", "Checkout review", "Pi")
+        sample("Exact occurrence", "\r", "Exact retained occurrence", "Impact", "Recorded as", "Evidence")
         sample("Occurrence references", "#", "References", "Revision", mode="explicit-receipt")
         key("\x1b")
         wait("Exact retained occurrence")
         key("\x1b")
-        wait("1 occurrence · test", absent=("Exact retained occurrence",))
+        wait("Occurrences", "test · failed", absent=("Exact retained occurrence",))
         key("\x1b")
-        wait("test · failed", "Severity Kind", absent=("Selected event",))
-        sample("Evaluation occurrences", ["j", "j", "j", "\r"], "1 occurrence · Evaluation did not pass")
+        wait("test · failed", absent=("Selected event",))
+        sample("Evaluation occurrences", ["j", "j", "j", "\r"], "Occurrences", "Evaluation did not pass")
         sample(
             "Evaluation receipt",
             ["\r", "#"],
@@ -368,7 +368,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Turn activity", "\r", "Turn activity", "Turn observed")
         roster()
         palette("Investigate failures")
-        sample("Investigation scope", [], "Investigate retained history", "Press Enter to search")
+        sample("Investigation scope", [], "Recorded failures", "No recorded failure on this loaded page")
         sample("Failure search results", "\r", "Tool failed", "Check failed")
         key("\x1b")
         roster()

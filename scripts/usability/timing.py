@@ -201,7 +201,6 @@ def AT_OVERVIEW(text: str) -> bool:
             marker in text
             for marker in (
                 "Reported edits",
-                "Reported change",
                 "Session overview",
                 "Intent",
                 "Needs action",
@@ -219,11 +218,7 @@ def AT_SESSION(text: str) -> bool:
 PROMPT_LATEST = lambda text: "Synthetic request 256" in text
 PROMPT_ADJACENT = lambda text: "Synthetic request 255" in text
 PROMPT_LATEST_AGAIN = lambda text: "Synthetic request 256" in text
-CHANGES = lambda text: (
-    "Edit activity · path not captured" in text
-    or "No recorded file change evidence" in text
-    or ("Path" in text and "Operation" in text and "Lines" in text)
-)
+CHANGES = lambda text: "Change detail" in text or "No recorded file change evidence" in text
 FAILURES = lambda text: (
     "Investigate retained history" in text
     or "Tool failed" in text

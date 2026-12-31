@@ -4014,7 +4014,7 @@ fn load_workspace_history_with_sources(
                 let snapshot_id = page.snapshot.history_snapshot_id;
                 let roster_page = store.query_roster_sessions(&SessionQuery {
                     snapshot_id: Some(snapshot_id),
-                    ..SessionQuery::latest(512)
+                    ..SessionQuery::latest(200)
                 })?;
                 let mut catalog = basic_session_catalog(store, &roster_page);
                 let mut projects =
