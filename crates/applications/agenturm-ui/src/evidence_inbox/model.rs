@@ -109,6 +109,29 @@ impl InboxOwner {
     }
 }
 
+const RUN_FALLBACK: &str = "Recorded run";
+
+/// Stable non-Untitled task label derived from safe project/runtime labels
+/// when no admitted title was supplied.
+fn derived_task_label(project: Option<&str>, runtime: &str) -> String {
+    let usable = |value: &str| {
+        let trimmed = value.trim();
+        !trimmed.is_empty()
+            && !trimmed.contains(['/', '\\'])
+            && !trimmed.chars().any(char::is_control)
+            && !trimmed.eq_ignore_ascii_case("Unknown runtime")
+            && !trimmed.eq_ignore_ascii_case("Untitled task")
+            && !trimmed.eq_ignore_ascii_case("Unnamed task")
+    };
+    if let Some(project) = project.filter(|value| usable(value)) {
+        return format!("{} run", project.trim());
+    }
+    if usable(runtime) {
+        return format!("{} run", runtime.trim());
+    }
+    RUN_FALLBACK.to_owned()
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ResolvedOwner {
     task: String,
@@ -196,20 +219,24 @@ impl InboxCatalog {
             }
         });
         match owner {
-            Some(owner) => ResolvedOwner {
-                task: owner
-                    .task
-                    .filter(|task| !task.trim().is_empty())
-                    .unwrap_or_else(|| "Untitled task".into()),
-                project: owner.project,
-                runtime: if owner.runtime.trim().is_empty() {
+            Some(owner) => {
+                let runtime = if owner.runtime.trim().is_empty() {
                     source_runtime
                 } else {
                     owner.runtime
-                },
-                worker_name: owner.worker_name,
-                worker_scope,
-            },
+                };
+                let task = owner
+                    .task
+                    .filter(|task| !task.trim().is_empty())
+                    .unwrap_or_else(|| derived_task_label(owner.project.as_deref(), &runtime));
+                ResolvedOwner {
+                    task,
+                    project: owner.project,
+                    runtime,
+                    worker_name: owner.worker_name,
+                    worker_scope,
+                }
+            }
             None => ResolvedOwner {
                 task: if scope.session_id.is_some() {
                     if worker_scope {
@@ -1512,4 +1539,108 @@ pub(crate) fn evidence_line(reference: &EvidenceReference) -> String {
         evidence_kind_label(reference.kind),
         human_time(reference.fact.observed_at_unix_ns)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenturm_kernel::ExtensionId;
+    use agenturm_kernel::exception_candidates::ExceptionScope;
+
+    fn scope(session: &str) -> ExceptionScope {
+        ExceptionScope {
+            source_id: ExtensionId::parse("harness.synthetic-model").unwrap(),
+            session_id: Some(session.into()),
+            worker_id: None,
+            turn_id: None,
+        }
+    }
+
+    #[test]
+    fn model_owner_task_fallback_uses_project_or_runtime_never_untitled() {
+        let mut catalog = InboxCatalog::default();
+        catalog.insert_source("harness.synthetic-model", "Pi");
+        catalog.insert_owner(
+            "harness.synthetic-model",
+            "session-project",
+            None,
+            InboxOwner {
+                task: None,
+                project: Some("storefront".into()),
+                runtime: "Pi".into(),
+                worker_name: None,
+            },
+        );
+        catalog.insert_owner(
+            "harness.synthetic-model",
+            "session-runtime",
+            None,
+            InboxOwner {
+                task: Some("   ".into()),
+                project: None,
+                runtime: "Claude Code".into(),
+                worker_name: None,
+            },
+        );
+        catalog.insert_owner(
+            "harness.synthetic-model",
+            "session-bare",
+            None,
+            InboxOwner::default(),
+        );
+        catalog.insert_owner(
+            "harness.synthetic-model",
+            "session-unknown",
+            None,
+            InboxOwner {
+                task: None,
+                project: None,
+                runtime: "Unknown runtime".into(),
+                worker_name: None,
+            },
+        );
+        let project = catalog.resolve(&scope("session-project"));
+        assert_eq!(project.task, "storefront run");
+        assert_eq!(project.owner_line(), "storefront · Pi");
+        let runtime = catalog.resolve(&scope("session-runtime"));
+        assert_eq!(runtime.task, "Claude Code run");
+        let bare = catalog.resolve(&scope("session-bare"));
+        assert_eq!(bare.task, "Pi run");
+        assert_eq!(bare.owner_line(), "Pi");
+        let unknown = catalog.resolve(&scope("session-unknown"));
+        assert_eq!(unknown.task, "Recorded run");
+        for resolved in [&project, &runtime, &bare, &unknown] {
+            assert!(!resolved.task.contains("Untitled"));
+        }
+    }
+
+    #[test]
+    fn model_twenty_four_anonymous_owners_keep_separate_keys_and_labels() {
+        let mut catalog = InboxCatalog::default();
+        catalog.insert_source("harness.synthetic-model", "Pi");
+        let mut keys = std::collections::BTreeSet::new();
+        let mut tasks = Vec::new();
+        for index in 0..24 {
+            let session = format!("anonymous-{index}");
+            catalog.insert_owner(
+                "harness.synthetic-model",
+                &session,
+                None,
+                InboxOwner {
+                    task: None,
+                    project: Some("payments-api".into()),
+                    runtime: "Pi".into(),
+                    worker_name: None,
+                },
+            );
+            let key = InboxOwnerKey::new("harness.synthetic-model", &session, None);
+            keys.insert(key);
+            let resolved = catalog.resolve(&scope(&session));
+            assert!(!resolved.task.contains("Untitled"));
+            tasks.push(resolved.task);
+        }
+        assert_eq!(keys.len(), 24);
+        assert_eq!(tasks.len(), 24);
+        assert!(tasks.iter().all(|task| task == "payments-api run"));
+    }
 }

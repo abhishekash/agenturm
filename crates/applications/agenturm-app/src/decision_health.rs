@@ -452,13 +452,6 @@ fn build_agent_failures(
         let owner = labels.owner(source_id, session_id, worker_id);
         let source_label =
             safe_display_label(labels.source_name(source_id), "Unknown runtime", &raw_ids);
-        let task = safe_display_label(
-            owner
-                .and_then(|label| label.task.as_deref())
-                .or_else(|| summary_task_title(summary)),
-            "Untitled task",
-            &raw_ids,
-        );
         let runtime = safe_display_label(
             owner
                 .and_then(|label| label.runtime.as_deref())
@@ -468,9 +461,30 @@ fn build_agent_failures(
         );
         let project =
             safe_optional_label(owner.and_then(|label| label.project.as_deref()), &raw_ids);
+        let task = safe_optional_label(
+            owner
+                .and_then(|label| label.task.as_deref())
+                .or_else(|| summary_task_title(summary)),
+            &raw_ids,
+        )
+        .unwrap_or_else(|| derived_agent_task(project.as_deref(), &runtime));
         failures.push(AgentFailureItem::new(task, project, runtime));
     }
     (failures, truncated)
+}
+
+fn derived_agent_task(project: Option<&str>, runtime: &str) -> String {
+    if let Some(project) = project
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains(['/', '\\']))
+    {
+        return format!("{project} run");
+    }
+    let runtime = runtime.trim();
+    if !runtime.is_empty() && !runtime.eq_ignore_ascii_case("Unknown runtime") {
+        return format!("{runtime} run");
+    }
+    "Recorded run".to_owned()
 }
 
 fn coverage_for(
@@ -899,6 +913,8 @@ mod tests {
         }
         assert_eq!(state.model().collector_issues[0].scope, "Unknown source");
         assert_eq!(state.model().agent_failures[0].project, None);
+        assert_eq!(state.model().agent_failures[0].task, "Recorded run");
+        assert!(!state.model().agent_failures[0].task.contains("Untitled"));
 
         assert_eq!(
             project_display_label("/home/operator/private/payments-web"),
@@ -1003,5 +1019,35 @@ mod tests {
             agenturm_ui::decision_health::DecisionHealthEvent::ReturnToTask(origin)
         );
         assert!(!state.is_detail());
+    }
+
+    #[test]
+    fn anonymous_failed_agent_uses_project_runtime_fallback_not_untitled() {
+        let source_id = source("harness.synthetic-anon-source");
+        let snapshot = Snapshot::default();
+        let diagnostics = CaptureDiagnostics::default();
+        let summaries = vec![summary(
+            &source_id,
+            "session-anon",
+            None,
+            None,
+            None,
+            OutcomeState::Failed,
+            true,
+        )];
+        let mut labels = DecisionHealthLabels::new();
+        labels.insert_source(source_id.clone(), "Pi");
+        labels.insert_owner(
+            source_id,
+            "session-anon",
+            None,
+            HealthOwnerLabel::new(None, Some("storefront"), Some("Pi")),
+        );
+        let state = project_decision_health(&snapshot, &diagnostics, &summaries, &labels);
+        let failure = &state.model().agent_failures[0];
+        assert_eq!(failure.task, "storefront run");
+        assert_eq!(failure.project.as_deref(), Some("storefront"));
+        assert_eq!(failure.runtime, "Pi");
+        assert!(!failure.task.contains("Untitled"));
     }
 }

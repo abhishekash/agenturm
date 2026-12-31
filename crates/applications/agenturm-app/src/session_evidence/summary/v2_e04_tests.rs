@@ -646,7 +646,8 @@ fn v2_e04_unknown_and_ordering() {
     assert_eq!(verification.status, VerificationStatus::Unknown);
     assert_eq!(verification.checks[0].fact.observed_at_unix_ns, None);
 
-    // Same recorded timestamp does not prove a later edit either.
+    // Same recorded timestamp does not prove a later edit either: a tie
+    // cannot establish that the pass followed the edit, so it stays unknown.
     let same_time = vec![
         check("same-time-pass", 10, "test", "passed"),
         edit("same-time-edit", 10, 1),
@@ -656,7 +657,7 @@ fn v2_e04_unknown_and_ordering() {
     let SummaryValue::Known(verification) = &same.verification else {
         panic!("same-time pass reported");
     };
-    assert_eq!(verification.status, VerificationStatus::Passed);
+    assert_eq!(verification.status, VerificationStatus::Unknown);
 }
 
 #[test]

@@ -16,9 +16,11 @@ use agenturm_kernel::turn_lifecycle::{
     TurnKey, TurnLifecycle, TurnTransitionKind, reduce_turn_lifecycles,
 };
 use agenturm_kernel::verification_outcome::{
-    OutcomeScopeKey, ScopedVerificationOutcome, VerificationOutcomeReduction, WaitResolutionKind,
-    parse_check_result, reduce_verification_outcomes,
+    LatestCheckResult, OutcomeScopeKey, ScopedVerificationOutcome, VerificationOutcomeReduction,
+    WaitResolutionKind, parse_check_result, reduce_verification_outcomes,
 };
+#[cfg(test)]
+use agenturm_kernel::work_summary::MAX_WORK_SUMMARY_CHECKS;
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, ChangeEvidence, CheckFact, CheckResult, CoverageReason,
     CoverageState, EvidenceCoverage, FactRef, MAX_WORK_SUMMARY_CHANGES, MAX_WORK_SUMMARY_FACTS,
@@ -26,11 +28,10 @@ use agenturm_kernel::work_summary::{
     OutcomeState, OutcomeSummary, PendingRequestReason, PendingRequestSummary, RecordedLifecycle,
     RelationshipSummary, ReportedChangeFact, ReportedChangesSummary, SourceSessionKey,
     SourceSessionSummary, SummaryAnchor, SummaryTotal, SummaryValue, TaskOrigin, TurnWorkerKey,
-    TurnWorkerSummary, UsageSummary, VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION,
-    WorkActionKind, WorkSummary, WorkSummaryScope, WorkTask, WorkTaskReference, recorded_time,
+    TurnWorkerSummary, UsageSummary, VerificationStatus, VerificationSummary,
+    WORK_SUMMARY_CONTRACT_VERSION, WorkActionKind, WorkSummary, WorkSummaryScope, WorkTask,
+    WorkTaskReference, recorded_time,
 };
-#[cfg(test)]
-use agenturm_kernel::work_summary::{MAX_WORK_SUMMARY_CHECKS, VerificationStatus};
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationKind, ObservationScope, is_lifecycle_state,
 };
@@ -62,7 +63,8 @@ pub(crate) fn project_session_summary(
     let rows = normalized_rows(session, evidence);
     let lifecycles = reduce_turn_lifecycles(&rows, snapshot_id, truncated);
     let operations = reduce_operations(&rows, snapshot_id);
-    let verification_outcomes = reduce_verification_outcomes(&rows, snapshot_id, truncated);
+    let mut verification_outcomes = reduce_verification_outcomes(&rows, snapshot_id, truncated);
+    tighten_verification_ordering(&mut verification_outcomes, &rows);
     let selected_turn = selected_confirmed_turn(&lifecycles, session);
     let scoped_outcome =
         selected_outcome_scope(&verification_outcomes, session, selected_turn, &lifecycles);
@@ -1024,6 +1026,80 @@ fn reported_changes_summary(
         SummaryValue::Known(summary)
     };
     (value, records_truncated)
+}
+
+/// Tighten scoped check currency so a passing check must strictly precede
+/// every later edit. The shared kernel reducer marks missing times as unknown,
+/// but a non-zero tie still fails to prove that a pass followed an edit at the
+/// same recorded instant; an equal timestamp cannot assert a current pass.
+fn tighten_verification_ordering(
+    reduction: &mut VerificationOutcomeReduction,
+    rows: &[&Observation],
+) {
+    for scope in &mut reduction.scopes {
+        let scoped_rows: Vec<&Observation> = rows
+            .iter()
+            .copied()
+            .filter(|row| OutcomeScopeKey::from_observation(row).as_ref() == Some(&scope.scope))
+            .collect();
+        let edit_times: Vec<u64> = scoped_rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.kind,
+                    ObservationKind::FileEdit(_) | ObservationKind::FileChange(_)
+                )
+            })
+            .map(|row| row.observed_at_unix_ns)
+            .filter(|at| *at > 0)
+            .collect();
+        for check in &mut scope.latest_checks {
+            if check.result != CheckResult::Passed || check.ordering_unknown {
+                continue;
+            }
+            let Some(check_row) = scoped_rows.iter().find(|row| {
+                matches!(row.kind, ObservationKind::Check { .. })
+                    && row.event_id == check.fact.event_id
+                    && row.harness_id.as_str() == check.fact.source_id.as_str()
+                    && row.revision == check.fact.revision
+            }) else {
+                continue;
+            };
+            if check_row.observed_at_unix_ns != 0
+                && edit_times.contains(&check_row.observed_at_unix_ns)
+            {
+                check.ordering_unknown = true;
+            }
+        }
+        scope.verification_status = verification_status_for(&scope.latest_checks);
+    }
+}
+
+fn verification_status_for(checks: &[LatestCheckResult]) -> VerificationStatus {
+    let mut failed = false;
+    let mut stale = false;
+    let mut unknown = false;
+    let mut passed = false;
+    for check in checks {
+        match check.result {
+            CheckResult::Failed => failed = true,
+            CheckResult::Passed if check.stale => stale = true,
+            CheckResult::Passed if check.ordering_unknown => unknown = true,
+            CheckResult::Passed => passed = true,
+            CheckResult::Unknown => unknown = true,
+        }
+    }
+    if failed {
+        VerificationStatus::Failed
+    } else if stale {
+        VerificationStatus::Stale
+    } else if unknown {
+        VerificationStatus::Unknown
+    } else if passed {
+        VerificationStatus::Passed
+    } else {
+        VerificationStatus::Unknown
+    }
 }
 
 fn verification_summary(
