@@ -1597,6 +1597,8 @@ fn render_turn_picker(
         // readable label and leave exact metadata to the turn view.
         let owner = if title == " Worker turns " {
             format!("{owner} · turn {}", visible_text(&turn.turn_id))
+        } else if turn.worker_id.is_some() && !owner.to_lowercase().contains("worker") {
+            format!("{owner} · worker")
         } else {
             owner
         };
@@ -2182,6 +2184,40 @@ mod tests {
     }
 
     #[test]
+    fn turn_chooser_marks_worker_turns_without_exposing_worker_ids() {
+        let turn = RecordedTurn {
+            harness_id: "harness.pi.84696a53dd5da30d7b963bfa8731a852".into(),
+            session_id: "7bbdcf41-b1a6-47c0-ad1e-c12cb81ea903".into(),
+            turn_id: "a44d1f21-17ec-46ad-9dce-2949e884417a".into(),
+            worker_id: Some("worker-opaque-identifier".into()),
+            snapshot_id: 9.into(),
+            observed_at_unix_ns: 1_700_000_000_000_000_000,
+            lifecycle: Some(("completed".into(), None)),
+        };
+        let labels = workspace::command_center::CatalogLabels::default();
+        let mut state = ListState::default().with_selected(Some(0));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_turn_picker(
+                    frame,
+                    std::slice::from_ref(&turn),
+                    &mut state,
+                    Some(&labels),
+                    frame.area(),
+                    "Turns on this page",
+                )
+            })
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert!(text.contains("worker"), "{text}");
+        for key in [&turn.harness_id, &turn.session_id, &turn.turn_id] {
+            assert!(!text.contains(key), "leaked {key}: {text}");
+        }
+        assert!(!text.contains("worker-opaque-identifier"), "{text}");
+    }
+
+    #[test]
     fn selected_session_trace_tables_keep_linked_operation_targets() {
         let mut snapshot = snapshot_with_panes();
         let id = ExtensionId::parse("session-traces").unwrap();
@@ -2234,9 +2270,36 @@ mod tests {
         assert_eq!(model.toggle_references(), Some(true));
         assert!(model.selected_evidence().unwrap().show_references);
         assert_eq!(model.toggle_references(), Some(false));
+        model.set_viewport(80, 24);
         assert!(model.evidence_key(KeyCode::Enter));
+        let row = model.evidence_actual_row();
+        assert!(model.evidence_inspection.is_some());
+        assert!(model.evidence_key(KeyCode::PageDown));
+        let offset = model
+            .evidence_inspection
+            .as_ref()
+            .map(evidence_view::Inspection::offset);
+        assert_eq!(
+            model
+                .evidence_inspection
+                .as_ref()
+                .map(evidence_view::Inspection::offset),
+            offset
+        );
         assert!(model.evidence_key(KeyCode::Char('#')));
         assert!(model.selected_evidence().unwrap().show_references);
+        assert!(model.evidence_inspection.is_some());
+        assert_eq!(model.evidence_actual_row(), row);
+        assert_eq!(
+            model
+                .evidence_inspection
+                .as_ref()
+                .map(evidence_view::Inspection::offset),
+            offset
+        );
+        assert!(model.evidence_key(KeyCode::Esc));
+        assert!(model.evidence_inspection.is_none());
+        assert_eq!(model.evidence_actual_row(), row);
         assert_eq!(model.toggle_references(), Some(false));
     }
 }

@@ -324,11 +324,15 @@ impl InspectPicker {
         pointer.add(search, Target::InspectPicker(PickerControl::Search));
 
         let visible = self.visible();
-        let count_text = format!(
-            " {} destinations · {} visible",
-            INSPECT_DESTINATIONS.len(),
-            visible.len()
-        );
+        let count_text = if self.query.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {} match{}",
+                visible.len(),
+                if visible.len() == 1 { "" } else { "es" }
+            )
+        };
         frame.render_widget(Paragraph::new(count_text).style(theme::muted()), count);
 
         if visible.is_empty() {

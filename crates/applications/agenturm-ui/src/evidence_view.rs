@@ -96,17 +96,23 @@ pub(super) fn header(
     draw_view_bar(frame, model, tabs, pointer);
 }
 
-pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, inspector: &str) {
+pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, _inspector: &str) {
     let [brand, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     frame.render_widget(
         Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
         brand,
     );
-    let (list, detail) = panes(frame, body);
-    frame.render_widget(Paragraph::new("Loading history…").block(panel(title)), list);
+    // One delayed loading line: no spinner echo and no empty side pane.
     frame.render_widget(
-        Paragraph::new("Waiting for recorded evidence").block(panel(inspector)),
-        detail,
+        Paragraph::new(
+            crate::components::state::loading_line(
+                "history",
+                crate::components::state::LOADING_DELAY,
+            )
+            .unwrap_or_else(|| "Loading history…".into()),
+        )
+        .block(panel(title)),
+        body,
     );
 }
 
@@ -131,6 +137,11 @@ pub(super) struct Inspection {
 impl Inspection {
     pub(super) fn clamp(&mut self, limit: usize) {
         self.offset = self.offset.min(limit);
+    }
+
+    #[cfg(test)]
+    pub(super) fn offset(&self) -> usize {
+        self.offset
     }
 
     pub(super) fn key(&mut self, key: KeyCode, page: usize, limit: usize) {
@@ -533,6 +544,57 @@ mod tests {
         assert!(text.contains("Source") && text.contains("Result"));
         assert!(table.open_inspection(0).is_some());
         assert!(table.inspection_limit(0, 80, 1) > 0);
+    }
+
+    #[test]
+    fn loading_renders_one_line_without_an_empty_side_pane() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| loading(frame, frame.area(), "Traces", "Trace detail"))
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert_eq!(text.matches("Loading history").count(), 1, "{text}");
+        assert!(!text.contains("Waiting for recorded evidence"), "{text}");
+    }
+
+    #[test]
+    fn technical_references_stay_scoped_sanitized_and_keep_reader_offset() {
+        let mut table = table(vec![MetricRow {
+            label: "Result".into(),
+            value: "failed".into(),
+        }]);
+        table.context.clear();
+        table.references = vec![vec![
+            MetricRow {
+                label: "Event".into(),
+                value: "event-\u{1b}[31m".into(),
+            },
+            MetricRow {
+                label: "Revision".into(),
+                value: "7".into(),
+            },
+        ]];
+        assert!(!render(&table, 80, 24, 0).contains("Revision"));
+        table.show_references = true;
+        let open = render(&table, 80, 24, 0);
+        assert!(
+            open.contains("Event") && open.contains("Revision"),
+            "{open}"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| table.draw_expanded(frame, frame.area(), 0, &Inspection { offset: 1 }))
+            .unwrap();
+        let shifted = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(shifted.contains("Revision"), "{shifted}");
+        let text = terminal.backend().to_string();
+        assert!(!text.chars().any(|ch| ch == '\u{1b}'), "{text:?}");
     }
 
     #[test]

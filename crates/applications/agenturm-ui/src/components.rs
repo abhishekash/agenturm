@@ -1,5 +1,9 @@
 //! Paint-only primitives shared by the cockpit. Data, focus and bindings belong to the views.
 use crate::{surface, theme};
+
+mod header;
+pub(crate) mod state;
+pub(crate) use header::{RecordHeader, record_header_lines};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -125,37 +129,58 @@ pub(crate) fn key() -> Style {
     theme::foreground(theme::palette().primary).add_modifier(Modifier::BOLD)
 }
 
-/// Reserve a visible way out (Esc, help or quit) before budgeting optional pairs.
-/// Hit rectangles come from the very same spans the terminal receives.
+/// Keep the primary action and Back before optional pairs, and never split a
+/// key from its label. Hit rectangles come from the very same spans the
+/// terminal receives.
 pub(crate) fn hints<'a>(
     area: Rect,
     pairs: &[(&'a str, &'a str)],
     mut placed: impl FnMut(usize, Rect),
 ) -> Line<'a> {
     let mut spans = Vec::with_capacity(pairs.len() * 3);
-    let mut x = area.x;
-    let pair_width = |(k, v): &(&str, &str)| {
-        Span::raw(*k).width() + usize::from(!v.is_empty()) + Span::raw(*v).width()
+    if pairs.is_empty() || area.is_empty() {
+        return Line::from(spans);
+    }
+    let back = pairs.iter().position(|(k, _)| k.contains("Esc"));
+    let primary = if back == Some(0) {
+        (pairs.len() > 1).then_some(1).unwrap_or(0)
+    } else {
+        0
     };
-    let priority = pairs
-        .iter()
-        .position(|(k, _)| k.contains("Esc"))
-        .or_else(|| {
-            pairs
-                .iter()
-                .position(|(k, _)| matches!(*k, "?" | "F1" | "q"))
-        });
-    let priority_width = priority.map_or(0, |i| pair_width(&pairs[i]));
-    for (index, &(k, v)) in pairs.iter().enumerate() {
-        let n = pair_width(&(k, v));
+    let mut order = Vec::with_capacity(pairs.len());
+    order.push(primary);
+    if let Some(back) = back
+        && back != primary
+    {
+        order.push(back);
+    }
+    for index in 0..pairs.len() {
+        if index != primary && Some(index) != back {
+            order.push(index);
+        }
+    }
+    let back_width = back
+        .map(|i| {
+            let (k, v) = pairs[i];
+            Span::raw(k).width() + usize::from(!v.is_empty()) + Span::raw(v).width()
+        })
+        .unwrap_or(0);
+    let mut back_placed = false;
+    let mut x = area.x;
+    for index in order {
+        let (k, v) = pairs[index];
+        let n = Span::raw(k).width() + usize::from(!v.is_empty()) + Span::raw(v).width();
         let gap = if x == area.x { 0 } else { 2 };
-        let reserve =
-            if priority.is_some_and(|i| index < i) && priority_width <= usize::from(area.width) {
-                priority_width + 2
-            } else {
-                0
-            };
-        if area.is_empty() || gap + n + reserve > usize::from(area.right() - x) {
+        let remaining = usize::from(area.right().saturating_sub(x));
+        if gap + n > remaining {
+            continue;
+        }
+        // A visible way out beats a second priority pair: keep room for Back.
+        if Some(index) != back
+            && !back_placed
+            && back_width > 0
+            && gap + n + 2 + back_width > remaining
+        {
             continue;
         }
         if gap != 0 {
@@ -171,6 +196,9 @@ pub(crate) fn hints<'a>(
         }
         placed(index, Rect::new(x, area.y, n as u16, 1));
         x += n as u16;
+        if Some(index) == back {
+            back_placed = true;
+        }
     }
     Line::from(spans)
 }
@@ -248,6 +276,10 @@ mod tests {
             if width >= 8 {
                 assert!(hits.iter().any(|(i, _)| *i == 2));
             }
+            if width >= 24 {
+                assert_eq!(hits.first().map(|(i, _)| *i), Some(0));
+                assert_eq!(hits.get(1).map(|(i, _)| *i), Some(2));
+            }
             let mut next_x = area.x;
             for (i, rect) in hits {
                 let (k, v) = pairs[i];
@@ -264,6 +296,30 @@ mod tests {
                 assert!(line.to_string().contains(&format!("{k} {v}")));
                 next_x = rect.right() + 2;
             }
+        }
+    }
+
+    #[test]
+    fn hints_keep_primary_and_back_whole_at_sixty_columns() {
+        let pairs = [
+            ("Enter", "inspect"),
+            ("↑↓", "select"),
+            ("/", "filter"),
+            ("f", "kind"),
+            ("#", "refs"),
+            ("Esc", "back"),
+        ];
+        let area = Rect::new(0, 0, 60, 1);
+        let mut hits = Vec::new();
+        let line = hints(area, &pairs, |index, rect| hits.push((index, rect)));
+        let text = line.to_string();
+        assert!(line.width() <= 60, "{text}");
+        assert_eq!(hits.first().map(|(i, _)| *i), Some(0));
+        assert_eq!(hits.get(1).map(|(i, _)| *i), Some(5));
+        for (index, rect) in hits {
+            let (k, v) = pairs[index];
+            assert!(text.contains(&format!("{k} {v}")), "{text}");
+            assert!(rect.right() <= area.right());
         }
     }
 

@@ -493,12 +493,6 @@ pub fn compose(input: &DecisionHomeInput, navigation: &DecisionNavigation) -> De
         InboxFilter::Working => format!("Working · {visible_len} of {} runs", counts.total()),
         InboxFilter::CollectionAttention => format!("Capture · {visible_len} items"),
     };
-    if filter != InboxFilter::CollectionAttention && counts.collection_attention > 0 {
-        count_scope.push_str(&format!(
-            " · Capture attention {}",
-            counts.collection_attention
-        ));
-    }
     if matches!(presentation, InboxPresentation::Partial)
         || queue.coverage().is_partial()
         || input.history_truncated
@@ -714,6 +708,12 @@ impl DecisionHomePresenter {
         let visible = self.navigation.toggle_references();
         self.view.show_references = visible;
         visible
+    }
+
+    /// Current composed message line beneath the header, for shell overlays
+    /// that must merge into the same line instead of painting over it.
+    pub fn message_line(&self) -> &str {
+        self.view.message_line()
     }
 
     /// Render the decision-first Home into `frame`. The layout owns responsive
@@ -1943,7 +1943,7 @@ mod tests {
         let mut presenter = DecisionHomePresenter::new(input);
         let text = render(&mut presenter, 120, 30);
         let flat_text = flat(&text);
-        assert!(flat_text.contains("Capture attention 1"), "{text}");
+        assert!(!flat_text.contains("Capture attention 1"), "{text}");
         assert!(flat_text.contains("Partial history"), "{text}");
         assert_eq!(presenter.handle_key(KeyCode::Char('4')), InboxEvent::None);
         let text = render(&mut presenter, 80, 24);

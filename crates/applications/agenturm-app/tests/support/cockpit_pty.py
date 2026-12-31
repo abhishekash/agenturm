@@ -38,6 +38,9 @@ def main(binary, home, width, height, archive=None, *, monochrome=False, evidenc
         env["AGENTURM_EVIDENCE_INBOX"] = "1"
     if os.environ.get("AGENTURM_CLASSIC_HOME") in {"1", "true", "TRUE", "yes"}:
         env["AGENTURM_CLASSIC_HOME"] = os.environ["AGENTURM_CLASSIC_HOME"]
+    for opt_in in ("AGENTURM_DECISION_HOME",):
+        if os.environ.get(opt_in) in {"1", "true", "TRUE", "yes"}:
+            env[opt_in] = os.environ[opt_in]
     for name, path in {
         "XDG_CONFIG_HOME": home / ".config",
         "XDG_STATE_HOME": home / ".local/state",
