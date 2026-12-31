@@ -1974,7 +1974,13 @@ impl Workbench {
                     let included = self
                         .review_composer
                         .as_ref()
-                        .map(|composer| composer.included_excerpts().into_iter().cloned().collect::<Vec<_>>())
+                        .map(|composer| {
+                            composer
+                                .included_excerpts()
+                                .into_iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
                         .unwrap_or_default();
                     if let Some(first) = included.first() {
                         let note = included
@@ -2704,9 +2710,9 @@ impl Workbench {
             }
             frame.render_widget(
                 Paragraph::new(lines)
-                .scroll((self.review_note_scroll, 0))
-                .block(panel(" Bounded review receipt "))
-                .wrap(Wrap { trim: false }),
+                    .scroll((self.review_note_scroll, 0))
+                    .block(panel(" Bounded review receipt "))
+                    .wrap(Wrap { trim: false }),
                 body,
             );
             draw_footer(
@@ -2822,7 +2828,7 @@ impl Workbench {
             draw_footer(
                 frame,
                 footer,
-                "↑↓/PgUp/PgDn read · Tab format · c copy · x export · Esc handoffs",
+                "↑↓/PgUp/PgDn read · c copy · Tab format · x export · Esc",
                 pending,
                 status,
             );
@@ -4781,5 +4787,64 @@ mod tests {
             WorkInput::Reveal(_)
         ));
         assert!(matches!(work.key(key(KeyCode::Char('c'))), WorkInput::None));
+    }
+
+    #[test]
+    fn forms_handoff_export_closes_only_on_confirmed_success_and_returns_to_list() {
+        let mut work = Workbench::new(
+            WorkResult::Handoffs {
+                items: vec![HandoffEntry {
+                    id: 3,
+                    from: test_anchor("source-session"),
+                    to: test_anchor("target-session"),
+                    from_project: Some("payments-web".into()),
+                    to_project: Some("payments-api".into()),
+                    note: "Remaining work".into(),
+                }],
+                older: None,
+            },
+            None,
+        );
+        work.apply(WorkResult::HandoffPreview {
+            id: 3,
+            format: "markdown".into(),
+            text: "# Task 3 handoff".into(),
+            from: test_anchor("source-session"),
+            from_project: Some("payments-web".into()),
+            to: test_anchor("target-session"),
+            to_project: Some("payments-api".into()),
+        });
+        work.key(key(KeyCode::Char('x')));
+        assert!(work.handoff_export.is_some());
+        let destination = std::env::temp_dir().join(format!("ux31g-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&destination);
+        work.handoff_export.as_mut().unwrap().directory =
+            destination.to_string_lossy().into_owned();
+        assert!(matches!(
+            work.key(key(KeyCode::Enter)),
+            WorkInput::Command(WorkCommand::ExportHandoffAs { .. })
+        ));
+        assert!(
+            work.handoff_export.is_some(),
+            "submitting keeps the destination form until a result confirms success"
+        );
+        work.finish_export();
+        assert!(work.handoff_export.is_none());
+        assert!(work.handoff_preview.is_none());
+        let frame = render(
+            &mut work,
+            80,
+            24,
+            Some("Saved Markdown and HTML to /tmp/out"),
+        );
+        assert!(frame.contains("Handoffs"), "{frame}");
+        assert!(
+            frame.contains("payments-web") && frame.contains("payments-api"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Saved Markdown and HTML to /tmp/out"),
+            "{frame}"
+        );
     }
 }

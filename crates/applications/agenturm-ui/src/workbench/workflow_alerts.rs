@@ -839,4 +839,29 @@ mod tests {
             without_retry.key(KeyCode::Char('h'));
         }
     }
+
+    #[test]
+    fn workflow_incidents_keep_full_age_visible_in_rows_at_narrow_widths() {
+        let observed = current_time_unix_ns().saturating_sub(2 * 60_000_000_000);
+        let expected_age = crate::workspace::age(observed);
+        let alert = fixture_alert("recent-completion", WorkflowAlertKind::Completion, observed);
+        let mut browser = Alerts::new(fixture_inbox(vec![alert]));
+        for (width, height) in [(60, 18), (80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
+            let text = terminal.backend().to_string();
+            let row = text
+                .lines()
+                .find(|line| line.contains("Completed"))
+                .unwrap_or_else(|| panic!("completion row missing at {width}: {text}"));
+            assert!(
+                row.contains(&expected_age),
+                "age '{expected_age}' clipped at {width} in row: {row}"
+            );
+            assert!(
+                row.contains(&format!("Completed · {expected_age}")),
+                "row should keep short kind and full age at {width}: {row}"
+            );
+        }
+    }
 }
