@@ -4124,9 +4124,9 @@ impl Workspace {
         if key == KeyCode::Char('F') && view.page.ui.activity_requests_available() {
             if let Some(enabled) = view.page.ui.toggle_activity_requests() {
                 self.message = Some(if enabled {
-                    "Activity filter · agent requests only".into()
+                    "Activity filter · Agent requests only".into()
                 } else {
-                    "Activity filter · all recorded events".into()
+                    "Activity filter · All recorded events".into()
                 });
             }
             return true;
