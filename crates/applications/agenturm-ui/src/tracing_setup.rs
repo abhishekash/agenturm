@@ -4,6 +4,16 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::widgets::Clear;
 use std::sync::mpsc;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetupIssue {
+    CollectorDisconnected,
+    PermissionDenied,
+    UnsupportedVersion,
+    EnvironmentConflict,
+    SettingsChanged,
+    Other,
+}
+
 #[derive(Clone, Debug)]
 pub struct HarnessRow {
     pub id: String,
@@ -12,6 +22,204 @@ pub struct HarnessRow {
     pub upgrade: bool,
     pub available: bool,
     pub status: String,
+    /// Safe local collector label (`loopback:port`) when one is configured.
+    pub endpoint: Option<String>,
+    /// Typed setup failure when the last check produced one.
+    pub issue: Option<SetupIssue>,
+}
+
+/// Classify a setup failure message without exposing its raw contents.
+pub fn classify_issue(status: &str) -> Option<SetupIssue> {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("collector unavailable") || lower.contains("collector disconnected") {
+        Some(SetupIssue::CollectorDisconnected)
+    } else if lower.contains("permission denied") {
+        Some(SetupIssue::PermissionDenied)
+    } else if lower.starts_with("verified with") || lower.contains("executable unavailable") {
+        Some(SetupIssue::UnsupportedVersion)
+    } else if lower.contains("existing telemetry environment") {
+        Some(SetupIssue::EnvironmentConflict)
+    } else if lower.contains("settings changed") {
+        Some(SetupIssue::SettingsChanged)
+    } else if status.is_empty()
+        || status == "Off"
+        || status.starts_with("Configured")
+        || status.starts_with("Add metrics")
+        || status.starts_with("Move to port")
+    {
+        None
+    } else {
+        Some(SetupIssue::Other)
+    }
+}
+
+/// Accept only a loopback endpoint label; never echo arbitrary URLs or
+/// configuration values into the diagnostics line.
+fn safe_endpoint(endpoint: Option<&str>) -> Option<String> {
+    let endpoint = endpoint?.trim();
+    let (host, port) = endpoint.rsplit_once(':')?;
+    let port: u16 = port.parse().ok().filter(|port| *port > 0)?;
+    if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+        Some(format!("{host}:{port}"))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowState {
+    Disabled,
+    Configured,
+    EnableOnApply,
+    DisableOnApply,
+    UpgradeOnApply,
+    Disconnected,
+    Denied,
+    Unsupported,
+    Conflict,
+    NeedsReview,
+}
+
+impl RowState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Configured => "Configured",
+            Self::EnableOnApply => "Enable on apply",
+            Self::DisableOnApply => "Disable on apply",
+            Self::UpgradeOnApply => "Upgrade on apply",
+            Self::Disconnected => "Disconnected",
+            Self::Denied => "Denied",
+            Self::Unsupported => "Unsupported",
+            Self::Conflict => "Conflict",
+            Self::NeedsReview => "Needs attention",
+        }
+    }
+}
+
+fn effective_issue(row: &HarnessRow) -> Option<SetupIssue> {
+    row.issue.or_else(|| classify_issue(&row.status))
+}
+
+fn row_state(row: &HarnessRow, desired: bool) -> RowState {
+    match effective_issue(row) {
+        Some(SetupIssue::CollectorDisconnected) => RowState::Disconnected,
+        Some(SetupIssue::PermissionDenied) => RowState::Denied,
+        Some(SetupIssue::UnsupportedVersion) => RowState::Unsupported,
+        Some(SetupIssue::EnvironmentConflict) => RowState::Conflict,
+        Some(SetupIssue::SettingsChanged | SetupIssue::Other) => RowState::NeedsReview,
+        None if !row.available => RowState::Unsupported,
+        None if row.enabled != desired => {
+            if desired {
+                if row.upgrade {
+                    RowState::UpgradeOnApply
+                } else {
+                    RowState::EnableOnApply
+                }
+            } else {
+                RowState::DisableOnApply
+            }
+        }
+        None if row.enabled => RowState::Configured,
+        None => RowState::Disabled,
+    }
+}
+
+/// Affected source, consequence and safe next setup step for one row.
+fn guidance(row: &HarnessRow, desired: bool) -> (RowState, String, &'static str) {
+    let state = row_state(row, desired);
+    let consequence = match state {
+        RowState::Disabled => "Not exporting local traces or metrics".into(),
+        RowState::Configured => "Exports to local collector after restart".into(),
+        RowState::EnableOnApply => "Exports local telemetry after apply".into(),
+        RowState::DisableOnApply => "Stops export; owned settings removed".into(),
+        RowState::UpgradeOnApply => "Adds local metrics to trace setup".into(),
+        RowState::Disconnected => "Collector unreachable; nothing was saved".into(),
+        RowState::Denied => "Settings unreadable; nothing changed".into(),
+        RowState::Unsupported => "Cannot export local telemetry".into(),
+        RowState::Conflict => "Existing telemetry settings untouched".into(),
+        RowState::NeedsReview => "Setup check failed; nothing changed".into(),
+    };
+    let next = match state {
+        RowState::Disabled => "Space to select, Enter to apply",
+        RowState::Configured => "Restart this harness to export",
+        RowState::EnableOnApply => "Enter to apply, then restart harness",
+        RowState::DisableOnApply => "Enter to apply",
+        RowState::UpgradeOnApply => "Enter to apply, then restart harness",
+        RowState::Disconnected => "Start collector or fix OTLP port, retry",
+        RowState::Denied => "Fix settings permissions, then reopen",
+        RowState::Unsupported => "Install supported version or another",
+        RowState::Conflict => "Resolve telemetry config in harness",
+        RowState::NeedsReview => "Press d for diagnostics, then reopen",
+    };
+    (state, consequence, next)
+}
+
+fn visible_text_name(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(48)
+        .collect()
+}
+
+fn sanitized_diagnostic(row: &HarnessRow) -> String {
+    let endpoint = safe_endpoint(row.endpoint.as_deref());
+    let mut parts = Vec::new();
+    match effective_issue(row) {
+        Some(SetupIssue::CollectorDisconnected) => {
+            let port = row
+                .status
+                .split("port ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|port| port.parse::<u16>().ok())
+                .or_else(|| {
+                    endpoint
+                        .as_deref()
+                        .and_then(|value| value.rsplit_once(':'))
+                        .and_then(|(_, port)| port.parse().ok())
+                });
+            parts.push(match (endpoint.is_some(), port) {
+                (true, _) => "Collector disconnected".into(),
+                (false, Some(port)) => format!("Collector disconnected · port {port}"),
+                (false, None) => "Collector disconnected".into(),
+            });
+        }
+        Some(SetupIssue::PermissionDenied) => {
+            parts.push("Permission denied for harness settings".into());
+        }
+        Some(SetupIssue::UnsupportedVersion) => {
+            let version = row.status.strip_prefix("Verified with ").filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 16
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            });
+            parts.push(match version {
+                Some(version) => format!("Requires harness version {version}"),
+                None => "Harness executable is unavailable for verified setup".into(),
+            });
+        }
+        Some(SetupIssue::EnvironmentConflict) => {
+            parts.push("Existing telemetry environment set (values hidden)".into());
+        }
+        Some(SetupIssue::SettingsChanged) => {
+            parts.push("Settings changed while applying; reopen".into());
+        }
+        Some(SetupIssue::Other) => {
+            parts.push("Setup failed; raw error and configuration hidden".into());
+        }
+        None => parts.push(match row_state(row, row.enabled) {
+            RowState::Disabled => "Not configured (disabled)".into(),
+            _ => "Local export configured; restart harness to load settings".into(),
+        }),
+    }
+    if let Some(endpoint) = endpoint {
+        parts.push(endpoint);
+    }
+    parts.join(" · ")
 }
 pub trait Setup: Send {
     fn first_launch(&self) -> bool;
@@ -55,6 +263,7 @@ pub(crate) struct Picker {
     generation: u64,
     select_available: bool,
     offer_requested: bool,
+    diagnostics: bool,
 }
 impl Picker {
     pub(crate) fn start<'s>(scope: &'s std::thread::Scope<'s, '_>, setup: Box<dyn Setup>) -> Self {
@@ -105,6 +314,7 @@ impl Picker {
             generation: 0,
             select_available: false,
             offer_requested: false,
+            diagnostics: false,
         }
     }
     pub(crate) fn active(&self) -> bool {
@@ -121,6 +331,7 @@ impl Picker {
     }
     pub(crate) fn open(&mut self) {
         self.message = None;
+        self.diagnostics = false;
         self.cursor = 0;
         self.first = 0;
         self.select_available = self.page == Page::Offer;
@@ -163,7 +374,8 @@ impl Picker {
                                 failed |= row.enabled != *desired;
                             }
                             Err(error) => {
-                                row.status = error;
+                                row.issue = classify_issue(&error);
+                                row.status = "Setup step failed".into();
                                 failed = true;
                             }
                         }
@@ -239,6 +451,9 @@ impl Picker {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1))
             }
             (Page::List, KeyCode::Char(' ')) => self.toggle(),
+            (Page::List, KeyCode::Char('d' | 'D')) if !self.rows.is_empty() => {
+                self.diagnostics = !self.diagnostics;
+            }
             (Page::List, KeyCode::Enter) => self.apply(),
             _ => {}
         }
@@ -286,7 +501,15 @@ impl Picker {
         let screen = frame.area();
         let width = screen.width.min(68);
         let height = screen.height.min(if self.page == Page::List {
-            (self.rows.len() as u16 + 4).max(6)
+            let details = if self.rows.is_empty() {
+                0
+            } else if self.diagnostics {
+                1
+            } else {
+                0
+            };
+            // title + rows + two guidance lines + optional diagnostic + footer
+            (self.rows.len() as u16 + 5 + details).max(7)
         } else {
             7
         });
@@ -367,7 +590,11 @@ impl Picker {
                         .unwrap_or("Choose harnesses for local traces and metrics"),
                     focus,
                 ));
-                let visible = usize::from(height.saturating_sub(4));
+                let has_rows = !self.rows.is_empty();
+                let diagnostics = has_rows && self.diagnostics;
+                let reserved = 1 + usize::from(has_rows) * 3 + usize::from(diagnostics) + 1;
+                let inner_height = usize::from(height.saturating_sub(2));
+                let visible = inner_height.saturating_sub(reserved).max(1);
                 self.first = self
                     .first
                     .min(self.cursor)
@@ -375,24 +602,20 @@ impl Picker {
                 for (i, (row, desired)) in
                     self.rows.iter().enumerate().skip(self.first).take(visible)
                 {
-                    let mark = if !row.available {
+                    let mark = if !row.available && effective_issue(row).is_none() {
                         " – "
                     } else if *desired {
                         "[x]"
                     } else {
                         "[ ]"
                     };
-                    let status = if row.enabled != *desired && row.status == "Off" {
-                        "Enable on apply"
-                    } else if row.enabled != *desired
-                        && (row.status.starts_with("Configured") || row.upgrade)
-                    {
-                        "Disable on apply"
-                    } else {
-                        &row.status
-                    };
+                    let state = row_state(row, *desired);
                     lines.push(Line::styled(
-                        format!("{mark} {:<12} {status}", row.name),
+                        format!(
+                            "{mark} {:<12} · {}",
+                            visible_text_name(&row.name),
+                            state.label()
+                        ),
                         if i == self.cursor {
                             focus.reversed()
                         } else {
@@ -400,16 +623,28 @@ impl Picker {
                         },
                     ));
                 }
-                if self.rows.is_empty() {
+                if !has_rows {
                     lines.push(Line::styled("No harnesses detected", muted));
+                } else if let Some((row, desired)) = self.rows.get(self.cursor) {
+                    let (_, consequence, next) = guidance(row, *desired);
+                    lines.push(Line::styled(format!("Consequence · {consequence}"), muted));
+                    lines.push(Line::styled(format!("Next step · {next}"), muted));
+                    if diagnostics {
+                        lines.push(Line::styled(
+                            format!("Diag · {}", sanitized_diagnostic(row)),
+                            muted,
+                        ));
+                    }
                 }
-                while lines.len() < usize::from(height.saturating_sub(3)) {
+                while lines.len() + 1 < inner_height {
                     lines.push(Line::default());
                 }
-                let footer = if self.rows.is_empty() || self.saved {
+                let footer = if !has_rows || self.saved {
                     "Enter  Done"
+                } else if diagnostics {
+                    "Space  Toggle    Enter  Apply    d  Hide details    Esc  Cancel"
                 } else {
-                    "Space  Toggle    Enter  Apply    Esc  Cancel"
+                    "Space  Toggle    Enter  Apply    d  Details    Esc  Cancel"
                 };
                 lines.push(Line::styled(footer, muted));
             }
@@ -452,6 +687,7 @@ mod tests {
                 generation: 0,
                 select_available: false,
                 offer_requested: false,
+                diagnostics: false,
             },
             requests,
             send,
@@ -468,6 +704,8 @@ mod tests {
             upgrade: false,
             available: true,
             status: "Off".into(),
+            endpoint: Some("127.0.0.1:14318".into()),
+            issue: None,
         }
     }
     #[test]
@@ -573,7 +811,8 @@ mod tests {
         ))
         .unwrap();
         p.poll();
-        assert_eq!(p.rows[1].0.status, "Could not write");
+        assert_eq!(p.rows[1].0.status, "Setup step failed");
+        assert_eq!(p.rows[1].0.issue, Some(SetupIssue::Other));
         key(&mut p, KeyCode::Enter);
         let Command::Apply(changes) = requests.recv().unwrap() else {
             panic!()
@@ -784,7 +1023,12 @@ mod tests {
             wait_for(&mut picker, |picker| picker.page == Page::List);
             assert!(picker.rows[0].0.enabled);
             assert!(picker.rows[0].1);
-            assert!(rendered(&mut picker, 80, 24).contains("Configured · next session"));
+            let configured = rendered(&mut picker, 80, 24);
+            assert!(configured.contains("Configured"), "{configured}");
+            assert!(
+                configured.contains("Next step · Restart this harness"),
+                "{configured}"
+            );
             key(&mut picker, KeyCode::Esc);
             assert!(!picker.active());
             let state = state.lock().unwrap();
@@ -806,9 +1050,18 @@ mod tests {
             picker.open();
             wait_for(&mut picker, |picker| picker.page == Page::List);
             let screen = rendered(&mut picker, 80, 24);
-            assert!(screen.contains("Verified with 9.9"), "{screen}");
+            // Raw/technical status is not on the default surface; the state,
+            // consequence and safe next step are.
+            assert!(screen.contains("Unsupported"), "{screen}");
+            assert!(screen.contains("Cannot export local telemetry"), "{screen}");
+            assert!(!screen.contains("Verified with 9.9"), "{screen}");
+            key(&mut picker, KeyCode::Char('d'));
+            let screen = rendered(&mut picker, 80, 24);
+            assert!(screen.contains("Requires harness version 9.9"), "{screen}");
+            key(&mut picker, KeyCode::Down);
+            let screen = rendered(&mut picker, 80, 24);
             assert!(
-                screen.contains("Existing telemetry environment"),
+                screen.contains("Existing telemetry environment set (values hidden)"),
                 "{screen}"
             );
             key(&mut picker, KeyCode::Esc);
@@ -913,5 +1166,121 @@ mod tests {
             assert_eq!(state.remembers, 1);
             assert_eq!(state.applies.len(), 3);
         });
+    }
+    #[test]
+    fn tracing_setup_states_disabled_disconnected_and_denied_distinctly_and_hides_secrets() {
+        let disabled = row("disabled-agent");
+        let mut disconnected = row("disconnected-agent");
+        disconnected.status = "Agenturm collector unavailable on port 14318".into();
+        disconnected.issue = Some(SetupIssue::CollectorDisconnected);
+        let mut denied = row("denied-agent");
+        denied.status = r#"Cannot read settings: OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer tok-secret-123 {"api_key":"raw-config"}"#.into();
+        denied.issue = Some(SetupIssue::PermissionDenied);
+        denied.endpoint = Some("http://user:token@example.com:9999".into());
+        let (mut picker, _requests, send) = fixture();
+        picker.open();
+        let Command::List(_) = _requests.recv().unwrap() else {
+            panic!()
+        };
+        send.send(Reply::Rows(
+            picker.generation,
+            vec![disabled, disconnected, denied],
+        ))
+        .unwrap();
+        picker.poll();
+        for (width, height) in [(80, 24), (120, 36), (60, 18)] {
+            let screen = rendered(&mut picker, width, height);
+            assert!(screen.contains("Disabled"), "{width}×{height}: {screen}");
+            assert!(
+                screen.contains("Not exporting local traces or metrics")
+                    && screen.contains("Next step · Space to select, Enter to apply"),
+                "{width}×{height}: {screen}"
+            );
+            key(&mut picker, KeyCode::Down);
+            let screen = rendered(&mut picker, width, height);
+            assert!(
+                screen.contains("Disconnected"),
+                "{width}×{height}: {screen}"
+            );
+            assert!(
+                screen.contains("Collector unreachable; nothing was saved"),
+                "{width}×{height}: {screen}"
+            );
+            assert!(
+                screen.contains("Next step · Start collector or fix OTLP port, retry"),
+                "{width}×{height}: {screen}"
+            );
+            assert!(!screen.contains("Diag ·"), "hidden until diagnostics");
+            key(&mut picker, KeyCode::Char('d'));
+            let screen = rendered(&mut picker, width, height);
+            assert!(
+                screen.contains("Collector disconnected") && screen.contains("127.0.0.1:14318"),
+                "{width}×{height}: {screen}"
+            );
+            key(&mut picker, KeyCode::Char('d'));
+            key(&mut picker, KeyCode::Down);
+            let screen = rendered(&mut picker, width, height);
+            assert!(screen.contains("Denied"), "{width}×{height}: {screen}");
+            assert!(
+                screen.contains("Settings unreadable; nothing changed")
+                    && screen.contains("Next step · Fix settings permissions, then reopen"),
+                "{width}×{height}: {screen}"
+            );
+            key(&mut picker, KeyCode::Char('d'));
+            let screen = rendered(&mut picker, width, height);
+            assert!(
+                screen.contains("Permission denied for harness settings"),
+                "{width}×{height}: {screen}"
+            );
+            for secret in [
+                "tok-secret-123",
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "raw-config",
+                "example.com",
+                "Bearer",
+                "api_key",
+            ] {
+                assert!(
+                    !screen.contains(secret),
+                    "{secret} leaked at {width}×{height}: {screen}"
+                );
+            }
+            key(&mut picker, KeyCode::Char('d'));
+            key(&mut picker, KeyCode::Up);
+            key(&mut picker, KeyCode::Up);
+            assert_eq!(picker.cursor, 0);
+        }
+    }
+
+    #[test]
+    fn tracing_setup_classifies_failures_and_accepts_only_loopback_endpoints() {
+        assert_eq!(
+            classify_issue("Agenturm collector unavailable on port 14318"),
+            Some(SetupIssue::CollectorDisconnected)
+        );
+        assert_eq!(
+            classify_issue("Cannot read settings · permission denied"),
+            Some(SetupIssue::PermissionDenied)
+        );
+        assert_eq!(
+            classify_issue("Verified with 9.9"),
+            Some(SetupIssue::UnsupportedVersion)
+        );
+        assert_eq!(
+            classify_issue("Existing telemetry environment"),
+            Some(SetupIssue::EnvironmentConflict)
+        );
+        assert_eq!(classify_issue("Off"), None);
+        assert_eq!(classify_issue("Configured · next session"), None);
+        assert_eq!(
+            safe_endpoint(Some("127.0.0.1:14318")).as_deref(),
+            Some("127.0.0.1:14318")
+        );
+        assert_eq!(
+            safe_endpoint(Some("localhost:4317")).as_deref(),
+            Some("localhost:4317")
+        );
+        assert_eq!(safe_endpoint(Some("http://token@host:4317")), None);
+        assert_eq!(safe_endpoint(Some("127.0.0.1:0")), None);
     }
 }
