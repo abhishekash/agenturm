@@ -604,10 +604,7 @@ fn changes_presentation(
                         .worker
                         .as_deref()
                         .filter(|worker| !worker.is_empty())
-                        .map_or_else(
-                            || format!("{} · main agent", row.scope.session),
-                            |worker| format!("{} · worker {worker}", row.scope.session),
-                        )
+                        .map_or("main agent", |_| "worker")
                 ),
             ));
         }

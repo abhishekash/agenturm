@@ -1872,10 +1872,18 @@ impl PromptNavigator {
                     .as_ref()
                     .is_some_and(|reader| reader.body.original && reader.body.max_column > 0) =>
             {
-                "←→ Pan · ↑↓ Scroll · [ ] Previous/next · / Search · z Original · Esc Back"
+                "←→ Pan · ↑↓ Scroll · [ ] Previous/next · / Search · z Readable · Esc Back"
+            }
+            PromptFocus::Reader
+                if self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.body.original) =>
+            {
+                "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next · z Readable · / Search · Esc Back"
             }
             PromptFocus::Reader => {
-                "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next · z Original · / Search · Esc Back"
+                "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next · z Original layout · / Search · Esc Back"
             }
             PromptFocus::Chooser if self.chooser.open => {
                 "↑↓ Choose · Home/End · Enter/Space Confirm · Esc Cancel"
@@ -1903,7 +1911,15 @@ impl PromptNavigator {
             {
                 "←→ Pan · ↑↓ Scroll · [ ] Prompts · Esc Back"
             }
-            PromptFocus::Reader => "↑↓ Scroll · [ ] Prev/next · z Mode · / Search · Esc Back",
+            PromptFocus::Reader
+                if self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.body.original) =>
+            {
+                "↑↓ Scroll · [ ] Prev/next · z Readable · / Search · Esc Back"
+            }
+            PromptFocus::Reader => "↑↓ Scroll · [ ] Prev/next · z Original · / Search · Esc Back",
             PromptFocus::Chooser if self.chooser.open => "↑↓ · Enter Read · Esc Cancel",
             PromptFocus::Chooser => "↑↓ Choose · Enter Read · Esc Back",
             PromptFocus::Navigator => "↑↓ Choose · Enter Read · Esc Back",
@@ -2128,14 +2144,22 @@ impl PromptNavigator {
 
     fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
         self.pointer_reader = area;
-        let title = "Prompt".to_owned();
         if self.reader.is_some()
             && self.reader_key == self.current_key()
             && let Some(reader) = &mut self.reader
         {
+            let title = if reader.body.kind == PromptKind::User && reader.body.original {
+                "Prompt · captured text · original layout"
+            } else if reader.body.kind == PromptKind::User {
+                "Prompt · readable"
+            } else {
+                "Prompt"
+            }
+            .to_owned();
             reader.draw_region(frame, area, title);
             return;
         }
+        let title = "Prompt".to_owned();
         let lines = self.reader_placeholder_lines();
         frame.render_widget(
             Paragraph::new(lines)

@@ -133,11 +133,11 @@ impl ChangeRow {
     }
 
     fn scope_label(&self) -> String {
+        // Attribution is relative to the selected session; raw owner keys stay
+        // out of ordinary detail rows and remain available in references.
         match &self.scope.worker {
-            Some(worker) if !worker.is_empty() => {
-                format!("{} · worker {}", self.scope.session, worker)
-            }
-            _ => format!("{} · main agent", self.scope.session),
+            Some(worker) if !worker.is_empty() => "Worker".to_owned(),
+            _ => "Main agent".to_owned(),
         }
     }
 }

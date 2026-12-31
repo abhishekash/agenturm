@@ -97,11 +97,11 @@ FIXED = {
     "Handoff draft": [],
     "Handoff after resize": [],
     "Inspector overview": [],
-    "Inspector details": ["Selected session", "Review"],
+    "Inspector details": ["Runtime", "Review"],
     "Inspector prompts": ["Enter to read"],
-    "Inspector work log": ["Turn completed", "Passed", "Failed"],
+    "Inspector work log": ["User request"],
     "Session usage": ["Checkout review", "whole session"],
-    "Workspace overview": ["Latest state"],
+    "Workspace overview": ["Recent outcome"],
     "MCP calls": ["search_code"],
     "MCP inventory": ["Records", "Error records"],
     "MCP detail": ["search_code", "github"],
@@ -112,7 +112,7 @@ FIXED = {
     "Shell failure detail": ["Shell command", "failed"],
     "File completion detail": ["File operation", "succeeded"],
     "Operations": ["File operation"],
-    "Operation detail": ["Exact tool and target not shown"],
+    "Operation detail": ["Result", "Observed"],
     "Metric catalog": ["checkout.latency"],
     "Metric points": ["17 ms", "13 ms", "UTC"],
     "Metric point detail": ["Value 17 ms"],
@@ -198,9 +198,9 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Home", [], "No open requests", "For review", "Working")
         sample("Exact-turn review", ["j", "\r"], "Review · exact turn", "Tool")
         roster()
-        sample("Workspace work log", "2", "Work log", "Session discovered", "Action")
+        sample("Workspace work log", "2", "Work log", "User request", "Action")
         sample(
-            "Work log entry", "\r", "Selected operation", "Session discovered", "Recorded"
+            "Work log entry", "\r", "Selected operation", "All agents"
         )
         key("\x1b")
         sample("MCP calls", "3", "Tool / method", "search_code", "failed")
@@ -219,10 +219,10 @@ def replay(f, width, height, save_cells, check_fixed):
             key("#")
             wait("Technical references", "search_code")
             key("#")
-            wait("Recorded activity", absent=("Technical references",))
+            wait("Operation detail", "Result", absent=("Technical references",))
         key("\x1b")
-        sample("Traces", "4", "Root result", "error")
-        sample("Execution tree", "\r", "Execution tree", "17 ms", absent=("Root result",))
+        sample("Traces", "4", "Result", "Duration", "error")
+        sample("Execution tree", "\r", "Execution tree", "17 ms", absent=("Result",))
         key("\x1b")
         sample("Host archive", "5", "No recorded host samples")
         sample("Metric catalog", "6", "OTLP series", "checkout.latency")
@@ -250,7 +250,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Operation detail", "\r", "Operation detail", "Observed", absent=("Tool / method",))
         key("\x1b")
         sample("Usage chart", "U", "Input tokens", "7 UTC days")
-        sample("Usage list", "v", "COVERAGE", "120")
+        sample("Usage list", "v", "DATE", "120")
         roster()
         # Two providers share this synthetic native session ID. Select the Pi
         # source explicitly so inspector evidence remains deterministic.
@@ -266,22 +266,31 @@ def replay(f, width, height, save_cells, check_fixed):
                absent=("Inspect the checkout", "Triage the checkout"))
         key("\r")
         wait("Inspect the checkout screenshot", absent=("Triage the checkout",), underlined="Prompts")
-        sample("Inspector details", "\t", "Session details", "Selected session", tab="Details",
-               absent=("Unreported", "Snapshot", "History identity"))
+        sample(
+            "Inspector changes",
+            "\t",
+            "Changes",
+            tab="Changes",
+        )
+        sample(
+            "Inspector details",
+            ["I", *"details", "\r"],
+            "Runtime",
+            absent=("Unreported", "Snapshot", "History identity", "Selected session"),
+        )
         key("#")
-        wait("Source", SESSION, underlined="Details")
+        wait("Source", SESSION, absent=("Runtime",))
         key("#")
-        wait("Selected session", absent=(SESSION,), underlined="Details")
-        sample("Inspector work log", "\t", "Turn completed", tab="Work log",
+        wait("Runtime", absent=(SESSION,))
+        sample("Inspector work log", "s", "User request", tab="Activity",
                absent=("session_discovered", "Retained evidence only"))
         sample(
             "Inspector MCP (no foreign calls)",
-            "\t",
-            "No MCP calls recorded",
-            tab="MCP",
+            ["I", *"mcp", "\r"],
+            "No recorded operations on this page",
             absent=("search_code",),
         )
-        sample("Inspector tools", "\t", "succeeded", tab="Tools")
+        sample("Inspector tools", ["I", *"operations", "\r"], "succeeded")
         # Newest first: change started, retry succeeded, check failed, file operation succeeded.
         # Check the selected result in the expanded view, not a different row on the list.
         for name, outcome in [
@@ -295,20 +304,21 @@ def replay(f, width, height, save_cells, check_fixed):
                 "Operation detail",
                 "Observed",
                 outcome,
-                tab="Tools",
                 absent=("Tool / method",),
             )
             key("\x1b")
-            wait("Tool / method", underlined="Tools")  # wide layouts also retain a detail preview
+            wait("Tool / method")  # wide layouts also retain a detail preview
         # These Pi executions have no recorded approval.
         sample(
-            "Permission timeline", "\t", "Permission history", "Allowed now: unknown",
-            "No permission requests or decisions", absent=("Execution failed", "Execution succeeded"),
+            "Permission timeline",
+            ["I", *"permissions", "\r"],
+            "Permission history",
+            "No permission requests or decisions in this recorded page.",
+            absent=("Execution failed", "Execution succeeded"),
         )
         key("\r")
         wait("Permission history", absent=("Permission event",))
-        key("\t")
-        wait("Session overview", underlined="Overview")
+        key("\x1b")
         key("\x1b")
         roster()
         sample("Prompt reader", "P", "Inspect the checkout screenshot", mode="source-reader")
@@ -326,11 +336,23 @@ def replay(f, width, height, save_cells, check_fixed):
             absent=("Triage the checkout",),
             mode="source-reader",
         )
-        sample("Readable form unavailable", "z", "Readable form unavailable", mode="source-reader")
-        sample("Original prompt", "z", "Inspect the checkout screenshot", mode="source-reader")
+        sample(
+            "Original prompt layout",
+            "z",
+            "Prompt · captured text · original layout",
+            "Inspect the checkout screenshot",
+            mode="source-reader",
+        )
+        sample(
+            "Readable prompt",
+            "z",
+            "Prompt · readable",
+            "Inspect the checkout screenshot",
+            mode="source-reader",
+        )
         key("\x1b")
         roster()
-        sample("Workspace overview", "g", " Overview ", "Tool observations")
+        sample("Workspace overview", "g", "Workspace overview")
         key("\x1b")
         roster()
         sample("Metrics from session", "K", "OTLP series", "checkout.latency")
@@ -343,7 +365,7 @@ def replay(f, width, height, save_cells, check_fixed):
         roster()
         sample("Session review", "\x12", " Review ", "Check")
         sample("Turn chooser", "T", "Turns on this page")
-        sample("Turn activity", "\r", "Turn activity", "Turn owner")
+        sample("Turn activity", "\r", "Turn activity", "Turn observed")
         roster()
         palette("Investigate failures")
         sample("Investigation scope", [], "Investigate retained history", "Press Enter to search")
@@ -352,7 +374,7 @@ def replay(f, width, height, save_cells, check_fixed):
         roster()
         sample("Workflow inbox", "w", "Workflow", "No pending requests")
         sample("Workflow incidents", "\t", "Workflow incidents", "Run completed")
-        sample("Workflow settings", "S", "Workflow settings", "Desktop notifications")
+        sample("Workflow settings", "S", "Workflow settings", "Desktop alerts")
         key("\x1b")
         key("\x1b")
         key("\x1b")
@@ -387,7 +409,7 @@ def empty_screens(f, width, height):
         ("6", "No retained OTLP metric series"),
         ("7", "No findings on this page"),
         ("9", "No recorded operations"),
-        ("U", "Unreported"),
+        ("U", "No input tokens reported"),
     ]
     with terminal(f, width, height, classic=True) as send:
         for key, marker in paths:
