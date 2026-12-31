@@ -681,8 +681,16 @@ fn assemble_decision_page(
         let mut specs = owner_lifecycles(row, summary, observations);
         specs.entry(None).or_insert(None);
 
-        let session_truncated_for_summary =
-            observations.has_more || sessions_truncated || evidence_pending;
+        // A loaded window whose rows are all outside the decision kinds
+        // (for example a stock usage-only history) cannot be presented as a
+        // clean all-clear. Keep coverage explicitly partial so capture
+        // attention stays visible instead of claiming no runs need review.
+        let loaded_without_decision_evidence =
+            !evidence_pending && entry.page_len > 0 && observations.observations.is_empty();
+        let session_truncated_for_summary = observations.has_more
+            || sessions_truncated
+            || evidence_pending
+            || loaded_without_decision_evidence;
         for (worker, lifecycle) in specs {
             if owners_loaded >= MAX_INBOX_OWNERS {
                 owners_truncated = true;
