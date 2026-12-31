@@ -2304,6 +2304,7 @@ def write_task_scripts(
 
 def cockpit_launch_body(binary: Path, home_dir_expr: str, db_expr: str, arm: str, *, post=False):
     mono_line = 'if [ "${TRIAL_MONO:-0}" = "1" ]; then\n  set -- "$@" "NO_COLOR=1"\nfi\n'
+    decision_line = 'set -- "$@" "AGENTURM_DECISION_HOME=1"\n' if arm == "C" else ""
     return f"""#!/bin/sh
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -2330,7 +2331,7 @@ set -- env -i \\
   "XDG_CACHE_HOME=$HOME_DIR/.cache" \\
   "XDG_RUNTIME_DIR=$HOME_DIR/runtime" \\
   "TMPDIR=$HOME_DIR/tmp"
-{mono_line}exec "$@" "$BINARY" cockpit --db "$DB"
+{mono_line}{decision_line}exec "$@" "$BINARY" cockpit --db "$DB"
 """
 
 
@@ -2639,7 +2640,7 @@ def write_diary(participant_dir: Path, participant: str):
         "",
         "Participant-coded only. Record one row per day for 14 consecutive days (days 1–14; no dates needed), or a zero-use row at day end. Days 1–7 are week 1; days 8–14 are week 2. No study-initiated reminders to use the candidate occur in week 2. `Not used`, `declined`, `stopped` and `forgot to log` are distinct. Leave maintenance minutes blank if not recorded; do not invent zero. Do not enter prompts, commands, paths, account names, session IDs, raw logs, screenshots or private payloads. Keep this diary local; share only de-identified aggregate entries with the facilitator.",
         "",
-        "Candidate launch reminder (local, participant-controlled): launch the pinned candidate build normally with `AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset (default decision-first Home). Classic fallback is `AGENTURM_CLASSIC_HOME=1`. No study daemon, background capture or telemetry is added.",
+        "Candidate launch reminder (local, participant-controlled): launch the pinned candidate build with `AGENTURM_DECISION_HOME=1` to opt into its decision-first Home (classic Agents is the default). Leave the switch unset for classic Agents. No study daemon, background capture or telemetry is added.",
         "",
         "| " + " | ".join(columns) + " |",
         "| " + " | ".join("---" for _ in columns) + " |",
@@ -2829,7 +2830,7 @@ For B/C arms, the isolated session name is shown in the task directory's scripts
 
 - Use a terminal sized exactly 80×24 for standard items, 60×18 for the viewport spot check, and 60×18 with `NO_COLOR=1`/monochrome for the monochrome spot check.
 - `TRIAL_MONO=1` makes B/C scripts pass `NO_COLOR=1` and O scripts set `NO_COLOR=1`; it never selects a Home mode.
-- Baseline B and candidate C scripts run `env -i ...` with both `AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset: baseline opens the pinned classic Agents workflow and candidate opens the frozen default decision-first Home.
+- Baseline B and candidate C scripts run `env -i ...`: baseline opens the default classic Agents workflow, and candidate C passes `AGENTURM_DECISION_HOME=1` to open the opt-in decision-first Home. `AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` stay unset.
 - Press `q` in the cockpit to exit; in the ordinary tmux workspace use `q` to leave a pager and `exit`/`Ctrl-b d` as normal.
 - Never record terminal output, screenshots, transcripts, prompts or command output.
 
@@ -3055,7 +3056,7 @@ def write_kit_readme(kit_dir: Path, kit_id, seed, builds, participants, smoke=Fa
         "",
         *build_lines,
         "",
-        "Full binary/adapter SHA-256 digests, launch flags, fixture hashes and assignment records are in `kit-manifest.json`. Both arms launch with `AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset: baseline opens the pinned classic Agents workflow and candidate opens the frozen default decision-first Home. Both builds are pinned separately for the final candidate comparison.",
+        "Full binary/adapter SHA-256 digests, launch flags, fixture hashes and assignment records are in `kit-manifest.json`. Baseline opens the default classic Agents workflow; candidate C opts into the decision-first Home with `AGENTURM_DECISION_HOME=1`. Both builds are pinned separately for the final candidate comparison.",
         "",
         "## Layout",
         "",
@@ -3164,7 +3165,7 @@ def write_answer_key(
                 "sha256": builds["candidate"]["binary_sha256"],
                 "version": builds["candidate"]["version"],
                 "git_head": builds["candidate"].get("git_head"),
-                "launch_flag": "default decision-first Home (AGENTURM_CLASSIC_HOME and AGENTURM_EVIDENCE_INBOX unset)",
+                "launch_flag": "opt-in decision-first Home (AGENTURM_DECISION_HOME=1; AGENTURM_CLASSIC_HOME and AGENTURM_EVIDENCE_INBOX unset)",
             },
             "baseline_build_commit_and_binary_sha256_definition": {
                 "binary": builds["baseline"]["binary"],
@@ -3172,7 +3173,7 @@ def write_answer_key(
                 "version": builds["baseline"]["version"],
                 "git_head": builds["baseline"].get("git_head"),
                 "definition": baseline_definition,
-                "launch_flag": "default classic Agents workflow (AGENTURM_CLASSIC_HOME and AGENTURM_EVIDENCE_INBOX unset)",
+                "launch_flag": "default classic Agents workflow (AGENTURM_CLASSIC_HOME, AGENTURM_DECISION_HOME and AGENTURM_EVIDENCE_INBOX unset)",
             },
             "answer_key_location": "separate marker-protected local restricted directory (outside participant kit)",
             "answer_key_version_and_date": f"{SCRIPT_VERSION} / {utc_now()}",
@@ -3206,8 +3207,8 @@ def write_answer_key(
         "# Facilitator pre-registration record (local restricted; NOT RUN — blank)",
         "",
         f"- Kit: `{kit_id}` · key version `{SCRIPT_VERSION}` · created `{key['created_at_utc']}`",
-        f"- Baseline: `{builds['baseline']['binary']}` · sha256 `{builds['baseline']['binary_sha256']}` · {baseline_definition} · default classic Agents workflow (`AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset)",
-        f"- Candidate: `{builds['candidate']['binary']}` · sha256 `{builds['candidate']['binary_sha256']}` · default decision-first Home (`AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset)",
+        f"- Baseline: `{builds['baseline']['binary']}` · sha256 `{builds['baseline']['binary_sha256']}` · {baseline_definition} · default classic Agents workflow (`AGENTURM_CLASSIC_HOME`, `AGENTURM_DECISION_HOME` and `AGENTURM_EVIDENCE_INBOX` unset)",
+        f"- Candidate: `{builds['candidate']['binary']}` · sha256 `{builds['candidate']['binary_sha256']}` · opt-in decision-first Home (`AGENTURM_DECISION_HOME=1`; `AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset)",
         "- Answer-key location: this separate marker-protected local restricted directory, outside the participant kit.",
         "- Fixture forms A/B/C: structure fingerprints equal per task; per-form DB hashes and preflight results are in `answer-key.json` and the kit manifest.",
         "- Platform/OS: " + platform.platform(),
@@ -3527,6 +3528,7 @@ def prepare_kit(
                         **baseline_build,
                         "launch_env": {
                             "AGENTURM_CLASSIC_HOME": "unset",
+                            "AGENTURM_DECISION_HOME": "unset",
                             "AGENTURM_EVIDENCE_INBOX": "unset",
                         },
                     },
@@ -3534,6 +3536,7 @@ def prepare_kit(
                         **candidate_build,
                         "launch_env": {
                             "AGENTURM_CLASSIC_HOME": "unset",
+                            "AGENTURM_DECISION_HOME": "1",
                             "AGENTURM_EVIDENCE_INBOX": "unset",
                         },
                     },
@@ -4295,6 +4298,8 @@ def run_smoke(args):
             candidate_script = candidate_launch.read_text(encoding="utf-8")
             if "AGENTURM_EVIDENCE_INBOX" in candidate_script or "AGENTURM_CLASSIC_HOME" in candidate_script:
                 raise RuntimeError("candidate launch script selects an explicit Home mode")
+            if "AGENTURM_DECISION_HOME=1" not in candidate_script:
+                raise RuntimeError("candidate launch script is missing decision Home opt-in")
             # Find the visible task title for D1/C from the facilitator answer key.
             expected_title = answer_key["answer_keys"]["D1/" + next(
                 form for arm, form in run_order if arm == "C"

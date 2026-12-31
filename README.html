@@ -16,11 +16,12 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
   A local coding-agent review inbox for the work between a prompt and a result.
 </p>
 <p align="center">
-  <a href="https://github.com/abhishekash/agenturm/actions/workflows/ci.yml">CI</a>
-  <a href="https://github.com/abhishekash/agenturm/releases/latest">Latest release</a>
-  <a href="LICENSE">MIT license</a>
+  <a href="https://github.com/abhishekash/agenturm/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/abhishekash/agenturm/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/abhishekash/agenturm/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/abhishekash/agenturm"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
-<p>Agenturm opens on a decision Home that answers three questions from retained local evidence:</p>
+<p>Agenturm opens on the <strong>classic Agents roster</strong>: inspect supported coding-agent sessions and OpenTelemetry data in one keyboard-driven view, follow the recorded work for a run, and review the evidence behind a reported result.</p>
+<p>An optional decision-first Home is available with <code>AGENTURM_DECISION_HOME=1</code>. When enabled, it answers three questions from retained local evidence:</p>
 <ul>
 <li><strong>Who needs me?</strong> <code>Needs a response</code> leads with recorded requests waiting for your reply. Running, review and recently finished work stay in their own sections, and capture coverage gaps stay under their own filter.</li>
 <li><strong>What changed?</strong> <code>While away</code> compares the loaded page with your last review baseline. Press <code>w</code> to inspect waiting, finished, recovered and verification-gap changes; <code>m</code> marks displayed changes reviewed; <code>u</code> undoes the latest review. Opening Home does not clear changes.</li>
@@ -28,7 +29,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 </ul>
 <p><strong>Agenturm is a local review inbox, not an agent orchestrator or CI service.</strong> It does not steer conversations, approve actions, answer requests, execute resume commands, rerun tests or checks, or verify your current checkout. Keep using each agent in its own terminal; open Agenturm alongside it. See <a href="#what-finished-means">what finished means</a> and <a href="#scope-and-non-claims">scope and non-claims</a>.</p>
 <p align="center">
-  Agenturm terminal walkthrough using synthetic agent-session records
+  <img src="https://raw.githubusercontent.com/abhishekash/abhishekash/main/assets/agenturm-demo.gif" alt="Agenturm terminal walkthrough using synthetic agent-session records" width="960" />
 </p>
 <p align="center"><sub>Real terminal UI · synthetic records · no visitor or local machine data in the demo</sub></p>
 <p align="center"><a href="https://www.agenturm.dev/#demo">Explore the interactive walkthrough</a> · <a href="docs/cockpit-visual-system.html">See the current cockpit frames</a></p>
@@ -36,17 +37,23 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <p><code>Recently finished</code> is a narrow, retained-evidence label: a completed run with a recorded passing check or a passing verdict for the recorded revision, with no later-change warning. It does not mean the work is correct, the present checkout passes, or a release is ready.</p>
 <p>Completed work that needs judgment stays under <code>Ready for review</code>: a check that passed before a later reported change, a recorded failed check or tool action, and unknown or partial verification. <code>Retained evidence only · checkout not verified</code> is shown in the run detail. A recorded pass describes the recorded revision only; <code>current_worktree_verified</code> is always false.</p>
 <h2 id="get-started">Get started</h2>
-<h3 id="install">Install</h3>
+<h3>Install</h3>
 <p><strong>macOS (Apple Silicon) or Linux:</strong></p>
 <pre><code class="language-sh">curl -fsSL https://www.agenturm.dev/install.sh | bash
 </code></pre>
 <p>Or install with Homebrew:</p>
 <pre><code class="language-sh">brew install abhishekash/tap/agenturm
 </code></pre>
-<h3 id="open-the-review-inbox">Open the review inbox</h3>
+<h3>Open the review inbox</h3>
 <pre><code class="language-sh">agenturm
 </code></pre>
-<p>Keep your coding agents running. Agenturm discovers supported local session records and opens the decision Home by default from saved and live-collected history. It does not create demo sessions or require an account or API key for local inspection.</p>
+<p>Keep your coding agents running. Agenturm discovers supported local session records and opens the classic Agents roster by default from saved and live-collected history. It does not create demo sessions or require an account or API key for local inspection.</p>
+<p>To open the opt-in decision-first Home instead:</p>
+<pre><code class="language-sh">AGENTURM_DECISION_HOME=1 agenturm
+</code></pre>
+<p>For a saved archive with the opt-in Home:</p>
+<pre><code class="language-sh">AGENTURM_DECISION_HOME=1 agenturm cockpit --db ./history.sqlite
+</code></pre>
 <p>To inspect one saved history file explicitly:</p>
 <pre><code class="language-sh">agenturm cockpit --db ./history.sqlite
 </code></pre>
@@ -54,9 +61,9 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <p>On first use, a compact nonblocking privacy strip appears at the bottom (<code>Privacy · local history can contain private prompts and tool output · i details</code>). Press <code>i</code> for read-only privacy details; <code>Esc</code> or <code>i</code> closes them. There is no acknowledgement wall. On a first live launch, the optional <code>Local tracing</code> offer appears only after Home has presented useful status or rows; press <code>E</code> to enable, <code>S</code> to skip future prompts, or <code>Esc</code> to decide later. An explicit <code>--db</code> launch does not offer tracing setup.</p>
 <p><strong>Supported release platforms:</strong> Apple Silicon macOS 13 or newer; Linux x86-64 or ARM64 with glibc 2.39 or newer. Intel Macs, Rosetta, and native Windows are not currently supported.</p>
 <p>See <a href="docs/install.md">installation and upgrade details</a> if the command is not on your <code>PATH</code> or you need a custom install location.</p>
-<h3 id="keys-at-a-glance">Keys at a glance</h3>
-<p>Press <code>?</code> or <code>F1</code> in the cockpit for the current keymap.</p>
-<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<h3>Decision Home keys at a glance (opt-in)</h3>
+<p>Press <code>?</code> or <code>F1</code> in the cockpit for the current keymap. These keys apply when the opt-in decision Home is open; classic Agents keeps its own keymap.</p>
+<table>
 <thead>
 <tr>
 <th>Key</th>
@@ -109,23 +116,30 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <td>Help; quit the cockpit</td>
 </tr>
 </tbody>
-</table></div>
-<h3 id="classic-switch-legacy-opt-in-and-rollback">Classic switch, legacy opt-in and rollback</h3>
-<p>The local cockpit uses the decision Home by default. Two explicit environment switches remain:</p>
-<pre><code class="language-sh">AGENTURM_CLASSIC_HOME=1 agenturm
+</table>
+<h3>Classic default, decision Home opt-in, legacy opt-in and rollback</h3>
+<p>The local cockpit uses the classic Agents roster by default. The optional decision-first Home and the older legacy inbox remain explicit switches:</p>
+<pre><code class="language-sh">AGENTURM_DECISION_HOME=1 agenturm
+AGENTURM_CLASSIC_HOME=1 agenturm
 AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 </code></pre>
-<p><code>AGENTURM_CLASSIC_HOME=1</code> opens the classic Agents workflow; remove the variable from the launch command to restore the decision Home on the next launch. Accepted truthy values for both switches are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>. <code>AGENTURM_EVIDENCE_INBOX=1</code> opens the older opt-in review inbox instead of the decision Home; if both variables are set, the legacy inbox takes precedence at startup. Remote attach (<code>--endpoint</code>) and broker cockpit clients keep the classic Agents view and their limited metadata reader.</p>
+<ul>
+<li><code>AGENTURM_DECISION_HOME=1</code> opts into the decision-first Home for that launch.</li>
+<li><code>AGENTURM_CLASSIC_HOME=1</code> remains as an explicit classic override and wins if both variables are set.</li>
+<li><code>AGENTURM_EVIDENCE_INBOX=1</code> opens the older opt-in review inbox; if both legacy and decision switches are set, the legacy inbox takes precedence at startup.</li>
+<li>Accepted truthy values for these switches are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>.</li>
+<li>Remote attach (<code>--endpoint</code>) and broker cockpit clients keep the classic Agents view and their limited metadata reader.</li>
+</ul>
 <p>Rollback is local and immediate:</p>
 <ol>
-<li>Launch with <code>AGENTURM_CLASSIC_HOME=1</code>, or unset <code>AGENTURM_EVIDENCE_INBOX</code>; pressing <code>Esc</code> from decision Home also returns to the classic Agents view in the same session.</li>
+<li>Launch normally for classic Agents, or unset <code>AGENTURM_DECISION_HOME</code>; pressing <code>Esc</code> from the opt-in decision Home also returns to the classic Agents view in the same session.</li>
 <li>No schema migration, database content change, retention policy change, content grant or saved preference is required. Existing history stays readable.</li>
 <li>If you installed a newer binary separately, launch the previous binary against the same history database; it needs no inbox migration.</li>
 <li><code>Mark reviewed</code> and the while-away baseline are stored in private local sidecar files beside the history database (<code>&lt;history&gt;.decision_visits.json</code> and <code>&lt;history&gt;.decision_bookmarks.sqlite</code>). They hold bounded exact-identity review metadata, counts and timestamps, never prompt, command, path or payload text. Leaving them in place preserves your reviewed baseline; keep them with the database as sensitive project metadata.</li>
 <li>Remove only disposable synthetic scratch directories created for a test. Never delete a real history database, native transcript, sidecar file you still need, or another user's files as part of rollback.</li>
 </ol>
 <h2 id="what-it-can-inspect">What it can inspect</h2>
-<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<table>
 <thead>
 <tr>
 <th>Source</th>
@@ -142,8 +156,8 @@ AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 <td>Sends traces, logs, and metrics to Agenturm’s local OTLP/HTTP receiver.</td>
 </tr>
 </tbody>
-</table></div>
-<p>The decision Home reads a bounded saved-history page: at most <strong>24 sessions</strong>, <strong>500 observations per session</strong>, and <strong>128 owner rows</strong> per page. Truncated pages, source read failures and partial coverage are marked <code>Partial history</code> or shown as their own coverage state; a missing row is not proof that an event did not happen. Rows say <code>not recorded</code> when metadata did not capture a path, command, exit code or argument instead of guessing. Ordinary rows never show raw source, session, worker or event identifiers; <code>#</code> in the run detail reveals exact references only on request.</p>
+</table>
+<p>The opt-in decision Home reads a bounded saved-history page: at most <strong>24 sessions</strong>, <strong>500 observations per session</strong>, and <strong>128 owner rows</strong> per page. Truncated pages, source read failures and partial coverage are marked <code>Partial history</code> or shown as their own coverage state; a missing row is not proof that an event did not happen. Rows say <code>not recorded</code> when metadata did not capture a path, command, exit code or argument instead of guessing. Ordinary rows never show raw source, session, worker or event identifiers; <code>#</code> in the run detail reveals exact references only on request.</p>
 <p>The available detail depends on each runtime, its configuration, and the retained records. For process telemetry, the process must already use an OpenTelemetry SDK and exporter; Agenturm does not inject instrumentation. See <a href="docs/usage.md">usage</a> (<a href="docs/usage.html">offline HTML</a>) and <a href="docs/receiver.md">receiver setup</a>.</p>
 <p><strong>Runtime compatibility:</strong> read the <a href="docs/reviews/decision-compatibility.md">R2 runtime compatibility matrix</a> (<a href="docs/reviews/decision-compatibility.html">offline HTML</a>) before relying on a provider-specific detail. It is a metadata-only report with <strong>0 live-qualified</strong> cells for both release 0.3.32 and the candidate; most cells are <code>unknown</code> or <code>synthetic-only</code>, some are <code>unsupported</code>, and Kiro native permission capture is unrun. Synthetic fixtures are never live qualification and do not imply every runtime or version is supported.</p>
 <h2 id="bring-telemetry-from-a-process">Bring telemetry from a process</h2>
@@ -155,7 +169,7 @@ AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 </code></pre>
 <p>Agenturm configures the standard OTLP/HTTP environment variables for the selected process and stores received data in SQLite. The program still needs its own OpenTelemetry SDK and OTLP exporter. The receiver inspects <strong>structural</strong> OTLP traces, logs and metrics (a narrow span projection); payload and log text capture require separate explicit permission and a token. To connect an existing process to a receiver you manage, see the <a href="docs/receiver.md">receiver guide</a>.</p>
 <h2 id="inspect-and-hand-off">Inspect and hand off</h2>
-<p>The terminal decision Home is the starting point. For automation, exports, and explicit scopes, the CLI can produce a review from stored evidence without running the agent or its checks:</p>
+<p>The terminal cockpit is the starting point. For automation, exports, and explicit scopes, the CLI can produce a review from stored evidence without running the agent or its checks:</p>
 <pre><code class="language-sh">agenturm review \
   --db ./history.sqlite \
   --harness-id &lt;source-id&gt; \

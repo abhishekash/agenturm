@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agenturm Rust 0.3.34 — classic Agents default restored</title>
+  <style>
+:root { color-scheme: light dark; --bg:#f6f7fb; --panel:#fff; --ink:#172033; --muted:#526078; --line:#d8deea; --accent:#3157c8; }
+@media (prefers-color-scheme: dark) { :root { --bg:#101522; --panel:#171f30; --ink:#e8edf8; --muted:#aab6cb; --line:#303b50; --accent:#9bb2ff; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+main { width:min(56rem,calc(100% - 2rem)); margin:3rem auto; padding:clamp(1.25rem,4vw,3rem); background:var(--panel); border:1px solid var(--line); border-radius:1rem; }
+h1,h2 { line-height:1.2; } h1 { font-size:clamp(1.8rem,5vw,2.7rem); margin-top:0; } h2 { margin-top:2.2rem; padding-top:.35em; border-top:1px solid var(--line); }
+p,li { max-width:80ch; } li { margin:.45em 0; }
+a { color:var(--accent); text-underline-offset:3px; }
+code { font-size:.9em; background:color-mix(in srgb,var(--line) 45%,transparent); padding:.1em .3em; border-radius:4px; }
+pre { background:color-mix(in srgb,var(--line) 35%,transparent); padding:1rem; border-radius:8px; overflow-x:auto; }
+pre code { background:transparent; padding:0; }
+footer { color:var(--muted); border-top:1px solid var(--line); margin-top:2.5rem; padding-top:1rem; font-size:.9rem; }
+@media(max-width:600px){ main { margin:0; padding:1.25rem 1rem; border:0; border-radius:0; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Agenturm Rust 0.3.34</h1>
+<h2>Classic Agents restored as the default</h2>
+<p>This hotfix restores the classic Agents roster and keyboard workflow as the
+default for <code>agenturm</code> and saved-history launches. The 0.3.33 decision-first
+Home shipped as the default without the real developer pilot, and its summary
+view did not provide the familiar roster experience for existing histories.</p>
+<ul>
+<li>
+<p><code>agenturm</code> opens the classic Agents roster again.</p>
+</li>
+<li>
+<p>The decision-first Home remains available for evaluation with:</p>
+<pre><code class="language-sh">AGENTURM_DECISION_HOME=1 agenturm
+</code></pre>
+</li>
+<li>
+<p><code>AGENTURM_CLASSIC_HOME=1</code> remains supported as an explicit classic override
+and takes precedence when both switches are present.</p>
+</li>
+<li>
+<p><code>AGENTURM_EVIDENCE_INBOX=1</code> keeps the older opt-in review inbox.</p>
+</li>
+<li>
+<p><code>Esc</code> from the opt-in decision Home still returns to classic Agents.</p>
+</li>
+</ul>
+<p>No stored history, content grant, saved preference or review sidecar was
+deleted or rewritten by 0.3.33. Existing 0.3.30–0.3.33 histories need no
+migration; review sidecars remain additive local files and are used only when
+the decision Home is opted into.</p>
+<h2>Retained fixes</h2>
+<p>The evidence review, progressive loading and live-refresh work, failure-triage
+improvements, and explicit storage cleanup/conditional compaction from 0.3.33
+remain available through their existing paths and the opt-in decision Home.
+The classic Agents workflow keeps the familiar roster, filters, inspector and
+keyboard controls.</p>
+<h2>Upgrade</h2>
+<p>Quit older cockpits and stop older collectors before replacing the binary or
+rerunning the installer. Confirm <code>agenturm --version</code> reports <code>agenturm 0.3.34</code>.
+See the <a href="../install.html">install guide</a> and <a href="../usage.html">usage guide</a> for
+installation, classic default operation and the opt-in decision Home.</p>
+<p>Human blinded developer pilot and native qualification remain separate open
+gates; this hotfix does not claim human productivity or live-provider evidence.</p>
+<footer>Self-contained release notes. No external assets or scripts are required. See also <a href="rust-0.3.34.md">Markdown source</a>.</footer>
+</main>
+</body>
+</html>

@@ -57,6 +57,9 @@ import decision_journeys_home as djh
 import er12_pty_matrix as er12
 from fixture import Fixture
 
+# Decision Home is opt-in; classic Agents remains the product default.
+os.environ.setdefault("AGENTURM_DECISION_HOME", "1")
+
 ROOT = Path(__file__).resolve().parents[2]
 PINNED_CANDIDATE_SHA = "b744c61f91d2d710d8725c60701812af5817dfcd"
 CANDIDATE_SHORT = "b744c61f"

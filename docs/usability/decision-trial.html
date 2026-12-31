@@ -143,13 +143,12 @@ workflow, launched with <code>AGENTURM_CLASSIC_HOME</code> and <code>AGENTURM_EV
 unset (<code>9d65937d</code>). Use only existing baseline controls; add no candidate-only
 hints. For the final comparison, pin both commits and binary SHA-256 hashes
 separately and run identical forms, tasks and wording on both.</li>
-<li><strong>C — pinned candidate:</strong> the frozen remediation candidate
-(<code>ea359cbcd1275ab4830edf629b1535a1ba9ccdc7</code> at the final requalification) with
-its <strong>default decision-first Home</strong> launch surface: <code>AGENTURM_CLASSIC_HOME</code>
-and <code>AGENTURM_EVIDENCE_INBOX</code> unset. Earlier pinned-base candidates used the
-legacy <code>AGENTURM_EVIDENCE_INBOX=1</code> opt-in; record the actual build, default
-launch surface and binary SHA-256 before sessions, and never switch builds
-mid-comparison.</li>
+<li><strong>C — pinned candidate:</strong> the pinned candidate build with its
+decision-first Home explicitly enabled by <strong><code>AGENTURM_DECISION_HOME=1</code></strong>
+(<code>AGENTURM_CLASSIC_HOME</code> and <code>AGENTURM_EVIDENCE_INBOX</code> unset). Classic
+Agents remains the product default; the decision Home is opt-in. Record the
+actual build, launch switch and binary SHA-256 before sessions, and never
+switch builds mid-comparison.</li>
 <li><strong>O — ordinary terminals/tmux:</strong> the participant's ordinary terminal/tmux
 workflow on a disposable, synthetic-only equivalent workspace (plain-text
 synthetic tmux panes/logs prepared for the same fixture forms, with no

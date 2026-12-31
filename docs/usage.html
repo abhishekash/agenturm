@@ -10,14 +10,15 @@ pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:
 th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
 li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
 @media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
-</style></head><body><main><h1 id="using-agenturm">Using Agenturm</h1>
-<p>Agenturm is a <strong>local coding-agent review inbox</strong> and terminal observability cockpit. Its default decision Home answers three questions from retained local evidence: <strong>who needs me</strong>, <strong>what changed</strong>, and <strong>what should I check</strong>. It is not an agent orchestrator, test runner or CI service. See <a href="#scope-and-non-claims">scope and non-claims</a> and the <a href="reviews/decision-compatibility.md">R2 runtime compatibility matrix</a> (<a href="reviews/decision-compatibility.html">offline HTML</a>).</p>
-<h2 id="who-needs-me-what-changed-what-should-i-check">Who needs me, what changed, what should I check</h2>
-<h3 id="who-needs-me">Who needs me?</h3>
+</style></head><body><main><h1>Using Agenturm</h1>
+<p>Agenturm is a <strong>local coding-agent review inbox</strong> and terminal observability cockpit. It opens on the <strong>classic Agents roster</strong> by default. The optional decision-first Home (<code>AGENTURM_DECISION_HOME=1</code>) answers three questions from retained local evidence: <strong>who needs me</strong>, <strong>what changed</strong>, and <strong>what should I check</strong>. It is not an agent orchestrator, test runner or CI service. See <a href="#scope-and-non-claims">scope and non-claims</a> and the <a href="reviews/decision-compatibility.md">R2 runtime compatibility matrix</a> (<a href="reviews/decision-compatibility.html">offline HTML</a>).</p>
+<h2 id="optional-decision-first-home">Optional decision-first Home</h2>
+<p>Set <code>AGENTURM_DECISION_HOME=1</code> to open the opt-in decision-first Home instead of classic Agents. The rest of this section describes that opt-in view.</p>
+<h3>Who needs me?</h3>
 <p><code>Needs a response</code> leads Home with recorded requests waiting for your response. Each row is one exact run or worker owner and shows a safe task label, project and runtime context, a plain-language reason, the recorded time and the one action <code>Enter</code> will take. Workers keep their own rows and never inherit a parent or sibling session's evidence.</p>
 <p>A recorded wait is not inferred from silence. <code>Capture</code> attention, such as a partial page or a metadata-only gap, is available under its own filter (<code>4</code>) and never crowds the primary run queue. A recorded check failure, source read failure and agent lifecycle failure stay distinct; <code>unsupported</code>, <code>metadata_only</code>, <code>unavailable</code>, <code>partial</code>, <code>unknown</code>, <code>inferred</code>, <code>withheld</code> and stale states are not collapsed into zero, failure or success.</p>
 <p>Opening the Home page from saved history does not answer a request, widen a grant, start collection, read native transcripts, probe a terminal route or execute a command. Request actions are explicit, and the default saved-history inbox snapshot attaches no verified live terminal route.</p>
-<h3 id="what-changed">What changed?</h3>
+<h3>What changed?</h3>
 <p>When you return to a history with new activity, the <code>While away</code> summary shows changes since your last deliberate review baseline: waiting, finished, recovered and needs-verification changes. A first visit with no changes does not fabricate a backlog.</p>
 <ul>
 <li>Press <code>w</code> (<code>View changes</code>) to open the change drill-down. In the drill-down, <code>↑</code>/<code>↓</code> or <code>j</code>/<code>k</code> move, <code>Enter</code> folds or unfolds a group, <code>m</code> marks the selected group or entry reviewed, <code>M</code> marks all displayed changes reviewed, and <code>Esc</code> returns to Home.</li>
@@ -25,7 +26,7 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 <li>Opening Home or viewing changes does not clear them. A change that arrives during an acknowledgement stays pending. If the displayed change list is partial or truncated, whole-display marking is refused with a note to review individual items; use <code>w</code> and mark the specific group or entry instead.</li>
 <li>If review state is read-only or damaged, changes remain visible but <code>m</code> and <code>u</code> fail closed with a notice. Review state is stored in private sidecar files beside the history database (see <a href="#first-use-access-privacy-retention-and-safe-sharing">privacy and safe sharing</a>); it never changes verification, evidence or the underlying request.</li>
 </ul>
-<h3 id="what-should-i-check">What should I check?</h3>
+<h3>What should I check?</h3>
 <p>Press <code>Enter</code> on a row to open its decision review. The review leads with the answer and retained-evidence boundary:</p>
 <ul>
 <li>plain-language decision status and headline;</li>
@@ -78,31 +79,33 @@ li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid 
 </tbody>
 </table></div>
 <p>With no attached verified live route, the review states <code>No live terminal route was verified.</code> If a return or copy action is activated without an attached route, the shell reports <code>No verified native route is attached to this read-only inbox snapshot; no command was executed</code>. A worker, ambiguous target, vanished target, unsupported source or unavailable platform stays an explicit limitation. Copying a resume command never resumes the conversation.</p>
-<h3 id="what-finished-means">What finished means</h3>
+<h3>What finished means</h3>
 <p><code>Recently finished</code> is a narrow retained-evidence label, not a correctness or checkout claim. It appears for a completed run with a recorded passing check or a passing verdict for the exact recorded revision, with no later-change warning. <code>Ready for review</code> keeps completed work that needs judgment: a check that passed before a later reported change, a recorded failed check or tool action, a failed or interrupted run, and unknown or partial verification.</p>
 <p>A recorded pass describes the recorded revision and scope only. It never verifies the present worktree, proves an independent check ran, certifies a release, or establishes that unrecorded work was absent. The run detail always carries <code>Retained evidence only · checkout not verified</code>; <code>current_worktree_verified</code> is always false.</p>
-<h2 id="open-the-inbox-default-saved-database-and-switches">Open the inbox: default, saved database and switches</h2>
-<h3 id="default-local-decision-home">Default local decision Home</h3>
+<h2 id="open-the-cockpit-default-saved-database-and-switches">Open the cockpit: default, saved database and switches</h2>
+<h3>Default local classic Agents</h3>
 <pre><code class="language-sh">agenturm
 </code></pre>
-<p>The local cockpit opens the decision Home by default from the managed history. Its header shows the source mode (<code>Live</code> or <code>Saved history</code>) and row position. Live discovery and backfill remain governed by the existing collection and privacy rules; opening, filtering, refreshing, marking reviewed or reviewing a row does not itself start collection or read native transcripts.</p>
+<p>The local cockpit opens the classic Agents roster by default from the managed history. To use the optional decision-first Home instead, set <code>AGENTURM_DECISION_HOME=1</code> before launching. Live discovery and backfill remain governed by the existing collection and privacy rules; opening, filtering, refreshing, marking reviewed or reviewing a row does not itself start collection or read native transcripts.</p>
 <p>To inspect one explicit saved history file:</p>
 <pre><code class="language-sh">agenturm cockpit --db ./history.sqlite
 </code></pre>
-<p>An explicit <code>--db</code> path opens <strong>saved-history mode</strong>: the header reads <code>Saved history</code>, the first-use status reads <code>Saved history only</code>, and <code>R</code> is shown as <code>Refresh saved history</code>. Live discovery, collection and the optional tracing setup are disabled for that launch. <code>agenturm inspect --db ./history.sqlite</code> opens the same explicit saved history UI. Reading a saved page leaves the database's observations and collection scope unchanged.</p>
-<h3 id="classic-fallback-legacy-opt-in-and-remote-limit">Classic fallback, legacy opt-in and remote limit</h3>
-<pre><code class="language-sh">AGENTURM_CLASSIC_HOME=1 agenturm
+<p>An explicit <code>--db</code> path opens in saved-history mode: classic Agents by default, or the opt-in decision Home when <code>AGENTURM_DECISION_HOME=1</code> is set. In saved-history mode the header reads <code>Saved history</code>, the first-use status reads <code>Saved history only</code>, and <code>R</code> refreshes saved history. Live discovery, collection and the optional tracing setup are disabled for that launch. <code>agenturm inspect --db ./history.sqlite</code> opens the same explicit saved history UI. Reading a saved page leaves the database's observations and collection scope unchanged.</p>
+<h3>Decision Home opt-in, classic override, legacy opt-in and remote limit</h3>
+<pre><code class="language-sh">AGENTURM_DECISION_HOME=1 agenturm
+AGENTURM_CLASSIC_HOME=1 agenturm
 AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 </code></pre>
 <ul>
-<li><code>AGENTURM_CLASSIC_HOME=1</code> opens the classic Agents workflow instead of the decision Home. Unset it to restore the decision Home on the next launch. Accepted truthy values are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>.</li>
+<li><code>AGENTURM_DECISION_HOME=1</code> opts into the decision-first Home for that launch. Remove the variable to restore the classic Agents default on the next launch. Accepted truthy values are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>.</li>
+<li><code>AGENTURM_CLASSIC_HOME=1</code> remains supported as an explicit classic override and takes precedence over the decision Home.</li>
 <li><code>AGENTURM_EVIDENCE_INBOX=1</code> opens the older opt-in review inbox (accepted values <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>). It shows one row per run with its own filters and actions; raw identifiers stay behind <code>#</code> in its inspector. If both variables are set, the legacy inbox takes precedence at startup.</li>
-<li>Remote attach (<code>agenturm cockpit --endpoint ... --token-file ...</code>) and broker cockpit clients keep the classic Agents view and their limited metadata reader; the local decision Home is not the remote default.</li>
-<li>Press <code>Esc</code> from decision Home to return to the classic Agents view in the same session. In the legacy opt-in inbox, <code>Esc</code> from the queue returns to Agents.</li>
+<li>Remote attach (<code>agenturm cockpit --endpoint ... --token-file ...</code>) and broker cockpit clients keep the classic Agents view and their limited metadata reader.</li>
+<li>Press <code>Esc</code> from the opt-in decision Home to return to the classic Agents view in the same session. In the legacy opt-in inbox, <code>Esc</code> from the queue returns to Agents.</li>
 </ul>
 <p>Rollback is local and requires no migration: switch the variable or launch the previous binary against the same history. No inbox action changes schema, retention policy, saved preferences, content grants or stored observations. Review sidecars described below are additive local files; leave them in place to preserve your reviewed baseline.</p>
-<h3 id="keys">Keys</h3>
-<p>The Home footer is compact; press <code>?</code> or <code>F1</code> for the full current keymap. Text-entry focus suspends these plain shortcuts.</p>
+<h3>Decision Home keys (opt-in)</h3>
+<p>The decision Home footer is compact; press <code>?</code> or <code>F1</code> for the full current keymap. Classic Agents keeps its own keymap. Text-entry focus suspends these plain shortcuts.</p>
 <div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>
 <tr>
@@ -237,21 +240,21 @@ AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 </ul>
 <h2 id="first-use-access-privacy-retention-and-safe-sharing">First-use access, privacy, retention and safe sharing</h2>
 <p>Full boundaries are in <a href="privacy.md">privacy and capture boundaries</a> and <a href="default-prompt-history.html">local prompt history</a>.</p>
-<h3 id="first-use-access-and-revocation-limits">First-use access and revocation limits</h3>
+<h3>First-use access and revocation limits</h3>
 <ul>
 <li>The first-use privacy strip is nonblocking; <code>i</code> opens static read-only guidance and changes no setting, capture or grant.</li>
 <li>On Linux and macOS, local prompt history opens without an enable step, display timeout or acknowledgement, including after a prior content revocation. Prompts are bounded and terminal-sanitized, not heuristically secret-filtered; exact source, session and event checks still apply.</li>
 <li>Tool payloads, commands, edits, telemetry and evaluations keep separate permissions. A grant is exact to one content kind and source.</li>
 <li><code>agenturm content revoke --db ./history.sqlite --source-id &lt;source-id&gt;</code> revokes other private-content access for that source, such as tool payloads. It does <strong>not</strong> disable local prompt reading on Linux or macOS and does <strong>not</strong> erase native logs or stored history. Opening the inbox, previewing content or exporting never creates or widens a grant.</li>
 </ul>
-<h3 id="retention-and-cleanup">Retention and cleanup</h3>
+<h3>Retention and cleanup</h3>
 <ul>
 <li>Managed collection retains evidence indefinitely until a retention limit or explicit cleanup removes it; standalone receivers and imports leave retained evidence in place.</li>
 <li>Inspect saved policy with <code>agenturm retention status --db ./history.sqlite</code>. Preview cleanup with <code>agenturm storage cleanup --dry-run --db ./history.sqlite</code> and apply only after reviewing the returned short-lived preview token: <code>agenturm storage cleanup --apply --use-saved --preview &lt;token&gt; --db ./history.sqlite</code>. Back up the history and workspace first.</li>
 <li>Retention is <strong>logical deletion, not guaranteed secure erasure</strong>. Deleted content may remain in SQLite free pages, journals, filesystem snapshots or backups. Protect the database, native logs, review sidecars and backups as sensitive files.</li>
 <li><code>Mark reviewed</code> and the while-away baseline live in private sidecar files beside the history database (<code>&lt;history&gt;.decision_visits.json</code> and <code>&lt;history&gt;.decision_bookmarks.sqlite</code>). They store bounded exact-identity review metadata, counts and timestamps, not task labels, prompts, paths, commands or payload text; keep them with the database as sensitive project metadata. Revoking content access does not erase them.</li>
 </ul>
-<h3 id="safe-sharing">Safe sharing</h3>
+<h3>Safe sharing</h3>
 <ul>
 <li>Native session records, telemetry, prompts, commands, paths, tool inputs/results and evaluation details can all contain private project data. Treat the local database and its backups as sensitive.</li>
 <li>Press <code>x</code> for the export privacy preview. No file is created until explicit confirmation. Exports include currently loaded selected evidence, not complete session history, can contain private recorded text and are <strong>not</strong> an additional redaction pass. New files are owner-only and existing files are not overwritten.</li>

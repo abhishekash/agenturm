@@ -11,7 +11,9 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
 
-Agenturm opens on a decision Home that answers three questions from retained local evidence:
+Agenturm opens on the **classic Agents roster**: inspect supported coding-agent sessions and OpenTelemetry data in one keyboard-driven view, follow the recorded work for a run, and review the evidence behind a reported result.
+
+An optional decision-first Home is available with `AGENTURM_DECISION_HOME=1`. When enabled, it answers three questions from retained local evidence:
 
 - **Who needs me?** `Needs a response` leads with recorded requests waiting for your reply. Running, review and recently finished work stay in their own sections, and capture coverage gaps stay under their own filter.
 - **What changed?** `While away` compares the loaded page with your last review baseline. Press `w` to inspect waiting, finished, recovered and verification-gap changes; `m` marks displayed changes reviewed; `u` undoes the latest review. Opening Home does not clear changes.
@@ -55,7 +57,19 @@ brew install abhishekash/tap/agenturm
 agenturm
 ```
 
-Keep your coding agents running. Agenturm discovers supported local session records and opens the decision Home by default from saved and live-collected history. It does not create demo sessions or require an account or API key for local inspection.
+Keep your coding agents running. Agenturm discovers supported local session records and opens the classic Agents roster by default from saved and live-collected history. It does not create demo sessions or require an account or API key for local inspection.
+
+To open the opt-in decision-first Home instead:
+
+```sh
+AGENTURM_DECISION_HOME=1 agenturm
+```
+
+For a saved archive with the opt-in Home:
+
+```sh
+AGENTURM_DECISION_HOME=1 agenturm cockpit --db ./history.sqlite
+```
 
 To inspect one saved history file explicitly:
 
@@ -71,9 +85,9 @@ On first use, a compact nonblocking privacy strip appears at the bottom (`Privac
 
 See [installation and upgrade details](docs/install.md) if the command is not on your `PATH` or you need a custom install location.
 
-### Keys at a glance
+### Decision Home keys at a glance (opt-in)
 
-Press `?` or `F1` in the cockpit for the current keymap.
+Press `?` or `F1` in the cockpit for the current keymap. These keys apply when the opt-in decision Home is open; classic Agents keeps its own keymap.
 
 | Key | What it does |
 | --- | --- |
@@ -89,20 +103,25 @@ Press `?` or `F1` in the cockpit for the current keymap.
 | `i` | Open read-only privacy details; `Esc` or `i` closes them |
 | `?` or `F1`, `q` | Help; quit the cockpit |
 
-### Classic switch, legacy opt-in and rollback
+### Classic default, decision Home opt-in, legacy opt-in and rollback
 
-The local cockpit uses the decision Home by default. Two explicit environment switches remain:
+The local cockpit uses the classic Agents roster by default. The optional decision-first Home and the older legacy inbox remain explicit switches:
 
 ```sh
+AGENTURM_DECISION_HOME=1 agenturm
 AGENTURM_CLASSIC_HOME=1 agenturm
 AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 ```
 
-`AGENTURM_CLASSIC_HOME=1` opens the classic Agents workflow; remove the variable from the launch command to restore the decision Home on the next launch. Accepted truthy values for both switches are `1`, `true`, `TRUE` and `yes`. `AGENTURM_EVIDENCE_INBOX=1` opens the older opt-in review inbox instead of the decision Home; if both variables are set, the legacy inbox takes precedence at startup. Remote attach (`--endpoint`) and broker cockpit clients keep the classic Agents view and their limited metadata reader.
+- `AGENTURM_DECISION_HOME=1` opts into the decision-first Home for that launch.
+- `AGENTURM_CLASSIC_HOME=1` remains as an explicit classic override and wins if both variables are set.
+- `AGENTURM_EVIDENCE_INBOX=1` opens the older opt-in review inbox; if both legacy and decision switches are set, the legacy inbox takes precedence at startup.
+- Accepted truthy values for these switches are `1`, `true`, `TRUE` and `yes`.
+- Remote attach (`--endpoint`) and broker cockpit clients keep the classic Agents view and their limited metadata reader.
 
 Rollback is local and immediate:
 
-1. Launch with `AGENTURM_CLASSIC_HOME=1`, or unset `AGENTURM_EVIDENCE_INBOX`; pressing `Esc` from decision Home also returns to the classic Agents view in the same session.
+1. Launch normally for classic Agents, or unset `AGENTURM_DECISION_HOME`; pressing `Esc` from the opt-in decision Home also returns to the classic Agents view in the same session.
 2. No schema migration, database content change, retention policy change, content grant or saved preference is required. Existing history stays readable.
 3. If you installed a newer binary separately, launch the previous binary against the same history database; it needs no inbox migration.
 4. `Mark reviewed` and the while-away baseline are stored in private local sidecar files beside the history database (`<history>.decision_visits.json` and `<history>.decision_bookmarks.sqlite`). They hold bounded exact-identity review metadata, counts and timestamps, never prompt, command, path or payload text. Leaving them in place preserves your reviewed baseline; keep them with the database as sensitive project metadata.
@@ -115,7 +134,7 @@ Rollback is local and immediate:
 | Codex, Claude Code, Kiro, OpenCode, and Pi | Discovers supported local session records. OpenCode’s local database is read-only. |
 | OpenTelemetry-instrumented processes | Sends traces, logs, and metrics to Agenturm’s local OTLP/HTTP receiver. |
 
-The decision Home reads a bounded saved-history page: at most **24 sessions**, **500 observations per session**, and **128 owner rows** per page. Truncated pages, source read failures and partial coverage are marked `Partial history` or shown as their own coverage state; a missing row is not proof that an event did not happen. Rows say `not recorded` when metadata did not capture a path, command, exit code or argument instead of guessing. Ordinary rows never show raw source, session, worker or event identifiers; `#` in the run detail reveals exact references only on request.
+The opt-in decision Home reads a bounded saved-history page: at most **24 sessions**, **500 observations per session**, and **128 owner rows** per page. Truncated pages, source read failures and partial coverage are marked `Partial history` or shown as their own coverage state; a missing row is not proof that an event did not happen. Rows say `not recorded` when metadata did not capture a path, command, exit code or argument instead of guessing. Ordinary rows never show raw source, session, worker or event identifiers; `#` in the run detail reveals exact references only on request.
 
 The available detail depends on each runtime, its configuration, and the retained records. For process telemetry, the process must already use an OpenTelemetry SDK and exporter; Agenturm does not inject instrumentation. See [usage](docs/usage.md) ([offline HTML](docs/usage.html)) and [receiver setup](docs/receiver.md).
 
@@ -136,7 +155,7 @@ Agenturm configures the standard OTLP/HTTP environment variables for the selecte
 
 ## Inspect and hand off
 
-The terminal decision Home is the starting point. For automation, exports, and explicit scopes, the CLI can produce a review from stored evidence without running the agent or its checks:
+The terminal cockpit is the starting point. For automation, exports, and explicit scopes, the CLI can produce a review from stored evidence without running the agent or its checks:
 
 ```sh
 agenturm review \

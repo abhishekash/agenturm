@@ -70,18 +70,30 @@ fn evidence_inbox_opt_in() -> bool {
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
 }
 
-/// Reversible classic-Home preference. Unsetting the variable restores the
-/// decision-first Home on the next launch.
+/// Reversible classic-Home preference. The classic Agents view is the default;
+/// this explicit switch remains available for compatibility and scripts that
+/// force the classic view even when a decision-Home opt-in is present.
 fn classic_home_preference() -> bool {
     std::env::var_os("AGENTURM_CLASSIC_HOME")
         .and_then(|value| value.to_str().map(str::to_owned))
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
 }
 
-/// Whether the default Home opens the decision-first surface for this launch.
-/// Native/archive callers opt in; `AGENTURM_CLASSIC_HOME=1` restores classic.
+/// Explicit opt-in to the experimental decision-first Home. Classic Agents is
+/// the default; setting this to a truthy value selects the decision Home unless
+/// `AGENTURM_CLASSIC_HOME` explicitly forces classic.
+fn decision_home_opt_in() -> bool {
+    std::env::var_os("AGENTURM_DECISION_HOME")
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Whether this launch opens the decision-first surface.
+/// Local native/archive callers pass `opt_in = true`; remote/legacy callers
+/// keep it false. The user-facing `AGENTURM_DECISION_HOME=1` switch is required
+/// and the classic escape hatch always wins.
 pub fn decision_home_enabled(opt_in: bool) -> bool {
-    opt_in && !classic_home_preference()
+    opt_in && decision_home_opt_in() && !classic_home_preference()
 }
 
 impl WorkspaceSource {
@@ -7144,9 +7156,9 @@ pub fn run_workspace_with_readers(
 pub struct WorkspaceControls<'a> {
     pub tracing: Option<Box<dyn crate::tracing_setup::Setup>>,
     pub backfill: Option<Box<dyn Fn(bool) -> BackfillProgress + Send + 'a>>,
-    /// Open the decision-first Home by default. Remote/legacy callers keep
-    /// this false unless they explicitly opt in; `AGENTURM_CLASSIC_HOME=1`
-    /// provides a reversible classic-Home escape hatch at launch.
+    /// Allow the decision-first Home when the user explicitly sets
+    /// `AGENTURM_DECISION_HOME=1`. Remote/legacy callers keep this false.
+    /// Classic Agents remains the default for every other launch.
     pub decision_home: bool,
 }
 

@@ -32,6 +32,7 @@ is read. Every cockpit session gets its own isolated synthetic HOME.
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -44,6 +45,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decision_journeys as dj
 from audit import terminal
 from fixture import CANARY, Fixture, configured_harnesses
+
+# Decision Home is opt-in; classic Agents remains the product default.
+os.environ.setdefault("AGENTURM_DECISION_HOME", "1")
 
 ROOT = Path(__file__).resolve().parents[2]
 DECISION_HOME_FIXTURES = ROOT / "crates/test-support/fixtures/decision_home"

@@ -81,13 +81,12 @@ pre-registration record.
   unset (`9d65937d`). Use only existing baseline controls; add no candidate-only
   hints. For the final comparison, pin both commits and binary SHA-256 hashes
   separately and run identical forms, tasks and wording on both.
-- **C — pinned candidate:** the frozen remediation candidate
-  (`ea359cbcd1275ab4830edf629b1535a1ba9ccdc7` at the final requalification) with
-  its **default decision-first Home** launch surface: `AGENTURM_CLASSIC_HOME`
-  and `AGENTURM_EVIDENCE_INBOX` unset. Earlier pinned-base candidates used the
-  legacy `AGENTURM_EVIDENCE_INBOX=1` opt-in; record the actual build, default
-  launch surface and binary SHA-256 before sessions, and never switch builds
-  mid-comparison.
+- **C — pinned candidate:** the pinned candidate build with its
+  decision-first Home explicitly enabled by **`AGENTURM_DECISION_HOME=1`**
+  (`AGENTURM_CLASSIC_HOME` and `AGENTURM_EVIDENCE_INBOX` unset). Classic
+  Agents remains the product default; the decision Home is opt-in. Record the
+  actual build, launch switch and binary SHA-256 before sessions, and never
+  switch builds mid-comparison.
 - **O — ordinary terminals/tmux:** the participant's ordinary terminal/tmux
   workflow on a disposable, synthetic-only equivalent workspace (plain-text
   synthetic tmux panes/logs prepared for the same fixture forms, with no
