@@ -34,6 +34,7 @@ jobs:
       - run: cargo build --locked --bin agenturm-kiro-harness
       - run: cargo build --locked --bin agenturm-opencode-harness
       - run: cargo build --locked --bin agenturm-plugin-host
+      - run: cargo build --locked --bin agenturm-sample-harness --bin agenturm-prompt-signals-extension --bin agenturm-fixture-plugin
       - run: cargo test --workspace --locked
       - name: Verify the cockpit without color in a fresh process
         run: cargo test --locked -p agenturm-ui --lib
