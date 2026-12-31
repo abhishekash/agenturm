@@ -256,10 +256,7 @@ impl Settings {
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(panel(format!(
-                    " Workflow notification policy · revision {} · snapshot {} ",
-                    self.policy.revision, self.authority.snapshot_id
-                ))),
+                .block(panel(" Workflow notification policy ")),
             body,
         );
         frame.render_widget(
@@ -474,11 +471,11 @@ mod tests {
                 "Off · z snoozes 10m",
                 "Ctrl+S save thresholds",
                 "Workflow notification policy",
-                "revision 4",
-                "snapshot 30",
             ] {
                 assert!(screen.contains(marker), "{width}×{height} missing {marker}");
             }
+            assert!(!screen.contains("revision 4"), "{screen}");
+            assert!(!screen.contains("snapshot 30"), "{screen}");
             assert!(!screen.contains("0 disables a threshold"));
             let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
             assert!(matches!(settings.key(key(KeyCode::Enter)),

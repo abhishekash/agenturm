@@ -287,7 +287,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample(
             "Inspector MCP (no foreign calls)",
             ["I", *"mcp", "\r"],
-            "No recorded operations on this page",
+            "No MCP calls recorded on this page.",
             absent=("search_code",),
         )
         sample("Inspector tools", ["I", *"operations", "\r"], "succeeded")

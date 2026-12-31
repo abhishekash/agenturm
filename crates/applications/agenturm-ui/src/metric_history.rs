@@ -1018,9 +1018,7 @@ fn catalog_row_value(row: &MetricSeriesEntry, multiple_sources: bool) -> String 
         None if !row.series.unit.is_empty() => parts.push(visible_text(&row.series.unit)),
         None => {}
     }
-    if multiple_sources {
-        parts.push(row.key.source_id.as_str().to_owned());
-    }
+    let _ = multiple_sources;
     parts.push(format!("latest {}", short_timestamp(row.latest_unix_ns)));
     parts.join(" · ")
 }
@@ -1073,6 +1071,7 @@ fn series_lines(row: &MetricSeriesEntry) -> Vec<String> {
         ));
     }
     lines.push(format!("Latest {}", timestamp(row.latest_unix_ns)));
+    lines.push("Window  Latest retained point in loaded history".into());
     lines
 }
 

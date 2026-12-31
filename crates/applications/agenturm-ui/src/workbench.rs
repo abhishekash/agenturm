@@ -1052,13 +1052,17 @@ impl Workbench {
                 return;
             }
             WorkResult::ReviewExcerpts { anchor, items } => {
-                let scope = format!(
-                    "Source {} · Session {} · Worker {} · Turn {}",
-                    anchor.source,
-                    anchor.session,
-                    anchor.worker.as_deref().unwrap_or("all recorded workers"),
-                    anchor.turn.as_deref().unwrap_or("all recorded turns"),
-                );
+                // Ordinary retention UI keeps a human scope; exact service
+                // keys stay out of excerpts and preview rows.
+                let mut scope_parts = vec!["Selected session".to_owned()];
+                if anchor.worker.is_some() {
+                    scope_parts.push("worker scope".into());
+                }
+                if anchor.turn.is_some() {
+                    scope_parts.push("exact turn".into());
+                }
+                scope_parts.push("loaded page excerpts".into());
+                let scope = scope_parts.join(" · ");
                 let choices = items
                     .iter()
                     .enumerate()
@@ -1066,7 +1070,7 @@ impl Workbench {
                         id: format!("{index}:{}", item.source),
                         kind: item.kind.clone(),
                         label: item.label.clone(),
-                        source: item.source.clone(),
+                        source: "recorded page evidence".into(),
                         protected: false,
                         authorized: true,
                     })
@@ -1975,7 +1979,7 @@ impl Workbench {
                     if let Some(first) = included.first() {
                         let note = included
                             .iter()
-                            .map(|excerpt| format!("{} · {} · {}", excerpt.kind, excerpt.label, excerpt.source))
+                            .map(|excerpt| format!("{} · {}", excerpt.kind, excerpt.label))
                             .collect::<Vec<_>>()
                             .join("\n");
                         input = WorkInput::Command(WorkCommand::DraftReviewTask {
@@ -2743,8 +2747,8 @@ impl Workbench {
                     "[ ] "
                 };
                 ListItem::new(visible_text(&format!(
-                    "{marker}{} · {} · {}",
-                    item.kind, item.label, item.source
+                    "{marker}{} · {}",
+                    item.kind, item.label
                 )))
             });
             frame.render_stateful_widget(
@@ -4379,7 +4383,7 @@ mod tests {
             revision: None,
             anchor: Some(anchor),
             title: "Excerpt · Check retries".into(),
-            note: "check · Check retries · event revision 0".into(),
+            note: "check · Check retries".into(),
         });
         assert!(work.review_excerpts.is_none());
         assert!(matches!(work.draft, Some(Draft::Task { id: None, .. })));

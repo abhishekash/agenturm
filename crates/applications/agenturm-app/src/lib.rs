@@ -2993,7 +2993,8 @@ fn enrich_session_catalog(
     }) {
         Ok(reviewed) => Some(reviewed),
         Err(error) => {
-            append_roster_notice(catalog, format!("Review status unavailable: {error}"));
+            let _ = &error;
+            append_roster_notice(catalog, "Review status unavailable".into());
             None
         }
     };

@@ -9,7 +9,7 @@ use agenturm_kernel::workflow_alerts::{
 const SPEC: EvidenceSpec = EvidenceSpec {
     title: "Workflow incidents",
     inspector: "Selected incident",
-    columns: &[("Incident", 3), ("Owner", 5), ("Delivery", 3)],
+    columns: &[("Incident", 5), ("Owner", 5), ("Delivery", 3)],
     empty: "No incidents established by this history page.",
 };
 
@@ -200,7 +200,8 @@ impl Alerts {
                     .map_or("Unrecorded", |delivery| delivery_label(delivery.state));
                 let label = kind(&alert.kind);
                 let row_label = format!(
-                    "{label} · {}",
+                    "{} · {}",
+                    short_kind(&alert.kind),
                     crate::workspace::age(alert.evidence.observed_at_unix_ns)
                 );
                 let owner = labels.request_context(&WorkAnchor {
@@ -372,6 +373,17 @@ fn current_time_unix_ns() -> u64 {
         .ok()
         .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
         .unwrap_or(0)
+}
+
+fn short_kind(value: &WorkflowAlertKind) -> &'static str {
+    match value {
+        WorkflowAlertKind::Failure => "Failed",
+        WorkflowAlertKind::Interruption => "Interrupted",
+        WorkflowAlertKind::Completion => "Completed",
+        WorkflowAlertKind::Tokens => "Tokens",
+        WorkflowAlertKind::UsdCost => "USD cost",
+        WorkflowAlertKind::Elapsed => "Elapsed",
+    }
 }
 
 fn kind(value: &WorkflowAlertKind) -> &'static str {

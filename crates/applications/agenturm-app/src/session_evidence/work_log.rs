@@ -976,7 +976,7 @@ fn action_label(entry: &WorkLogEntry) -> String {
         WorkLogAction::Command => "Shell command".into(),
         WorkLogAction::FileOperation => "File operation".into(),
         WorkLogAction::FileEdit => entry.edit_counts.map_or_else(
-            || entry.label.trim_start_matches("Edit · ").into(),
+            || entry.label.clone(),
             |counts| format!("Edit · {}", counts.summary()),
         ),
         WorkLogAction::Check => entry
@@ -1006,6 +1006,14 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
         WorkLogAction::UserRequest => details.push(metric("Prompt", "P opens prompt history")),
         WorkLogAction::FileOperation => {}
         WorkLogAction::FileEdit => {
+            if let Some(counts) = entry.edit_counts {
+                details.push(metric("Reported change", counts.summary()));
+            } else {
+                details.push(metric(
+                    "Paths",
+                    "Not captured · reported file count only",
+                ));
+            }
             details.push(metric(
                 "Verification",
                 "Harness-reported counts · disk contents not checked",

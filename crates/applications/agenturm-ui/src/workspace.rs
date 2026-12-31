@@ -3119,6 +3119,45 @@ impl Workspace {
         }
     }
 
+    /// Build the exact history target from the Decision Home review when the
+    /// roster catalog has not loaded yet (Decision Home opens before Agents).
+    fn session_from_decision_target(
+        &self,
+        target: &evidence_inbox::decision_review::DecisionReviewWorkLogTarget,
+    ) -> Option<RecordedSession> {
+        let session_id = target.scope.session_id.clone()?;
+        let snapshot_id = target.snapshot_id?;
+        Some(RecordedSession {
+            harness_id: target.scope.source_id.as_str().to_owned(),
+            provider_display_name: None,
+            session_id,
+            worker_id: target.scope.worker_id.clone(),
+            task_title: None,
+            native_context: None,
+            project_path: None,
+            project_origin: None,
+            updated_at_unix_ns: 0,
+            snapshot_id,
+            state: None,
+            reason: None,
+            turn_id: target.scope.turn_id.clone(),
+            worker_failures: Vec::new(),
+            worker_failures_truncated: false,
+            parent_session_id: None,
+            relationship_kind: None,
+            review_version: ReviewVersion {
+                receipt_sequence: 0,
+                retained_observations: 0,
+            },
+            reviewed: false,
+            review_status_known: false,
+            pending_status_known: true,
+            history_identity: None,
+            pending_requests: Vec::new(),
+            home_evidence: HomeEvidence::default(),
+        })
+    }
+
     fn activate_decision_review(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
@@ -3148,7 +3187,8 @@ impl Workspace {
                                 && row.worker_id == target.scope.worker_id
                         })
                     })
-                    .cloned();
+                    .cloned()
+                    .or_else(|| self.session_from_decision_target(&target));
                 match row {
                     Some(row) => {
                         self.message = None;
@@ -6019,13 +6059,10 @@ impl Workspace {
                     .and_then(|catalog| catalog.notice.as_deref())
             });
             if let Some(notice) = notice {
-                sections.insert(
-                    0,
-                    (
-                        "COLLECTION STATUS",
-                        notice.lines().map(str::to_owned).collect(),
-                    ),
-                );
+                let (summaries, _) = classified_notice_lines(notice);
+                if !summaries.is_empty() {
+                    sections.insert(0, ("COLLECTION STATUS", summaries));
+                }
             }
         }
         if let Some(help) = self
@@ -6180,15 +6217,36 @@ impl Workspace {
             .filter(|message| catalog_notice.as_deref() != Some(*message))
             .map(str::to_owned);
         let mut collection = Vec::new();
-        match catalog_notice {
-            Some(notice) => collection.extend(notice.lines().map(str::to_owned)),
+        let mut details = Vec::new();
+        match catalog_notice.as_deref() {
+            Some(notice) => {
+                let (summaries, sanitized) = classified_notice_lines(notice);
+                collection.extend(summaries);
+                details.extend(sanitized);
+            }
             None => collection.push(
                 "No collection status was reported by this reader; saved history remains readable."
                     .into(),
             ),
         }
         if let Some(message) = transient {
-            collection.push(format!("Current notice · {message}"));
+            let lower = message.to_ascii_lowercase();
+            let collection_like = [
+                "unavailable", "error", "failed", "failure", "denied", "permission",
+                "collection", "source", "saved history", "partial", "stale", "discovery",
+                "otlp", "disabled", "incomplete", "limit",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            if collection_like {
+                let (summaries, sanitized) = classified_notice_lines(&message);
+                for summary in summaries {
+                    collection.push(format!("Current notice · {summary}"));
+                }
+                details.extend(sanitized);
+            } else {
+                collection.push(format!("Current notice · {}", sanitize_collection_diagnostic(&message)));
+            }
         }
         let backfill = match self.backfill {
             Some(progress) => format!(
@@ -6276,13 +6334,14 @@ impl Workspace {
         if !actions.is_empty() {
             collection.insert(0, format!("KEY ACTIONS  {}", actions.join(" · ")));
         }
-        self.help.open(
-            "Collection diagnostics",
-            vec![
-                ("COLLECTION STATUS", collection),
-                ("RECORDED AGENT FAILURES", recorded),
-            ],
-        );
+        let mut sections = vec![
+            ("COLLECTION STATUS", collection),
+            ("RECORDED AGENT FAILURES", recorded),
+        ];
+        if !details.is_empty() {
+            sections.push(("DETAILS", details));
+        }
+        self.help.open("Collection diagnostics", sections);
     }
 
     fn empty_decisions(&self) -> bool {
@@ -8290,6 +8349,158 @@ fn compose_home_status_line(overlay: &str, base: &str, width: u16) -> String {
     merge_status_line(overlay, "")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollectionNoticeState {
+    Denied,
+    Disabled,
+    Disconnected,
+    Partial,
+    Stale,
+    SavedHistory,
+    Unavailable,
+}
+
+impl CollectionNoticeState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Denied => "Permission denied",
+            Self::Disabled => "Collection disabled",
+            Self::Disconnected => "Disconnected",
+            Self::Partial => "Partial coverage",
+            Self::Stale => "Stale",
+            Self::SavedHistory => "Saved history",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+
+    fn consequence(self) -> &'static str {
+        match self {
+            Self::Denied => "permission denied; saved history stays readable",
+            Self::Disabled => "live collection is off for this scope",
+            Self::Disconnected => "source is not reachable; saved history stays readable",
+            Self::Partial => "only part of the page is covered",
+            Self::Stale => "shown state may lag live sources",
+            Self::SavedHistory => "showing saved history; live sources are not current",
+            Self::Unavailable => "collection status is unavailable; saved history stays readable",
+        }
+    }
+
+    fn next_step(self) -> &'static str {
+        match self {
+            Self::Denied => "review source permissions, then retry",
+            Self::Disabled => "use saved history or enable the source",
+            Self::Disconnected => "check the source connection, then retry",
+            Self::Partial => "narrow the request or refresh",
+            Self::Stale => "refresh the view",
+            Self::SavedHistory => "refresh or open collection diagnostics",
+            Self::Unavailable => "reopen diagnostics after checking the source",
+        }
+    }
+}
+
+struct ClassifiedCollectionNotice {
+    source: String,
+    summary: String,
+    diagnostic: String,
+}
+
+fn sanitize_collection_diagnostic(raw: &str) -> String {
+    let mut words = Vec::new();
+    for word in raw.split_whitespace() {
+        let trimmed = word.trim_matches(|character: char| matches!(character, '"' | '\'' | '(' | ')' | ',' | ';'));
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ws://") || lower.starts_with("wss://") {
+            words.push("<url>");
+        } else if lower.starts_with("bearer") || (trimmed.contains('=') && ["token", "key", "secret", "password", "authorization", "auth"].iter().any(|needle| lower.contains(needle))) {
+            words.push("<redacted>");
+        } else if trimmed.starts_with('/') || trimmed.starts_with("~/") || trimmed.starts_with("./") {
+            words.push("<path>");
+        } else {
+            words.push(trimmed);
+        }
+    }
+    let mut clean: String = words
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if clean.chars().count() > 160 {
+        clean = clean.chars().take(159).collect::<String>() + "…";
+    }
+    clean
+}
+
+fn classify_collection_notice(raw: &str) -> ClassifiedCollectionNotice {
+    let lower = raw.to_ascii_lowercase();
+    let state = if lower.contains("permission denied") || lower.contains("denied") {
+        CollectionNoticeState::Denied
+    } else if lower.contains("disabled") || lower.contains("explicit database") || lower.contains("live collection is off") {
+        CollectionNoticeState::Disabled
+    } else if lower.contains("partial") || lower.contains("incomplete") || lower.contains("coverage") || lower.contains("limit") || lower.contains("omitted") || lower.contains("outside") {
+        CollectionNoticeState::Partial
+    } else if lower.contains("stale") || lower.contains("older than live") || lower.contains("lag") {
+        CollectionNoticeState::Stale
+    } else if lower.contains("unavailable") || lower.contains("disconnected") || lower.contains("failed") || lower.contains("failure") || lower.contains("error") {
+        CollectionNoticeState::Disconnected
+    } else if lower.contains("showing saved history") || lower.contains("saved history") {
+        CollectionNoticeState::SavedHistory
+    } else {
+        CollectionNoticeState::Unavailable
+    };
+    let first_word = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("Collection")
+        .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '.' && character != '_' && character != '-');
+    let parsed = first_word.trim_end_matches(':');
+    let source = if agenturm_kernel::ExtensionId::parse(parsed).is_ok() {
+        parsed.to_owned()
+    } else if matches!(parsed, "OTLP" | "Discovery" | "Collection" | "Embedded") {
+        parsed.to_owned()
+    } else {
+        "Collection".to_owned()
+    };
+    let summary = format!(
+        "{source} · {} · {} · Next: {}",
+        state.label(),
+        state.consequence(),
+        state.next_step()
+    );
+    let detail_input = raw
+        .trim()
+        .strip_prefix(&source)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(str::trim)
+        .unwrap_or(raw);
+    ClassifiedCollectionNotice {
+        source,
+        summary,
+        diagnostic: sanitize_collection_diagnostic(detail_input),
+    }
+}
+
+fn classified_notice_lines(notice: &str) -> (Vec<String>, Vec<String>) {
+    let mut summaries = Vec::new();
+    let mut details = Vec::new();
+    for line in notice
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let classified = classify_collection_notice(line);
+        if !summaries.contains(&classified.summary) {
+            summaries.push(classified.summary.clone());
+        }
+        if !classified.diagnostic.is_empty() && classified.diagnostic != classified.source {
+            let detail = format!("{} · {}", classified.source, classified.diagnostic);
+            if !details.contains(&detail) {
+                details.push(detail);
+            }
+        }
+    }
+    (summaries, details)
+}
+
 fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
     let area = frame.area();
     if area.width < 60 || area.height < 18 {
@@ -8953,6 +9164,13 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 Some(&workspace.agents.catalog_labels),
                 (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
+            // The generic pane footer occupies two rows; this shell draws one
+            // status row below. Clear both rows so no stale footer line
+            // remains beside or behind the status line.
+            if area.height >= 2 {
+                let stale = Rect::new(area.x, area.bottom() - 2, area.width, 2);
+                frame.render_widget(ratatui::widgets::Clear, stale);
+            }
         }
         if area.height != 0 {
             let has_details = |kind| {
@@ -9086,7 +9304,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 visible_text(&status)
             };
-            frame.render_widget(Paragraph::new(status), footer);
+            if workspace.message.is_some()
+                || workspace.pending.is_some()
+                || status.starts_with("Loading history")
+            {
+                frame.render_widget(Paragraph::new(visible_text(&status)), footer);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(crate::components::legend(&status, footer)),
+                    footer,
+                );
+            }
         }
         return;
     }
@@ -15958,7 +16186,7 @@ mod tests {
         let ready = session("harness.pi", "ready-run", "completed", None);
         let mut page = catalog(vec![failed, ready]);
         page.notice = Some(
-            "1 source failure(s) · showing saved history\n2 sources checked; 1 source failure\nharness.pi.broken: AdmissionPoll: source header invalid\nSource errors are separate from recorded agent failures."
+            "1 source unavailable · showing saved history · open diagnostics for collection status\nharness.pi.broken: AdmissionPoll: source header invalid /home/private/config.json token=SECRET123"
                 .into(),
         );
         workspace.agents.update(page);
@@ -15968,7 +16196,7 @@ mod tests {
             selected_sessions: 2,
         });
         let before = workspace_text(&mut workspace, 80, 24);
-        assert!(before.contains("1 source failure(s)"), "{before}");
+        assert!(before.contains("1 source unavailable"), "{before}");
         assert!(before.contains("Provider failure fixture"), "{before}");
         workspace.message = Some("Auto-refresh paused · p resume".into());
         let paused = workspace_text(&mut workspace, 80, 24);
@@ -15981,10 +16209,9 @@ mod tests {
         for marker in [
             "Collection diagnostics",
             "COLLECTION STATUS",
-            "1 source failure(s) · showing saved history",
-            "harness.pi.broken: AdmissionPoll: source header invalid",
-            "2 sources checked; 1 source failure",
-            "Current notice · Auto-refresh paused",
+            "Disconnected",
+            "Next: check the source connection, then retry",
+            "Current notice · Auto-refresh paused · p resume",
             "RECORDED AGENT FAILURES",
             "Provider failure fixture · Pi · failed",
             "Recorded findings are separate from collection health",
@@ -15996,13 +16223,28 @@ mod tests {
         ] {
             assert!(diagnostics.contains(marker), "{marker}\n{diagnostics}");
         }
+        assert!(!diagnostics.contains("SECRET123"), "{diagnostics}");
+        assert!(!diagnostics.contains("/home/private"), "{diagnostics}");
         assert!(
-            diagnostics
-                .find("1 source failure(s) · showing saved history")
-                .unwrap()
+            diagnostics.find("COLLECTION STATUS").unwrap()
                 < diagnostics.find("Auto-refresh paused").unwrap(),
             "transient notice displaced collection status:\n{diagnostics}"
         );
+        let full_help = workspace
+            .help
+            .lines()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "DETAILS",
+            "harness.pi.broken · AdmissionPoll: source header invalid <path> <redacted>",
+        ] {
+            assert!(full_help.contains(marker), "{marker}\n{full_help}");
+        }
+        assert!(!full_help.contains("SECRET123"), "{full_help}");
+        assert!(!full_help.contains("/home/private"), "{full_help}");
         assert!(!diagnostics.contains("ready-run"), "{diagnostics}");
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert_eq!(workspace_text(&mut workspace, 80, 24), paused);
@@ -16489,6 +16731,64 @@ mod decision_route_tests {
         assert!(workspace.home.active);
         assert!(workspace.decision_review.is_some());
         assert_ne!(pi.worker_id, codex.worker_id);
+    }
+
+    #[test]
+    fn decision_review_key_2_opens_work_log_without_roster_catalog_and_back_restores_review() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        let scope = ExceptionScope {
+            source_id: ExtensionId::parse("harness.pi").unwrap(),
+            session_id: Some("shared-session".into()),
+            worker_id: Some("worker-pi".into()),
+            turn_id: None,
+        };
+        workspace.decision_review = Some(
+            evidence_inbox::decision_review::test_work_log_state(scope, 7.into()),
+        );
+        let reduction =
+            agenturm_kernel::exception_candidates::reduce_exception_candidates(&[], &[], false);
+        let queue = evidence_inbox::InboxQueue::build(
+            &reduction,
+            &evidence_inbox::InboxCatalog::default(),
+            &evidence_inbox::InboxRouteLookup::default(),
+        );
+        let input = evidence_inbox::decision_home::DecisionHomeInput::new(
+            queue,
+            evidence_inbox::InboxAvailability::Ready,
+        );
+        workspace.decision_home =
+            Some(evidence_inbox::decision_home::DecisionHomePresenter::new(input));
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Char('2'), event::KeyModifiers::NONE),
+        ));
+        let request = receiver.try_recv().expect("work log request");
+        assert!(matches!(
+            request,
+            WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Activity),
+                ..
+            } if row.session_id == "shared-session"
+                && row.worker_id.as_deref() == Some("worker-pi")
+                && row.snapshot_id == 7.into()
+        ));
+        let mut page = tests::session_history_page(&["Activity"]);
+        page.initial_pane = Some(
+            agenturm_kernel::ExtensionId::parse("app.session-activity").unwrap(),
+        );
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        let screen = tests::workspace_text(&mut workspace, 120, 36);
+        assert!(screen.contains("Work log"), "{screen}");
+        assert!(!screen.contains("Decision review"), "{screen}");
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Esc, event::KeyModifiers::NONE),
+        ));
+        assert!(workspace.history.is_empty());
+        assert!(workspace.decision_review.is_some());
+        assert!(workspace.home.active);
     }
 
     #[test]

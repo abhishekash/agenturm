@@ -360,6 +360,8 @@ fn v2_g06_status() {
         "measurement changes must not make an unchanged saved preference stale"
     );
     storage_workbench(&mut workspace, view);
+    let (sender, _requests) = mpsc::channel();
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
     let text = workspace_text(&mut workspace, 420, 70);
 
     assert!(text.contains("Agenturm / Storage settings"), "{text}");
@@ -402,7 +404,7 @@ fn v2_g06_status() {
         "{text}"
     );
     assert!(
-        text.contains("Down/Up choose  Enter stage preference  Esc back  P preview  R refresh"),
+        text.contains("Down/Up choose  Enter stage preference  # details  Esc back  P preview  R refresh"),
         "{text}"
     );
 
@@ -423,6 +425,8 @@ fn v2_g06_status() {
         }
         let mut workspace = Workspace::new();
         storage_workbench(&mut workspace, view);
+        let (sender, _requests) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
         let screen = workspace_text(&mut workspace, 420, 70);
         let line = line_with(&screen, "Max bytes:");
         assert!(line.contains(&format!("pressure: {pressure}")), "{line}");
@@ -443,6 +447,8 @@ fn v2_g06_unknown() {
 
     let mut workspace = Workspace::new();
     storage_workbench(&mut workspace, view);
+    let (sender, _requests) = mpsc::channel();
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
     let text = workspace_text(&mut workspace, 480, 90);
 
     let storage = line_with(&text, "Protected categories:");
@@ -489,6 +495,7 @@ fn v2_g06_preview() {
 
     open_storage_from_palette(&mut workspace, &sender, &requests, view.clone());
     assert!(requests.try_recv().is_err());
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
     assert!(!press(&mut workspace, &sender, KeyCode::Char('p')));
     match requests.try_recv().expect("cleanup preview request") {
         WorkspaceRequest::Work(WorkCommand::PreviewStorageCleanup(query)) => {
@@ -621,6 +628,7 @@ fn v2_g06_profile() {
             result: Ok(Box::new(persisted.clone())),
         },
     )));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
     let saved = workspace_text(&mut workspace, 150, 70);
     assert!(
         saved.contains("Saved storage preference: observatory"),
@@ -653,7 +661,7 @@ fn v2_g06_profile() {
         reopened.contains("Save profile preference: observatory · current"),
         "{reopened}"
     );
-    assert!(reopened.contains("profile observatory"), "{reopened}");
+    assert!(reopened.contains("observatory profile · unlimited"), "{reopened}");
 }
 
 #[test]
@@ -716,6 +724,7 @@ fn v2_g06_busy() {
     };
     let mut workspace = Workspace::new();
     storage_workbench(&mut workspace, active);
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
     let text = workspace_text(&mut workspace, 150, 70);
     assert!(
         text.contains("Storage: status ok · access busy (retention maintenance is active · writes wait for completion) · read-only false"),

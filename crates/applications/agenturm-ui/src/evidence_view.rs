@@ -37,6 +37,8 @@ pub struct EvidenceTable {
     pub show_references: bool,
     /// Active loaded work-log filter for this pane (All for other tables).
     pub work_log_filter: WorkLogFilter,
+    /// Empty host/archive tables stay one pane: no empty detail side pane.
+    pub plain_empty: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -65,6 +67,7 @@ impl EvidenceSpec {
             references: Vec::new(),
             show_references: false,
             work_log_filter: WorkLogFilter::All,
+            plain_empty: false,
         }
     }
 }
@@ -305,6 +308,10 @@ impl EvidenceTable {
         let selected = visible.map_or(Some(selected_position), |rows| {
             rows.get(selected_position).copied()
         });
+        if self.plain_empty && self.rows.is_empty() {
+            self.draw_list_filtered(frame, area, visible, selected_position);
+            return;
+        }
         let (list, inspector) = panes(frame, area);
         self.draw_list_filtered(frame, list, visible, selected_position);
         let width = inspector.width.saturating_sub(2).max(1);

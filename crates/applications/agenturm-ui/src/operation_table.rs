@@ -297,6 +297,7 @@ pub(super) struct OperationList {
     max_offset: u16,
     inventory: Option<ServerInventory>,
     inventory_open: bool,
+    mcp: bool,
 }
 
 pub(super) enum SearchInput {
@@ -317,6 +318,10 @@ impl Browser {
                     // A session MCP view with zero recorded calls stays an
                     // empty call list: it never borrows configured global
                     // server scopes from another context.
+                    let mcp_view = matches!(
+                        id.as_str(),
+                        "app.workspace-mcp" | "app.turn-mcp" | "app.session-mcp"
+                    );
                     let show_inventory = match id.as_str() {
                         "app.workspace-mcp" | "app.turn-mcp" => true,
                         "app.session-mcp" => !rows.is_empty(),
@@ -355,6 +360,7 @@ impl Browser {
                             selection,
                             inventory,
                             inventory_open,
+                            mcp: mcp_view,
                             ..Default::default()
                         },
                     )
@@ -465,7 +471,7 @@ impl Browser {
 
 impl OperationList {
     pub(super) fn is_mcp(&self) -> bool {
-        self.inventory.is_some()
+        self.mcp
     }
 
     pub(super) fn selected_row(&self) -> Option<&OperationRow> {
@@ -723,17 +729,19 @@ impl OperationList {
                 };
                 frame.render_widget(Paragraph::new(empty).block(block), list);
             } else {
-                let compact = list.width < 70
-                    || (!self.is_mcp()
-                        && !self
-                            .rows
-                            .iter()
-                            .any(|op| op.server.is_some() || op.latency.is_some()));
-                let headings: Vec<&str> = if compact {
-                    vec!["UTC", "Tool / method", "Result"]
-                } else {
-                    vec!["UTC", "Server", "Tool / method", "Result", "Latency"]
-                };
+                let compact = list.width < 70 || !self.is_mcp();
+                let show_server = !compact
+                    && self.visible.iter().any(|&index| self.rows[index].server.is_some());
+                let show_latency = !compact
+                    && self.visible.iter().any(|&index| self.rows[index].latency.is_some());
+                let mut headings = vec!["UTC"];
+                if show_server {
+                    headings.push("Server");
+                }
+                headings.extend(["Tool / method", "Result"]);
+                if show_latency {
+                    headings.push("Latency");
+                }
                 let header = Row::new(headings).style(heading_style());
                 let rows = self.visible.iter().enumerate().map(|(position, &index)| {
                     let op = &self.rows[index];
@@ -743,21 +751,16 @@ impl OperationList {
                         .split_once(' ')
                         .map_or(op.time.as_str(), |(_, time)| time.trim_end_matches('Z'));
                     cells.push(Cell::from(visible_text(time)).style(theme::muted()));
-                    if !compact {
-                        cells.push(
-                            Cell::from(visible_text(op.server.as_deref().unwrap_or("—")))
-                                .style(label_style()),
-                        );
+                    if show_server {
+                        cells.push(Cell::from(visible_text(op.server.as_deref().unwrap_or(""))));
                     }
                     cells.push(Cell::from(visible_text(&op.tool)));
                     cells.push(
-                        Cell::from(visible_text(op.result.as_deref().unwrap_or("—")))
+                        Cell::from(visible_text(op.result.as_deref().unwrap_or("Unknown")))
                             .style(theme::status(op.result.as_deref().unwrap_or(""))),
                     );
-                    if !compact {
-                        cells.push(Cell::from(visible_text(
-                            op.latency.as_deref().unwrap_or("—"),
-                        )));
+                    if show_latency {
+                        cells.push(Cell::from(visible_text(op.latency.as_deref().unwrap_or(""))));
                     }
                     Row::new(cells).style(theme::row(position))
                 });
@@ -768,13 +771,16 @@ impl OperationList {
                         Constraint::Length(10),
                     ]
                 } else {
-                    vec![
-                        Constraint::Length(8),
-                        Constraint::Ratio(1, 5),
-                        Constraint::Fill(1),
-                        Constraint::Length(10),
-                        Constraint::Length(10),
-                    ]
+                    let mut widths = vec![Constraint::Length(8)];
+                    if show_server {
+                        widths.push(Constraint::Ratio(1, 5));
+                    }
+                    widths.push(Constraint::Fill(1));
+                    widths.push(Constraint::Length(10));
+                    if show_latency {
+                        widths.push(Constraint::Length(10));
+                    }
+                    widths
                 };
                 frame.render_stateful_widget(
                     Table::new(rows, widths)

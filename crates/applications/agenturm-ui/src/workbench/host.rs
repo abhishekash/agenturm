@@ -366,6 +366,8 @@ impl HostLevel {
                         })
                         .collect(),
                 );
+                let mut table = table;
+                table.plain_empty = empty;
                 Presentation {
                     table,
                     keys: if empty {

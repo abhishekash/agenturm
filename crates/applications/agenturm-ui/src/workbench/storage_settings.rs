@@ -435,6 +435,7 @@ pub enum StorageProtectionState {
 }
 
 impl StorageProtectionState {
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             Self::VerifiedClear => "verified_clear",
@@ -651,6 +652,7 @@ fn age_limit_text(limit: &StorageAgeLimit) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn protection_dimension_text(label: &str, dimension: &StorageProtectionDimension) -> String {
     let mut text = format!(
         "{label} {} · verified {} · eligible {} · matched {} records · observed objects {}",
@@ -667,6 +669,7 @@ fn protection_dimension_text(label: &str, dimension: &StorageProtectionDimension
     text
 }
 
+#[allow(dead_code)]
 fn policy_category_text(
     name: &str,
     policy: &StorageCleanupPolicyCategory,
@@ -710,6 +713,7 @@ pub(super) struct Settings {
     notice: Option<String>,
     scroll: u16,
     standalone: bool,
+    technical: bool,
 }
 
 impl Settings {
@@ -721,6 +725,7 @@ impl Settings {
             notice: None,
             scroll: 0,
             standalone,
+            technical: false,
         }
     }
 
@@ -900,6 +905,11 @@ impl Settings {
     pub(super) fn key(&mut self, key: event::KeyEvent) -> WorkInput {
         let control = key.modifiers.contains(event::KeyModifiers::CONTROL);
         match key.code {
+            event::KeyCode::Char('#') if !control => {
+                self.technical = !self.technical;
+                self.scroll = 0;
+                return WorkInput::None;
+            }
             event::KeyCode::Esc => {
                 if self.staged_profile.take().is_some() {
                     self.notice = Some("Preference change cancelled · no changes applied".into());
@@ -983,359 +993,247 @@ impl Settings {
         if let Some(reason) = &view.status_reason {
             lines.push(Line::from(format!(" Status reason: {reason}")));
         }
-        lines.push(Line::from(format!(
-            " Maintenance: state {} · cutoff {} ns · batches {} · removed observations {}",
-            view.maintenance.label(),
-            option_value(view.maintenance.cutoff_unix_ns),
-            option_value(view.maintenance.batches_committed),
-            option_value(view.maintenance.removed_observations)
-        )));
-        if let Some(reason) = &view.maintenance.reason {
-            lines.push(Line::from(format!(" Maintenance reason: {reason}")));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(format!(
-            " Profile: state {} · selected {} · managed {} · version {}",
-            policy.state.label(),
-            policy.profile.map_or("unknown", StorageProfileKind::label),
-            bool_value(policy.managed),
-            option_value(policy.version)
-        )));
-        if let Some(reason) = &policy.reason {
-            lines.push(Line::from(format!(" Profile reason: {reason}")));
-        }
-        lines.push(Line::from(format!(
-            " Max bytes: {} · pressure: {} · usage window: {}/{} pages · journal {}",
-            byte_limit_text(&policy.limits.max_bytes),
-            view.pressure().label(),
-            option_value(view.used_pages),
-            option_value(view.page_count),
-            option_value(view.journal_mode.as_deref())
-        )));
-        let saved = &view.saved_preferences;
-        lines.push(Line::from(format!(
-            " Saved budget (advisory): state {} · profile {} · limit {} · pressure {} · measured {} bytes · overage {} bytes",
-            saved.state.label(),
-            saved.profile.map_or("unknown", StorageProfileKind::label),
-            byte_limit_text(&saved.max_bytes),
-            saved.pressure.level.label(),
-            option_value(saved.pressure.measured_bytes),
-            option_value(saved.pressure.overage_bytes),
-        )));
-        if let Some(reason) = &saved.pressure.reason {
-            lines.push(Line::from(format!(" Saved budget reason: {reason}")));
-        }
-        lines.push(Line::from(
-            " Saved budget is advisory only · active retention policy above is unchanged",
-        ));
-        lines.push(Line::from(format!(
-            " Retention limits: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
-            age_limit_text(&policy.limits.operations),
-            age_limit_text(&policy.limits.telemetry),
-            age_limit_text(&policy.limits.host_detail),
-            age_limit_text(&policy.limits.summaries),
-            age_limit_text(&policy.limits.daily_totals)
-        )));
-        lines.push(Line::from(format!(
-            " Protected categories: {} · data: {} · coverage {} ({}) · subset of physical total {}",
-            if policy.protected_categories.is_empty() {
-                "unknown".to_string()
+        let age = |limit: &StorageAgeLimit| {
+            if limit.unlimited == Some(true) {
+                "unlimited".to_owned()
             } else {
-                policy.protected_categories.join(", ")
-            },
-            bytes_text(
-                view.protected.known_protected_bytes,
-                human.known_protected.as_deref(),
-                view.protected.reason.as_deref()
-            ),
-            if view.protected.complete {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            view.protected
-                .coverage_reason
-                .as_deref()
-                .unwrap_or("no reason"),
-            view.protected.subset_of_physical_total
-        )));
-        lines.push(Line::from(format!(
-            " Protected components: saved tasks {} · review state {} · desktop attention {} · pinned evidence {}",
-            bytes_text(
-                view.protected.saved_tasks.bytes,
-                view.protected.saved_tasks.mib.as_deref(),
-                view.protected.saved_tasks.reason.as_deref()
-            ),
-            bytes_text(
-                view.protected.review_state.bytes,
-                view.protected.review_state.mib.as_deref(),
-                view.protected.review_state.reason.as_deref()
-            ),
-            bytes_text(
-                view.protected.desktop_attention_state.bytes,
-                view.protected.desktop_attention_state.mib.as_deref(),
-                view.protected.desktop_attention_state.reason.as_deref()
-            ),
-            bytes_text(
-                view.protected.pinned_evidence.bytes,
-                view.protected.pinned_evidence.mib.as_deref(),
-                view.protected.pinned_evidence.reason.as_deref()
-            )
-        )));
-        lines.push(Line::from(format!(
-            " Usage (measured): raw allocation {} · disk allocated {}",
-            bytes_text(
-                usage.raw_allocation_bytes,
-                human.raw_allocation.as_deref(),
-                usage.raw_allocation_reason.as_deref()
-            ),
-            bytes_text(
-                usage.disk_allocated_bytes,
-                human.disk_allocated.as_deref(),
-                usage.disk_allocated_reason.as_deref()
-            )
-        )));
-        lines.push(Line::from(format!(
-            " Files: main {} · WAL {} · SHM {} · known sidecars {}",
-            file_bytes_text(&view.files.main, human.main_file.as_deref()),
-            file_bytes_text(&view.files.wal, human.wal_file.as_deref()),
-            file_bytes_text(&view.files.shm, human.shm_file.as_deref()),
-            human.known_sidecars.as_deref().unwrap_or("unknown")
-        )));
-        for (name, file) in &view.files.sidecars {
-            lines.push(Line::from(format!(
-                " Sidecar {name}: {} · present {} · allocated {}",
-                file_bytes_text(file, None),
-                present_value(file.present),
-                bytes_text(file.allocated_bytes, None, file.reason.as_deref())
-            )));
-        }
-        lines.push(Line::from(format!(
-            " Active logical: SQLite pages {} · used pages {} · reusable pages {}",
-            bytes_text(
-                usage.active_sqlite_page_bytes,
-                human.sqlite_pages.as_deref(),
-                usage.active_reason.as_deref()
-            ),
-            bytes_text(
-                usage.active_used_page_bytes,
-                human.used_pages.as_deref(),
-                usage.active_reason.as_deref()
-            ),
-            match (usage.reusable_pages, usage.reusable_page_bytes) {
-                (Some(pages), bytes) => format!(
-                    "{pages} pages / {}",
-                    bytes_text(
-                        bytes,
-                        human.reusable_pages.as_deref(),
-                        usage.active_reason.as_deref()
-                    )
-                ),
-                (None, _) => format!(
-                    "unknown ({})",
-                    usage.active_reason.as_deref().unwrap_or("unavailable")
-                ),
+                limit.human.clone().unwrap_or_else(|| "unknown".to_owned())
             }
-        )));
-        lines.push(Line::from(format!(
-            " Usage details: SQLite page bytes {} · used page bytes {} · free page bytes {} · includes WAL frames {} · savings {}",
-            bytes_text(
-                usage.sqlite_page_bytes,
-                human.sqlite_pages.as_deref(),
-                usage.page_reason.as_deref()
-            ),
-            bytes_text(
-                usage.used_page_bytes,
-                human.used_pages.as_deref(),
-                usage.page_reason.as_deref()
-            ),
-            bytes_text(
-                usage.free_page_bytes,
-                None,
-                usage.page_reason.as_deref()
-            ),
-            bool_value(usage.includes_wal_frames),
-            bytes_text(
-                usage.physical_savings_bytes,
-                None,
-                usage.physical_savings_reason.as_deref()
-            )
-        )));
-        lines.push(Line::from(format!(" Logical note: {}", usage.active_note)));
-        lines.push(Line::from(format!(
-            " Coverage: physical {} ({}) · logical {} ({}) · protected {} ({}) · page size {} · page count {}",
-            if view.protected.physical_complete {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            view.protected
-                .physical_reason
-                .as_deref()
-                .unwrap_or("no reason"),
-            if view.protected.logical_complete {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            view.protected
-                .logical_reason
-                .as_deref()
-                .unwrap_or("no reason"),
-            if view.protected.protected_complete {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            view.protected
-                .protected_reason
-                .as_deref()
-                .unwrap_or("no reason"),
-            option_value(view.page_size),
-            option_value(view.page_count)
-        )));
-        lines.push(Line::from(format!(
-            " Database: user_version {} · read_only {} · SQLite page bytes {}",
-            option_value(view.user_version),
-            bool_value(view.database_read_only),
-            option_value(view.sqlite_page_bytes)
-        )));
-        lines.push(Line::from(""));
-
-        if let Some(preview) = &view.cleanup_preview {
+        };
+        let size = |bytes: Option<u64>, human: Option<&str>| match (bytes, human) {
+            (Some(_), Some(human)) => human.to_owned(),
+            (Some(bytes), None) => format!("{bytes} bytes"),
+            (None, _) => "unknown".to_owned(),
+        };
+        if self.technical {
             lines.push(Line::from(format!(
-                " Cleanup preview: status {} · dry run {} · read-only {} · evaluated {} ns",
-                preview.status.label(),
-                preview.dry_run,
-                preview.read_only,
-                option_value(preview.evaluated_at_unix_ns)
+                " Maintenance: state {} · cutoff {} ns · batches {} · removed observations {}",
+                view.maintenance.label(),
+                option_value(view.maintenance.cutoff_unix_ns),
+                option_value(view.maintenance.batches_committed),
+                option_value(view.maintenance.removed_observations)
             )));
-            if let Some(reason) = &preview.reason {
-                lines.push(Line::from(format!(" Preview reason: {reason}")));
+            if let Some(reason) = &view.maintenance.reason {
+                lines.push(Line::from(format!(" Maintenance reason: {reason}")));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                " Profile: state {} · selected {} · managed {} · version {}",
+                policy.state.label(),
+                policy.profile.map_or("unknown", StorageProfileKind::label),
+                bool_value(policy.managed),
+                option_value(policy.version)
+            )));
+            if let Some(reason) = &policy.reason {
+                lines.push(Line::from(format!(" Profile reason: {reason}")));
             }
             lines.push(Line::from(format!(
-                " Preview snapshot: present {} · read-only {} · user_version {} · journal {} · history snapshot {} · receipt watermark {} · existing retention cutoff {} ns · minimum snapshot {}",
-                present_value(preview.snapshot_present),
-                bool_value(preview.snapshot_read_only),
-                option_value(preview.snapshot_user_version),
-                option_value(preview.snapshot_journal_mode.as_deref()),
-                option_value(preview.history_snapshot_id.as_deref()),
-                option_value(preview.receipt_watermark),
-                option_value(preview.existing_retention_cutoff_unix_ns),
-                option_value(preview.minimum_snapshot_id.as_deref())
+                " Max bytes: {} · pressure: {} · usage window: {}/{} pages · journal {}",
+                byte_limit_text(&policy.limits.max_bytes),
+                view.pressure().label(),
+                option_value(view.used_pages),
+                option_value(view.page_count),
+                option_value(view.journal_mode.as_deref())
             )));
-            if let Some(reason) = &preview.snapshot_reason {
-                lines.push(Line::from(format!(" Snapshot reason: {reason}")));
-            }
+            let saved = &view.saved_preferences;
             lines.push(Line::from(format!(
-                " Preview policy: state {} · selected {} · managed {} · version {} · max bytes {} · origin {}",
-                preview.profile_state.label(),
-                preview.profile.map_or("unknown", StorageProfileKind::label),
-                bool_value(preview.managed),
-                option_value(preview.version),
-                option_value(preview.max_bytes),
-                preview
-                    .max_bytes_origin
-                    .map_or("unknown", StorageLimitOrigin::label)
+                " Saved budget (advisory): state {} · profile {} · limit {} · pressure {} · measured {} bytes · overage {} bytes",
+                saved.state.label(),
+                saved.profile.map_or("unknown", StorageProfileKind::label),
+                byte_limit_text(&saved.max_bytes),
+                saved.pressure.level.label(),
+                option_value(saved.pressure.measured_bytes),
+                option_value(saved.pressure.overage_bytes),
             )));
-            if let Some(reason) = &preview.policy_reason {
-                lines.push(Line::from(format!(" Preview policy reason: {reason}")));
+            if let Some(reason) = &saved.pressure.reason {
+                lines.push(Line::from(format!(" Saved budget reason: {reason}")));
             }
-            for (name, policy) in &preview.limits {
-                lines.extend(
-                    policy_category_text(name, policy, preview.categories.get(name))
-                        .into_iter()
-                        .map(Line::from),
-                );
-            }
-            for (name, category) in &preview.categories {
-                if !preview.limits.contains_key(name) {
-                    lines.extend(
-                        policy_category_text(
-                            name,
-                            &StorageCleanupPolicyCategory {
-                                age_limit_ns: category.age_limit_ns,
-                                cutoff_unix_ns: category.cutoff_unix_ns,
-                                unlimited: None,
-                                origin: category.origin,
-                                policy_applies: category.policy_applies,
-                                reason: category.reason.clone(),
-                            },
-                            Some(category),
-                        )
-                        .into_iter()
-                        .map(Line::from),
-                    );
-                }
-            }
+            lines.push(Line::from(
+                " Saved budget is advisory only · active retention policy above is unchanged",
+            ));
             lines.push(Line::from(format!(
-                " Cleanup protection: {} · {} · {} · complete {} · record protection verified {}",
-                protection_dimension_text("saved tasks", &preview.protection.saved_tasks),
-                protection_dimension_text("pinned evidence", &preview.protection.pinned_evidence),
-                protection_dimension_text("unresolved", &preview.protection.unresolved),
-                preview.protection.complete,
-                preview.protection.record_protection_verified
-            )));
-            if let Some(reason) = &preview.protection.coverage_reason {
-                lines.push(Line::from(format!(" Protection reason: {reason}")));
-            }
-            lines.push(Line::from(format!(
-                " Logical estimate: scanned {} · eligible {} · protected {} · unknown protection {} · retained {} · unknown category {} · eligible row bytes estimate {} bytes · partial {}",
-                preview.logical_estimate.scanned_records,
-                preview.logical_estimate.eligible_records,
-                preview.logical_estimate.protected_records,
-                preview.logical_estimate.unknown_protection_records,
-                preview.logical_estimate.retained_records,
-                preview.logical_estimate.unknown_category_records,
-                preview.logical_estimate.eligible_row_bytes_estimate,
-                preview.logical_estimate.partial
+                " Retention limits: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
+                age_limit_text(&policy.limits.operations),
+                age_limit_text(&policy.limits.telemetry),
+                age_limit_text(&policy.limits.host_detail),
+                age_limit_text(&policy.limits.summaries),
+                age_limit_text(&policy.limits.daily_totals)
             )));
             lines.push(Line::from(format!(
-                " Estimate note: {}",
-                preview.logical_estimate.note
-            )));
-            lines.push(Line::from(format!(
-                " Cleanup coverage: complete {} · scan complete {} · counts partial {} · protection complete {} · pages {} · records {} · bounded page size {} / max pages {} / max records {} · truncated {}",
-                preview.coverage.complete,
-                preview.coverage.scan_complete,
-                preview.coverage.counts_partial,
-                preview.coverage.protection_complete,
-                preview.coverage.pages_scanned,
-                preview.coverage.records_scanned,
-                preview.coverage.page_size,
-                preview.coverage.max_pages,
-                preview.coverage.max_records,
-                preview.coverage.truncated
-            )));
-            if let Some(reason) = &preview.coverage.reason {
-                lines.push(Line::from(format!(" Coverage reason: {reason}")));
-            }
-            lines.push(Line::from(format!(
-                " Physical savings: {}",
+                " Protected categories: {} · data: {} · coverage {} ({}) · subset of physical total {}",
+                if policy.protected_categories.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    policy.protected_categories.join(", ")
+                },
                 bytes_text(
-                    preview.physical_savings_bytes,
-                    None,
-                    preview.physical_savings_reason.as_deref()
-                )
-            )));
-            let replay = &preview.replay_overhead;
-            lines.push(Line::from(format!(
-                " Replay overhead: receipts retained {} · retired identities per eligible record {} · estimated retired identities added {} · partial {}",
-                replay.receipts_retained,
-                replay.retired_identity_rows_per_eligible_record,
-                replay.estimated_retired_identity_rows_added,
-                replay.partial
+                    view.protected.known_protected_bytes,
+                    human.known_protected.as_deref(),
+                    view.protected.reason.as_deref()
+                ),
+                if view.protected.complete { "complete" } else { "incomplete" },
+                view.protected.coverage_reason.as_deref().unwrap_or("no reason"),
+                view.protected.subset_of_physical_total
             )));
             lines.push(Line::from(format!(
-                " Replay notes: {} · {} · {}",
-                replay.request_receipts_note, replay.telemetry_payload_note, replay.note
+                " Protected components: saved tasks {} · review state {} · desktop attention {} · pinned evidence {}",
+                bytes_text(view.protected.saved_tasks.bytes, view.protected.saved_tasks.mib.as_deref(), view.protected.saved_tasks.reason.as_deref()),
+                bytes_text(view.protected.review_state.bytes, view.protected.review_state.mib.as_deref(), view.protected.review_state.reason.as_deref()),
+                bytes_text(view.protected.desktop_attention_state.bytes, view.protected.desktop_attention_state.mib.as_deref(), view.protected.desktop_attention_state.reason.as_deref()),
+                bytes_text(view.protected.pinned_evidence.bytes, view.protected.pinned_evidence.mib.as_deref(), view.protected.pinned_evidence.reason.as_deref()),
             )));
+            lines.push(Line::from(format!(
+                " Usage (measured): raw allocation {} · disk allocated {}",
+                bytes_text(usage.raw_allocation_bytes, human.raw_allocation.as_deref(), usage.raw_allocation_reason.as_deref()),
+                bytes_text(usage.disk_allocated_bytes, human.disk_allocated.as_deref(), usage.disk_allocated_reason.as_deref()),
+            )));
+            lines.push(Line::from(format!(
+                " Files: main {} · WAL {} · SHM {} · known sidecars {}",
+                file_bytes_text(&view.files.main, human.main_file.as_deref()),
+                file_bytes_text(&view.files.wal, human.wal_file.as_deref()),
+                file_bytes_text(&view.files.shm, human.shm_file.as_deref()),
+                human.known_sidecars.as_deref().unwrap_or("unknown")
+            )));
+            for (name, file) in &view.files.sidecars {
+                lines.push(Line::from(format!(
+                    " Sidecar {name}: {} · present {} · allocated {}",
+                    file_bytes_text(file, None),
+                    present_value(file.present),
+                    bytes_text(file.allocated_bytes, None, file.reason.as_deref())
+                )));
+            }
+            lines.push(Line::from(format!(
+                " Active logical: SQLite pages {} · used pages {} · reusable pages {}",
+                bytes_text(usage.active_sqlite_page_bytes, human.sqlite_pages.as_deref(), usage.active_reason.as_deref()),
+                bytes_text(usage.active_used_page_bytes, human.used_pages.as_deref(), usage.active_reason.as_deref()),
+                match (usage.reusable_pages, usage.reusable_page_bytes) {
+                    (Some(pages), bytes) => format!("{pages} pages / {}", bytes_text(bytes, human.reusable_pages.as_deref(), usage.active_reason.as_deref())),
+                    (None, _) => format!("unknown ({})", usage.active_reason.as_deref().unwrap_or("unavailable")),
+                }
+            )));
+            lines.push(Line::from(format!(
+                " Usage details: SQLite page bytes {} · used page bytes {} · free page bytes {} · includes WAL frames {} · savings {}",
+                bytes_text(usage.sqlite_page_bytes, human.sqlite_pages.as_deref(), usage.page_reason.as_deref()),
+                bytes_text(usage.used_page_bytes, human.used_pages.as_deref(), usage.page_reason.as_deref()),
+                bytes_text(usage.free_page_bytes, None, usage.page_reason.as_deref()),
+                bool_value(usage.includes_wal_frames),
+                bytes_text(usage.physical_savings_bytes, None, usage.physical_savings_reason.as_deref()),
+            )));
+            lines.push(Line::from(format!(" Logical note: {}", usage.active_note)));
+            lines.push(Line::from(format!(
+                " Coverage: physical {} ({}) · logical {} ({}) · protected {} ({}) · page size {} · page count {}",
+                if view.protected.physical_complete { "complete" } else { "incomplete" },
+                view.protected.physical_reason.as_deref().unwrap_or("no reason"),
+                if view.protected.logical_complete { "complete" } else { "incomplete" },
+                view.protected.logical_reason.as_deref().unwrap_or("no reason"),
+                if view.protected.protected_complete { "complete" } else { "incomplete" },
+                view.protected.protected_reason.as_deref().unwrap_or("no reason"),
+                option_value(view.page_size), option_value(view.page_count)
+            )));
+            lines.push(Line::from(format!(
+                " Database: user_version {} · read_only {} · SQLite page bytes {}",
+                option_value(view.user_version), bool_value(view.database_read_only), option_value(view.sqlite_page_bytes)
+            )));
+            lines.push(Line::from(""));
+            if let Some(preview) = &view.cleanup_preview {
+                lines.push(Line::from(format!(
+                    " Cleanup preview: status {} · dry run {} · read-only {} · evaluated {} ns",
+                    preview.status.label(),
+                    preview.dry_run,
+                    preview.read_only,
+                    option_value(preview.evaluated_at_unix_ns)
+                )));
+                if let Some(reason) = &preview.reason {
+                    lines.push(Line::from(format!(" Preview reason: {reason}")));
+                }
+                lines.push(Line::from(format!(
+                    " Physical savings: {}",
+                    bytes_text(
+                        preview.physical_savings_bytes,
+                        None,
+                        preview.physical_savings_reason.as_deref()
+                    )
+                )));
+                lines.push(Line::from(format!(
+                    " Cleanup estimate: scanned {} · eligible {} · protected {} · retained {} · partial {}",
+                    preview.logical_estimate.scanned_records,
+                    preview.logical_estimate.eligible_records,
+                    preview.logical_estimate.protected_records,
+                    preview.logical_estimate.retained_records,
+                    preview.logical_estimate.partial
+                )));
+                lines.push(Line::from(format!(" Estimate note: {}", preview.logical_estimate.note)));
+            } else {
+                let preview_label = match view.cleanup_preview_refusal() {
+                    Some(reason) => format!("Cleanup preview unavailable: {reason}"),
+                    None => "Cleanup preview not loaded · dry run only, no deletion".into(),
+                };
+                lines.push(Line::from(format!(" {preview_label}")));
+            }
         } else {
-            let preview_label = match view.cleanup_preview_refusal() {
-                Some(reason) => format!("Cleanup preview unavailable: {reason}"),
-                None => "Cleanup preview not loaded · dry run only, no deletion".into(),
+            lines.push(Line::from(if view.maintenance.active {
+                " Maintenance: active · writes wait for completion"
+            } else {
+                " Maintenance: none running"
+            }));
+            let profile = match policy.state {
+                StorageProfileState::LegacyUnmanaged => "Legacy history · no managed profile; history remains unlimited".to_owned(),
+                StorageProfileState::ProfileSelected => format!(
+                    "selected {} · managed retention",
+                    policy.profile.map_or("profile", StorageProfileKind::label)
+                ),
+                StorageProfileState::Invalid => "Profile: invalid · review storage settings".to_owned(),
+                StorageProfileState::Unavailable => "Profile: unavailable".to_owned(),
             };
-            lines.push(Line::from(format!(" {preview_label}")));
+            lines.push(Line::from(format!(" Profile: {profile}")));
+            let budget = match view.saved_preferences.profile {
+                Some(profile) => format!("{} profile · {}", profile.label(), if view.saved_preferences.max_bytes.unlimited == Some(true) { "unlimited".to_owned() } else { size(view.saved_preferences.max_bytes.bytes, view.saved_preferences.max_bytes.mib.as_deref()) }),
+                None => "none saved".to_owned(),
+            };
+            let pressure = match view.saved_preferences.pressure.level {
+                StoragePressure::WithinBudget | StoragePressure::Normal => "within budget",
+                StoragePressure::AtLimit => "at limit",
+                StoragePressure::OverBudget => "over budget",
+                StoragePressure::Warning | StoragePressure::High => "near limit",
+                StoragePressure::Unlimited => "unlimited",
+                StoragePressure::Unknown => "budget status unknown",
+            };
+            lines.push(Line::from(format!(" Saved budget: {budget} · {pressure}")));
+            lines.push(Line::from(format!(
+                " Measured: {} used · {} limit",
+                size(usage.raw_allocation_bytes, human.raw_allocation.as_deref()),
+                if policy.limits.max_bytes.unlimited == Some(true) { "unlimited".to_owned() } else { size(policy.limits.max_bytes.bytes, policy.limits.max_bytes.mib.as_deref()) }
+            )));
+            lines.push(Line::from(format!(
+                " Retention: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
+                age(&policy.limits.operations), age(&policy.limits.telemetry), age(&policy.limits.host_detail), age(&policy.limits.summaries), age(&policy.limits.daily_totals)
+            )));
+            let protected_status = if view.protected.complete { "complete" } else { "incomplete" };
+            lines.push(Line::from(format!(
+                " Protected data: {} · coverage {protected_status} · {}",
+                size(view.protected.known_protected_bytes, human.known_protected.as_deref()),
+                if policy.protected_categories.is_empty() { "categories unknown".to_owned() } else { policy.protected_categories.join(", ") }
+            )));
+            lines.push(Line::from(format!(
+                " Database: {} disk allocated · {} main file · cleanup preview is a dry run",
+                size(usage.disk_allocated_bytes, human.disk_allocated.as_deref()),
+                size(view.files.main.bytes, human.main_file.as_deref())
+            )));
+            lines.push(Line::from(""));
+            match &view.cleanup_preview {
+                Some(preview) => lines.push(Line::from(format!(
+                    " Cleanup preview: dry run · {} eligible records · {} protected · no deletion performed",
+                    preview.logical_estimate.eligible_records,
+                    preview.logical_estimate.protected_records
+                ))),
+                None => lines.push(Line::from(format!(
+                    " {}",
+                    match view.cleanup_preview_refusal() {
+                        Some(reason) => format!("Cleanup preview unavailable: {reason}"),
+                        None => "Cleanup preview not loaded · dry run only, no deletion".to_owned(),
+                    }
+                ))),
+            }
         }
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
@@ -1398,9 +1296,9 @@ impl Settings {
         let footer = [
             components::legend(
                 if self.staged_profile.is_some() {
-                    "Down/Up choose · Enter/Ctrl+S save staged · Esc cancel · P preview · R refresh"
+                    "Down/Up choose · Enter/Ctrl+S save staged · # details · Esc cancel · P preview · R refresh"
                 } else {
-                    "Down/Up choose · Enter stage preference · Esc back · P preview · R refresh"
+                    "Down/Up choose · Enter stage preference · # details · Esc back · P preview · R refresh"
                 },
                 chunks[2],
             ),

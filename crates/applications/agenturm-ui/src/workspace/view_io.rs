@@ -100,15 +100,18 @@ pub(super) struct ExportForm {
 /// selected review scope.
 pub(super) struct ReviewExportForm {
     pub(super) query: crate::workbench::PinnedReviewQuery,
+    /// Readable run scope; exact source/session keys stay in receipt metadata.
+    pub(super) owner: String,
     pub(super) format: ReviewFormat,
     pub(super) directory: String,
     pub(super) message: Option<String>,
 }
 
 impl ReviewExportForm {
-    pub(super) fn new(query: crate::workbench::PinnedReviewQuery) -> Self {
+    pub(super) fn new(query: crate::workbench::PinnedReviewQuery, owner: String) -> Self {
         Self {
             query,
+            owner,
             format: ReviewFormat::Markdown,
             directory: String::new(),
             message: None,
@@ -293,7 +296,20 @@ impl Workspace {
             }
             KeyCode::Char('x') => {
                 if let Some(query) = self.pinned_review_query() {
-                    self.view_io.review_form = Some(ReviewExportForm::new(query));
+                    let owner = self
+                        .selected_session()
+                        .map(|session| {
+                            format!(
+                                "{} · {}",
+                                self.agents
+                                    .catalog_labels
+                                    .session_name(session)
+                                    .into_owned(),
+                                session.provider_label()
+                            )
+                        })
+                        .unwrap_or_else(|| "Selected review scope".into());
+                    self.view_io.review_form = Some(ReviewExportForm::new(query, owner));
                     self.privacy.show_export();
                 } else {
                     self.message = Some(
@@ -626,13 +642,25 @@ pub(super) fn draw_review_export(
 ) {
     let [body, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(frame.area());
+    let coverage = format!(
+        "{} · {}",
+        if form.query.all_workers {
+            "All recorded workers".to_owned()
+        } else if form.query.anchor.worker.is_some() {
+            "One recorded worker".to_owned()
+        } else {
+            "Main agent only".to_owned()
+        },
+        if form.query.anchor.turn.is_some() {
+            "Exact recorded turn".to_owned()
+        } else {
+            "Whole recorded session".to_owned()
+        }
+    );
     let lines = vec![
         Line::styled("Export review receipt", heading_style()),
-        Line::from(format!(
-            "Scope  {} / {}",
-            visible_text(&form.query.anchor.source),
-            visible_text(&form.query.anchor.session)
-        )),
+        Line::from(format!("Scope  {}", visible_text(&form.owner))),
+        Line::from(format!("Coverage  {coverage}")),
         Line::from(format!(
             "Format {} · Tab / Ctrl+F cycle",
             form.format.as_str()
@@ -647,21 +675,9 @@ pub(super) fn draw_review_export(
         ),
         Line::from(""),
         Line::from("Saves review.md, review.html and review.json."),
+        Line::from("Omissions  Private prompts, transcripts and unselected excerpts are excluded unless explicitly retained."),
         Line::from("Bounded to this exact history scope · partial pages stay labelled."),
-        Line::from(format!(
-            "Snapshot {} · worker {} · turn {}",
-            form.query.snapshot_id,
-            form.query
-                .anchor
-                .worker
-                .as_deref()
-                .unwrap_or(if form.query.all_workers {
-                    "all recorded"
-                } else {
-                    "workerless"
-                }),
-            form.query.anchor.turn.as_deref().unwrap_or("all recorded")
-        )),
+        Line::from("Exact history references are kept in the receipt metadata."),
         Line::from(
             form.message
                 .as_deref()

@@ -2117,6 +2117,14 @@ pub(crate) fn test_marker_state() -> DecisionReviewState {
 }
 
 #[cfg(test)]
+pub(crate) fn test_work_log_state(
+    scope: ExceptionScope,
+    snapshot: agenturm_kernel::ReadSnapshot,
+) -> DecisionReviewState {
+    tests::work_log_state(scope, snapshot)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::evidence_inbox::{
@@ -2272,6 +2280,16 @@ mod tests {
         let mut review = DecisionReviewState::open(input, origin_place());
         review.set_viewport(80, 24);
         review
+    }
+
+    pub(super) fn work_log_state(
+        scope: ExceptionScope,
+        snapshot: agenturm_kernel::ReadSnapshot,
+    ) -> DecisionReviewState {
+        let mut item = review_item(scope, "work-log-event", "Fix checkout");
+        item.snapshot_id = Some(snapshot);
+        let input = DecisionReviewInput::from_item(item).with_work_log_available(true);
+        open_state(input)
     }
 
     pub(super) fn marker_state() -> DecisionReviewState {
