@@ -15,8 +15,9 @@ use agenturm_kernel::decision_incidents::{
     DecisionIncident, DecisionIncidentCoverage, DecisionIncidentId, DecisionIncidentReduction,
     IncidentResult, IncidentSignal, IncidentState, reduce_decision_incidents,
 };
+use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{ActionResult, CheckResult, FactRef, WorkActionKind};
-use agenturm_kernel::{Observation, ObservationKind, ReadSnapshot};
+use agenturm_kernel::{Observation, ObservationKind, ObservationPosition, ReadSnapshot};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IncidentCauseOrigin {
@@ -373,6 +374,208 @@ pub(crate) fn group_incidents(
     }
 }
 
+/// Scoped recovery summary separated from the original failure time. A later
+/// passing attempt clears an incident only when the kernel linked it to the
+/// same exact scope and check/operation identity with known order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IncidentRecovery {
+    pub state: IncidentState,
+    pub failure_at_unix_ns: Option<u64>,
+    pub recovered_at_unix_ns: Option<u64>,
+    pub recovery_scope: Option<OutcomeScopeKey>,
+    pub recovery_fact: Option<FactRef>,
+}
+
+impl Incident {
+    pub(crate) fn recovery(&self) -> IncidentRecovery {
+        let recovered = self
+            .decision
+            .later_attempts
+            .iter()
+            .find(|attempt| attempt.outcome == IncidentResult::Passed);
+        IncidentRecovery {
+            state: self.decision.state,
+            failure_at_unix_ns: self.decision.observed_at_unix_ns,
+            recovered_at_unix_ns: recovered.and_then(|attempt| attempt.observed_at_unix_ns),
+            recovery_scope: recovered.map(|attempt| attempt.scope.clone()),
+            recovery_fact: recovered.map(|attempt| attempt.fact.clone()),
+        }
+    }
+
+    pub(crate) fn recovery_label(&self) -> &'static str {
+        if self.is_recovered() {
+            "Recovered"
+        } else {
+            "Unresolved"
+        }
+    }
+}
+
+/// One failure occurrence prepared for the investigation/recorded-failure
+/// surface. It keeps exact event position, scope and established cause only;
+/// a missing cause stays absent instead of being inferred from completion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecentFailure {
+    /// Opaque UI grouping key shared by linked signal rows of one incident.
+    pub incident_id: String,
+    pub position: ObservationPosition,
+    pub state: IncidentState,
+    pub operation: String,
+    pub causes: Vec<String>,
+    pub failure_at_unix_ns: Option<u64>,
+    pub recovered_at_unix_ns: Option<u64>,
+    pub recovered_position: Option<ObservationPosition>,
+}
+
+fn fact_position(fact: &FactRef, snapshot_id: ReadSnapshot) -> ObservationPosition {
+    ObservationPosition {
+        observed_at_unix_ns: fact.observed_at_unix_ns.unwrap_or(0),
+        harness_id: fact.source_id.as_str().into(),
+        event_id: fact.event_id.clone(),
+        revision: fact.revision,
+        snapshot_id: fact.snapshot_id.unwrap_or(snapshot_id),
+    }
+}
+
+impl IncidentPage {
+    /// Failure rows for the recent-failures surface, newest first. Each exact
+    /// signal position keeps the incident's recovery state and causes.
+    pub(crate) fn recent_failures(&self, snapshot_id: ReadSnapshot) -> Vec<RecentFailure> {
+        let mut failures = Vec::new();
+        for incident in &self.incidents {
+            let recovery = incident.recovery();
+            let operation = incident.operation_label();
+            let causes: Vec<String> = incident.cause_labels().map(str::to_owned).collect();
+            let recovered_position = recovery
+                .recovery_fact
+                .as_ref()
+                .map(|fact| fact_position(fact, snapshot_id));
+            let mut facts: Vec<&FactRef> = incident
+                .decision
+                .original
+                .signals
+                .iter()
+                .map(|signal| signal.fact())
+                .collect();
+            if !facts.contains(&&incident.decision.original.fact) {
+                facts.push(&incident.decision.original.fact);
+            }
+            let incident_id = format!(
+                "{}:{}:{}",
+                incident.original_fact().source_id.as_str(),
+                incident.original_fact().event_id,
+                incident.original_fact().revision
+            );
+            for fact in facts {
+                failures.push(RecentFailure {
+                    incident_id: incident_id.clone(),
+                    position: fact_position(fact, snapshot_id),
+                    state: recovery.state,
+                    operation: operation.clone(),
+                    causes: causes.clone(),
+                    failure_at_unix_ns: recovery.failure_at_unix_ns,
+                    recovered_at_unix_ns: recovery.recovered_at_unix_ns,
+                    recovered_position: recovered_position.clone(),
+                });
+            }
+        }
+        failures.sort_by(|left, right| {
+            (
+                right.position.observed_at_unix_ns,
+                right.position.event_id.as_str(),
+                right.position.revision,
+            )
+                .cmp(&(
+                    left.position.observed_at_unix_ns,
+                    left.position.event_id.as_str(),
+                    left.position.revision,
+                ))
+        });
+        failures
+    }
+
+    pub(crate) fn latest_failure(&self, snapshot_id: ReadSnapshot) -> Option<RecentFailure> {
+        self.recent_failures(snapshot_id).into_iter().next()
+    }
+}
+
+/// One exact occurrence inside an impact group. Different sessions, workers,
+/// turns or operations stay distinct entries with their own identities.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IncidentOccurrence {
+    pub position: ObservationPosition,
+    pub fact: FactRef,
+    pub scope: OutcomeScopeKey,
+    pub state: IncidentState,
+    pub operation: String,
+    pub causes: Vec<String>,
+    pub recovered_at_unix_ns: Option<u64>,
+}
+
+/// Incidents grouped by actionable failure impact for "where else did this
+/// occur". Grouping never merges occurrences across exact scopes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IncidentImpactGroup {
+    pub impact: String,
+    pub occurrences: Vec<IncidentOccurrence>,
+}
+
+impl IncidentPage {
+    pub(crate) fn impact_groups(&self, snapshot_id: ReadSnapshot) -> Vec<IncidentImpactGroup> {
+        let mut grouped: BTreeMap<String, Vec<IncidentOccurrence>> = BTreeMap::new();
+        for incident in &self.incidents {
+            let recovery = incident.recovery();
+            let causes: Vec<String> = incident.cause_labels().map(str::to_owned).collect();
+            let impact = causes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| incident.operation_label());
+            grouped.entry(impact).or_default().push(IncidentOccurrence {
+                position: fact_position(incident.original_fact(), snapshot_id),
+                fact: incident.original_fact().clone(),
+                scope: incident.decision.scope.clone(),
+                state: recovery.state,
+                operation: incident.operation_label(),
+                causes,
+                recovered_at_unix_ns: recovery.recovered_at_unix_ns,
+            });
+        }
+        let mut groups: Vec<IncidentImpactGroup> = grouped
+            .into_iter()
+            .map(|(impact, mut occurrences)| {
+                occurrences.sort_by(|left, right| {
+                    (
+                        right.position.observed_at_unix_ns,
+                        right.position.event_id.as_str(),
+                        right.position.revision,
+                    )
+                        .cmp(&(
+                            left.position.observed_at_unix_ns,
+                            left.position.event_id.as_str(),
+                            left.position.revision,
+                        ))
+                });
+                IncidentImpactGroup {
+                    impact,
+                    occurrences,
+                }
+            })
+            .collect();
+        groups.sort_by(|left, right| {
+            let left_time = left
+                .occurrences
+                .first()
+                .map_or(0, |occurrence| occurrence.position.observed_at_unix_ns);
+            let right_time = right
+                .occurrences
+                .first()
+                .map_or(0, |occurrence| occurrence.position.observed_at_unix_ns);
+            (right_time, left.impact.as_str()).cmp(&(left_time, right.impact.as_str()))
+        });
+        groups
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +778,339 @@ mod tests {
         };
         let incident = page.incident_for_fact(&fact).unwrap();
         assert_eq!(incident.id(), page.incidents[0].id());
+    }
+
+    fn check_event(
+        id: &str,
+        at: u64,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        turn: &str,
+        category: &str,
+        result: &str,
+    ) -> Observation {
+        let mut row = event(
+            id,
+            at,
+            ObservationKind::Check {
+                category: category.into(),
+                result: result.into(),
+            },
+        );
+        row.harness_id = ExtensionId::parse(source).unwrap();
+        row.identity.session_id = Some(session.into());
+        row.identity.worker_id = worker.map(str::to_owned);
+        row.identity.turn_id = Some(turn.into());
+        row.identity.operation_id = Some(format!("{id}-op"));
+        row
+    }
+
+    fn ids(page: &IncidentPage, snapshot: ReadSnapshot) -> Vec<IncidentOccurrence> {
+        page.impact_groups(snapshot)
+            .into_iter()
+            .flat_map(|group| group.occurrences)
+            .collect()
+    }
+
+    #[test]
+    fn retry_later_comparable_pass_recovers_and_preserves_original_failure_time() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let passed = check_event(
+            "passed",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let page = group(&[failed, passed]);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_recovered());
+        assert_eq!(incident.recovery_label(), "Recovered");
+        let recovery = incident.recovery();
+        assert_eq!(recovery.state, IncidentState::Recovered);
+        assert_eq!(recovery.failure_at_unix_ns, Some(10));
+        assert_eq!(recovery.recovered_at_unix_ns, Some(20));
+        assert_eq!(
+            recovery
+                .recovery_scope
+                .as_ref()
+                .map(|scope| scope.worker_id.as_deref()),
+            Some(Some("worker-a"))
+        );
+        let recent = page.recent_failures(9.into());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].position.observed_at_unix_ns, 10);
+        assert_eq!(recent[0].state, IncidentState::Recovered);
+        assert_eq!(recent[0].recovered_at_unix_ns, Some(20));
+        assert_eq!(
+            recent[0].recovered_position.as_ref().unwrap().event_id,
+            "passed"
+        );
+    }
+
+    #[test]
+    fn retry_different_suite_never_clears_the_failure() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let other_suite = check_event(
+            "build-pass",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "build",
+            "passed",
+        );
+        let page = group(&[failed, other_suite]);
+        assert_eq!(page.incidents.len(), 1);
+        assert!(page.incidents[0].is_unresolved());
+        assert_eq!(page.incidents[0].recovery_label(), "Unresolved");
+        assert_eq!(page.incidents[0].recovery().recovered_at_unix_ns, None);
+        assert_eq!(
+            page.incidents[0].cause_labels().collect::<Vec<_>>(),
+            ["Check test failed"]
+        );
+    }
+
+    #[test]
+    fn retry_other_worker_or_turn_pass_never_clears_selected_scope() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let other_worker = check_event(
+            "worker-b-pass",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-b"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let other_turn = check_event(
+            "turn-b-pass",
+            30,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-b",
+            "test",
+            "passed",
+        );
+        let page = group(&[failed, other_worker, other_turn]);
+        assert_eq!(page.incidents.len(), 1);
+        assert!(page.incidents[0].is_unresolved());
+        assert_eq!(page.incidents[0].recovery().recovered_at_unix_ns, None);
+        let occurrences = ids(&page, 9.into());
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].scope.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(occurrences[0].scope.turn_id.as_deref(), Some("turn-a"));
+    }
+
+    #[test]
+    fn retry_unordered_or_undated_pass_never_clears_an_incident() {
+        for pass_time in [10, 0, 5] {
+            let failed = check_event(
+                "failed",
+                10,
+                "harness.fixture",
+                "session-a",
+                Some("worker-a"),
+                "turn-a",
+                "test",
+                "failed",
+            );
+            let passed = check_event(
+                "passed",
+                pass_time,
+                "harness.fixture",
+                "session-a",
+                Some("worker-a"),
+                "turn-a",
+                "test",
+                "passed",
+            );
+            let page = group(&[failed, passed]);
+            assert_eq!(page.incidents.len(), 1, "pass_time={pass_time}");
+            assert!(page.incidents[0].is_unresolved(), "pass_time={pass_time}");
+            assert_eq!(page.incidents[0].recovery().failure_at_unix_ns, Some(10));
+            assert_eq!(page.incidents[0].recovery().recovered_at_unix_ns, None);
+        }
+    }
+
+    #[test]
+    fn occurrences_group_by_impact_across_scopes_without_merging_identities() {
+        let first = check_event(
+            "first-failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let second = check_event(
+            "second-failed",
+            20,
+            "harness.fixture",
+            "session-b",
+            Some("worker-b"),
+            "turn-b",
+            "test",
+            "failed",
+        );
+        let other_impact = check_event(
+            "lint-failed",
+            30,
+            "harness.fixture",
+            "session-c",
+            Some("worker-c"),
+            "turn-c",
+            "lint",
+            "failed",
+        );
+        let page = group(&[first, second, other_impact]);
+        let groups = page.impact_groups(9.into());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].impact, "Check lint failed");
+        assert_eq!(groups[0].occurrences.len(), 1);
+        let test_group = groups
+            .iter()
+            .find(|group| group.impact == "Check test failed")
+            .unwrap();
+        assert_eq!(test_group.occurrences.len(), 2);
+        assert_eq!(
+            test_group
+                .occurrences
+                .iter()
+                .map(|occurrence| occurrence.position.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["second-failed", "first-failed"]
+        );
+        assert_eq!(
+            test_group.occurrences[0].scope.session_id.as_str(),
+            "session-b"
+        );
+        assert_eq!(
+            test_group.occurrences[0].scope.worker_id.as_deref(),
+            Some("worker-b")
+        );
+        assert_eq!(
+            test_group.occurrences[0].scope.turn_id.as_deref(),
+            Some("turn-b")
+        );
+        assert_eq!(
+            test_group.occurrences[1].scope.session_id.as_str(),
+            "session-a"
+        );
+        assert_eq!(
+            test_group.occurrences[1].scope.worker_id.as_deref(),
+            Some("worker-a")
+        );
+    }
+
+    #[test]
+    fn occurrences_keep_linked_shell_check_pair_as_one_incident_occurrence() {
+        let shell = tool_with_operation("shell-linked", 40, "op-linked", "shell", "failed");
+        let check = check_with_operation("check-linked", 40, "op-linked", "test", "failed");
+        let page = group(&[shell, check]);
+        assert_eq!(page.incidents.len(), 1);
+        let groups = page.impact_groups(9.into());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].impact, "Check test failed");
+        assert_eq!(groups[0].occurrences.len(), 1);
+        assert_eq!(groups[0].occurrences[0].position.event_id, "check-linked");
+        let recent = page.recent_failures(9.into());
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].position.snapshot_id, 9.into());
+        assert!(
+            recent
+                .iter()
+                .any(|row| row.position.event_id == "shell-linked")
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|row| row.position.event_id == "check-linked")
+        );
+    }
+
+    #[test]
+    fn retry_recent_projection_preserves_old_failure_time_and_selects_latest_unresolved() {
+        let old_failed = check_event(
+            "old-failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let old_passed = check_event(
+            "old-passed",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let newer_failed = check_event(
+            "new-failed",
+            30,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "lint",
+            "failed",
+        );
+        let page = group(&[old_failed, old_passed, newer_failed]);
+        assert_eq!(page.incidents.len(), 2);
+        let latest = page.latest_failure(9.into()).unwrap();
+        assert_eq!(latest.position.event_id, "new-failed");
+        assert_eq!(latest.state, IncidentState::Unresolved);
+        assert_eq!(latest.causes, vec!["Check lint failed"]);
+        let old = page
+            .recent_failures(9.into())
+            .into_iter()
+            .find(|row| row.position.event_id == "old-failed")
+            .unwrap();
+        assert_eq!(old.state, IncidentState::Recovered);
+        assert_eq!(old.failure_at_unix_ns, Some(10));
+        assert_eq!(old.recovered_at_unix_ns, Some(20));
     }
 }

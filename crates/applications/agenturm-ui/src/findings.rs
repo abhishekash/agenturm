@@ -497,56 +497,24 @@ impl Browser {
             );
             return;
         }
-        let older = if self.page.has_older {
-            " · ] Older page"
+        // Group/record counters belong to references; only conditional paging
+        // or partial-evaluation coverage stays at the top.
+        let mut summary_parts = Vec::new();
+        if self.page.has_older {
+            summary_parts.push("] Older page");
+        }
+        if self.page.evaluation_partial {
+            summary_parts.push("Evaluation coverage partial");
+        }
+        let summary_text = summary_parts.join(" · ");
+        let body = if summary_text.is_empty() {
+            area
         } else {
-            " · end of scope"
+            let [summary, body] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
+            frame.render_widget(Paragraph::new(summary_text).style(label_style()), summary);
+            body
         };
-        let count = self.page.groups.len();
-        let label = if count == 1 { "group" } else { "groups" };
-        let (occurrences, signals) = self
-            .page
-            .groups
-            .iter()
-            .flat_map(|group| &group.occurrences)
-            .fold((0, 0), |(occurrences, signals), row| {
-                (occurrences + 1, signals + 1 + row.related_signals.len())
-            });
-        let occurrence_label = if occurrences == 1 {
-            "occurrence"
-        } else {
-            "occurrences"
-        };
-        let coverage = if self.page.evaluation_partial {
-            " · evals partial"
-        } else {
-            ""
-        };
-        let mode = match self.page.retained_mode {
-            RetainedFindingMode::Projected => "eligible records",
-            RetainedFindingMode::BoundedScan => "scanned records",
-        };
-        let signal_count = if signals == occurrences {
-            String::new()
-        } else {
-            format!(" · {signals} signals")
-        };
-        let head =
-            format!("{count} {label} · {occurrences} {occurrence_label}{signal_count}{coverage}");
-        let tail = format!("{} {mode}{older}", self.page.scanned);
-        let full = format!("{head} · {tail}");
-        let split = full.chars().count() > usize::from(area.width);
-        let [summary, body] = Layout::vertical([
-            Constraint::Length(if split { 2 } else { 1 }),
-            Constraint::Min(3),
-        ])
-        .areas(area);
-        let summary_line = if split {
-            format!("{head}\n{tail}")
-        } else {
-            full
-        };
-        frame.render_widget(Paragraph::new(summary_line).style(label_style()), summary);
         let body = if matches!(self.level, Level::Groups)
             && let Some(field) = self.filter.field("Filter page:", body.width)
         {
@@ -601,46 +569,58 @@ impl Browser {
         } else {
             Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).areas(area)
         };
+        let latest = |group: &FindingGroup| {
+            group
+                .occurrences
+                .iter()
+                .map(|row| row.position.observed_at_unix_ns)
+                .max()
+                .unwrap_or(0)
+        };
         let rows = self.visible.iter().enumerate().map(|(index, group)| {
             let group = &self.page.groups[*group];
+            let impact = if group.severity == "error" {
+                visible_text(&group.signal)
+            } else {
+                visible_text(&format!("{} · {}", group.severity, group.signal))
+            };
             Row::new(vec![
-                Cell::from(visible_text(&group.severity)).style(theme::status(&group.severity)),
-                Cell::from(group.kind),
-                Cell::from(visible_text(&group.signal)),
-                Cell::from(Line::from(group.occurrences.len().to_string()).right_aligned()),
+                Cell::from(impact),
+                Cell::from(visible_text(
+                    labels.evidence_runtime(group.source_id.as_str()),
+                )),
+                Cell::from(time_format::timestamp(latest(group))),
             ])
             .style(theme::row(index))
         });
         let table = Table::new(
             rows,
             [
-                Constraint::Length(8),
-                Constraint::Length(10),
                 Constraint::Fill(1),
-                Constraint::Length(5),
+                Constraint::Length(12),
+                Constraint::Length(20),
             ],
         )
-        .header(Row::new(["Severity", "Kind", "Signal", "Items"]).style(heading_style()))
+        .header(Row::new(["Impact", "Runtime", "Latest"]).style(heading_style()))
         .block(panel(" Findings "))
         .row_highlight_style(selection_style())
         .highlight_symbol("› ");
         frame.render_stateful_widget(table, list, &mut self.group);
         if let Some(group) = self.group() {
-            let count = group.occurrences.len();
+            let impact = if group.severity == "error" {
+                visible_text(&group.signal)
+            } else {
+                visible_text(&format!("{} · {}", group.severity, group.signal))
+            };
             let caption = format!(
-                "{} · {} · {count} {} · Enter shows exact evidence",
+                "Impact  {impact}\nRuntime  {}\nLatest  {}",
                 visible_text(labels.evidence_runtime(group.source_id.as_str())),
-                visible_text(&group.signal),
-                if count == 1 {
-                    "occurrence"
-                } else {
-                    "occurrences"
-                },
+                time_format::timestamp(latest(group)),
             );
             frame.render_widget(
                 Paragraph::new(caption)
                     .wrap(Wrap { trim: true })
-                    .block(panel(" Selected finding ")),
+                    .block(panel(" Selected impact ")),
                 info,
             );
         }
@@ -655,15 +635,7 @@ impl Browser {
             .map(|(index, &original)| {
                 let row = &group.occurrences[original];
                 let (task, runtime) = owner(labels, row);
-                let mut context = if row.related_signals.is_empty() {
-                    visible_text(&runtime)
-                } else {
-                    format!(
-                        "{} · {} signals",
-                        visible_text(&runtime),
-                        1 + row.related_signals.len()
-                    )
-                };
+                let mut context = visible_text(&runtime);
                 if self.show_other_occurrences && !self.matches_occurrence(group, row, labels) {
                     context = format!("outside filter · {context}");
                 }
@@ -683,10 +655,8 @@ impl Browser {
             format!("All {count} occurrences")
         } else if self.has_hidden_occurrences() {
             format!("{count} matching / {}", group.occurrences.len())
-        } else if count == 1 {
-            "1 occurrence".into()
         } else {
-            format!("{count} occurrences")
+            "Occurrences".into()
         };
         let title = format!(" {scope} · {} ", visible_text(&group.signal));
         let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(20)])
@@ -704,27 +674,38 @@ impl Browser {
             return;
         };
         let (fields, title) = if self.references {
-            (reference_fields(row), " References ")
+            let mut references = reference_fields(row);
+            references.push(field(
+                "Read mode",
+                match self.page.retained_mode {
+                    RetainedFindingMode::Projected => "Eligible records",
+                    RetainedFindingMode::BoundedScan => "Scanned records",
+                },
+            ));
+            references.push(field("Records scanned", self.page.scanned.to_string()));
+            if self.page.has_older {
+                references.push(field("Older records", "Available on older page"));
+            }
+            if self.page.evaluation_partial {
+                references.push(field("Evaluation coverage", "Partial"));
+            }
+            (references, " References ")
         } else {
             let (task, runtime) = owner(labels, row);
             let mut fields = vec![
+                field("Impact", group.signal.clone()),
                 field("Task", task),
                 field("Runtime", runtime),
                 field(
                     "Observed",
                     time_format::timestamp(row.position.observed_at_unix_ns),
                 ),
-                field("Signal", format!("{} · {}", group.kind, group.signal)),
-                field("Severity", &group.severity),
+                field("Recorded as", group.kind),
             ];
-            if matches!(group.kind, "Trace" | "Error log" | "Activity") {
-                fields.push(field("Action / target", "Not reported"));
+            if group.severity != "error" {
+                fields.push(field("Severity", &group.severity));
             }
             if !row.related_signals.is_empty() {
-                fields.push(field(
-                    "Signals",
-                    format!("{} for this operation", 1 + row.related_signals.len()),
-                ));
                 fields.extend(
                     row.related_signals
                         .iter()
@@ -732,8 +713,7 @@ impl Browser {
                 );
             }
             let source = row.inspected_source();
-            fields.push(field("Source route", source_route(row, source.as_ref())));
-            fields.push(field("Next action", next_action(row, source.as_ref())));
+            fields.push(field("Evidence", evidence_status(row, source.as_ref())));
             (fields, " Exact retained occurrence ")
         };
         let width = area.width.saturating_sub(2).max(1);
@@ -799,8 +779,26 @@ fn field(label: &str, value: impl Into<String>) -> (&str, String) {
     (label, value.into())
 }
 
+fn effective_availability(
+    row: &FindingOccurrence,
+    source: Option<&FindingSource>,
+) -> FindingAvailability {
+    if source.is_none() && row.availability == FindingAvailability::Available {
+        FindingAvailability::Unavailable
+    } else {
+        row.availability
+    }
+}
+
 fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
+    let source = row.inspected_source();
     let mut fields = vec![
+        field(
+            "Eligibility",
+            effective_availability(row, source.as_ref()).label(),
+        ),
+        field("Raw signals", (1 + row.related_signals.len()).to_string()),
+        field("Source route", source_route(row, source.as_ref())),
         field("Source", &row.position.harness_id),
         field("Event", &row.position.event_id),
         field("Revision", row.position.revision.to_string()),
@@ -837,7 +835,6 @@ fn reference_fields(row: &FindingOccurrence) -> Vec<(&str, String)> {
             .iter()
             .map(|detail| field(&detail.label, &detail.value)),
     );
-    let source = row.inspected_source();
     for (signal, position) in &row.related_signals {
         let reveal_target = matches!(
             &source,
@@ -887,37 +884,17 @@ fn source_route(row: &FindingOccurrence, source: Option<&FindingSource>) -> Stri
     }
 }
 
-fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'static str {
+fn evidence_status(row: &FindingOccurrence, source: Option<&FindingSource>) -> String {
     if row.availability == FindingAvailability::PermissionRequired {
-        return "Request access through the existing content grant controls; capture stays unchanged";
+        return "Permission required · request access through the existing content grant controls"
+            .into();
     }
-    match source {
-        Some(FindingSource::Command(_) | FindingSource::CompanionCommand { .. }) => {
-            "Press s; an existing content grant may be required"
-        }
-        Some(
-            FindingSource::Telemetry(_) | FindingSource::Log(_) | FindingSource::Evaluation(_),
-        ) => "Press s to request the existing grant-checked source",
-        None => match row.availability {
-            FindingAvailability::RecordedMetadataOnly | FindingAvailability::Unavailable => {
-                "Check the owning agent or configured exporter for raw output"
-            }
-            FindingAvailability::NotCaptured => {
-                "Check the owning agent output; raw output was not captured"
-            }
-            FindingAvailability::Unsupported => {
-                "Use the owning agent terminal or configured exporter for raw output"
-            }
-            FindingAvailability::SourceUnavailable => {
-                "Check the source configuration or reconnect; saved history stays readable"
-            }
-            FindingAvailability::PermissionRequired => {
-                "Request access through the existing content grant controls; capture stays unchanged"
-            }
-            FindingAvailability::Available => {
-                "Check the owning agent or configured exporter for raw output"
-            }
-        },
+    if source.is_some() {
+        return "Available · press s to inspect".into();
+    }
+    match row.availability {
+        FindingAvailability::Available => "Source unavailable for this occurrence".into(),
+        other => other.label().into(),
     }
 }
 
@@ -1061,10 +1038,10 @@ mod tests {
             };
             let grouped = render(&mut browser);
             for marker in [
-                "1 group · 2 occurrences",
                 "] Older page",
-                "7 eligible records",
-                "Items",
+                "Impact",
+                "Runtime",
+                "Latest",
                 "Recorded fixture",
                 "Codex",
             ] {
@@ -1073,13 +1050,23 @@ mod tests {
                     "{width}×{height}: {marker}\n{grouped}"
                 );
             }
+            for removed in [
+                "1 group",
+                "2 occurrences ·",
+                "eligible records",
+                "Items",
+                "Severity",
+            ] {
+                assert!(
+                    !grouped.contains(removed),
+                    "{width}×{height}: {removed}\n{grouped}"
+                );
+            }
             assert!(
                 grouped
                     .lines()
                     .flat_map(|line| line.split('│'))
-                    .any(|cells| {
-                        cells.contains("Lifecycle") && cells.split_whitespace().last() == Some("2")
-                    }),
+                    .any(|cells| { cells.contains("Recorded fixture") && cells.contains("Codex") }),
                 "{grouped}"
             );
             assert!(browser.hints().contains("Enter occurrences"));
@@ -1087,22 +1074,32 @@ mod tests {
             assert!(press(&mut browser, KeyCode::Down));
             let listing = render(&mut browser);
             assert!(
-                listing.contains("2 occurrences") && listing.contains("Worker outside catalog"),
+                listing.contains("Occurrences")
+                    && listing.contains("Recorded fixture failure")
+                    && listing.contains("Worker outside catalog"),
                 "{listing}"
             );
+            assert!(!listing.contains("signals"), "{listing}");
             assert!(!listing.contains("fixture-event-b"));
             assert!(press(&mut browser, KeyCode::Enter));
             let details = render(&mut browser);
             for marker in [
                 "Exact retained occurrence",
+                "Impact  Recorded fixture failure",
                 "Task  Worker outside catalog",
                 "Runtime  Codex",
-                "Severity  error",
-                "Signal  Lifecycle · Recorded fixture failure",
+                "Recorded as  Lifecycle",
+                "Evidence  Available · press s to inspect",
             ] {
                 assert!(
                     details.contains(marker),
                     "{width}×{height}: {marker}\n{details}"
+                );
+            }
+            for removed in ["Severity", "Next action", "Signals  ", "Action / target"] {
+                assert!(
+                    !details.contains(removed),
+                    "{width}×{height}: {removed}\n{details}"
                 );
             }
             assert!(!details.contains("fixture-event-b"));
@@ -1116,6 +1113,11 @@ mod tests {
                 "fixture-session",
                 "fixture-turn",
                 "worker-b",
+                "Eligibility  Source route available",
+                "Raw signals  1",
+                "Source route  s · command source",
+                "Read mode  Eligible records",
+                "Records scanned  7",
             ] {
                 assert!(refs.contains(marker), "{width}×{height}: {marker}\n{refs}");
             }
@@ -1181,7 +1183,9 @@ mod tests {
             }
             browser.set_filter(Filter::with_query("reco worker".into()));
             assert!(press(&mut browser, KeyCode::Enter));
-            assert!(render(&mut browser).contains("2 occurrences"));
+            let filtered = render(&mut browser);
+            assert!(filtered.contains("Occurrences"), "{filtered}");
+            assert!(!filtered.contains("2 signals"), "{filtered}");
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(press(&mut browser, KeyCode::Esc));
             assert!(!press(&mut browser, KeyCode::Esc));
@@ -1386,48 +1390,49 @@ mod tests {
         browser.mark_selected_permission_required();
         let screen = render(&mut browser, &mut terminal);
         assert!(
-            screen.contains("Source route  Permission required"),
-            "{screen}"
-        );
-        assert!(
-            screen.contains("existing content grant controls"),
+            screen.contains("Evidence  Permission required · request access through the existing content grant controls"),
             "{screen}"
         );
         assert!(!screen.contains("s · command source"), "{screen}");
+        assert!(browser.key(KeyCode::Char('#'), &labels));
+        let refs = render(&mut browser, &mut terminal);
+        assert!(refs.contains("Eligibility  Permission required"), "{refs}");
+        assert!(refs.contains("Source route  Permission required"), "{refs}");
+        assert!(!refs.contains("s · command source"), "{refs}");
     }
     #[test]
     fn finding_availability_states_are_explicit_and_never_infer_a_source() {
         let source = ExtensionId::parse("harness.fixture").unwrap();
-        for (availability, label, action) in [
+        for (availability, label, evidence) in [
             (
                 FindingAvailability::RecordedMetadataOnly,
                 "Recorded metadata only",
-                "Check the owning agent or configured exporter for raw output",
+                "Recorded metadata only",
             ),
             (
                 FindingAvailability::NotCaptured,
                 "Not captured",
-                "Check the owning agent output; raw output was not captured",
+                "Not captured",
             ),
             (
                 FindingAvailability::Unsupported,
                 "Unsupported for this evidence",
-                "Use the owning agent terminal or configured exporter for raw output",
+                "Unsupported for this evidence",
             ),
             (
                 FindingAvailability::SourceUnavailable,
                 "Source unavailable",
-                "Check the source configuration or reconnect; saved history stays readable",
+                "Source unavailable",
             ),
             (
                 FindingAvailability::PermissionRequired,
                 "Permission required",
-                "Request access through the existing content grant controls; capture stays unchanged",
+                "Permission required · request access through the existing content grant controls",
             ),
             (
                 FindingAvailability::Unavailable,
                 "Unavailable for this occurrence",
-                "Check the owning agent or configured exporter for raw output",
+                "Unavailable for this occurrence",
             ),
         ] {
             let page = FindingsPage {
@@ -1478,14 +1483,24 @@ mod tests {
             assert!(browser.key(KeyCode::Enter, &labels));
             let screen = render(&mut browser, &mut terminal);
             assert!(
-                screen.contains(&format!("Source route  {label}")),
+                screen.contains(&format!("Evidence  {evidence}")),
                 "{screen}"
             );
-            assert!(
-                screen.contains(&format!("Next action  {action}")),
-                "{screen}"
-            );
+            for removed in [
+                "Next action",
+                "configured exporter",
+                "Check the owning agent",
+                "Use the owning agent terminal",
+            ] {
+                assert!(!screen.contains(removed), "{removed}\n{screen}");
+            }
             assert!(!screen.contains("s source"), "{screen}");
+            assert!(browser.key(KeyCode::Char('#'), &labels));
+            let refs = render(&mut browser, &mut terminal);
+            assert!(refs.contains(&format!("Eligibility  {label}")), "{refs}");
+            assert!(refs.contains("Raw signals  1"), "{refs}");
+            assert!(refs.contains("Source route  "), "{refs}");
+            assert!(!refs.contains("Next action"), "{refs}");
         }
     }
 
@@ -1552,13 +1567,140 @@ mod tests {
         assert!(browser.key(KeyCode::Enter, &labels));
         let screen = render(&mut browser, &mut terminal);
         assert!(
-            screen.contains("Source route  Unavailable for this occurrence"),
+            screen.contains("Evidence  Source unavailable for this occurrence"),
             "{screen}"
+        );
+        assert!(!screen.contains("configured exporter"), "{screen}");
+        assert!(!screen.contains("s source"), "{screen}");
+        assert!(browser.key(KeyCode::Char('#'), &labels));
+        let refs = render(&mut browser, &mut terminal);
+        assert!(
+            refs.contains("Source route  Unavailable for this occurrence"),
+            "{refs}"
         );
         assert!(
-            screen.contains("Next action  Check the owning agent"),
-            "{screen}"
+            refs.contains("Eligibility  Unavailable for this occurrence"),
+            "{refs}"
         );
-        assert!(!screen.contains("s source"), "{screen}");
+    }
+
+    #[test]
+    fn findings_group_by_actionable_impact_across_workers_and_keep_exact_occurrences() {
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let occurrence =
+            |event: &str, session: &str, worker: &str, turn: &str, at: u64, revision| {
+                let mut identity = ObservationIdentity::session(session);
+                identity.worker_id = Some(worker.into());
+                identity.turn_id = Some(turn.into());
+                FindingOccurrence {
+                    position: ObservationPosition {
+                        observed_at_unix_ns: at,
+                        harness_id: source.as_str().to_owned(),
+                        event_id: event.into(),
+                        revision,
+                        snapshot_id: 88.into(),
+                    },
+                    identity,
+                    evaluation: None,
+                    details: Vec::new(),
+                    source: Some(FindingSource::Command(event.into())),
+                    related_signals: Vec::new(),
+                    availability: FindingAvailability::Available,
+                }
+            };
+        let page = FindingsPage {
+            groups: vec![
+                FindingGroup {
+                    source_id: source.clone(),
+                    kind: "Check",
+                    severity: "error".into(),
+                    signal: "test · failed".into(),
+                    occurrences: vec![
+                        occurrence("event-a", "session-a", "worker-a", "turn-a", 10, 0),
+                        occurrence("event-b", "session-b", "worker-b", "turn-b", 20, 0),
+                    ],
+                },
+                FindingGroup {
+                    source_id: source.clone(),
+                    kind: "Trace",
+                    severity: "error".into(),
+                    signal: "Reported span error".into(),
+                    occurrences: vec![occurrence(
+                        "span-event",
+                        "session-c",
+                        "worker-c",
+                        "turn-c",
+                        15,
+                        0,
+                    )],
+                },
+            ],
+            snapshot_id: 88.into(),
+            scanned: 3,
+            has_older: false,
+            evaluation_partial: false,
+            retained_mode: RetainedFindingMode::Projected,
+        };
+        let labels = CatalogLabels::default();
+        let mut browser = Browser::new(page);
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        let render = |browser: &mut Browser, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| browser.draw(frame, frame.area(), &labels))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(120)
+                .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let grouped = render(&mut browser, &mut terminal);
+        for marker in [
+            "Impact",
+            "Runtime",
+            "Latest",
+            "test · failed",
+            "Reported span error",
+        ] {
+            assert!(grouped.contains(marker), "{marker}\n{grouped}");
+        }
+        for removed in [
+            "1 group",
+            "2 groups",
+            "signals",
+            "eligible records",
+            "Severity",
+        ] {
+            assert!(!grouped.contains(removed), "{removed}\n{grouped}");
+        }
+        assert!(browser.key(KeyCode::Enter, &labels));
+        let occurrences = render(&mut browser, &mut terminal);
+        assert!(occurrences.contains("Occurrences"), "{occurrences}");
+        assert!(!occurrences.contains("signals"), "{occurrences}");
+        assert!(browser.key(KeyCode::Down, &labels));
+        assert!(browser.key(KeyCode::Enter, &labels));
+        let detail = render(&mut browser, &mut terminal);
+        assert!(detail.contains("Impact  test · failed"), "{detail}");
+        assert!(detail.contains("Task"), "{detail}");
+        assert!(!detail.contains("Reported span error"), "{detail}");
+        assert!(browser.key(KeyCode::Char('#'), &labels));
+        let references = render(&mut browser, &mut terminal);
+        for marker in [
+            "Event  event-b",
+            "Snapshot  88",
+            "session-b",
+            "turn-b",
+            "worker-b",
+            "Raw signals  1",
+            "Read mode  Eligible records",
+            "Records scanned  3",
+        ] {
+            assert!(references.contains(marker), "{marker}\n{references}");
+        }
+        assert!(!references.contains("event-a"), "{references}");
+        assert!(!references.contains("span-event"), "{references}");
     }
 }

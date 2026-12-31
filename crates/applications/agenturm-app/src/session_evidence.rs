@@ -15,10 +15,12 @@ use agenturm_ui::{
 
 pub(crate) mod capture_quality;
 pub(crate) mod decision_brief;
+pub(crate) mod incidents;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
 pub(super) mod turn_review;
+pub(crate) mod verification;
 pub(crate) mod work_log;
 use std::collections::{BTreeMap, BTreeSet};
 
