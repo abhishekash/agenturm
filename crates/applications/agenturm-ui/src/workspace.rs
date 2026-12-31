@@ -36,7 +36,7 @@ pub(crate) mod prompt;
 mod reader;
 #[cfg(test)]
 mod reader_interaction_tests;
-mod review_visibility;
+pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
 mod terminal;
@@ -1509,6 +1509,7 @@ struct Workspace {
     browsing_older: bool,
     include_reviews: bool,
     history: Vec<HistoryView>,
+    overview_cursor: usize,
     work: Option<Workbench>,
     investigation: Option<Investigation>,
     discard_work_result: bool,
@@ -1576,6 +1577,7 @@ impl Workspace {
             browsing_older: false,
             include_reviews: false,
             history: Vec::new(),
+            overview_cursor: 0,
             work: None,
             investigation: None,
             discard_work_result: false,
@@ -2635,6 +2637,9 @@ impl Workspace {
     }
 
     fn open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, selection: HistorySelection) {
+        if matches!(selection, HistorySelection::All(WorkspaceView::Overview)) {
+            self.overview_cursor = 0;
+        }
         self.close_prompts();
         self.request(
             sender,
@@ -3396,6 +3401,76 @@ impl Workspace {
             self.history_request(selection.clone(), None),
             Change::SessionMode(selection),
         );
+    }
+
+    fn overview_summary(&self) -> loaded_view::workspace_summary::WorkspaceSummary {
+        self.agents.catalog.as_ref().map_or_else(
+            loaded_view::workspace_summary::WorkspaceSummary::default,
+            |catalog| {
+                loaded_view::workspace_summary::WorkspaceSummary::from_sessions(&catalog.sessions)
+            },
+        )
+    }
+
+    fn overview_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
+        let summary = self.overview_summary();
+        let total: usize = summary.groups.iter().map(|group| group.entries.len()).sum();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.overview_cursor = (self.overview_cursor + 1).min(total.saturating_sub(1));
+                self.message = None;
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.overview_cursor = self.overview_cursor.saturating_sub(1);
+                self.message = None;
+                true
+            }
+            KeyCode::Home => {
+                self.overview_cursor = 0;
+                self.message = None;
+                true
+            }
+            KeyCode::End => {
+                self.overview_cursor = total.saturating_sub(1);
+                self.message = None;
+                true
+            }
+            KeyCode::Enter => {
+                let selected = self.overview_cursor.min(total.saturating_sub(1));
+                let entry = summary
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.entries.iter())
+                    .nth(selected)
+                    .cloned();
+                let Some(entry) = entry else {
+                    self.message = Some("No run is listed in this workspace overview".into());
+                    return true;
+                };
+                let row = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| entry.resolve_run(&catalog.sessions).cloned());
+                match row {
+                    Some(row) => {
+                        self.message = None;
+                        self.open(
+                            sender,
+                            HistorySelection::Session(row, SessionView::Overview),
+                        );
+                    }
+                    None => {
+                        self.message = Some(
+                            "That run is no longer on the loaded page · kept the overview".into(),
+                        );
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn inspector_session(&self) -> Option<(&RecordedSession, SessionView)> {
@@ -4684,6 +4759,15 @@ impl Workspace {
             } else {
                 self.agent_key(sender, key)
             };
+        }
+        if self.history.last().is_some_and(|view| {
+            matches!(
+                view.selection,
+                HistorySelection::All(WorkspaceView::Overview)
+            ) && !view.page.ui.help
+        }) && self.overview_key(sender, code)
+        {
+            return false;
         }
         let view = self.history.last_mut().expect("history exists");
         if view.page.ui.help {
@@ -8140,6 +8224,93 @@ fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
     frame.render_widget(Paragraph::new(clipped).style(theme::muted()), row);
 }
 
+fn draw_workspace_overview(frame: &mut Frame, area: Rect, workspace: &mut Workspace) {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        frame.render_widget(
+            Paragraph::new("Terminal too small · widen the window to inspect Agenturm")
+                .centered()
+                .style(theme::foreground(theme::palette().primary)),
+            area,
+        );
+        return;
+    }
+    let [head, body, foot] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(" Workspace overview", heading_style())).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(theme::foreground(theme::palette().border_subtle)),
+        ),
+        head,
+    );
+    let summary = workspace.overview_summary();
+    let total: usize = summary.groups.iter().map(|group| group.entries.len()).sum();
+    let selected = workspace.overview_cursor.min(total.saturating_sub(1));
+    let width = usize::from(body.width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if summary.groups.is_empty() {
+        lines.push(Line::styled(
+            " Nothing needs action and no recent outcome is recorded on this loaded page",
+            theme::muted(),
+        ));
+    } else {
+        let mut index = 0usize;
+        for group in &summary.groups {
+            lines.push(Line::styled(
+                format!(" {}", visible_text(&group.label)),
+                heading_style(),
+            ));
+            for entry in &group.entries {
+                let marker = if index == selected { "› " } else { "  " };
+                let mut meta = format!(
+                    "{} · {} · {}",
+                    entry.kind.label(),
+                    visible_text(&entry.run_label),
+                    visible_text(&entry.runtime)
+                );
+                if !entry.detail.trim().is_empty() {
+                    meta.push_str(" · ");
+                    meta.push_str(&visible_text(entry.detail.trim()));
+                }
+                if let Some(at) = entry.when_unix_ns {
+                    let age = age(at);
+                    if age != "—" {
+                        meta.push_str(" · ");
+                        meta.push_str(&age);
+                    }
+                }
+                let text = format!("{marker}{meta}");
+                let line = if index == selected {
+                    Line::styled(theme::clip_cells(&text, width), selection_style())
+                } else {
+                    Line::from(format!(" {}", theme::clip_cells(&text, width)))
+                };
+                lines.push(line);
+                index += 1;
+            }
+        }
+    }
+    let height = usize::from(body.height);
+    let offset = selected.saturating_sub(height.saturating_sub(2));
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(offset).collect::<Vec<_>>()),
+        body,
+    );
+    let footer = workspace.message.as_deref().map_or_else(
+        || "↑↓ select · Enter open run · Esc back".to_owned(),
+        str::to_owned,
+    );
+    frame.render_widget(
+        Paragraph::new(crate::components::legend(&footer, foot)),
+        foot,
+    );
+}
+
 fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     let full = frame.area();
     let inspector_archive = workspace.source == WorkspaceSource::Archive;
@@ -8288,6 +8459,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             &mut workspace.pointer,
         );
         evidence_view::loading(frame, area, title, inspector);
+        return;
+    }
+    if workspace.history.last().is_some_and(|view| {
+        matches!(
+            view.selection,
+            HistorySelection::All(WorkspaceView::Overview)
+        ) && !view.page.ui.help
+    }) {
+        draw_workspace_overview(frame, full, workspace);
         return;
     }
     let tab = workspace.inspector_tab();
@@ -9236,7 +9416,7 @@ mod tests {
         }
     }
 
-    fn empty_history_page() -> HistoryPage {
+    pub(super) fn empty_history_page() -> HistoryPage {
         HistoryPage {
             features: Default::default(),
             history_identity: None,
@@ -16196,5 +16376,118 @@ mod decision_route_tests {
             message.contains("no longer on the loaded page"),
             "{message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_overview_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn overview_fixture() -> (
+        Workspace,
+        mpsc::Sender<WorkspaceRequest>,
+        mpsc::Receiver<WorkspaceRequest>,
+    ) {
+        let mut alpha = tests::session("harness.pi", "alpha-run", "waiting", None);
+        alpha.task_title = Some("Checkout review".into());
+        alpha.project_path = Some("/work/alpha/app".into());
+        alpha.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let request = tests::pending_request(&alpha);
+        alpha.pending_requests.push(request);
+        let mut beta = tests::session("harness.claude", "beta-run", "failed", None);
+        beta.task_title = Some("Checkout review".into());
+        beta.project_path = Some("/work/beta/app".into());
+        beta.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut quiet = tests::session("harness.codex", "quiet-run", "completed", None);
+        quiet.task_title = Some("Quiet run".into());
+        quiet.project_path = Some("/work/quiet/app".into());
+        quiet.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut labels = CatalogLabels::default();
+        labels.update(&[alpha.clone(), beta.clone(), quiet.clone()]);
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(tests::catalog(vec![alpha, beta, quiet]));
+        workspace.agents.catalog_labels = labels;
+        let mut page = tests::empty_history_page();
+        page.initial_pane = None;
+        workspace.history.push(HistoryView::new(
+            HistorySelection::All(WorkspaceView::Overview),
+            page,
+        ));
+        let (sender, receiver) = mpsc::channel();
+        (workspace, sender, receiver)
+    }
+
+    #[test]
+    fn workspace_overview_groups_by_project_and_links_exact_runs() {
+        let (mut workspace, sender, receiver) = overview_fixture();
+        let mut terminal = terminal_render(&mut workspace, 120, 36);
+        assert!(terminal.contains("Workspace overview"), "{terminal}");
+        assert!(terminal.contains("Needs you"), "{terminal}");
+        assert!(terminal.contains("Failure"), "{terminal}");
+        assert!(terminal.contains("alpha/app"), "{terminal}");
+        assert!(terminal.contains("beta/app"), "{terminal}");
+        assert!(!terminal.contains("Quiet run"), "{terminal}");
+        assert!(!terminal.contains("Totals"), "{terminal}");
+        assert!(!terminal.contains("Untitled"), "{terminal}");
+
+        // First entry is the waiting run in alpha/app.
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Overview),
+                ..
+            }) if row.session_id == "alpha-run"
+        ));
+        let mut page = tests::session_history_page(&["Session overview"]);
+        page.initial_pane = Some(ExtensionId::parse("app.session-0").unwrap());
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Session(row, SessionView::Overview))
+                if row.session_id == "alpha-run"
+        ));
+        // Back restores the overview; moving selects the other project's run.
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::All(WorkspaceView::Overview))
+        ));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Overview),
+                ..
+            }) if row.session_id == "beta-run"
+        ));
+    }
+
+    #[test]
+    fn workspace_overview_stale_run_stays_local() {
+        let (mut workspace, sender, receiver) = overview_fixture();
+        workspace.agents.catalog = Some(tests::catalog(Vec::new()));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(receiver.try_recv().is_err());
+        let message = workspace.message.clone().unwrap_or_default();
+        assert!(message.contains("No run is listed"), "{message}");
+    }
+
+    fn terminal_render(workspace: &mut Workspace, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_workspace(frame, workspace))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 }
