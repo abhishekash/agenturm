@@ -96,6 +96,134 @@ pub struct EvaluationPage {
     pub continuation: Option<EvaluationView>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CriterionVerdict {
+    Passed,
+    Failed,
+    Unknown,
+}
+
+impl CriterionVerdict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Unknown => "verdict unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Criterion {
+    scorer: String,
+    verdict: CriterionVerdict,
+    /// Exact recorded score text. `None` means the evaluator omitted a score,
+    /// which is unknown and distinct from a meaningful zero.
+    observed: Option<String>,
+}
+
+impl Criterion {
+    fn expected_threshold(&self) -> &'static str {
+        match self.verdict {
+            CriterionVerdict::Passed => "Pass · recorded verdict met it",
+            CriterionVerdict::Failed => "Pass · numeric threshold not recorded",
+            CriterionVerdict::Unknown => "Not recorded",
+        }
+    }
+
+    fn observed_label(&self) -> String {
+        self.observed
+            .clone()
+            .unwrap_or_else(|| "Not recorded (unknown)".into())
+    }
+}
+
+#[derive(Default)]
+struct ParsedEvaluation {
+    task: Option<String>,
+    model: Option<String>,
+    criteria: Vec<Criterion>,
+    raw_scores: Vec<String>,
+    other: Vec<String>,
+}
+
+fn parse_evaluation(details: &[String]) -> ParsedEvaluation {
+    let mut parsed = ParsedEvaluation::default();
+    for line in details {
+        if let Some(task) = line.strip_prefix("Task ") {
+            let task = task.trim();
+            if !task.is_empty() && task != "unknown" {
+                parsed.task = Some(task.to_owned());
+            }
+            continue;
+        }
+        if let Some(model) = line.strip_prefix("Model ") {
+            let model = model.trim();
+            if !model.is_empty() && model != "unknown" {
+                parsed.model = Some(model.to_owned());
+            }
+            continue;
+        }
+        let mut parts = line.rsplitn(3, " · ");
+        let (Some(value), Some(verdict), Some(scorer)) = (parts.next(), parts.next(), parts.next())
+        else {
+            parsed.other.push(line.clone());
+            continue;
+        };
+        let verdict = match verdict {
+            "passed" => CriterionVerdict::Passed,
+            "failed" => CriterionVerdict::Failed,
+            "verdict unknown" => CriterionVerdict::Unknown,
+            _ => {
+                parsed.other.push(line.clone());
+                continue;
+            }
+        };
+        let observed = if value == "score unknown" {
+            None
+        } else if let Some(score) = value.strip_prefix("score ") {
+            let score = score.trim();
+            if score.is_empty() {
+                parsed.other.push(line.clone());
+                continue;
+            }
+            Some(score.to_owned())
+        } else {
+            parsed.other.push(line.clone());
+            continue;
+        };
+        if scorer.is_empty() {
+            parsed.other.push(line.clone());
+            continue;
+        }
+        parsed.criteria.push(Criterion {
+            scorer: scorer.to_owned(),
+            verdict,
+            observed,
+        });
+        parsed.raw_scores.push(line.clone());
+    }
+    parsed
+}
+
+fn ordered_criteria(parsed: &ParsedEvaluation, passed: bool) -> Vec<&Criterion> {
+    let mut criteria: Vec<&Criterion> = parsed.criteria.iter().collect();
+    if !passed {
+        criteria.sort_by_key(|criterion| match criterion.verdict {
+            CriterionVerdict::Failed => 0,
+            CriterionVerdict::Unknown => 1,
+            CriterionVerdict::Passed => 2,
+        });
+    }
+    criteria
+}
+
+fn criterion_hint(parsed: &ParsedEvaluation, passed: bool) -> Option<&str> {
+    ordered_criteria(parsed, passed)
+        .first()
+        .map(|criterion| criterion.scorer.as_str())
+}
+
 impl EvaluationPage {
     pub(super) fn summary(&self) -> bool {
         matches!(self.request.view, EvaluationView::SourceSummary { .. })
@@ -160,12 +288,16 @@ impl EvaluationPage {
             .iter()
             .map(|row| {
                 let outcome = if row.passed { "Passed" } else { "Failed" };
+                let parsed = parse_evaluation(&row.details);
+                let criterion = criterion_hint(&parsed, row.passed)
+                    .map(|scorer| format!(" · {scorer}"))
+                    .unwrap_or_default();
                 if self.summary() {
-                    format!("{}  r{}  {outcome}", row.trace_id, row.revision)
+                    format!("{} · {outcome}{criterion}", row.trace_id)
                 } else if Some(row.revision) == self.current_revision {
-                    format!("r{} · {outcome} · Current", row.revision)
+                    format!("{outcome}{criterion} · Current")
                 } else {
-                    format!("r{} · {outcome}", row.revision)
+                    format!("{outcome}{criterion} · Earlier revision")
                 }
             })
             .collect()
@@ -179,25 +311,103 @@ impl EvaluationPage {
             lines.push(Line::from(format!(
                 "Current page · {passed} passed · {failed} failed"
             )));
-        } else {
-            lines.push(Line::from(self.request.trace.execution()));
-            lines.push(Line::from(format!("Trace {}", self.request.trace.trace_id)));
+        }
+        if let Some(row) = self.rows.get(selected) {
+            let parsed = parse_evaluation(&row.details);
+            lines.push(Line::from(format!(
+                "Outcome  {}",
+                if row.passed { "Passed" } else { "Failed" }
+            )));
+            let criteria = ordered_criteria(&parsed, row.passed);
+            if criteria.is_empty() {
+                lines.push(Line::from("Criterion  Not recorded"));
+                lines.push(Line::from("Observed result  Not recorded"));
+                lines.push(Line::from("Expected threshold  Not recorded"));
+            } else {
+                for criterion in criteria {
+                    let label = if criterion.verdict == CriterionVerdict::Failed {
+                        "Failed criterion"
+                    } else {
+                        "Criterion"
+                    };
+                    lines.push(Line::from(format!(
+                        "{label}  {}",
+                        visible_text(&criterion.scorer)
+                    )));
+                    lines.push(Line::from(format!(
+                        "Observed result  {} · verdict {}",
+                        visible_text(&criterion.observed_label()),
+                        criterion.verdict.label()
+                    )));
+                    lines.push(Line::from(format!(
+                        "Expected threshold  {}",
+                        criterion.expected_threshold()
+                    )));
+                }
+            }
+            if row.private_detail.is_some() {
+                lines.push(Line::from(
+                    "Authorized explanation  Available with d · never shown in the list",
+                ));
+            } else {
+                lines.push(Line::from(
+                    "Authorized explanation  Not available or authorization revoked",
+                ));
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from("References"));
+            lines.push(Line::from(format!(
+                "Trace  {}",
+                visible_text(&self.request.trace.trace_id)
+            )));
+            lines.push(Line::from(format!(
+                "Source  {}",
+                visible_text(self.request.trace.source_id.as_str())
+            )));
+            lines.push(Line::from(format!("Revision  {}", row.revision)));
             if let Some(revision) = self.current_revision {
+                lines.push(Line::from(format!("Current revision  {revision}")));
+            }
+            lines.push(Line::from(format!(
+                "Snapshot  {}",
+                self.request.trace.snapshot_id
+            )));
+            lines.push(Line::from(format!(
+                "Trace evidence  {}",
+                self.request.trace.execution()
+            )));
+            if let Some(task) = &parsed.task {
+                lines.push(Line::from(format!("Task  {}", visible_text(task))));
+            }
+            if let Some(model) = &parsed.model {
+                lines.push(Line::from(format!("Model  {}", visible_text(model))));
+            }
+            if let Some(detail) = &row.private_detail {
                 lines.push(Line::from(format!(
-                    "Current evaluation revision r{revision}"
+                    "Receipt  {}",
+                    visible_text(&detail.receipt_id)
+                )));
+            } else {
+                lines.push(Line::from("Receipt  Not available"));
+            }
+            for raw in &parsed.raw_scores {
+                lines.push(Line::from(format!(
+                    "Raw score input  {}",
+                    visible_text(raw)
                 )));
             }
-        }
-        lines.push(Line::from(format!(
-            "Source {}",
-            visible_text(self.request.trace.source_id.as_str())
-        )));
-        if let Some(row) = self.rows.get(selected) {
-            lines.extend(
-                row.details
-                    .iter()
-                    .map(|detail| Line::from(visible_text(detail))),
-            );
+            for other in &parsed.other {
+                lines.push(Line::from(format!(
+                    "Raw evaluation detail  {}",
+                    visible_text(other)
+                )));
+            }
+        } else {
+            lines.push(Line::from(format!(
+                "Source  {}",
+                visible_text(self.request.trace.source_id.as_str())
+            )));
         }
         lines
     }
@@ -219,30 +429,56 @@ impl EvaluationPage {
 mod tests {
     use super::*;
 
-    #[test]
-    fn private_detail_action_uses_the_selected_revision_receipt() {
-        let trace = TraceEvaluationEntry {
+    fn trace() -> TraceEvaluationEntry {
+        TraceEvaluationEntry {
             source_id: ExtensionId::parse("otlp.fixture").unwrap(),
             trace_id: "11".repeat(16),
             snapshot_id: 3.into(),
             observed_ok: 1,
             observed_error: 0,
             observed_unset: 0,
-        };
-        let detail = EvaluationDetailEntry {
-            source: trace.source_id.clone(),
-            trace_id: trace.trace_id.clone(),
+        }
+    }
+
+    fn detail() -> EvaluationDetailEntry {
+        EvaluationDetailEntry {
+            source: trace().source_id,
+            trace_id: trace().trace_id,
             revision: 1,
             receipt_id: "ab".repeat(16),
             snapshot_id: 4.into(),
-        };
-        let page = EvaluationPage {
+        }
+    }
+
+    fn page(rows: Vec<EvaluationRow>, summary: bool) -> EvaluationPage {
+        EvaluationPage {
             request: EvaluationRead {
-                trace,
-                view: EvaluationView::Revisions { before: None },
+                trace: trace(),
+                view: if summary {
+                    EvaluationView::SourceSummary { after: None }
+                } else {
+                    EvaluationView::Revisions { before: None }
+                },
             },
             current_revision: Some(2),
-            rows: vec![
+            rows,
+            continuation: None,
+        }
+    }
+
+    fn rendered(page: &EvaluationPage, selected: usize) -> String {
+        page.details(selected)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn private_detail_action_uses_the_selected_revision_receipt() {
+        let detail = detail();
+        let page = page(
+            vec![
                 EvaluationRow {
                     trace_id: detail.trace_id.clone(),
                     revision: 2,
@@ -258,8 +494,8 @@ mod tests {
                     private_detail: Some(detail.clone()),
                 },
             ],
-            continuation: None,
-        };
+            false,
+        );
         assert!(!page.keys(0).contains("d private"));
         assert!(matches!(
             page.action(KeyCode::Char('d'), 0),
@@ -274,5 +510,167 @@ mod tests {
         assert_eq!(selected.revision, detail.revision);
         assert_eq!(selected.receipt_id, detail.receipt_id);
         assert_eq!(selected.snapshot_id, detail.snapshot_id);
+    }
+
+    #[test]
+    fn failed_criterion_observed_result_and_expected_threshold_are_shown_with_receipt_in_references()
+     {
+        let detail = detail();
+        let page = page(
+            vec![EvaluationRow {
+                trace_id: detail.trace_id.clone(),
+                revision: 3,
+                passed: false,
+                details: vec![
+                    "Task task-1".into(),
+                    "Model fixture-model".into(),
+                    "fixture.criterion · failed · score 0.42".into(),
+                ],
+                private_detail: Some(detail.clone()),
+            }],
+            false,
+        );
+        let details = rendered(&page, 0);
+        for marker in [
+            "Outcome  Failed",
+            "Failed criterion  fixture.criterion",
+            "Observed result  0.42 · verdict failed",
+            "Expected threshold  Pass · numeric threshold not recorded",
+            "Authorized explanation  Available with d",
+            "References",
+            "Trace  11111111111111111111111111111111",
+            "Source  otlp.fixture",
+            "Revision  3",
+            "Current revision  2",
+            "Snapshot  3",
+            "Task  task-1",
+            "Model  fixture-model",
+            "Receipt  abababababababababababababababab",
+            "Raw score input  fixture.criterion · failed · score 0.42",
+        ] {
+            assert!(details.contains(marker), "missing {marker}\n{details}");
+        }
+        let label = &page.row_labels()[0];
+        assert!(
+            label.contains("Failed") && label.contains("fixture.criterion"),
+            "{label}"
+        );
+        for forbidden in [
+            "r3",
+            "Revision",
+            "Receipt",
+            "Raw score",
+            "task-1",
+            "fixture-model",
+        ] {
+            assert!(
+                !label.contains(forbidden),
+                "{forbidden} leaked into list: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_score_is_unknown_and_zero_is_a_meaningful_observed_value() {
+        let page = page(
+            vec![
+                EvaluationRow {
+                    trace_id: trace().trace_id,
+                    revision: 2,
+                    passed: false,
+                    details: vec!["fixture.criterion · failed · score unknown".into()],
+                    private_detail: None,
+                },
+                EvaluationRow {
+                    trace_id: "22".repeat(16),
+                    revision: 2,
+                    passed: false,
+                    details: vec!["fixture.criterion · failed · score 0".into()],
+                    private_detail: None,
+                },
+            ],
+            true,
+        );
+        let unknown = rendered(&page, 0);
+        assert!(unknown.contains("Observed result  Not recorded (unknown) · verdict failed"));
+        assert!(!unknown.contains("Observed result  0"), "{unknown}");
+        let zero = rendered(&page, 1);
+        assert!(
+            zero.contains("Observed result  0 · verdict failed"),
+            "{zero}"
+        );
+        assert!(!zero.contains("Not recorded (unknown)"), "{zero}");
+        let labels = page.row_labels();
+        assert!(!labels.iter().any(|label| label.contains("score")));
+    }
+
+    #[test]
+    fn revoked_detail_cannot_be_revealed_copied_or_leaked_from_the_list() {
+        let revoked = detail();
+        let page = page(
+            vec![EvaluationRow {
+                trace_id: revoked.trace_id.clone(),
+                revision: 1,
+                passed: false,
+                details: vec![
+                    "Task task-1".into(),
+                    "fixture.criterion · failed · score unknown".into(),
+                ],
+                private_detail: None,
+            }],
+            true,
+        );
+        assert!(!page.keys(0).contains("d private"));
+        assert!(matches!(
+            page.action(KeyCode::Char('d'), 0),
+            WorkInput::None
+        ));
+        let details = rendered(&page, 0);
+        let label = &page.row_labels()[0];
+        for forbidden in [
+            revoked.receipt_id.as_str(),
+            "Authorized explanation  Available",
+            "private",
+        ] {
+            assert!(!details.contains(forbidden), "{forbidden}\n{details}");
+            assert!(!label.contains(forbidden), "{forbidden}\n{label}");
+        }
+        assert!(details.contains("Authorized explanation  Not available or authorization revoked"));
+        assert!(details.contains("Receipt  Not available"));
+    }
+
+    #[test]
+    fn list_labels_use_current_relation_without_raw_revision_or_envelope_fields() {
+        let page = page(
+            vec![
+                EvaluationRow {
+                    trace_id: trace().trace_id,
+                    revision: 2,
+                    passed: true,
+                    details: vec![
+                        "Task task-1".into(),
+                        "Model fixture-model".into(),
+                        "fixture.criterion · passed · score 1.0".into(),
+                    ],
+                    private_detail: None,
+                },
+                EvaluationRow {
+                    trace_id: trace().trace_id,
+                    revision: 1,
+                    passed: false,
+                    details: vec!["fixture.criterion · failed · score 0.0".into()],
+                    private_detail: None,
+                },
+            ],
+            false,
+        );
+        let labels = page.row_labels();
+        assert_eq!(labels[0], "Passed · fixture.criterion · Current");
+        assert_eq!(labels[1], "Failed · fixture.criterion · Earlier revision");
+        for label in &labels {
+            for forbidden in ["r1", "r2", "Task", "Model", "score", "Receipt", "Raw score"] {
+                assert!(!label.contains(forbidden), "{forbidden}: {label}");
+            }
+        }
     }
 }

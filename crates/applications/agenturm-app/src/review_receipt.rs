@@ -45,7 +45,7 @@ pub struct ReviewOutput {
     pub(super) directory: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ReviewScope<'a> {
     pub harness_id: &'a str,
     pub session_id: &'a str,
@@ -629,6 +629,172 @@ pub(super) fn decimal(value: u64, scale: u64) -> String {
     text
 }
 
+/// One selectable review excerpt for an explicit retention preview/export.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) struct ReviewRetentionExcerpt {
+    pub kind: String,
+    pub label: String,
+    pub source: String,
+    /// Protected excerpts may contain grant-controlled or private text.
+    pub protected: bool,
+    /// Current authorization; revoked protected excerpts are omitted.
+    pub authorized: bool,
+    /// Explicit operator selection; unchanged selections are never implied.
+    pub selected: bool,
+}
+
+/// Explicit review retention state: exact scope, authored note and selected
+/// excerpts. Preview and export both recompute inclusion from current
+/// authorization so a revocation before export removes protected excerpts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) struct ReviewComposition<'a> {
+    pub scope: ReviewScope<'a>,
+    pub snapshot_id: ReadSnapshot,
+    pub receipt_id: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub excerpts: &'a [ReviewRetentionExcerpt],
+    pub redaction_acknowledged: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) struct ReviewCompositionPreview {
+    pub scope: String,
+    pub included_excerpts: Vec<ReviewRetentionExcerpt>,
+    pub omitted_revoked: usize,
+    pub omitted_unacknowledged: usize,
+    pub omitted_unselected: usize,
+    pub text: String,
+}
+
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+fn composition_scope(scope: ReviewScope<'_>, snapshot_id: ReadSnapshot) -> String {
+    let turn = scope.turn_id.map_or_else(
+        || "All recorded turns".into(),
+        |turn| json!(turn).to_string(),
+    );
+    let worker = scope.worker_id.map_or_else(
+        || {
+            if scope.turn_id.is_none() {
+                "All recorded workers".into()
+            } else {
+                "Workerless".into()
+            }
+        },
+        |worker| json!(worker).to_string(),
+    );
+    let trace = scope
+        .trace_id
+        .map_or_else(|| "None".into(), |trace| json!(trace).to_string());
+    format!(
+        "Source {} · Session {} · Turn {turn} · Worker {worker} · Trace {trace} · Snapshot {snapshot_id} · Coverage {}",
+        json!(scope.harness_id),
+        json!(scope.session_id),
+        if scope.historical {
+            "Historical records"
+        } else {
+            "Current revisions"
+        }
+    )
+}
+
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+fn compose(composition: &ReviewComposition<'_>, heading: &str) -> ReviewCompositionPreview {
+    let scope = composition_scope(composition.scope, composition.snapshot_id);
+    let mut included_excerpts = Vec::new();
+    let mut omitted_revoked = 0;
+    let mut omitted_unacknowledged = 0;
+    let mut omitted_unselected = 0;
+    for excerpt in composition.excerpts {
+        if !excerpt.selected {
+            omitted_unselected += 1;
+            continue;
+        }
+        if excerpt.protected {
+            if !excerpt.authorized {
+                omitted_revoked += 1;
+                continue;
+            }
+            if !composition.redaction_acknowledged {
+                omitted_unacknowledged += 1;
+                continue;
+            }
+        }
+        included_excerpts.push(excerpt.clone());
+    }
+    let mut text = format!("{heading}\nScope  {scope}\n");
+    text.push_str(
+        "Redaction  Explicit selection only · protected text requires acknowledgment · revoked protected excerpts are omitted\n",
+    );
+    match composition.receipt_id {
+        Some(receipt) => text.push_str(&format!("Receipt  {}\n", json!(receipt))),
+        None => text.push_str("Receipt  Not recorded\n"),
+    }
+    let note = composition.note.map(str::trim).unwrap_or_default();
+    text.push_str("Review note\n");
+    if note.is_empty() {
+        text.push_str("None\n");
+    } else {
+        text.push_str(note);
+        text.push('\n');
+    }
+    text.push_str("Selected excerpts\n");
+    if included_excerpts.is_empty() {
+        text.push_str("None\n");
+    } else {
+        for excerpt in &included_excerpts {
+            text.push_str(&format!(
+                "- {} · {} · {}\n",
+                json!(excerpt.kind),
+                json!(excerpt.label),
+                json!(excerpt.source)
+            ));
+        }
+    }
+    text.push_str("Omissions\n");
+    if omitted_revoked == 0 && omitted_unacknowledged == 0 && omitted_unselected == 0 {
+        text.push_str("None\n");
+    } else {
+        if omitted_revoked > 0 {
+            text.push_str(&format!(
+                "Omitted {omitted_revoked} protected excerpt(s) · authorization revoked\n"
+            ));
+        }
+        if omitted_unacknowledged > 0 {
+            text.push_str(&format!(
+                "Withheld {omitted_unacknowledged} protected excerpt(s) · redaction not acknowledged\n"
+            ));
+        }
+        if omitted_unselected > 0 {
+            text.push_str(&format!("Not selected {omitted_unselected} excerpt(s)\n"));
+        }
+    }
+    ReviewCompositionPreview {
+        scope,
+        included_excerpts,
+        omitted_revoked,
+        omitted_unacknowledged,
+        omitted_unselected,
+        text,
+    }
+}
+
+/// Build the explicit scope/redaction inclusion preview without exposing
+/// hidden protected text. Unselected excerpts are never included.
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) fn preview_composition(composition: &ReviewComposition<'_>) -> ReviewCompositionPreview {
+    compose(composition, "Review inclusion preview")
+}
+
+/// Recompute the saved/exported receipt text from current authorization.
+/// Revoking a protected excerpt before export removes it from this output.
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) fn export_composition(composition: &ReviewComposition<'_>) -> String {
+    compose(composition, "Review receipt · retained selection").text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +1078,185 @@ mod tests {
         assert_eq!(decimal(0, 1_000_000_000), "0");
         assert_eq!(decimal(2_500_000_000, 1_000_000_000), "2.5");
         assert_eq!(decimal(1, 1_000_000_000), "0.000000001");
+    }
+
+    fn retention_excerpt(
+        kind: &str,
+        label: &str,
+        source: &str,
+        protected: bool,
+        authorized: bool,
+        selected: bool,
+    ) -> ReviewRetentionExcerpt {
+        ReviewRetentionExcerpt {
+            kind: kind.into(),
+            label: label.into(),
+            source: source.into(),
+            protected,
+            authorized,
+            selected,
+        }
+    }
+
+    #[test]
+    fn review_preview_states_explicit_scope_redaction_and_selection_only() {
+        let excerpts = vec![
+            retention_excerpt(
+                "check",
+                "Checks passed",
+                "check-1 revision 2",
+                false,
+                true,
+                true,
+            ),
+            retention_excerpt(
+                "edit",
+                "Unselected edit",
+                "edit-1 revision 2",
+                false,
+                true,
+                false,
+            ),
+            retention_excerpt(
+                "detail",
+                "PRIVATE-EVALUATION-TEXT",
+                "detail-1 revision 2",
+                true,
+                true,
+                true,
+            ),
+            retention_excerpt(
+                "detail",
+                "REVOKED-PRIVATE-TEXT",
+                "detail-2 revision 2",
+                true,
+                false,
+                true,
+            ),
+        ];
+        let composition = ReviewComposition {
+            scope: scope(),
+            snapshot_id: 9.into(),
+            receipt_id: Some("receipt-7"),
+            note: Some("Keep the failing test and the follow-up edit."),
+            excerpts: &excerpts,
+            redaction_acknowledged: false,
+        };
+        let preview = preview_composition(&composition);
+        for marker in [
+            "Scope  Source \"harness.codex\" · Session \"session\" · Turn \"turn\" · Worker Workerless · Trace None · Snapshot 9 · Coverage Current revisions",
+            "Redaction  Explicit selection only",
+            "Receipt  \"receipt-7\"",
+            "Keep the failing test and the follow-up edit.",
+            "Checks passed",
+            "Omitted 1 protected excerpt(s) · authorization revoked",
+            "Withheld 1 protected excerpt(s) · redaction not acknowledged",
+            "Not selected 1 excerpt(s)",
+        ] {
+            assert!(
+                preview.text.contains(marker),
+                "missing {marker}\n{}",
+                preview.text
+            );
+        }
+        assert_eq!(preview.included_excerpts.len(), 1);
+        assert_eq!(preview.omitted_revoked, 1);
+        assert_eq!(preview.omitted_unacknowledged, 1);
+        assert_eq!(preview.omitted_unselected, 1);
+        for secret in [
+            "Unselected edit",
+            "PRIVATE-EVALUATION-TEXT",
+            "REVOKED-PRIVATE-TEXT",
+        ] {
+            assert!(
+                !preview.text.contains(secret),
+                "{secret} leaked\n{}",
+                preview.text
+            );
+        }
+
+        let acknowledged = ReviewComposition {
+            redaction_acknowledged: true,
+            ..composition
+        };
+        let preview = preview_composition(&acknowledged);
+        assert!(preview.text.contains("PRIVATE-EVALUATION-TEXT"));
+        assert!(!preview.text.contains("REVOKED-PRIVATE-TEXT"));
+        assert_eq!(preview.included_excerpts.len(), 2);
+        assert_eq!(preview.omitted_revoked, 1);
+        assert_eq!(preview.omitted_unacknowledged, 0);
+    }
+
+    #[test]
+    fn review_export_after_revocation_removes_protected_excerpts() {
+        let mut excerpts = vec![
+            retention_excerpt(
+                "check",
+                "Checks passed",
+                "check-1 revision 2",
+                false,
+                true,
+                true,
+            ),
+            retention_excerpt(
+                "detail",
+                "PRIVATE-DETAIL-TEXT",
+                "detail-1 revision 2",
+                true,
+                true,
+                true,
+            ),
+        ];
+        let before = export_composition(&ReviewComposition {
+            scope: scope(),
+            snapshot_id: 9.into(),
+            receipt_id: Some("receipt-7"),
+            note: Some("Retain review"),
+            excerpts: &excerpts,
+            redaction_acknowledged: true,
+        });
+        assert!(before.contains("PRIVATE-DETAIL-TEXT"), "{before}");
+
+        // Revocation happens before the export is written.
+        excerpts[1].authorized = false;
+        let after = export_composition(&ReviewComposition {
+            scope: scope(),
+            snapshot_id: 9.into(),
+            receipt_id: Some("receipt-7"),
+            note: Some("Retain review"),
+            excerpts: &excerpts,
+            redaction_acknowledged: true,
+        });
+        assert!(!after.contains("PRIVATE-DETAIL-TEXT"), "{after}");
+        assert!(!after.contains("detail-1 revision 2"), "{after}");
+        assert!(after.contains("Checks passed"), "{after}");
+        assert!(
+            after.contains("Omitted 1 protected excerpt(s) · authorization revoked"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn review_preview_never_includes_unselected_protected_text_automatically() {
+        let excerpts = vec![retention_excerpt(
+            "detail",
+            "UNSELECTED-PRIVATE-TEXT",
+            "detail-1 revision 2",
+            true,
+            true,
+            false,
+        )];
+        let composition = ReviewComposition {
+            scope: scope(),
+            snapshot_id: 9.into(),
+            receipt_id: Some("receipt-7"),
+            note: None,
+            excerpts: &excerpts,
+            redaction_acknowledged: true,
+        };
+        let preview = preview_composition(&composition);
+        assert!(preview.included_excerpts.is_empty());
+        assert!(!preview.text.contains("UNSELECTED-PRIVATE-TEXT"));
+        assert!(preview.text.contains("Not selected 1 excerpt(s)"));
     }
 }
