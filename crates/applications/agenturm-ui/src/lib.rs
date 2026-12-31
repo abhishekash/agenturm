@@ -96,6 +96,7 @@ pub use work_log::{
 pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> String {
     workspace::command_center::provider_label_for_source(source, configured)
 }
+pub use workspace::changes;
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     DecisionHomePage, HistorySelection, HomeEvidence, HomeReview, McpSearchScope,

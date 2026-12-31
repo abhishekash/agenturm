@@ -24,6 +24,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
+pub mod changes;
 pub(super) mod command_center;
 #[cfg(test)]
 #[path = "workspace/command_center_visual_tests.rs"]
