@@ -8,20 +8,24 @@ use std::panic::PanicHookInfo;
 
 /// Secondary destinations live behind the primary Inspect control. Their
 /// numeric keys remain independent mappings owned by keymap::NAVIGATION.
-pub(super) const INSPECT_DESTINATIONS: [Destination; 5] = [
+pub(super) const INSPECT_DESTINATIONS: [Destination; 7] = [
     Destination::Mcp,
     Destination::Traces,
     Destination::Host,
     Destination::Metrics,
     Destination::Findings,
+    Destination::Operations,
+    Destination::Usage,
 ];
 
-const INSPECT_DETAILS: [(&str, &str); 5] = [
+const INSPECT_DETAILS: [(&str, &str); 7] = [
     ("MCP", "MCP calls across authorized sources"),
     ("Traces", "Recorded execution traces"),
     ("Host", "Current or recorded host evidence"),
     ("Metrics", "Retained metric instruments"),
     ("Findings", "Recorded findings across authorized sources"),
+    ("Operations", "Retained operation evidence · key 9"),
+    ("Usage", "Combined retained usage · key U"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -2274,6 +2274,12 @@ impl Workspace {
             }
             (Change::Open(selection), Ok(WorkspaceResponse::History(page))) => {
                 let mut next = HistoryView::new(selection, page);
+                if matches!(
+                    next.selection,
+                    HistorySelection::Session(_, SessionView::Activity)
+                ) {
+                    next.page.ui.select_latest_action();
+                }
                 if matches!(next.selection, HistorySelection::McpSearch { .. })
                     && let Some(previous) = self.history.last()
                 {
@@ -3106,12 +3112,36 @@ impl Workspace {
                 self.activate_inbox(sender, *request);
             }
             evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog { target } => {
-                self.decision_review = None;
-                if let Some(presenter) = self.decision_home.as_mut() {
-                    presenter.restore_origin();
+                // Keep the review presenter alive so Back from the exact
+                // session activity restores the originating alert.
+                let row = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| {
+                        catalog.sessions.iter().find(|row| {
+                            row.harness_id == target.scope.source_id.as_str()
+                                && Some(row.session_id.as_str())
+                                    == target.scope.session_id.as_deref()
+                                && row.worker_id == target.scope.worker_id
+                        })
+                    })
+                    .cloned();
+                match row {
+                    Some(row) => {
+                        self.message = None;
+                        self.open(
+                            sender,
+                            HistorySelection::Session(row, SessionView::Activity),
+                        );
+                    }
+                    None => {
+                        self.message = Some(
+                            "That selected run is no longer on the loaded page · kept the review"
+                                .into(),
+                        );
+                    }
                 }
-                let _ = target;
-                self.switch_view(sender, Destination::Activity);
             }
         }
     }
@@ -5941,12 +5971,12 @@ impl Workspace {
             keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
         ) {
             current.push(
-                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics and Findings in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
+                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
             );
         }
         if self.inspect_picker.is_open() {
             current.push(
-                "Inspect picker · MCP, Traces, Host, Metrics and Findings · type to filter, Tab / Shift+Tab cycles Search, visible destinations and Back, ↑↓ moves, Enter opens the focused control, Esc or Back returns to the exact origin".into(),
+                "Inspect picker · MCP, Traces, Host, Metrics, Findings, Operations and Usage · type to filter, Tab / Shift+Tab cycles Search, visible destinations and Back, ↑↓ moves, Enter opens the focused control, Esc or Back returns to the exact origin".into(),
             );
         }
         let priority = match context {
@@ -16053,5 +16083,117 @@ mod status_line_tests {
         );
         assert_eq!(deduped, "Saved history only · Partial history · All 2 runs");
         assert!(ratatui::text::Span::raw(&merged).width() <= 80, "{merged}");
+    }
+}
+
+#[cfg(test)]
+mod decision_route_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+    use agenturm_kernel::exception_candidates::ExceptionScope;
+
+    fn route_fixture() -> (
+        Workspace,
+        RecordedSession,
+        RecordedSession,
+        mpsc::Sender<WorkspaceRequest>,
+        mpsc::Receiver<WorkspaceRequest>,
+    ) {
+        let mut pi = tests::session("harness.pi", "shared-session", "completed", None);
+        pi.worker_id = Some("worker-pi".into());
+        pi.task_title = Some("Checkout review".into());
+        pi.project_path = Some("/work/payments-web".into());
+        pi.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut codex = pi.clone();
+        codex.harness_id = "harness.codex".into();
+        codex.worker_id = Some("worker-codex".into());
+        let mut labels = CatalogLabels::default();
+        labels.update(&[pi.clone(), codex.clone()]);
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(tests::catalog(vec![pi.clone(), codex.clone()]));
+        workspace.agents.catalog_labels = labels;
+        workspace.home.active = true;
+        let (sender, receiver) = mpsc::channel();
+        (workspace, pi, codex, sender, receiver)
+    }
+
+    #[test]
+    fn decision_review_work_log_opens_exact_worker_and_back_restores_review_state() {
+        let (mut workspace, pi, codex, sender, receiver) = route_fixture();
+        // Give Decision Review state that must survive the trip to Work log.
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
+        let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
+            scope: ExceptionScope {
+                source_id: ExtensionId::parse(&codex.harness_id).unwrap(),
+                session_id: Some(codex.session_id.clone()),
+                worker_id: codex.worker_id.clone(),
+                turn_id: None,
+            },
+            evidence: Vec::new(),
+            snapshot_id: None,
+        };
+        workspace.activate_decision_review(
+            &sender,
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog {
+                target: Box::new(target),
+            },
+        );
+        let request = receiver.try_recv().expect("exact work-log request");
+        assert!(matches!(
+            request,
+            WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Activity),
+                ..
+            } if row.harness_id == codex.harness_id
+                && row.session_id == codex.session_id
+                && row.worker_id == codex.worker_id
+        ));
+        let mut page = tests::session_history_page(&["Activity"]);
+        page.initial_pane = Some(ExtensionId::parse("app.session-0").unwrap());
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Session(row, SessionView::Activity))
+                if row.worker_id == codex.worker_id
+        ));
+        assert!(workspace.decision_review.is_some());
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Esc, event::KeyModifiers::NONE)
+        ));
+        assert!(workspace.history.is_empty());
+        assert!(workspace.home.active);
+        assert!(workspace.decision_review.is_some());
+        assert_ne!(pi.worker_id, codex.worker_id);
+    }
+
+    #[test]
+    fn decision_review_work_log_stale_target_stays_local_not_global() {
+        let (mut workspace, _pi, _codex, sender, receiver) = route_fixture();
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
+        let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
+            scope: ExceptionScope {
+                source_id: ExtensionId::parse("harness.pi").unwrap(),
+                session_id: Some("gone-session".into()),
+                worker_id: None,
+                turn_id: None,
+            },
+            evidence: Vec::new(),
+            snapshot_id: None,
+        };
+        workspace.activate_decision_review(
+            &sender,
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog {
+                target: Box::new(target),
+            },
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(workspace.history.is_empty());
+        assert!(workspace.decision_review.is_some());
+        let message = workspace.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("no longer on the loaded page"),
+            "{message}"
+        );
     }
 }

@@ -2112,6 +2112,11 @@ pub fn draw(frame: &mut Frame, state: &DecisionReviewState) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_marker_state() -> DecisionReviewState {
+    tests::marker_state()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::evidence_inbox::{
@@ -2267,6 +2272,15 @@ mod tests {
         let mut review = DecisionReviewState::open(input, origin_place());
         review.set_viewport(80, 24);
         review
+    }
+
+    pub(super) fn marker_state() -> DecisionReviewState {
+        open_state(simple_input(ExceptionScope {
+            source_id: ExtensionId::parse("harness.fixture").unwrap(),
+            session_id: Some("marker-session".into()),
+            worker_id: None,
+            turn_id: None,
+        }))
     }
 
     fn rendered(state: &DecisionReviewState, width: u16, height: u16) -> String {
