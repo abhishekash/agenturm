@@ -1,7 +1,7 @@
 //! Tables for the app's already-scoped, metadata-only evidence projections.
 
 use super::TraceOperationTarget;
-use super::work_log::WorkLogEntry;
+use super::work_log::{WorkLogEntry, WorkLogFilter};
 use super::{draw_view_bar, heading_style, label_style, panel, selection_style};
 use super::{visible_text, wrap_display_width};
 use crate::theme;
@@ -35,6 +35,8 @@ pub struct EvidenceTable {
     /// Technical references (`#` toggle) are appended to the selected
     /// detail only when true; ordinary rows never show source ids.
     pub show_references: bool,
+    /// Active loaded work-log filter for this pane (All for other tables).
+    pub work_log_filter: WorkLogFilter,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -62,6 +64,7 @@ impl EvidenceSpec {
             work_log: Vec::new(),
             references: Vec::new(),
             show_references: false,
+            work_log_filter: WorkLogFilter::All,
         }
     }
 }
@@ -96,22 +99,26 @@ pub(super) fn header(
     draw_view_bar(frame, model, tabs, pointer);
 }
 
-pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, _inspector: &str) {
+pub(super) fn loading(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    _inspector: &str,
+    elapsed: Option<std::time::Duration>,
+) {
     let [brand, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     frame.render_widget(
         Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
         brand,
     );
-    // One delayed loading line: no spinner echo and no empty side pane.
+    // One delayed loading line: fast reads paint no loading flash, slow reads
+    // paint one line with no spinner echo and no empty side pane.
+    let line = match elapsed {
+        Some(elapsed) => crate::components::state::loading_line("history", elapsed),
+        None => Some("Loading history…".into()),
+    };
     frame.render_widget(
-        Paragraph::new(
-            crate::components::state::loading_line(
-                "history",
-                crate::components::state::LOADING_DELAY,
-            )
-            .unwrap_or_else(|| "Loading history…".into()),
-        )
-        .block(panel(title)),
+        Paragraph::new(line.unwrap_or_default()).block(panel(title)),
         body,
     );
 }
@@ -350,14 +357,23 @@ impl EvidenceTable {
     ) {
         let count = visible.map_or(self.rows.len(), <[usize]>::len);
         if count == 0 {
-            frame.render_widget(
-                Paragraph::new(if visible.is_some() {
-                    "No loaded row matches these filters."
+            let line = if visible.is_some() {
+                if self.is_work_log() {
+                    self.work_log_filter.empty_message()
                 } else {
-                    self.spec.empty
-                })
-                .wrap(ratatui::widgets::Wrap { trim: true })
-                .block(panel(self.spec.title)),
+                    "No loaded row matches these filters.".to_owned()
+                }
+            } else {
+                crate::components::state::SourceState::Empty {
+                    reason: self.spec.empty,
+                    remedy: None,
+                }
+                .line()
+            };
+            frame.render_widget(
+                Paragraph::new(line)
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .block(panel(self.spec.title)),
                 area,
             );
             return;
@@ -550,7 +566,7 @@ mod tests {
     fn loading_renders_one_line_without_an_empty_side_pane() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| loading(frame, frame.area(), "Traces", "Trace detail"))
+            .draw(|frame| loading(frame, frame.area(), "Traces", "Trace detail", None))
             .unwrap();
         let text = terminal.backend().to_string();
         assert_eq!(text.matches("Loading history").count(), 1, "{text}");

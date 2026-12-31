@@ -168,6 +168,7 @@ pub struct UiModel {
     /// `Some(None)` means main-agent records only, `Some(Some(id))` one
     /// exact worker. Derived from loaded evidence (see coverage note).
     work_log_worker: BTreeMap<ExtensionId, Option<String>>,
+    work_log_anchor: BTreeMap<ExtensionId, WorkLogEntryId>,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -246,6 +247,7 @@ impl UiModel {
             activity_requests_only: false,
             work_log_filter: BTreeMap::new(),
             work_log_worker: BTreeMap::new(),
+            work_log_anchor: BTreeMap::new(),
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -363,13 +365,14 @@ impl UiModel {
             .unwrap_or(WorkLogFilter::All);
         let worker_scope = self.work_log_worker.get(id);
         let work_log_active = kind_filter != WorkLogFilter::All || worker_scope.is_some();
+        let Some(table) = self.evidence.get_mut(id) else {
+            return;
+        };
+        table.work_log_filter = kind_filter;
         if !requests_only && matcher.is_none() && !work_log_active {
             self.evidence_projection.remove(id);
             return;
         }
-        let Some(table) = self.evidence.get(id) else {
-            return;
-        };
         let rows = table
             .rows
             .iter()
@@ -509,22 +512,75 @@ impl UiModel {
         self.update_scroll_limit();
     }
 
-    /// `f`: cycle All → Files → Commands → Checks → MCP → Errors.
+    fn store_work_log_anchor(&mut self) {
+        let Some(id) = self.selected_evidence_id() else {
+            return;
+        };
+        let Some(actual) = self.evidence_actual_row() else {
+            return;
+        };
+        let Some(entry_id) = self
+            .evidence
+            .get(&id)
+            .and_then(|table| table.work_log.get(actual))
+            .map(|entry| entry.id.clone())
+        else {
+            return;
+        };
+        self.work_log_anchor.insert(id, entry_id);
+    }
+
+    fn restore_work_log_anchor(&mut self, id: &ExtensionId) {
+        let anchor = self.work_log_anchor.get(id).cloned();
+        let visible_len = self.evidence_visible().map_or_else(
+            || self.evidence.get(id).map_or(0, |table| table.rows.len()),
+            <[usize]>::len,
+        );
+        let position = anchor.and_then(|anchor| {
+            let actual = self
+                .evidence
+                .get(id)?
+                .work_log
+                .iter()
+                .position(|entry| entry.id == anchor)?;
+            self.evidence_visible()?
+                .iter()
+                .position(|index| *index == actual)
+        });
+        self.scroll = position.unwrap_or_else(|| self.scroll.min(visible_len.saturating_sub(1)));
+        self.update_scroll_limit();
+    }
+
+    fn clear_work_log_filter(&mut self) -> Option<WorkLogFilter> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let current = self.work_log_filter.get(&id).copied().unwrap_or_default();
+        if current == WorkLogFilter::All {
+            return None;
+        }
+        self.work_log_filter.insert(id.clone(), WorkLogFilter::All);
+        self.refresh_evidence_projection(&id);
+        self.restore_work_log_anchor(&id);
+        Some(WorkLogFilter::All)
+    }
+
+    /// `f`: cycle All -> Changes -> Commands -> Failures -> Requests while
+    /// keeping the cursor on the selected entry identity.
     pub(crate) fn cycle_work_log_filter(&mut self) -> Option<WorkLogFilter> {
         if !self.work_log_available() {
             return None;
         }
         let id = self.selected_evidence_id()?;
-        let previous = self.evidence_actual_row();
-        let next = self
-            .work_log_filter
-            .get(&id)
-            .copied()
-            .unwrap_or_default()
-            .next();
+        let current = self.work_log_filter.get(&id).copied().unwrap_or_default();
+        if current == WorkLogFilter::All || !self.work_log_anchor.contains_key(&id) {
+            self.store_work_log_anchor();
+        }
+        let next = current.next();
         self.work_log_filter.insert(id.clone(), next);
         self.refresh_evidence_projection(&id);
-        self.reselect_after_projection_change(&id, previous);
+        self.restore_work_log_anchor(&id);
         Some(next)
     }
 
@@ -813,6 +869,9 @@ impl UiModel {
             if key == KeyCode::Esc && self.evidence_filter_key(key) {
                 return true;
             }
+            if key == KeyCode::Esc && self.clear_work_log_filter().is_some() {
+                return true;
+            }
             // Work-log controls never fire while the `/` draft owns text.
             if !self.evidence_filter_editing() {
                 match key {
@@ -931,7 +990,10 @@ impl UiModel {
         if self.help {
             return key == KeyCode::Char('q');
         }
-        match key {
+        let selected_work_log = self
+            .selected_evidence()
+            .is_some_and(EvidenceTable::is_work_log);
+        let quit = match key {
             KeyCode::Char('q') | KeyCode::Esc => true,
             KeyCode::Right | KeyCode::Tab => {
                 self.select_next();
@@ -958,7 +1020,21 @@ impl UiModel {
                 false
             }
             _ => false,
+        };
+        if !quit
+            && selected_work_log
+            && matches!(
+                key,
+                KeyCode::Down
+                    | KeyCode::Up
+                    | KeyCode::Char('j' | 'k')
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
+        {
+            self.store_work_log_anchor();
         }
+        quit
     }
 }
 

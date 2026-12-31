@@ -1776,16 +1776,11 @@ fn operation_rows(evidence: &[&Observation]) -> (Vec<MetricRow>, Vec<OperationRo
         .collect();
     let metrics = groups
         .into_iter()
-        .enumerate()
-        .flat_map(|(index, (_, _, _, _, rows))| {
-            std::iter::once(metric(
-                "Operation",
-                format!("Recorded operation {}", index + 1),
-            ))
-            .chain(rows.into_iter().map(|row| {
+        .flat_map(|(_, _, _, _, rows)| {
+            rows.into_iter().map(|row| {
                 let (label, value) = describe_observation(row);
                 metric(label, with_time(row, value))
-            }))
+            })
         })
         .collect();
     (metrics, summaries)
@@ -1819,6 +1814,21 @@ fn operation_summary(
         details.push(metric("Turn", turn));
     }
     let mut mcp_event = None;
+    if duration.is_none() && group.len() >= 2 {
+        let earliest = group
+            .iter()
+            .map(|observation| observation.observed_at_unix_ns)
+            .min()
+            .unwrap_or(0);
+        let latest = group
+            .iter()
+            .map(|observation| observation.observed_at_unix_ns)
+            .max()
+            .unwrap_or(0);
+        if latest > earliest {
+            duration = Some(duration_millis(latest.saturating_sub(earliest)));
+        }
+    }
     for observation in group {
         match &observation.kind {
             ObservationKind::McpCall {
@@ -1854,15 +1864,20 @@ fn operation_summary(
         }
         let (label, description) = describe_observation(observation);
         let entry = metric(label, with_time(observation, description));
-        if matches!(
+        let primary = std::ptr::eq(*observation, row);
+        if matches!(&observation.kind, ObservationKind::McpCall { .. }) {
+            // Typed MCP method/server/result detail belongs with references.
+            details.push(entry);
+        } else if matches!(
             &observation.kind,
             ObservationKind::Tool { .. }
-                | ObservationKind::McpCall { .. }
                 | ObservationKind::FileChange(_)
                 | ObservationKind::FileEdit(_)
                 | ObservationKind::Check { .. }
         ) {
-            activity.push(entry);
+            if !(primary && matches!(&observation.kind, ObservationKind::Tool { .. })) {
+                activity.push(entry);
+            }
         } else {
             details.push(entry);
         }
@@ -1888,12 +1903,8 @@ fn activity_row(row: &Observation, scope: ViewScope) -> MetricRow {
     if matches!(&row.kind, ObservationKind::ReportedCost(cost) if cost.native_origin.is_some()) {
         value.push_str(&format!(" · revision {}", row.revision));
     }
-    let mut value = with_time(row, value);
-    if row.identity.worker_id.is_some() {
-        value.push_str(" · Worker");
-    } else if matches!(scope, ViewScope::Workspace) && row.identity.session_id.is_some() {
-        value.push_str(" · Agent session");
-    }
+    let _ = scope;
+    let value = with_time(row, value);
     metric(label, value)
 }
 
@@ -2778,14 +2789,14 @@ mod tests {
             main_row
                 .details
                 .iter()
-                .any(|row| row.value.contains(SECRET))
+                .all(|row| !row.value.contains(SECRET))
         );
 
         let worker_activity = activity_row(&worker, ViewScope::Session);
         assert_eq!(worker_activity.label, "Permission decision");
         assert!(worker_activity.value.contains("allowed · once"));
         assert!(!worker_activity.value.contains(SECRET));
-        assert!(worker_activity.value.ends_with(" · Worker"));
+        assert!(!worker_activity.value.contains(" · Worker"));
         let main_activity = activity_row(&main, ViewScope::Workspace);
         assert!(
             main_activity
@@ -3238,14 +3249,11 @@ mod tests {
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
             [
-                "Command not captured",
+                "Shell command",
                 "Opened PR owner/repo#42",
-                "Turn interrupted · codex_task_aborted",
                 "lint · failed",
-                "Turn running",
                 "kiro_error · error",
-                "Turn completed · worker",
-                "Edit · target not captured · 1 added · 2 updated"
+                "Edit · 1 added · 2 updated"
             ]
         );
         assert!(
@@ -3776,11 +3784,12 @@ mod tests {
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Operation", "Tool", "Tool", "Operation", "Tool"]
+            ["Tool", "Tool", "Tool"]
         );
-        assert_eq!(operations[0].value, "Recorded operation 1");
-        assert!(operations[1].value.contains("started"));
-        assert!(operations[2].value.contains("failed"));
+        assert_eq!(operations[0].label, "Tool");
+        assert!(operations[0].value.contains("started"));
+        assert!(operations[1].value.contains("failed"));
+        assert!(operations[2].value.contains("started"));
 
         let mut ambiguous = snapshot.observations[..2].to_vec();
         ambiguous.push(tool(3, "shell", "started", Some("turn-2")));
@@ -3792,13 +3801,12 @@ mod tests {
             &mut snapshot,
             &recorded_session("harness.codex", "session-a"),
         );
-        assert_eq!(
-            pane(&snapshot, "operations")
-                .rows
+        let ambiguous_operations = &pane(&snapshot, "operations").rows;
+        assert_eq!(ambiguous_operations.len(), 3);
+        assert!(
+            ambiguous_operations
                 .iter()
-                .filter(|row| row.label == "Operation")
-                .count(),
-            3
+                .all(|row| row.label == "Tool")
         );
 
         let mut empty = Snapshot::default();
@@ -3970,14 +3978,7 @@ mod tests {
             .filter(|row| row.label == "Operation")
             .map(|row| row.value.as_str())
             .collect();
-        assert_eq!(
-            groups,
-            [
-                "Recorded operation 1",
-                "Recorded operation 2",
-                "Recorded operation 3",
-            ]
-        );
+        assert!(groups.is_empty());
         let table = &panes.evidence[&panes.usage];
         assert_eq!(
             table
@@ -3999,13 +4000,13 @@ mod tests {
         );
         let usage = &snapshot.panes[&panes.usage].rows;
         assert_eq!(usage.len(), 4);
-        assert!(usage[0].value.ends_with(" · input 0 · Agent session"));
+        assert!(usage[0].value.ends_with(" · input 0"));
         assert!(!usage[0].value.contains("output"));
         assert!(usage[1].value.contains("0.000000123 credits"));
         assert!(!usage[1].value.contains("turn "));
         assert_eq!(usage[2].label, "Reported cost");
-        assert!(usage[2].value.contains(" · 0 USD · "));
-        assert!(usage[3].value.contains(" · 1.23456789 EUR · "));
+        assert!(usage[2].value.ends_with(" · 0 USD"));
+        assert!(usage[3].value.ends_with(" · 1.23456789 EUR"));
     }
     #[test]
     fn session_overview_and_details_keep_human_context_and_exact_identity_apart() {

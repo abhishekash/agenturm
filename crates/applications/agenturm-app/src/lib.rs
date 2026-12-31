@@ -7280,11 +7280,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             labels,
-            [
-                "User request · text not captured here",
-                "Command not captured",
-                "Turn completed"
-            ]
+            ["User request", "Shell command"]
         );
         assert!(page.features.continuation.is_none());
     }

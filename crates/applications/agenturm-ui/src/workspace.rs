@@ -1523,6 +1523,7 @@ struct Workspace {
     deferred_prompt_read: Option<(PromptEntry, u64)>,
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
+    pending_since: Option<Instant>,
     deferred_request: Option<(WorkspaceRequest, Change)>,
     message: Option<String>,
     refresh_after: Instant,
@@ -1591,6 +1592,7 @@ impl Workspace {
             deferred_prompt_read: None,
             redact_then_acknowledge: None,
             pending: None,
+            pending_since: None,
             deferred_request: None,
             message: None,
             refresh_after: Instant::now(),
@@ -1655,6 +1657,7 @@ impl Workspace {
             self.roster_wake_at = None;
         }
         self.pending = Some(change);
+        self.pending_since = Some(Instant::now());
         self.pending_generation = Some(self.generation);
         self.message = None;
     }
@@ -1834,6 +1837,7 @@ impl Workspace {
             return false;
         }
         self.pending = None;
+        self.pending_since = None;
         self.pending_generation = None;
         self.finish_decision_refresh(false);
         true
@@ -2116,6 +2120,7 @@ impl Workspace {
         let Some(change) = self.pending.take() else {
             return;
         };
+        self.pending_since = None;
         let generation = self.pending_generation.take();
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         if matches!(change, Change::InvestigationMetadata { cancelled: true }) {
@@ -4224,6 +4229,15 @@ impl Workspace {
             }
             return true;
         }
+        if self.prompt.is_none()
+            && self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.search_editing())
+        {
+            self.prompt_nav_key(sender, key);
+            return false;
+        }
         if self.help.is_open() {
             let outcome = self.help.key(key);
             return self.prompt.is_none() && outcome == help::HelpOutcome::Quit;
@@ -5127,7 +5141,18 @@ impl Workspace {
         {
             return false;
         }
-        if view.page.ui.evidence_key(code) {
+        let work_log_command_enter = code == KeyCode::Enter
+            && !view.page.ui.help
+            && view.page.ui.selected_evidence().is_some_and(|table| {
+                table.is_work_log()
+                    && table
+                        .work_log
+                        .get(view.page.ui.evidence_actual_row().unwrap_or(usize::MAX))
+                        .is_some_and(|entry| {
+                            entry.action == WorkLogAction::Command && entry.detail.is_some()
+                        })
+            });
+        if view.page.ui.evidence_key(code) && !work_log_command_enter {
             return false;
         }
         if code == KeyCode::Char('o') && view.page.ui.selected_title() == Some("Traces") {
@@ -5313,6 +5338,7 @@ impl Workspace {
             {
                 Some(OperationDetailKind::Command)
             }
+            KeyCode::Enter if work_log_command_enter => Some(OperationDetailKind::Command),
             _ => None,
         };
         if !view.page.ui.help
@@ -5378,6 +5404,16 @@ impl Workspace {
             view.page.operation_picker =
                 Some((kind, ListState::default().with_selected(Some(selected))));
             self.message = None;
+            return false;
+        }
+        if work_log_command_enter {
+            if let Some(actual) = view.page.ui.evidence_actual_row() {
+                view.page.ui.evidence_inspection = view
+                    .page
+                    .ui
+                    .selected_evidence()
+                    .and_then(|table| table.open_inspection(actual));
+            }
             return false;
         }
         match code {
@@ -8176,6 +8212,45 @@ fn merge_status_line(base: &str, overlay: &str) -> String {
     parts.join(" · ")
 }
 
+fn compose_home_status_line(overlay: &str, base: &str, width: u16) -> String {
+    let fits =
+        |text: &str| ratatui::text::Span::raw(format!(" {text}")).width() <= usize::from(width);
+    let mut base_parts: Vec<&str> = base
+        .split(" · ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let all = merge_status_line(overlay, &base_parts.join(" · "));
+    if fits(&all) {
+        return all;
+    }
+    // At narrow widths keep the material uncertainty (Partial history) ahead
+    // of counts, and do not repeat refresh instructions already in the overlay.
+    if let Some(position) = base_parts
+        .iter()
+        .position(|part| *part == "Partial history")
+    {
+        let partial = base_parts.remove(position);
+        base_parts.insert(0, partial);
+    }
+    base_parts.retain(|part| {
+        !(overlay.contains("Refresh") && part.starts_with("R refresh"))
+            && !(part.starts_with("All ") && part.contains(" runs"))
+            && !part.starts_with("Capture ")
+            && !part.starts_with("Working ·")
+            && !part.starts_with("Review ·")
+            && !part.starts_with("Needs you ·")
+    });
+    while !base_parts.is_empty() {
+        let candidate = merge_status_line(overlay, &base_parts.join(" · "));
+        if fits(&candidate) {
+            return candidate;
+        }
+        base_parts.pop();
+    }
+    merge_status_line(overlay, "")
+}
+
 fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
     let area = frame.area();
     if area.width < 60 || area.height < 18 {
@@ -8218,7 +8293,8 @@ fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
         .as_ref()
         .map(|presenter| presenter.message_line())
         .unwrap_or("");
-    let text = format!(" {}", merge_status_line(&parts.join(" · "), base));
+    let combined = compose_home_status_line(&parts.join(" · "), base, area.width);
+    let text = format!(" {combined}");
     let clipped = theme::clip_cells(&text, usize::from(area.width));
     let row = Rect::new(area.x, area.y + 1, area.width, 1);
     frame.render_widget(ratatui::widgets::Clear, row);
@@ -8426,14 +8502,11 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 &mut workspace.pointer,
             );
         } else {
-            let [body, status, keys] = Layout::vertical([
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .areas(full);
+            // The navigator renders its own status/search row; only the
+            // shared key legend is added below.
+            let [body, keys] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(full);
             navigator.draw(frame, body);
-            frame.render_widget(Paragraph::new(navigator.status_line()), status);
             frame.render_widget(
                 Paragraph::new(crate::components::legend(
                     &navigator.hints_for(full.width),
@@ -8459,7 +8532,13 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             navigation::destination(selection),
             &mut workspace.pointer,
         );
-        evidence_view::loading(frame, area, title, inspector);
+        evidence_view::loading(
+            frame,
+            area,
+            title,
+            inspector,
+            workspace.pending_since.map(|since| since.elapsed()),
+        );
         return;
     }
     if workspace.history.last().is_some_and(|view| {
@@ -8850,7 +8929,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             let status = if let Some(error) = workspace.message.as_deref() {
                 error.to_owned()
             } else if workspace.pending.is_some() {
-                "Loading history…".to_owned()
+                if workspace
+                    .pending_since
+                    .is_none_or(|since| since.elapsed() >= crate::components::state::LOADING_DELAY)
+                {
+                    "Loading history…".to_owned()
+                } else {
+                    String::new()
+                }
             } else if draw_findings {
                 let mut actions = vec![keymap::id::BACK];
                 if !view.newer.is_empty() {
@@ -16265,6 +16351,17 @@ mod status_line_tests {
         );
         assert_eq!(deduped, "Saved history only · Partial history · All 2 runs");
         assert!(ratatui::text::Span::raw(&merged).width() <= 80, "{merged}");
+        let narrow = compose_home_status_line(
+            "Saved history only · R Refresh saved history",
+            "New items · R refresh · All 2 runs · Partial history",
+            80,
+        );
+        assert!(narrow.contains("Partial history"), "{narrow}");
+        assert!(
+            ratatui::text::Span::raw(format!(" {narrow}")).width() <= 80,
+            "{narrow}"
+        );
+        assert!(!narrow.contains("All 2 runs"), "{narrow}");
     }
 }
 

@@ -52,6 +52,7 @@ impl RecordHeader<'_> {
 
     fn context_parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
+        let title_lower = self.title().to_lowercase();
         let state = self
             .state
             .map(str::trim)
@@ -74,7 +75,12 @@ impl RecordHeader<'_> {
             .filter(|value| !value.is_empty())
             .map(clean)
         {
-            parts.push(runtime);
+            if !title_lower
+                .split(" · ")
+                .any(|part| part.eq_ignore_ascii_case(&runtime))
+            {
+                parts.push(runtime);
+            }
         }
         if self.collision {
             if self.worker {
@@ -105,13 +111,17 @@ pub(crate) fn record_header_lines(header: &RecordHeader<'_>, width: u16) -> Vec<
     let title = header.title();
     let mut title_line = format!(" {}", theme::clip_cells(&title, budget));
     if let Some(project) = header.project() {
-        let suffix = format!(" · {project}");
-        let suffix_width = ratatui::text::Span::raw(suffix.as_str()).width();
-        if suffix_width > 0 && suffix_width + 4 <= budget {
-            let title_budget = budget - suffix_width;
-            title_line = format!(" {}{}", theme::clip_cells(&title, title_budget), suffix);
-        } else if suffix_width <= budget {
-            title_line = format!(" {}", theme::clip_cells(&suffix.trim_start(), budget));
+        let title_lower = title.to_lowercase();
+        let project_lower = project.to_lowercase();
+        if !title_lower.contains(&project_lower) {
+            let suffix = format!(" · {project}");
+            let suffix_width = ratatui::text::Span::raw(suffix.as_str()).width();
+            if suffix_width > 0 && suffix_width + 4 <= budget {
+                let title_budget = budget - suffix_width;
+                title_line = format!(" {}{}", theme::clip_cells(&title, title_budget), suffix);
+            } else if suffix_width <= budget {
+                title_line = format!(" {}", theme::clip_cells(&suffix.trim_start(), budget));
+            }
         }
     }
 
@@ -214,6 +224,24 @@ mod tests {
         let archived = rendered(&archived, 80);
         assert!(archived.contains("Archive"), "{archived}");
         assert!(archived.contains("Pi"), "{archived}");
+    }
+
+    #[test]
+    fn title_project_and_runtime_are_not_repeated() {
+        let header = RecordHeader {
+            title: "Checkout review · payments-web · Pi",
+            project: Some("payments-web"),
+            state: Some("working"),
+            age: Some("2m ago"),
+            runtime: Some("Pi"),
+            collision: false,
+            worker: false,
+            updated: None,
+            archive: false,
+        };
+        let text = rendered(&header, 120);
+        assert_eq!(text.matches("payments-web").count(), 1, "{text}");
+        assert_eq!(text.matches("Pi").count(), 1, "{text}");
     }
 
     #[test]

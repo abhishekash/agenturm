@@ -238,7 +238,10 @@ impl Palette {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| words.iter().all(|word| entry.matches_word(word)))
+            .filter(|(_, entry)| {
+                (words.is_empty() || entry.enabled)
+                    && words.iter().all(|word| entry.matches_word(word))
+            })
             .map(|(index, _)| index)
             .collect();
         self.selection = previous_key

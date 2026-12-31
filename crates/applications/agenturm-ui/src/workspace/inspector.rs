@@ -284,14 +284,8 @@ pub(super) fn draw_prompts(
     let mut lines = Vec::new();
     if let Some(error) = message {
         lines.push(Line::styled(visible_text(error), label_style()));
-    } else if pending
-        && matches!(
-            navigator.status(),
-            super::prompt::PromptStatus::Loading { .. }
-        )
-    {
-        lines.push(Line::styled("Loading this prompt page…", label_style()));
     }
+    let _ = pending;
     let hints = navigator.hints_for(area.width);
     let keys = if browsing {
         format!("Tab sections · {hints}")
