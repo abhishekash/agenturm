@@ -16,6 +16,7 @@ use super::facts::{
     inventory_legacy_review_edits, inventory_observations,
 };
 use super::group::{ChangeScope, group_changes};
+use super::links::{ProjectedChangeLink, project_change_links};
 use agenturm_kernel::{MetricRow, Observation, ReadSnapshot};
 use agenturm_ui::changes::diff::DiffView;
 use agenturm_ui::changes::list::{
@@ -23,6 +24,7 @@ use agenturm_ui::changes::list::{
 };
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectedChangeRow {
@@ -209,6 +211,25 @@ fn sorted_attempts(mut attempts: Vec<FileEditFact>) -> Vec<FileEditFact> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ChangeProjection {
     pub rows: Vec<ProjectedChangeRow>,
+    links: BTreeMap<String, ProjectedChangeLink>,
+}
+
+/// A filtered Changes list plus aligned presentation data. `visible_indices`
+/// and `visible_ids` are in display order, 1:1 with `table.rows`; selection
+/// follows the stable `ChangeRow.id`, not a raw index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChangeListPresentation {
+    pub list: ChangeList,
+    pub pane_rows: Vec<MetricRow>,
+    pub table: EvidenceTable,
+    /// Actual indices into `ChangeProjection.rows` in display order, aligned
+    /// 1:1 with `table.rows`.
+    pub visible_indices: Vec<usize>,
+    /// Stable row IDs in display order, aligned 1:1 with `table.rows`.
+    pub visible_ids: Vec<String>,
+    /// Exact return position for each visible row (or `None` when the row has
+    /// no exact native linkage), aligned 1:1 with `table.rows`.
+    pub return_positions: Vec<Option<agenturm_ui::changes::links::ReturnPosition>>,
 }
 
 impl ChangeProjection {
@@ -249,14 +270,19 @@ impl ChangeProjection {
                 });
             }
         }
-        Self { rows }
+        Self {
+            rows,
+            links: BTreeMap::new(),
+        }
     }
 
     pub(crate) fn from_observations(
         evidence: &[&Observation],
         snapshot_id: Option<ReadSnapshot>,
     ) -> Self {
-        Self::from_inventory(&inventory_observations(evidence, snapshot_id))
+        let mut projection = Self::from_inventory(&inventory_observations(evidence, snapshot_id));
+        projection.attach_links(evidence);
+        projection
     }
 
     pub(crate) fn from_legacy_review(review: &Value) -> Self {
@@ -284,6 +310,40 @@ impl ChangeProjection {
         self.rows.iter_mut().find(|row| row.id == id)
     }
 
+    /// Attach exact request/check linkage for native observation rows.
+    pub(crate) fn attach_links(&mut self, evidence: &[&Observation]) {
+        self.links = project_change_links(&self.rows, evidence);
+    }
+
+    pub(crate) fn with_links(mut self, evidence: &[&Observation]) -> Self {
+        self.attach_links(evidence);
+        self
+    }
+
+    pub(crate) fn link_for_row(&self, row_id: &str) -> Option<&ProjectedChangeLink> {
+        self.links.get(row_id)
+    }
+
+    /// Exact return position for navigating back to the originating request
+    /// (or the selected change when no request was recorded).
+    pub(crate) fn return_position_for_row(
+        &self,
+        row_id: &str,
+    ) -> Option<&agenturm_ui::changes::links::ReturnPosition> {
+        self.link_for_row(row_id)
+            .map(ProjectedChangeLink::return_position)
+    }
+
+    /// Exact return positions aligned 1:1 with `rows` in unfiltered order.
+    pub(crate) fn return_positions(
+        &self,
+    ) -> Vec<Option<agenturm_ui::changes::links::ReturnPosition>> {
+        self.rows
+            .iter()
+            .map(|row| self.return_position_for_row(&row.id).cloned())
+            .collect()
+    }
+
     pub(crate) fn rows_for_path(&self, path: &str) -> Vec<&ProjectedChangeRow> {
         self.rows
             .iter()
@@ -302,24 +362,53 @@ impl ChangeProjection {
 
     /// App pane rows plus the Changes evidence table. Rows keep exact scope
     /// attribution; ordinary details use safe role labels while exact
-    /// source/session/worker/attempt references stay in the `#` references.
+    /// source/session/worker/attempt/link references stay in the `#`
+    /// references. Unfiltered presentation preserves accepted 802 behavior.
     pub(crate) fn presentation(&self) -> (Vec<MetricRow>, EvidenceTable) {
         let list = self.change_list();
+        let presented = self.presentation_for_list(&list);
+        (presented.pane_rows, presented.table)
+    }
+
+    /// Filtered Changes presentation for the UI list. Filter matches recorded
+    /// path/activity/operation/worker only; visible rows keep stable row IDs,
+    /// parent-disambiguated labels, a proven delta only when present, and no
+    /// invented totals or blank statistic cells.
+    pub(crate) fn filtered_presentation(&self, filter: &str) -> ChangeListPresentation {
+        let mut list = self.change_list();
+        if !filter.trim().is_empty() {
+            list.set_filter(filter);
+        }
+        self.presentation_for_list(&list)
+    }
+
+    /// Present an existing `ChangeList` (preserving its applied filter and
+    /// exact selected row identity) with aligned table rows and references.
+    pub(crate) fn presentation_for_list(&self, list: &ChangeList) -> ChangeListPresentation {
         let labels = list.display_labels();
         let mut pane_rows = Vec::new();
         let mut table_rows = Vec::new();
         let mut references = Vec::new();
-        for row in &self.rows {
+        let mut visible_indices = Vec::new();
+        let mut visible_ids = Vec::new();
+        let mut return_positions = Vec::new();
+        for index in list.visible() {
+            let Some(row) = self.rows.get(index) else {
+                continue;
+            };
+            if list.rows().get(index).map(|row| row.id.as_str()) != Some(row.id.as_str()) {
+                continue;
+            }
+            visible_indices.push(index);
+            visible_ids.push(row.id.clone());
+            return_positions.push(self.return_position_for_row(&row.id).cloned());
             let ui_row = row.to_change_row();
             let label = labels
                 .get(&row.id)
                 .cloned()
                 .unwrap_or_else(|| ui_row.path_label());
-            let mut cells = vec![label.clone(), row.operation.label().to_owned()];
-            if let Some(delta) = row.line_delta {
-                cells.push(delta.label());
-            }
-            let details = ui_row
+            let cells = ui_row.cells_with_label(&label);
+            let mut details: Vec<MetricRow> = ui_row
                 .detail_rows()
                 .into_iter()
                 .map(|(label, value)| MetricRow {
@@ -327,6 +416,9 @@ impl ChangeProjection {
                     value,
                 })
                 .collect();
+            if let Some(link) = self.link_for_row(&row.id) {
+                details.extend(link.detail_rows());
+            }
             table_rows.push(EvidenceRow { cells, details });
             let mut row_references: Vec<MetricRow> = ui_row
                 .reference_rows()
@@ -348,35 +440,35 @@ impl ChangeProjection {
                     ),
                 });
             }
+            if let Some(link) = self.link_for_row(&row.id) {
+                row_references.extend(link.reference_rows());
+            }
             references.push(row_references);
+            let role = if row
+                .scope
+                .worker_id
+                .as_deref()
+                .is_some_and(|worker| !worker.is_empty())
+            {
+                "worker"
+            } else {
+                "main agent"
+            };
+            pane_rows.push(MetricRow {
+                label: row.operation.label().to_owned(),
+                value: format!("{label} · {role}"),
+            });
         }
         if self.rows.is_empty() {
             pane_rows.push(MetricRow {
                 label: "Changes".to_owned(),
                 value: "No recorded file change evidence for this session".to_owned(),
             });
-        } else {
-            for row in &self.rows {
-                let ui_row = row.to_change_row();
-                let label = labels
-                    .get(&row.id)
-                    .cloned()
-                    .unwrap_or_else(|| ui_row.path_label());
-                let role = if row
-                    .scope
-                    .worker_id
-                    .as_deref()
-                    .is_some_and(|worker| !worker.is_empty())
-                {
-                    "worker"
-                } else {
-                    "main agent"
-                };
-                pane_rows.push(MetricRow {
-                    label: row.operation.label().to_owned(),
-                    value: format!("{label} · {role}"),
-                });
-            }
+        } else if visible_ids.is_empty() {
+            pane_rows.push(MetricRow {
+                label: "Changes".to_owned(),
+                value: "No recorded file changes match this filter".to_owned(),
+            });
         }
         let spec = EvidenceSpec {
             title: "Changes",
@@ -386,7 +478,14 @@ impl ChangeProjection {
         };
         let mut table = spec.table(table_rows);
         table.references = references;
-        (pane_rows, table)
+        ChangeListPresentation {
+            list: list.clone(),
+            pane_rows,
+            table,
+            visible_indices,
+            visible_ids,
+            return_positions,
+        }
     }
 }
 
@@ -802,5 +901,184 @@ mod tests {
                 .iter()
                 .all(|row| row.label != "Line delta")
         );
+    }
+
+    #[test]
+    fn projection_filtered_presentation_keeps_stable_ids_parent_labels_and_proven_delta_only() {
+        let inventory = EditFactInventory {
+            facts: vec![
+                fact_with_path(
+                    None,
+                    "a",
+                    10,
+                    RecordedFileAction::Edit,
+                    "crates/a/src/lib.rs",
+                ),
+                fact_with_path(
+                    Some("worker-b"),
+                    "b",
+                    11,
+                    RecordedFileAction::Edit,
+                    "crates/b/src/lib.rs",
+                ),
+            ],
+            unclassified_file_operations: Vec::new(),
+        };
+        let mut projection = ChangeProjection::from_inventory(&inventory);
+        let a_id = projection
+            .rows
+            .iter()
+            .find(|row| row.path.as_deref() == Some("crates/a/src/lib.rs"))
+            .unwrap()
+            .id
+            .clone();
+        let b_id = projection
+            .rows
+            .iter()
+            .find(|row| row.path.as_deref() == Some("crates/b/src/lib.rs"))
+            .unwrap()
+            .id
+            .clone();
+
+        let all = projection.filtered_presentation("");
+        assert_eq!(all.visible_ids, vec![a_id.clone(), b_id.clone()]);
+        assert_eq!(all.visible_indices, vec![0, 1]);
+        assert_eq!(all.return_positions, vec![None, None]);
+        assert_eq!(all.table.rows.len(), 2);
+        assert_eq!(all.table.rows[0].cells, vec!["crates/a/src/lib.rs", "Edit"]);
+        assert_eq!(all.table.rows[1].cells, vec!["crates/b/src/lib.rs", "Edit"]);
+        assert!(
+            all.table
+                .rows
+                .iter()
+                .all(|row| row.cells.iter().all(|cell| !cell.trim().is_empty()))
+        );
+        assert!(all.table.rows.iter().all(|row| {
+            row.details
+                .iter()
+                .all(|detail| detail.label != "Line delta")
+        }));
+        assert!(
+            all.table
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter())
+                .all(|cell| !cell.contains("+0") && !cell.contains("-0"))
+        );
+        assert!(all.pane_rows.iter().all(|row| !row.value.contains("total")));
+
+        let filtered = projection.filtered_presentation("crates/b");
+        assert_eq!(filtered.visible_ids, vec![b_id.clone()]);
+        assert_eq!(filtered.visible_indices, vec![1]);
+        assert_eq!(filtered.list.selected_id(), Some(b_id.as_str()));
+        assert_eq!(filtered.list.selected_position(), Some(0));
+        assert_eq!(filtered.list.filtered_entries().len(), 1);
+        assert_eq!(filtered.list.filtered_entries()[0].id, b_id);
+        assert_eq!(
+            filtered.table.rows[0].cells,
+            vec!["crates/b/src/lib.rs", "Edit"]
+        );
+
+        // Only a proven authorized diff writes a line delta for that row.
+        let diff = UiDiffView::from_authorized_text(
+            "Recorded edit · event a · revision 0",
+            Some("crates/a/src/lib.rs"),
+            "Updated crates/a/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        assert_eq!(
+            projection.apply_proven_diff(&a_id, &diff),
+            Some(LineDelta {
+                added: 1,
+                removed: 1
+            })
+        );
+        let proven = projection.filtered_presentation("");
+        let a_index = proven
+            .visible_ids
+            .iter()
+            .position(|id| id == &a_id)
+            .unwrap();
+        let b_index = proven
+            .visible_ids
+            .iter()
+            .position(|id| id == &b_id)
+            .unwrap();
+        assert_eq!(
+            proven.table.rows[a_index].cells,
+            vec!["crates/a/src/lib.rs", "Edit", "+1 -1"]
+        );
+        assert_eq!(
+            proven.table.rows[b_index].cells,
+            vec!["crates/b/src/lib.rs", "Edit"]
+        );
+        assert!(
+            proven.table.rows[b_index]
+                .details
+                .iter()
+                .all(|detail| detail.label != "Line delta")
+        );
+        assert_eq!(proven.list.rows()[b_index].line_delta, None);
+
+        // An existing ChangeList keeps its applied filter/selection identity
+        // when presentation is rebuilt for it.
+        let mut list = projection.change_list();
+        list.set_filter("crates/a");
+        assert_eq!(list.selected_id(), Some(a_id.as_str()));
+        let presented = projection.presentation_for_list(&list);
+        assert_eq!(presented.visible_ids, vec![a_id]);
+        assert_eq!(presented.table.rows.len(), 1);
+        assert_eq!(presented.table.rows[0].cells[2], "+1 -1");
+
+        let none = projection.filtered_presentation("missing-file");
+        assert!(none.visible_ids.is_empty());
+        assert!(none.table.rows.is_empty());
+        assert!(
+            none.pane_rows
+                .iter()
+                .any(|row| row.value.contains("match this filter"))
+        );
+    }
+
+    #[test]
+    fn projection_filtered_unknown_path_reports_edit_activity_only() {
+        let rows = [observation(
+            "edit-1",
+            Some("worker-1"),
+            "op-edit",
+            10,
+            ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                updated: 1,
+                ..Default::default()
+            }),
+        )];
+        let refs: Vec<&Observation> = rows.iter().collect();
+        let projection = ChangeProjection::from_observations(&refs, Some(ReadSnapshot::from(1)));
+        let filtered = projection.filtered_presentation("edit activity");
+        assert_eq!(filtered.visible_ids.len(), 1);
+        assert_eq!(filtered.visible_ids[0], projection.rows[0].id);
+        assert_eq!(
+            filtered.table.rows[0].cells,
+            vec!["Edit activity · path not captured", "Edit"]
+        );
+        assert!(
+            filtered.table.rows[0]
+                .details
+                .iter()
+                .any(|detail| detail.label == "Path"
+                    && detail.value == "Edit activity · path not captured")
+        );
+        assert!(
+            filtered.table.rows[0]
+                .details
+                .iter()
+                .all(|detail| detail.label != "Line delta")
+        );
+        assert!(
+            filtered.table.rows[0]
+                .cells
+                .iter()
+                .all(|cell| !cell.trim().is_empty())
+        );
+        assert_eq!(filtered.list.rows()[0].line_delta, None);
     }
 }

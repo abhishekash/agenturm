@@ -221,6 +221,92 @@ pub fn request_return_position(link: &LinkedChange) -> Option<FactKey> {
     link.request.as_ref().map(|request| request.key.clone())
 }
 
+fn key_reference_rows(prefix: &str, key: &FactKey) -> Vec<(String, String)> {
+    let mut rows = vec![
+        (format!("{prefix} source"), key.source.clone()),
+        (format!("{prefix} session"), key.session.clone()),
+    ];
+    if let Some(worker) = key.worker.as_deref().filter(|worker| !worker.is_empty()) {
+        rows.push((format!("{prefix} worker"), worker.to_owned()));
+    }
+    if let Some(turn) = key.turn.as_deref().filter(|turn| !turn.is_empty()) {
+        rows.push((format!("{prefix} turn"), turn.to_owned()));
+    }
+    if let Some(operation) = key
+        .operation
+        .as_deref()
+        .filter(|operation| !operation.is_empty())
+    {
+        rows.push((format!("{prefix} operation"), operation.to_owned()));
+    }
+    rows.push((format!("{prefix} event"), key.event_id.clone()));
+    rows.push((format!("{prefix} revision"), key.revision.to_string()));
+    rows
+}
+
+impl LinkedChange {
+    /// Safe ordinary detail rows for a linked change. Only recorded facts
+    /// produce a row; unresolved requests or checks are omitted rather than
+    /// rendered as filler. Raw identifiers stay out of these values and live
+    /// in [`Self::reference_rows`].
+    pub fn detail_rows(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if self.request.is_some() {
+            rows.push(("Request", "User request in this turn".to_owned()));
+        }
+        for check in &self.later_checks {
+            rows.push((
+                "Later check",
+                format!("{} · {}", check.check.category, check.check.outcome.label()),
+            ));
+        }
+        rows.push((
+            "Return position",
+            if self.request.is_some() {
+                "Originating user request".to_owned()
+            } else {
+                "Selected change".to_owned()
+            },
+        ));
+        rows
+    }
+
+    /// Exact technical references for the request, later checks, change and
+    /// return position. These are the only place raw identifiers appear.
+    pub fn reference_rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if let Some(request) = &self.request {
+            rows.extend(key_reference_rows("Request", &request.key));
+        }
+        for (index, check) in self.later_checks.iter().enumerate() {
+            let prefix = if self.later_checks.len() == 1 {
+                "Check".to_owned()
+            } else {
+                format!("Check {}", index + 1)
+            };
+            rows.extend(key_reference_rows(&prefix, &check.check.key));
+            rows.push((format!("{prefix} category"), check.check.category.clone()));
+            rows.push((
+                format!("{prefix} outcome"),
+                check.check.outcome.label().to_owned(),
+            ));
+        }
+        rows.extend(key_reference_rows("Change", &self.change.key));
+        if let Some(request) = &self.return_position.request {
+            rows.push(("Return request".to_owned(), request.identity_label()));
+        } else {
+            rows.push((
+                "Return change".to_owned(),
+                self.return_position.change.identity_label(),
+            ));
+        }
+        if let Some(path) = &self.return_position.selected_path {
+            rows.push(("Return path".to_owned(), path.clone()));
+        }
+        rows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +424,22 @@ mod tests {
             linked[0].return_position.request,
             linked[1].return_position.request
         );
+        assert_eq!(
+            linked[0]
+                .return_position
+                .request
+                .as_ref()
+                .map(|request| (request.worker.as_deref(), request.event_id.as_str())),
+            Some((Some("worker-a"), "request-a"))
+        );
+        assert_eq!(
+            linked[1]
+                .return_position
+                .request
+                .as_ref()
+                .map(|request| (request.worker.as_deref(), request.event_id.as_str())),
+            Some((Some("worker-b"), "request-b"))
+        );
     }
 
     #[test]
@@ -391,5 +493,85 @@ mod tests {
         ];
         let linked = link_changes(&requests, &timeless, &checks);
         assert!(linked[0].later_checks.is_empty());
+        let details = linked[0].detail_rows();
+        assert!(details.iter().all(|(label, _)| *label != "Later check"));
+        assert!(
+            details
+                .iter()
+                .any(|(label, value)| *label == "Return position" && value == "Selected change")
+        );
+    }
+
+    #[test]
+    fn links_detail_rows_are_safe_and_references_carry_exact_identity() {
+        let requests = vec![RequestFact::new(key(
+            Some("worker-a"),
+            Some("turn-a"),
+            "request-a",
+            Some(10),
+        ))];
+        let changes = vec![ChangeFact::new(
+            key(Some("worker-a"), Some("turn-a"), "change-a", Some(20)),
+            Some("src/lib.rs".into()),
+            "Edit",
+        )];
+        let checks = vec![
+            CheckFact::recorded(
+                key(Some("worker-a"), Some("turn-a"), "check-a", Some(30)),
+                "test",
+                "passed",
+            )
+            .unwrap(),
+        ];
+        let linked = &link_changes(&requests, &changes, &checks)[0];
+        let details = linked.detail_rows();
+        assert_eq!(
+            details.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec!["Request", "Later check", "Return position"]
+        );
+        assert_eq!(details[0].1, "User request in this turn");
+        assert_eq!(details[1].1, "test · passed");
+        assert_eq!(details[2].1, "Originating user request");
+        for (_, value) in &details {
+            for raw in [
+                "request-a",
+                "change-a",
+                "check-a",
+                "worker-a",
+                "turn-a",
+                "harness.synthetic-links",
+                "session-links",
+            ] {
+                assert!(!value.contains(raw), "{value} leaked {raw}");
+            }
+        }
+        let refs = linked.reference_rows();
+        for expected in [
+            ("Request source", "harness.synthetic-links"),
+            ("Request session", "session-links"),
+            ("Request worker", "worker-a"),
+            ("Request turn", "turn-a"),
+            ("Request event", "request-a"),
+            ("Request revision", "0"),
+            ("Check event", "check-a"),
+            ("Check category", "test"),
+            ("Check outcome", "passed"),
+            ("Change event", "change-a"),
+            ("Return path", "src/lib.rs"),
+        ] {
+            assert!(
+                refs.iter()
+                    .any(|(label, value)| label == expected.0 && value == expected.1),
+                "missing {expected:?} in {refs:?}"
+            );
+        }
+        assert!(
+            refs.iter()
+                .any(|(label, value)| label == "Return request" && value.contains("request-a"))
+        );
+        assert_eq!(
+            request_return_position(linked).map(|key| (key.source, key.event_id, key.revision)),
+            Some(("harness.synthetic-links".into(), "request-a".into(), 0))
+        );
     }
 }

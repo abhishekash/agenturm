@@ -102,7 +102,15 @@ impl ChangeRow {
     /// line delta is appended only when recorded; blank statistics are never
     /// emitted.
     pub fn cells(&self) -> Vec<String> {
-        let mut cells = vec![self.path_label(), self.operation.label().to_owned()];
+        self.cells_with_label(&self.path_label())
+    }
+
+    /// Summary cells for a caller-supplied display label (for example a
+    /// parent-disambiguated label from [`ChangeList::display_labels`]). The
+    /// row identity and recorded fields are unchanged; omitted deltas still
+    /// produce no blank or invented statistic cell.
+    pub fn cells_with_label(&self, label: &str) -> Vec<String> {
+        let mut cells = vec![label.to_owned(), self.operation.label().to_owned()];
         if let Some(delta) = self.line_delta {
             cells.push(delta.label());
         }
@@ -175,6 +183,20 @@ impl ChangeRow {
     }
 }
 
+/// One render-ready filtered row. `id` is the exact stable identity supplied
+/// by the host and `label` is the parent-disambiguated display label; both
+/// survive filtering or row replacement unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeListEntry {
+    pub id: String,
+    pub label: String,
+    pub cells: Vec<String>,
+    pub operation: ChangeOperation,
+    pub line_delta: Option<LineDelta>,
+    pub unknown_path: bool,
+    pub selected: bool,
+}
+
 /// Rows, filter and selection for one session/scope. Selection follows the
 /// exact row identity, not a raw index after filtering.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -202,6 +224,18 @@ impl ChangeList {
         &self.filter
     }
 
+    /// Replace the loaded rows while preserving an applied filter and an
+    /// exact selected row identity when it still exists and remains visible.
+    /// Rows arrive in host order; display identities are never re-synthesized.
+    pub fn replace_rows(&mut self, rows: Vec<ChangeRow>) {
+        let previous = self.selected.take();
+        self.rows = rows;
+        let visible = self.visible();
+        self.selected = previous
+            .filter(|id| visible.iter().any(|&index| self.rows[index].id == *id))
+            .or_else(|| visible.first().map(|&index| self.rows[index].id.clone()));
+    }
+
     pub fn set_filter(&mut self, query: &str) {
         self.filter = query.to_owned();
         if self.selected_visible_index().is_none() {
@@ -225,6 +259,7 @@ impl ChangeList {
                         .unwrap_or("")
                         .to_ascii_lowercase()
                         .contains(&needle)
+                    || row.path_label().to_ascii_lowercase().contains(&needle)
                     || row.operation.label().to_ascii_lowercase().contains(&needle)
                     || row
                         .scope
@@ -236,6 +271,50 @@ impl ChangeList {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Visible rows in display order with stable IDs and display labels.
+    pub fn filtered_entries(&self) -> Vec<ChangeListEntry> {
+        let labels = self.display_labels();
+        let selected = self.selected.as_deref();
+        self.visible()
+            .into_iter()
+            .filter_map(|index| {
+                let row = self.rows.get(index)?;
+                let label = labels
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_else(|| row.path_label());
+                Some(ChangeListEntry {
+                    id: row.id.clone(),
+                    cells: row.cells_with_label(&label),
+                    label,
+                    operation: row.operation,
+                    line_delta: row.line_delta,
+                    unknown_path: row.is_unknown_path(),
+                    selected: selected == Some(row.id.as_str()),
+                })
+            })
+            .collect()
+    }
+
+    pub fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Position of the selected row within the filtered/visible rows.
+    pub fn selected_position(&self) -> Option<usize> {
+        self.selected_visible_index()
+    }
+
+    /// Select one visible position by stable row identity. Hidden rows cannot
+    /// be selected through the filtered list.
+    pub fn select_position(&mut self, position: usize) -> bool {
+        let Some(index) = self.visible().get(position).copied() else {
+            return false;
+        };
+        self.selected = Some(self.rows[index].id.clone());
+        true
     }
 
     fn selected_visible_index(&self) -> Option<usize> {
@@ -529,5 +608,172 @@ mod tests {
         list.select_previous();
         assert_eq!(list.selected_row().unwrap().id, "b");
         assert!(!list.select_id("missing"));
+    }
+
+    #[test]
+    fn list_filtered_entries_keep_stable_ids_parent_labels_and_no_blank_stats() {
+        let mut list = ChangeList::new(vec![
+            row(
+                "crate-a",
+                None,
+                Some("crates/a/src/lib.rs"),
+                ChangeOperation::Edit,
+                None,
+            ),
+            row(
+                "crate-b",
+                Some("worker-b"),
+                Some("crates/b/src/lib.rs"),
+                ChangeOperation::Edit,
+                Some(LineDelta {
+                    added: 2,
+                    removed: 1,
+                }),
+            ),
+            row(
+                "unknown",
+                Some("worker-b"),
+                None,
+                ChangeOperation::ReportedChange,
+                None,
+            ),
+        ]);
+        let all = list.filtered_entries();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["crate-a", "crate-b", "unknown"]
+        );
+        assert_eq!(all[0].label, "crates/a/src/lib.rs");
+        assert_eq!(all[1].label, "crates/b/src/lib.rs");
+        assert_eq!(all[0].cells, vec!["crates/a/src/lib.rs", "Edit"]);
+        assert_eq!(all[1].cells, vec!["crates/b/src/lib.rs", "Edit", "+2 -1"]);
+        assert_eq!(
+            all[2].cells,
+            vec!["Edit activity · path not captured", "Reported change"]
+        );
+        assert!(
+            all.iter()
+                .all(|entry| entry.cells.iter().all(|c| !c.trim().is_empty()))
+        );
+        assert_eq!(list.selected_id(), Some("crate-a"));
+        assert_eq!(list.selected_position(), Some(0));
+
+        list.set_filter("crates/b");
+        let filtered = list.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "crate-b");
+        assert_eq!(filtered[0].label, "crates/b/src/lib.rs");
+        assert!(filtered[0].selected);
+        assert_eq!(list.selected_id(), Some("crate-b"));
+        assert_eq!(list.selected_position(), Some(0));
+
+        // A basename query returns both files, distinguished by parent path.
+        list.set_filter("lib.rs");
+        let same_basename = list.filtered_entries();
+        assert_eq!(same_basename.len(), 2);
+        assert_eq!(same_basename[0].id, "crate-a");
+        assert_eq!(same_basename[0].label, "crates/a/src/lib.rs");
+        assert_eq!(same_basename[1].id, "crate-b");
+        assert_eq!(same_basename[1].label, "crates/b/src/lib.rs");
+
+        // Selection follows stable identity after the filter is cleared and
+        // the list is navigated by position.
+        list.set_filter("");
+        assert_eq!(list.selected_id(), Some("crate-b"));
+        assert!(list.select_position(0));
+        assert_eq!(list.selected_id(), Some("crate-a"));
+        assert!(!list.select_position(3));
+
+        // Filtering matches the honest unknown-path activity label too.
+        list.set_filter("path not captured");
+        let unknown = list.filtered_entries();
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].id, "unknown");
+        assert!(unknown[0].unknown_path);
+    }
+
+    #[test]
+    fn list_replace_rows_preserves_selected_identity_and_filter_without_inventing_labels() {
+        let mut list = ChangeList::new(vec![
+            row("a", None, Some("src/one.rs"), ChangeOperation::Edit, None),
+            row(
+                "b",
+                None,
+                Some("docs/README.md"),
+                ChangeOperation::Create,
+                None,
+            ),
+        ]);
+        list.set_filter("src");
+        assert_eq!(list.selected_id(), Some("a"));
+        list.replace_rows(vec![
+            row("a", None, Some("src/one.rs"), ChangeOperation::Edit, None),
+            row(
+                "b",
+                None,
+                Some("tests/README.md"),
+                ChangeOperation::Edit,
+                None,
+            ),
+        ]);
+        assert_eq!(list.filter(), "src");
+        assert_eq!(list.selected_id(), Some("a"));
+        assert_eq!(list.filtered_entries().len(), 1);
+        assert_eq!(list.filtered_entries()[0].label, "one.rs");
+
+        // A removed selected row falls back to the first visible row instead
+        // of keeping a stale identity.
+        list.set_filter("");
+        list.select_id("b");
+        list.replace_rows(vec![
+            row("a", None, Some("src/one.rs"), ChangeOperation::Edit, None),
+            row("c", None, Some("src/three.rs"), ChangeOperation::Edit, None),
+        ]);
+        assert_eq!(list.selected_id(), Some("a"));
+        assert_eq!(list.selected_position(), Some(0));
+        assert!(list.filtered_entries().iter().all(|entry| entry.id != "b"));
+    }
+
+    #[test]
+    fn list_filtered_labels_disambiguate_same_basename_by_parent_and_keep_unique_short() {
+        let list = ChangeList::new(vec![
+            row(
+                "a",
+                None,
+                Some("crates/a/src/lib.rs"),
+                ChangeOperation::Edit,
+                None,
+            ),
+            row(
+                "b",
+                None,
+                Some("crates/b/src/lib.rs"),
+                ChangeOperation::Edit,
+                None,
+            ),
+            row(
+                "readme",
+                None,
+                Some("README.md"),
+                ChangeOperation::Edit,
+                None,
+            ),
+        ]);
+        let all = list.display_labels();
+        assert_eq!(all["a"], "crates/a/src/lib.rs");
+        assert_eq!(all["b"], "crates/b/src/lib.rs");
+        assert_eq!(all["readme"], "README.md");
+        let entries = list.filtered_entries();
+        assert_eq!(entries[0].cells[0], "crates/a/src/lib.rs");
+        assert_eq!(entries[1].cells[0], "crates/b/src/lib.rs");
+        assert_eq!(entries[2].cells[0], "README.md");
+        // No aggregate totals or blank statistics cells exist on any row.
+        for entry in entries {
+            assert!(entry.cells.iter().all(|cell| !cell.trim().is_empty()));
+            assert!(!entry.cells.iter().any(|cell| cell.contains("total")));
+        }
     }
 }
