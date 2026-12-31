@@ -7,8 +7,8 @@ synthetic HOME and database prepared by that verifier. The cockpit process is
 started with an explicit minimal environment (HOME, empty PATH directory,
 TMPDIR, LANG, TERM and an optional TZ) so no developer toolchain or inherited
 configuration is available to the packaged executable. The default decision
-Home gets a smoke check; the classic Agents workflow tests explicitly set the
-preserved AGENTURM_CLASSIC_HOME=1 fallback.
+default is verified by the classic Agents tests, while the opt-in decision Home
+gets a smoke check with AGENTURM_DECISION_HOME=1.
 """
 
 import argparse
@@ -746,6 +746,7 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit", "--db", str(args.db.resolve())],
+            extra_env={"AGENTURM_DECISION_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -753,7 +754,7 @@ def main():
             run_decision_home(cockpit, manifest)
         finally:
             cockpit.close()
-        print("Verified packaged default decision Home on saved history")
+        print("Verified packaged opt-in decision Home on saved history")
     elif args.command == "full":
         cockpit = Cockpit(
             args.binary,
@@ -761,7 +762,6 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit", "--db", str(args.db.resolve())],
-            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -780,7 +780,6 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit"],
-            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -799,7 +798,6 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit", "--db", str(args.db.resolve())],
-            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -819,7 +817,7 @@ def main():
                 args.empty_path,
                 args.tmpdir,
                 ["cockpit", "--db", str(args.db.resolve())],
-                extra_env={"AGENTURM_CLASSIC_HOME": "1", "TZ": timezone},
+                extra_env={"TZ": timezone},
                 width=args.width,
                 height=args.height,
             )

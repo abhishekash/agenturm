@@ -733,6 +733,7 @@ class CockpitPty:
             "XDG_CACHE_HOME": str(self.home / ".cache"),
             "XDG_RUNTIME_DIR": str(self.home / "runtime"),
             "TMPDIR": str(self.home / "tmp"),
+            "AGENTURM_DECISION_HOME": "1",
         }
         if monochrome:
             env["NO_COLOR"] = "1"

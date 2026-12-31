@@ -1,8 +1,10 @@
 # Using Agenturm
 
-Agenturm is a **local coding-agent review inbox** and terminal observability cockpit. Its default decision Home answers three questions from retained local evidence: **who needs me**, **what changed**, and **what should I check**. It is not an agent orchestrator, test runner or CI service. See [scope and non-claims](#scope-and-non-claims) and the [R2 runtime compatibility matrix](reviews/decision-compatibility.md) ([offline HTML](reviews/decision-compatibility.html)).
+Agenturm is a **local coding-agent review inbox** and terminal observability cockpit. It opens on the **classic Agents roster** by default. The optional decision-first Home (`AGENTURM_DECISION_HOME=1`) answers three questions from retained local evidence: **who needs me**, **what changed**, and **what should I check**. It is not an agent orchestrator, test runner or CI service. See [scope and non-claims](#scope-and-non-claims) and the [R2 runtime compatibility matrix](reviews/decision-compatibility.md) ([offline HTML](reviews/decision-compatibility.html)).
 
-## Who needs me, what changed, what should I check
+## Optional decision-first Home
+
+Set `AGENTURM_DECISION_HOME=1` to open the opt-in decision-first Home instead of classic Agents. The rest of this section describes that opt-in view.
 
 ### Who needs me?
 
@@ -52,15 +54,15 @@ With no attached verified live route, the review states `No live terminal route 
 
 A recorded pass describes the recorded revision and scope only. It never verifies the present worktree, proves an independent check ran, certifies a release, or establishes that unrecorded work was absent. The run detail always carries `Retained evidence only · checkout not verified`; `current_worktree_verified` is always false.
 
-## Open the inbox: default, saved database and switches
+## Open the cockpit: default, saved database and switches
 
-### Default local decision Home
+### Default local classic Agents
 
 ```sh
 agenturm
 ```
 
-The local cockpit opens the decision Home by default from the managed history. Its header shows the source mode (`Live` or `Saved history`) and row position. Live discovery and backfill remain governed by the existing collection and privacy rules; opening, filtering, refreshing, marking reviewed or reviewing a row does not itself start collection or read native transcripts.
+The local cockpit opens the classic Agents roster by default from the managed history. To use the optional decision-first Home instead, set `AGENTURM_DECISION_HOME=1` before launching. Live discovery and backfill remain governed by the existing collection and privacy rules; opening, filtering, refreshing, marking reviewed or reviewing a row does not itself start collection or read native transcripts.
 
 To inspect one explicit saved history file:
 
@@ -68,25 +70,27 @@ To inspect one explicit saved history file:
 agenturm cockpit --db ./history.sqlite
 ```
 
-An explicit `--db` path opens **saved-history mode**: the header reads `Saved history`, the first-use status reads `Saved history only`, and `R` is shown as `Refresh saved history`. Live discovery, collection and the optional tracing setup are disabled for that launch. `agenturm inspect --db ./history.sqlite` opens the same explicit saved history UI. Reading a saved page leaves the database's observations and collection scope unchanged.
+An explicit `--db` path opens in saved-history mode: classic Agents by default, or the opt-in decision Home when `AGENTURM_DECISION_HOME=1` is set. In saved-history mode the header reads `Saved history`, the first-use status reads `Saved history only`, and `R` refreshes saved history. Live discovery, collection and the optional tracing setup are disabled for that launch. `agenturm inspect --db ./history.sqlite` opens the same explicit saved history UI. Reading a saved page leaves the database's observations and collection scope unchanged.
 
-### Classic fallback, legacy opt-in and remote limit
+### Decision Home opt-in, classic override, legacy opt-in and remote limit
 
 ```sh
+AGENTURM_DECISION_HOME=1 agenturm
 AGENTURM_CLASSIC_HOME=1 agenturm
 AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
 ```
 
-- `AGENTURM_CLASSIC_HOME=1` opens the classic Agents workflow instead of the decision Home. Unset it to restore the decision Home on the next launch. Accepted truthy values are `1`, `true`, `TRUE` and `yes`.
+- `AGENTURM_DECISION_HOME=1` opts into the decision-first Home for that launch. Remove the variable to restore the classic Agents default on the next launch. Accepted truthy values are `1`, `true`, `TRUE` and `yes`.
+- `AGENTURM_CLASSIC_HOME=1` remains supported as an explicit classic override and takes precedence over the decision Home.
 - `AGENTURM_EVIDENCE_INBOX=1` opens the older opt-in review inbox (accepted values `1`, `true`, `TRUE` and `yes`). It shows one row per run with its own filters and actions; raw identifiers stay behind `#` in its inspector. If both variables are set, the legacy inbox takes precedence at startup.
-- Remote attach (`agenturm cockpit --endpoint ... --token-file ...`) and broker cockpit clients keep the classic Agents view and their limited metadata reader; the local decision Home is not the remote default.
-- Press `Esc` from decision Home to return to the classic Agents view in the same session. In the legacy opt-in inbox, `Esc` from the queue returns to Agents.
+- Remote attach (`agenturm cockpit --endpoint ... --token-file ...`) and broker cockpit clients keep the classic Agents view and their limited metadata reader.
+- Press `Esc` from the opt-in decision Home to return to the classic Agents view in the same session. In the legacy opt-in inbox, `Esc` from the queue returns to Agents.
 
 Rollback is local and requires no migration: switch the variable or launch the previous binary against the same history. No inbox action changes schema, retention policy, saved preferences, content grants or stored observations. Review sidecars described below are additive local files; leave them in place to preserve your reviewed baseline.
 
-### Keys
+### Decision Home keys (opt-in)
 
-The Home footer is compact; press `?` or `F1` for the full current keymap. Text-entry focus suspends these plain shortcuts.
+The decision Home footer is compact; press `?` or `F1` for the full current keymap. Classic Agents keeps its own keymap. Text-entry focus suspends these plain shortcuts.
 
 | Key | Action |
 | --- | --- |

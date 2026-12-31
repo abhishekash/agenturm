@@ -1,5 +1,13 @@
 # Changelog
 
+## Rust 0.3.34 — restore classic Agents default
+
+- Restore the classic Agents roster as the default view on `agenturm` and saved-history launches. The decision-first Home from 0.3.33 is now opt-in with `AGENTURM_DECISION_HOME=1`.
+- `AGENTURM_CLASSIC_HOME=1` remains supported as an explicit classic override; `AGENTURM_EVIDENCE_INBOX=1` keeps the older legacy review inbox. No history schema migration is required, and existing review sidecars stay inert unless the opt-in decision Home is used.
+- The evidence review, progressive loading, live refresh, failure-triage and storage-maintenance work from 0.3.33 remains available when opted in or through its existing CLI and classic paths.
+
+[Rust 0.3.34 release notes](docs/releases/rust-0.3.34.html)
+
 ## Rust 0.3.33 — decision-first Home
 
 - The cockpit opens on a decision-first Home built from retained local evidence: **Needs a response** leads with recorded requests, **While away** compares changes against your last deliberate review baseline, and **Enter** opens a review with the plain-language status, reason, recorded time, recovery, missing cause, recommended check and one safe next action. Exact owner rows keep workers separate; `#` reveals technical provenance only when requested.

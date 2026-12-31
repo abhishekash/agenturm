@@ -631,6 +631,7 @@ def isolated_environment(work_root, fixture_root):
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_RUNTIME_DIR": str(runtime),
+        "AGENTURM_DECISION_HOME": "1",
     }
 
 
