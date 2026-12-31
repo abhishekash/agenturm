@@ -336,19 +336,26 @@ fn mcp_call(item: &Value, result: &str) -> Option<McpCall> {
     })
 }
 
+fn valid_edit_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
+}
+
 fn file_edit(item: &Value) -> Option<FileEdit> {
     let changes = item.get("changes")?.as_object()?;
     if !(1..=FileEdit::MAX_CHANGES).contains(&changes.len()) {
         return None;
     }
     let mut summary = FileEdit::default();
-    for change in changes.values() {
+    for (path, change) in changes {
+        if !valid_edit_path(path) {
+            return None;
+        }
         match change.get("type")?.as_str()? {
             "add" => summary.added += 1,
             "delete" => summary.deleted += 1,
             "update" => match change.get("move_path") {
                 None | Some(Value::Null) => summary.updated += 1,
-                Some(Value::String(path)) if !path.is_empty() => summary.moved += 1,
+                Some(Value::String(move_path)) if valid_edit_path(move_path) => summary.moved += 1,
                 _ => return None,
             },
             _ => return None,
@@ -1058,6 +1065,82 @@ mod tests {
 
     fn translate(payload: Value, context: &Context) -> (Vec<Value>, Context) {
         translate_line(&row("event_msg", payload), context, "generation", 10).unwrap()
+    }
+
+    #[test]
+    fn file_change_requires_exact_success_and_valid_edit_paths() {
+        let context =
+            header_identity(br#"{"type":"session_meta","payload":{"id":"thread-1"}}"#).unwrap();
+        let event = |item: Value| {
+            translate(
+                json!({"type":"item_completed","turn_id":"turn-1","item":item}),
+                &context,
+            )
+            .0
+        };
+        let valid = json!({
+            "type":"FileChange","id":"op-1","status":"completed",
+            "changes":{
+                "/fixture/a.rs":{"type":"update","diff":"@@ -1 +1 @@\n-old\n+new"},
+                "/fixture/b.rs":{"type":"add","content":"private content"},
+                "/fixture/c.rs":{"type":"delete"},
+                "/fixture/d.rs":{"type":"update","move_path":"/fixture/e.rs"}
+            }
+        });
+        let facts = event(valid.clone());
+        let edit = facts
+            .iter()
+            .find(|fact| fact["kind"] == "file_edit")
+            .unwrap();
+        assert_eq!(
+            edit["payload"],
+            json!({"added":1,"updated":1,"deleted":1,"moved":1})
+        );
+        // Failed/denied FileChange items emit a tool fact but no edit report.
+        for status in ["failed", "error", "denied"] {
+            let mut item = valid.clone();
+            item["status"] = json!(status);
+            let facts = event(item);
+            assert!(
+                facts.iter().all(|fact| fact["kind"] != "file_edit"),
+                "{status}"
+            );
+            assert!(facts.iter().any(|fact| fact["kind"] == "tool"));
+        }
+        // Malformed paths or empty changes withhold the report without
+        // failing the line, and read tools never become file edits.
+        for item in [
+            json!({"type":"FileChange","id":"op-2","status":"completed","changes":{}}),
+            json!({"type":"FileChange","id":"op-2","status":"completed",
+                "changes":{"bad\npath":{"type":"update"}}}),
+            json!({"type":"FileChange","id":"op-2","status":"completed",
+                "changes":{"/a":{"type":"update","move_path":""}}}),
+            json!({"type":"FileChange","id":"op-2","status":"completed",
+                "changes":{"/a":{"type":"rename"}}}),
+        ] {
+            let facts = event(item);
+            assert!(facts.iter().all(|fact| fact["kind"] != "file_edit"));
+        }
+        let read = facts_for_tool(&context, "read_file", "op-read");
+        assert!(read.iter().all(|fact| fact["kind"] != "file_edit"));
+        assert!(
+            read.iter()
+                .any(|fact| fact["payload"]["category"] == "file")
+        );
+    }
+
+    fn facts_for_tool(context: &Context, name: &str, call: &str) -> Vec<Value> {
+        translate_line(
+            &row(
+                "response_item",
+                json!({"type":"function_call","name":name,"call_id":call,"arguments":"{}"}),
+            ),
+            context,
+            "generation",
+            10,
+        )
+        .unwrap()
+        .0
     }
 
     #[test]

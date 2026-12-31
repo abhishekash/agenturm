@@ -719,6 +719,21 @@ fn inline_tool_facts(
     Ok(facts)
 }
 
+/// Narrow path validation before a patch part becomes a count/digest fact.
+/// Native paths outside the content-detail path bound are withheld with the
+/// rest of the malformed patch rather than reported as valid targets.
+fn valid_patch_paths(raw: &Value) -> bool {
+    raw.get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files.iter().all(|file| {
+                file.as_str().is_some_and(|path| {
+                    !path.is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
+                })
+            })
+        })
+}
+
 /// Emits one bounded `file_change` fact per native patch part attached to the
 /// assistant message in the caller's scope. The newer native `part` table
 /// records per-message patch evidence as an edited-path list plus a producer
@@ -768,6 +783,9 @@ fn patch_part_facts(
                 continue;
             }
         };
+        if !valid_patch_paths(&raw) {
+            continue;
+        }
         let Some(change) = opencode_patch_change(&raw) else {
             continue;
         };
@@ -2092,6 +2110,7 @@ mod tests {
                 ('prt_empty','msg_asst','s',0,0,'{\"type\":\"patch\",\"files\":[],\"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}'),
                 ('prt_badhash','msg_asst','s',0,0,'{\"type\":\"patch\",\"files\":[\"/a\"],\"hash\":\"not-a-digest\"}'),
                 ('prt_nofile','msg_asst','s',0,0,'{\"type\":\"patch\",\"files\":[\"/a\",123],\"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}'),
+                ('prt_ctrl','msg_asst','s',0,0,'{\"type\":\"patch\",\"files\":[\"/a\\nb\"],\"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}'),
                 ('prt_ok','msg_asst','s',0,0,'{\"type\":\"patch\",\"files\":[\"/a\"],\"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}');",
         )
         .unwrap();
@@ -2119,6 +2138,17 @@ mod tests {
         assert_eq!(facts[0]["payload"]["files"], 1);
         let wire = serde_json::to_string(&facts).unwrap();
         assert!(!wire.contains("/a"));
+    }
+
+    #[test]
+    fn patch_path_validation_rejects_control_and_oversized_paths() {
+        assert!(valid_patch_paths(&json!({"files":["/a","/b"]})));
+        assert!(!valid_patch_paths(&json!({"files":["/a\nb"]})));
+        assert!(!valid_patch_paths(
+            &json!({"files":[format!("/{}", "x".repeat(512))]})
+        ));
+        assert!(!valid_patch_paths(&json!({"files":[123]})));
+        assert!(!valid_patch_paths(&json!({})));
     }
 
     #[test]

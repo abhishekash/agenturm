@@ -899,6 +899,59 @@ mod tests {
     }
 
     #[test]
+    fn file_change_reports_only_complete_write_and_edit_targets_without_private_content() {
+        let context = Context {
+            session_id: "pi-1".into(),
+            turn_id: "turn-1".into(),
+            ..Context::default()
+        };
+        let row = |name: &str, arguments: Value| {
+            translate_line(
+                json!({"type":"message","id":"a","timestamp":"2026-10-24T12:00:00Z",
+                "message":{"role":"assistant","content":[
+                    {"type":"toolCall","id":"call-1","name":name,"arguments":arguments}
+                ]}})
+                .to_string()
+                .as_bytes(),
+                &context,
+                "file",
+                4,
+            )
+            .unwrap()
+            .0
+        };
+        let read = row("read", json!({"path":"/fixture/read.rs"}));
+        assert!(read.iter().all(|fact| fact["kind"] != "file_change"));
+        let write = row(
+            "write",
+            json!({"path":"/fixture/write.rs","content":"private content"}),
+        );
+        let change = write
+            .iter()
+            .find(|fact| fact["kind"] == "file_change")
+            .unwrap();
+        assert_eq!(change["payload"]["files"], 1);
+        assert_eq!(change["payload"]["digest"].as_str().unwrap().len(), 64);
+        assert!(!serde_json::to_string(&write).unwrap().contains("fixture"));
+        assert!(!serde_json::to_string(&write).unwrap().contains("private"));
+        let edit = row(
+            "edit",
+            json!({"path":"/fixture/edit.rs","oldText":"old private","newText":"new private"}),
+        );
+        assert!(edit.iter().any(|fact| fact["kind"] == "file_change"));
+        for malformed in [
+            json!({"path":"/fixture/a.rs"}),
+            json!({"path":"","content":"private"}),
+            json!({"path":"bad\npath","content":"private"}),
+            json!({"content":"private"}),
+        ] {
+            let facts = row("write", malformed);
+            assert!(facts.iter().all(|fact| fact["kind"] != "file_change"));
+            assert!(facts.iter().any(|fact| fact["kind"] == "tool"));
+        }
+    }
+
+    #[test]
     fn explicit_pi_session_and_worker_ids_remain_distinct() {
         let context = header_identity(
             br#"{"type":"session","id":"file-id","sessionId":"session-1","agentId":"worker-1"}"#,
