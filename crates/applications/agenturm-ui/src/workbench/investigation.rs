@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
+use std::collections::BTreeSet;
 
 pub const MAX_INVESTIGATION_QUERY_BYTES: usize = 4096;
 
@@ -82,6 +83,7 @@ pub struct LocalHistoryFile {
     pub version: [u8; 32],
 }
 
+#[derive(Clone)]
 pub struct InvestigationMatch {
     pub position: ObservationPosition,
     pub session: Option<String>,
@@ -94,6 +96,31 @@ pub struct InvestigationMatch {
     pub source_reference: Option<String>,
 }
 
+/// Recovery state attached to one recorded failure occurrence from exact
+/// incident grouping. Missing incident metadata stays `NotTracked`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // NotTracked is the honest fallback when O wiring has no incident row.
+pub enum FailureRecoveryState {
+    Unresolved,
+    Recovered,
+    NotTracked,
+}
+
+/// Exact incident presentation bound to a failure row position. The UI only
+/// displays causes supplied by the incident projection; a missing cause stays
+/// absent instead of being inferred.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailureIncidentView {
+    /// Opaque grouping key used only to avoid repeating one incident's cause
+    /// across linked signal rows; never rendered.
+    pub incident_id: String,
+    pub position: ObservationPosition,
+    pub state: FailureRecoveryState,
+    pub operation: String,
+    pub causes: Vec<String>,
+    pub recovered_at_unix_ns: Option<u64>,
+}
+
 pub struct InvestigationPage {
     pub rows: Vec<InvestigationMatch>,
     pub history_identity: Option<String>,
@@ -103,6 +130,8 @@ pub struct InvestigationPage {
     pub unavailable: usize,
     pub next_cursor: Option<String>,
     pub failure_mode: Option<RetainedFindingMode>,
+    /// Incident recovery/cause rows aligned by exact failure position.
+    pub failure_incidents: Vec<FailureIncidentView>,
 }
 
 pub(crate) enum InvestigationInput {
@@ -139,6 +168,7 @@ pub(crate) struct Investigation {
     advancing: bool,
     selection: ListState,
     references: Option<u16>,
+    failure_incidents: Vec<FailureIncidentView>,
 }
 
 const MAX_PREVIOUS_PAGES: usize = 4;
@@ -166,6 +196,7 @@ impl Investigation {
             advancing: false,
             selection: ListState::default(),
             references: None,
+            failure_incidents: Vec::new(),
         }
     }
 
@@ -259,6 +290,22 @@ impl Investigation {
 
     pub fn initial_failure_read(&self) -> Option<Box<InvestigationRead>> {
         (self.recorded_failures && !self.needs_worker_turn()).then(|| self.request(None))
+    }
+
+    /// Bind exact failure incident recovery/cause metadata from the app
+    /// projection. Entries only match rows at the exact observation position.
+    #[allow(dead_code)] // Wired by the app investigation projection request.
+    pub fn apply_failure_incidents(&mut self, incidents: Vec<FailureIncidentView>) {
+        self.failure_incidents = incidents;
+    }
+
+    fn failure_incident_for_position(
+        &self,
+        position: &ObservationPosition,
+    ) -> Option<&FailureIncidentView> {
+        self.failure_incidents
+            .iter()
+            .find(|incident| &incident.position == position)
     }
 
     pub fn apply(&mut self, page: InvestigationPage) {
@@ -487,7 +534,8 @@ impl Investigation {
         if let Some(scroll) = self.references
             && let Some(row) = self.selected_row()
         {
-            let max_scroll = draw_references(frame, row, labels, scroll);
+            let incident = self.failure_incident_for_position(&row.position);
+            let max_scroll = draw_references(frame, row, incident, labels, scroll);
             self.references = Some(scroll.min(max_scroll));
             return;
         }
@@ -617,47 +665,166 @@ impl Investigation {
             );
             return;
         }
-        // This is the source-search editor itself, not metadata or a capture.
-        let query = if kind.is_private() {
-            crate::components::field("Query", &self.query, kind.hint(), true, area.width)
+        // Recorded failures lead with scope and the latest failed action; no
+        // category lecture or introductory Enter step.
+        let header_lines = if kind == InvestigationKind::Failures {
+            let latest = self.page.as_ref().and_then(|page| {
+                page.rows
+                    .iter()
+                    .max_by_key(|row| row.position.observed_at_unix_ns)
+            });
+            let (latest_line, incident_line) = if let Some(row) = latest {
+                let action = self
+                    .failure_incident_for_position(&row.position)
+                    .map(|incident| incident.operation.as_str())
+                    .filter(|operation| !operation.is_empty())
+                    .or(row.action.as_deref())
+                    .map(visible_text);
+                let action = action
+                    .map(|action| format!(" · {action}"))
+                    .unwrap_or_default();
+                let latest_line = format!(
+                    "Latest  {}{action} · {}",
+                    visible_text(row.label),
+                    time_format::timestamp(row.position.observed_at_unix_ns)
+                );
+                let incident_line = self
+                    .failure_incident_for_position(&row.position)
+                    .map(failure_incident_line)
+                    .unwrap_or_default();
+                (latest_line, incident_line)
+            } else if loading {
+                ("Latest  Searching retained failures…".into(), String::new())
+            } else {
+                (
+                    "No recorded failure on this loaded page".into(),
+                    String::new(),
+                )
+            };
+            vec![
+                Line::styled(
+                    if self.recorded_failures {
+                        crate::keymap::RECORDED_FAILURES_LABEL
+                    } else {
+                        "Recorded failures"
+                    },
+                    heading_style(),
+                ),
+                Line::from(scope),
+                Line::styled(latest_line, label_style()),
+                Line::styled(incident_line, theme::muted()),
+            ]
         } else {
-            Line::styled(kind.hint(), label_style())
-        };
-        frame.render_widget(
-            Paragraph::new(vec![
+            let query = if kind.is_private() {
+                crate::components::field("Query", &self.query, kind.hint(), true, area.width)
+            } else {
+                Line::styled(kind.hint(), label_style())
+            };
+            vec![
                 Line::styled("Investigate retained history", heading_style()),
-                if self.recorded_failures {
-                    Line::styled(crate::keymap::RECORDED_FAILURES_LABEL, heading_style())
-                } else {
-                    Line::from(vec![
-                        Span::styled(kind.label(), heading_style()),
-                        Span::raw("  ·  Tab mode"),
-                    ])
-                },
+                Line::from(vec![
+                    Span::styled(kind.label(), heading_style()),
+                    Span::raw("  ·  Tab mode"),
+                ]),
                 Line::from(scope),
                 query,
-            ])
-            .style(surface(theme::palette().surface)),
+            ]
+        };
+        frame.render_widget(
+            Paragraph::new(header_lines).style(surface(theme::palette().surface)),
             header,
         );
+        let failure_mode = kind == InvestigationKind::Failures;
+        let mut seen_incidents = BTreeSet::new();
         let items = self
             .page
             .iter()
             .flat_map(|page| page.rows.iter())
             .map(|row| {
                 let (task, runtime) = row.owner(labels);
-                ListItem::new(vec![
-                    Line::from(format!("{} · {}", row.label, row.action_text())),
+                if !failure_mode {
+                    return ListItem::new(vec![
+                        Line::from(format!("{} · {}", row.label, row.action_text())),
+                        Line::styled(
+                            format!(
+                                "{} · {}",
+                                visible_text(&runtime),
+                                time_format::timestamp(row.position.observed_at_unix_ns)
+                            ),
+                            label_style(),
+                        ),
+                        Line::from(visible_text(task)),
+                    ]);
+                }
+                let incident = self.failure_incident_for_position(&row.position);
+                let action = row
+                    .action
+                    .as_deref()
+                    .filter(|action| !action.is_empty())
+                    .map(visible_text)
+                    .or_else(|| {
+                        incident
+                            .map(|incident| visible_text(&incident.operation))
+                            .filter(|operation| !operation.is_empty())
+                    });
+                let first = action.map_or_else(
+                    || visible_text(row.label),
+                    |action| format!("{} · {action}", visible_text(row.label)),
+                );
+                let recovery = match incident.map(|incident| incident.state) {
+                    Some(FailureRecoveryState::Recovered) => " · Recovered",
+                    Some(FailureRecoveryState::Unresolved) => " · Unresolved",
+                    _ => "",
+                };
+                let mut lines = vec![
+                    Line::from(first),
                     Line::styled(
                         format!(
-                            "{} · {}",
+                            "{} · {}{recovery}",
                             visible_text(&runtime),
                             time_format::timestamp(row.position.observed_at_unix_ns)
                         ),
                         label_style(),
                     ),
                     Line::from(visible_text(task)),
-                ])
+                ];
+                if let Some(incident) = incident
+                    && seen_incidents.insert(incident.incident_id.clone())
+                {
+                    if !incident.causes.is_empty() {
+                        lines.push(Line::styled(
+                            format!(
+                                "Cause  {}",
+                                incident
+                                    .causes
+                                    .iter()
+                                    .map(|cause| visible_text(cause))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            ),
+                            label_style(),
+                        ));
+                    }
+                    if incident.state == FailureRecoveryState::Recovered {
+                        let recovered_at = incident
+                            .recovered_at_unix_ns
+                            .filter(|time| *time != 0)
+                            .map(|time| format!(" · {}", time_format::timestamp(time)))
+                            .unwrap_or_default();
+                        lines.push(Line::styled(
+                            format!(
+                                "Recovered  later comparable pass in the same scope{recovered_at}"
+                            ),
+                            label_style(),
+                        ));
+                    } else if incident.state == FailureRecoveryState::Unresolved {
+                        lines.push(Line::styled(
+                            "Unresolved  no later comparable pass in this scope",
+                            label_style(),
+                        ));
+                    }
+                }
+                ListItem::new(lines)
             });
         let block = panel(" Evidence metadata ");
         let inner = block.inner(body);
@@ -684,6 +851,7 @@ impl Investigation {
                         "No failures on this page. Observation scan exhausted."
                     }
                     Some(_) => "No matches on this bounded page.",
+                    None if failure_mode => "No failure results loaded.",
                     None => "Press Enter to search.",
                 }
             };
@@ -753,6 +921,8 @@ impl Investigation {
             .is_some_and(|row| row.source_reference.is_some())
         {
             "Enter open source"
+        } else if self.kind == InvestigationKind::Failures {
+            ""
         } else {
             "Enter search"
         };
@@ -761,7 +931,15 @@ impl Investigation {
             (true, false) => " · # refs",
             (false, _) => "",
         };
-        let keys = format!("{enter}{references}{scope_hint}{paging} · Esc back");
+        let mut key_parts = Vec::new();
+        for part in [enter, references, scope_hint, paging.as_str()] {
+            let part = part.trim_start_matches(" · ").trim();
+            if !part.is_empty() {
+                key_parts.push(part.to_owned());
+            }
+        }
+        key_parts.push("Esc back".into());
+        let keys = key_parts.join(" · ");
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(status, crate::theme::muted()),
@@ -790,9 +968,42 @@ impl InvestigationMatch {
     }
 }
 
+fn failure_incident_line(incident: &FailureIncidentView) -> String {
+    let mut parts = Vec::new();
+    match incident.state {
+        FailureRecoveryState::Recovered => {
+            let recovered_at = incident
+                .recovered_at_unix_ns
+                .filter(|time| *time != 0)
+                .map(|time| format!(" · {}", time_format::timestamp(time)))
+                .unwrap_or_default();
+            parts.push(format!(
+                "Recovery  Recovered by later comparable pass{recovered_at}"
+            ));
+        }
+        FailureRecoveryState::Unresolved => {
+            parts.push("Recovery  Unresolved · no later comparable pass recorded".into());
+        }
+        FailureRecoveryState::NotTracked => {}
+    }
+    if !incident.causes.is_empty() {
+        parts.push(format!(
+            "Cause  {}",
+            incident
+                .causes
+                .iter()
+                .map(|cause| visible_text(cause))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
+    parts.join(" · ")
+}
+
 fn draw_references(
     frame: &mut Frame,
     row: &InvestigationMatch,
+    incident: Option<&FailureIncidentView>,
     labels: &CatalogLabels,
     scroll: u16,
 ) -> u16 {
@@ -823,6 +1034,35 @@ fn draw_references(
         ("Operation", row.operation.as_deref()),
     ] {
         fields.extend(value.map(|value| (label, visible_text(value))));
+    }
+    if let Some(incident) = incident {
+        if row.operation.is_none() && !incident.operation.is_empty() {
+            fields.push(("Incident operation", visible_text(&incident.operation)));
+        }
+        if !incident.causes.is_empty() {
+            fields.push((
+                "Causes",
+                incident
+                    .causes
+                    .iter()
+                    .map(|cause| visible_text(cause))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ));
+        }
+        match incident.state {
+            FailureRecoveryState::Recovered => {
+                fields.push(("Recovery", "Recovered by later comparable pass".into()));
+                if let Some(time) = incident.recovered_at_unix_ns.filter(|time| *time != 0) {
+                    fields.push(("Recovered at", time_format::timestamp(time)));
+                }
+            }
+            FailureRecoveryState::Unresolved => fields.push((
+                "Recovery",
+                "Unresolved · no later comparable pass recorded".into(),
+            )),
+            FailureRecoveryState::NotTracked => {}
+        }
     }
     let lines: Vec<_> = fields
         .into_iter()
@@ -883,6 +1123,7 @@ mod tests {
             unavailable: 0,
             next_cursor: next.map(str::to_owned),
             failure_mode: None,
+            failure_incidents: Vec::new(),
         }
     }
 
@@ -1231,5 +1472,224 @@ mod tests {
             investigation.key(key(KeyCode::Esc), false),
             InvestigationInput::Close
         ));
+    }
+
+    fn failure_row(
+        event: &str,
+        at: u64,
+        label: &'static str,
+        action: Option<&str>,
+        source_ref: Option<&str>,
+    ) -> InvestigationMatch {
+        InvestigationMatch {
+            position: ObservationPosition {
+                observed_at_unix_ns: at,
+                harness_id: "harness.fixture".into(),
+                event_id: event.into(),
+                revision: 0,
+                snapshot_id: 0.into(),
+            },
+            session: Some("session".into()),
+            turn: Some("turn".into()),
+            worker: Some("worker".into()),
+            operation: Some(format!("{event}-op")),
+            label,
+            action: action.map(str::to_owned),
+            source_reference: source_ref.map(str::to_owned),
+        }
+    }
+
+    fn incident_view(
+        incident_id: &str,
+        row: &InvestigationMatch,
+        state: FailureRecoveryState,
+        operation: &str,
+        causes: &[&str],
+        recovered_at_unix_ns: Option<u64>,
+    ) -> FailureIncidentView {
+        FailureIncidentView {
+            incident_id: incident_id.into(),
+            position: row.position.clone(),
+            state,
+            operation: operation.into(),
+            causes: causes.iter().map(|cause| (*cause).to_owned()).collect(),
+            recovered_at_unix_ns,
+        }
+    }
+
+    #[test]
+    fn investigation_failure_screen_opens_latest_failure_in_two_actions_with_scope_operation_time_and_cause()
+     {
+        let mut investigation = Investigation::recorded_failures(
+            WorkAnchor {
+                source: "harness.fixture".into(),
+                session: "session".into(),
+                turn: None,
+                worker: None,
+            },
+            Some("history".into()),
+            0.into(),
+            None,
+        );
+        let Some(read) = investigation.initial_failure_read() else {
+            panic!("N opens recent failures without an introductory Enter step");
+        };
+        assert_eq!(read.kind, InvestigationKind::Failures);
+        let older = failure_row(
+            "older-failure",
+            10,
+            "Tool failed",
+            Some("shell"),
+            Some("ref-old"),
+        );
+        let latest = failure_row(
+            "latest-failure",
+            20,
+            "Check failed",
+            Some("test"),
+            Some("ref-new"),
+        );
+        investigation.apply(InvestigationPage {
+            rows: vec![latest.clone(), older],
+            history_identity: Some("history".into()),
+            snapshot_id: 0.into(),
+            inspected: 5,
+            verified: None,
+            unavailable: 0,
+            next_cursor: None,
+            failure_mode: None,
+            failure_incidents: Vec::new(),
+        });
+        investigation.apply_failure_incidents(vec![incident_view(
+            "incident-latest",
+            &latest,
+            FailureRecoveryState::Unresolved,
+            "Check · test",
+            &["Check test failed"],
+            None,
+        )]);
+        for (width, height) in [(80, 24), (60, 18), (120, 36)] {
+            let text = screen(&mut investigation, width, height);
+            for marker in [
+                "Recorded failures",
+                "Latest  Check failed · Check · test · ",
+                "Recovery  Unresolved · no later comparable pass recorded",
+                "Cause  Check test failed",
+                "Check failed · test",
+            ] {
+                assert!(text.contains(marker), "{width}x{height}: {marker}\n{text}");
+            }
+            if width >= 80 {
+                assert!(text.contains("· Unresolved"), "{width}x{height}: {text}");
+            }
+            assert!(!text.contains("Press Enter to search"), "{text}");
+            assert!(!text.contains("Reported lifecycle, tool, MCP"), "{text}");
+            assert!(!text.contains("Action not reported"), "{text}");
+        }
+        assert!(matches!(
+            investigation.key(key(KeyCode::Enter), false),
+            InvestigationInput::Reveal { reference, .. } if reference == "ref-new"
+        ));
+    }
+
+    #[test]
+    fn investigation_failure_rows_surface_recovered_and_unresolved_without_invented_cause() {
+        let recovered_row =
+            failure_row("recovered-failure", 10, "Tool failed", Some("shell"), None);
+        let unresolved_row =
+            failure_row("unresolved-failure", 20, "Check failed", Some("test"), None);
+        let mut investigation = Investigation::recorded_failures(
+            WorkAnchor {
+                source: "harness.fixture".into(),
+                session: "session".into(),
+                turn: Some("turn".into()),
+                worker: Some("worker".into()),
+            },
+            Some("history".into()),
+            0.into(),
+            None,
+        );
+        investigation.apply(InvestigationPage {
+            rows: vec![unresolved_row.clone(), recovered_row.clone()],
+            history_identity: Some("history".into()),
+            snapshot_id: 0.into(),
+            inspected: 2,
+            verified: None,
+            unavailable: 0,
+            next_cursor: None,
+            failure_mode: None,
+            failure_incidents: Vec::new(),
+        });
+        investigation.apply_failure_incidents(vec![
+            incident_view(
+                "incident-recovered",
+                &recovered_row,
+                FailureRecoveryState::Recovered,
+                "Shell command",
+                &["Shell command failed"],
+                Some(30),
+            ),
+            incident_view(
+                "incident-unresolved",
+                &unresolved_row,
+                FailureRecoveryState::Unresolved,
+                "Check · test",
+                &[],
+                None,
+            ),
+        ]);
+        let text = screen(&mut investigation, 120, 36);
+        for marker in [
+            "Recovered  later comparable pass in the same scope",
+            "Unresolved  no later comparable pass in this scope",
+            "Cause  Shell command failed",
+        ] {
+            assert!(text.contains(marker), "{marker}\n{text}");
+        }
+        assert_eq!(text.match_indices("Recovery  ").count(), 1);
+
+        // The unresolved failure has no recorded cause, so no Cause line is
+        // invented for it when shown alone.
+        investigation.apply(InvestigationPage {
+            rows: vec![unresolved_row.clone()],
+            history_identity: Some("history".into()),
+            snapshot_id: 0.into(),
+            inspected: 1,
+            verified: None,
+            unavailable: 0,
+            next_cursor: None,
+            failure_mode: None,
+            failure_incidents: Vec::new(),
+        });
+        let unresolved_only = screen(&mut investigation, 100, 26);
+        assert!(unresolved_only.contains("Unresolved  no later comparable pass in this scope"));
+        assert!(!unresolved_only.contains("Cause  "), "{unresolved_only}");
+    }
+
+    #[test]
+    fn investigation_incident_metadata_binds_only_the_exact_position() {
+        let mut investigation = Investigation::new(
+            None,
+            Some("history".into()),
+            Some(0.into()),
+            InvestigationKind::Failures,
+        );
+        let row = failure_row("failure-a", 20, "Check failed", Some("test"), Some("ref"));
+        investigation.apply(page(&["failure-a"], None));
+        let mut mismatched = incident_view(
+            "other",
+            &row,
+            FailureRecoveryState::Recovered,
+            "Check · test",
+            &["Hidden"],
+            Some(30),
+        );
+        mismatched.position.revision = 3;
+        investigation.apply_failure_incidents(vec![mismatched]);
+        investigation.selection = ListState::default().with_selected(Some(0));
+        let text = screen(&mut investigation, 80, 24);
+        assert!(!text.contains("Recovered"), "{text}");
+        assert!(!text.contains("Hidden"), "{text}");
+        assert!(!text.contains("Unresolved"), "{text}");
     }
 }

@@ -3,8 +3,8 @@
 use super::super::history::{HISTORY_CHANGED, SELECTED_HISTORY_CHANGED, validate_failure_history};
 use super::*;
 use agenturm_ui::{
-    InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead, PromptDelivery,
-    WorkResult,
+    FailureIncidentView, FailureRecoveryState, InvestigationKind, InvestigationMatch,
+    InvestigationPage, InvestigationRead, PromptDelivery, WorkResult,
 };
 
 fn bind_history(workspace: &Path, identity: Option<&str>) -> Result<String, String> {
@@ -99,34 +99,70 @@ pub(crate) fn failures(
     let private = identity.is_some() && store.allows_private_capture();
     let search = failures::FailureSearch::for_cockpit(request)?;
     let mut rows = Vec::new();
-    let coverage = failures::scan(&search, store, &history, |candidate| {
-        let reference = if private {
-            candidate.encoded_reference(&history)?
-        } else {
-            None
-        };
-        rows.push(match_row(
-            candidate.row,
-            position(candidate.row, candidate.snapshot_id),
-            candidate.label(),
-            reference,
-            match &candidate.row.kind {
-                ObservationKind::Tool { category, .. }
-                | ObservationKind::Check { category, .. } => Some(category.clone()),
-                ObservationKind::McpCall {
-                    server,
-                    tool,
-                    method,
-                    ..
-                } => Some(match (server, tool) {
-                    (Some(server), Some(tool)) => format!("{server} / {tool}"),
-                    _ => method.as_str().to_owned(),
-                }),
-                _ => None,
+    let mut page_observations = Vec::new();
+    let mut page_truncated = false;
+    let coverage = failures::scan(
+        &search,
+        store,
+        &history,
+        |candidate| {
+            let reference = if private {
+                candidate.encoded_reference(&history)?
+            } else {
+                None
+            };
+            rows.push(match_row(
+                candidate.row,
+                position(candidate.row, candidate.snapshot_id),
+                candidate.label(),
+                reference,
+                match &candidate.row.kind {
+                    ObservationKind::Tool { category, .. }
+                    | ObservationKind::Check { category, .. } => Some(category.clone()),
+                    ObservationKind::McpCall {
+                        server,
+                        tool,
+                        method,
+                        ..
+                    } => Some(match (server, tool) {
+                        (Some(server), Some(tool)) => format!("{server} / {tool}"),
+                        _ => method.as_str().to_owned(),
+                    }),
+                    _ => None,
+                },
+            ));
+            Ok(())
+        },
+        |observations, truncated, _snapshot| {
+            page_observations = observations.to_vec();
+            page_truncated = truncated;
+        },
+    )?;
+    let observation_refs: Vec<&Observation> = page_observations.iter().collect();
+    let incident_page = crate::session_evidence::incidents::group_incidents(
+        &observation_refs,
+        Some(coverage.snapshot_id),
+        page_truncated,
+    );
+    let failure_incidents = incident_page
+        .recent_failures(coverage.snapshot_id)
+        .into_iter()
+        .map(|failure| FailureIncidentView {
+            incident_id: failure.incident_id,
+            position: failure.position,
+            state: match failure.state {
+                agenturm_kernel::decision_incidents::IncidentState::Recovered => {
+                    FailureRecoveryState::Recovered
+                }
+                agenturm_kernel::decision_incidents::IncidentState::Unresolved => {
+                    FailureRecoveryState::Unresolved
+                }
             },
-        ));
-        Ok(())
-    })?;
+            operation: failure.operation,
+            causes: failure.causes,
+            recovered_at_unix_ns: failure.recovered_at_unix_ns,
+        })
+        .collect();
     if request.selected_history.is_some() {
         validate_failure_history(
             request.history_identity.as_deref(),
@@ -148,6 +184,7 @@ pub(crate) fn failures(
         unavailable: 0,
         next_cursor: coverage.next_cursor,
         failure_mode: Some(coverage.mode),
+        failure_incidents,
     })))
 }
 
@@ -232,6 +269,7 @@ fn search(
         unavailable: coverage.unavailable,
         next_cursor: coverage.next,
         failure_mode: None,
+        failure_incidents: Vec::new(),
     })))
 }
 

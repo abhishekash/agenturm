@@ -604,7 +604,16 @@ pub(super) fn turn_review_rows(
                 && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
         })
         .collect();
-    let review = turn_review::project(&evidence, coverage);
+    let exact_scope = ExtensionId::parse(&turn.harness_id).ok().map(|source_id| {
+        agenturm_kernel::verification_outcome::OutcomeScopeKey {
+            source_id,
+            session_id: turn.session_id.clone(),
+            worker_id: turn.worker_id.clone(),
+            turn_id: Some(turn.turn_id.clone()),
+        }
+    });
+    let review = turn_review::project_with_scope(&evidence, exact_scope.as_ref(), coverage);
+    let verification_rows = review.verification_rows();
     let mut context = Vec::new();
     if let Some(task) = task {
         context.push(metric("Task", task));
@@ -633,6 +642,7 @@ pub(super) fn turn_review_rows(
         ),
         metric("Turn observed", timestamp_at(observed)),
     ]);
+    context.extend(verification_rows);
     let spec = EvidenceSpec {
         title: "Review · exact turn",
         inspector: "Selected review evidence",

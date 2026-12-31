@@ -37,6 +37,7 @@ fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
                 unavailable: 0,
                 next_cursor: None,
                 failure_mode: None,
+                failure_incidents: Vec::new(),
             })))
         };
         let mut workspace = with_readers(

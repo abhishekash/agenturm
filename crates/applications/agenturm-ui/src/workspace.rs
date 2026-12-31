@@ -2444,6 +2444,7 @@ impl Workspace {
                 Ok(WorkspaceResponse::Work(WorkResult::Investigation(page))),
             ) => {
                 if let Some(investigation) = &mut self.investigation {
+                    investigation.apply_failure_incidents(page.failure_incidents.clone());
                     investigation.apply(*page);
                 }
             }
@@ -10915,8 +10916,7 @@ mod tests {
         assert!(!redacted.contains(body));
         assert!(!redacted.contains(reference));
         assert!(redacted.contains("Exact retained occurrence"));
-        assert!(redacted.contains("companion command"));
-        assert!(redacted.contains("capture unverified"));
+        assert!(redacted.contains("Available · press s to inspect"));
         assert!(!redacted.contains("selected-check"));
         workspace.acknowledge_redaction();
         assert!(send.join().unwrap().is_ok());
@@ -11161,6 +11161,7 @@ mod tests {
                 unavailable: 1,
                 next_cursor: Some("older-page".into()),
                 failure_mode: None,
+                failure_incidents: Vec::new(),
             }),
         ))));
         for (width, height) in [(120, 32), (60, 18)] {
@@ -11305,7 +11306,7 @@ mod tests {
                 }
                 press(&mut workspace, &sender, KeyCode::Char('s'));
                 let screen = workspace_text(&mut workspace, 80, 24);
-                assert!(screen.contains("Investigate retained history"), "{screen}");
+                assert!(screen.contains("Recorded failures"), "{screen}");
                 assert!(!screen.contains("s scope"), "{screen}");
                 assert!(!screen.contains("All authorized sources"), "{screen}");
                 press(&mut workspace, &sender, KeyCode::Enter);
@@ -16518,10 +16519,7 @@ mod tests {
             Some(crate::FINDING_PERMISSION_REQUIRED)
         );
         let screen = workspace_text(&mut workspace, 120, 24);
-        assert!(
-            screen.contains("Source route  Permission required"),
-            "{screen}"
-        );
+        assert!(screen.contains("Evidence  Permission required"), "{screen}");
         assert!(!screen.contains("s · command source"), "{screen}");
     }
 }

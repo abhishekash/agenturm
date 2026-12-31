@@ -670,39 +670,78 @@ pub(crate) struct ReviewCompositionPreview {
 }
 
 #[allow(dead_code)] // Wired to the review retention command by the central patch request.
-fn composition_scope(scope: ReviewScope<'_>, snapshot_id: ReadSnapshot) -> String {
-    let turn = scope.turn_id.map_or_else(
-        || "All recorded turns".into(),
-        |turn| json!(turn).to_string(),
-    );
-    let worker = scope.worker_id.map_or_else(
-        || {
+fn human_composition_scope(scope: ReviewScope<'_>) -> String {
+    let target = match (scope.turn_id, scope.worker_id) {
+        (Some(_), Some(_)) => "Exact recorded turn · one worker",
+        (Some(_), None) => "Exact recorded turn · workerless",
+        (None, Some(_)) => "Selected worker",
+        (None, None) => "Whole recorded session · all recorded workers",
+    };
+    let mut parts = vec![target.to_owned()];
+    if scope.trace_id.is_some() {
+        parts.push("linked trace".into());
+    }
+    parts.push(if scope.historical {
+        "Historical records".into()
+    } else {
+        "Current revisions".into()
+    });
+    parts.push("loaded page excerpts".into());
+    parts.join(" · ")
+}
+
+/// Exact source/session/turn/worker/receipt identity for the technical
+/// references view and exported receipt metadata. Never shown in the default
+/// inclusion preview.
+#[allow(dead_code)] // Wired to the review retention command by the central patch request.
+pub(crate) fn technical_references(
+    composition: &ReviewComposition<'_>,
+) -> Vec<(&'static str, String)> {
+    let scope = composition.scope;
+    let mut references = vec![
+        ("Source", json!(scope.harness_id).to_string()),
+        ("Session", json!(scope.session_id).to_string()),
+        ("Snapshot", composition.snapshot_id.to_string()),
+        (
+            "Coverage",
+            if scope.historical {
+                "Historical records".into()
+            } else {
+                "Current revisions".into()
+            },
+        ),
+    ];
+    if let Some(turn) = scope.turn_id {
+        references.push(("Turn", json!(turn).to_string()));
+    }
+    if let Some(worker) = scope.worker_id {
+        references.push(("Worker", json!(worker).to_string()));
+    } else {
+        references.push((
+            "Worker",
             if scope.turn_id.is_none() {
                 "All recorded workers".into()
             } else {
                 "Workerless".into()
-            }
-        },
-        |worker| json!(worker).to_string(),
-    );
-    let trace = scope
-        .trace_id
-        .map_or_else(|| "None".into(), |trace| json!(trace).to_string());
-    format!(
-        "Source {} · Session {} · Turn {turn} · Worker {worker} · Trace {trace} · Snapshot {snapshot_id} · Coverage {}",
-        json!(scope.harness_id),
-        json!(scope.session_id),
-        if scope.historical {
-            "Historical records"
-        } else {
-            "Current revisions"
-        }
-    )
+            },
+        ));
+    }
+    if let Some(trace) = scope.trace_id {
+        references.push(("Trace", json!(trace).to_string()));
+    }
+    if let Some(receipt) = composition.receipt_id {
+        references.push(("Receipt", json!(receipt).to_string()));
+    }
+    references
 }
 
 #[allow(dead_code)] // Wired to the review retention command by the central patch request.
-fn compose(composition: &ReviewComposition<'_>, heading: &str) -> ReviewCompositionPreview {
-    let scope = composition_scope(composition.scope, composition.snapshot_id);
+fn compose(
+    composition: &ReviewComposition<'_>,
+    heading: &str,
+    include_references: bool,
+) -> ReviewCompositionPreview {
+    let scope = human_composition_scope(composition.scope);
     let mut included_excerpts = Vec::new();
     let mut omitted_revoked = 0;
     let mut omitted_unacknowledged = 0;
@@ -725,13 +764,7 @@ fn compose(composition: &ReviewComposition<'_>, heading: &str) -> ReviewComposit
         included_excerpts.push(excerpt.clone());
     }
     let mut text = format!("{heading}\nScope  {scope}\n");
-    text.push_str(
-        "Redaction  Explicit selection only · protected text requires acknowledgment · revoked protected excerpts are omitted\n",
-    );
-    match composition.receipt_id {
-        Some(receipt) => text.push_str(&format!("Receipt  {}\n", json!(receipt))),
-        None => text.push_str("Receipt  Not recorded\n"),
-    }
+    text.push_str("Redaction  Explicit selection only · protected text requires acknowledgment · revoked protected excerpts are omitted\n");
     let note = composition.note.map(str::trim).unwrap_or_default();
     text.push_str("Review note\n");
     if note.is_empty() {
@@ -771,6 +804,12 @@ fn compose(composition: &ReviewComposition<'_>, heading: &str) -> ReviewComposit
             text.push_str(&format!("Not selected {omitted_unselected} excerpt(s)\n"));
         }
     }
+    if include_references {
+        text.push_str("References\n");
+        for (label, value) in technical_references(composition) {
+            text.push_str(&format!("{label}  {value}\n"));
+        }
+    }
     ReviewCompositionPreview {
         scope,
         included_excerpts,
@@ -785,14 +824,14 @@ fn compose(composition: &ReviewComposition<'_>, heading: &str) -> ReviewComposit
 /// hidden protected text. Unselected excerpts are never included.
 #[allow(dead_code)] // Wired to the review retention command by the central patch request.
 pub(crate) fn preview_composition(composition: &ReviewComposition<'_>) -> ReviewCompositionPreview {
-    compose(composition, "Review inclusion preview")
+    compose(composition, "Review inclusion preview", false)
 }
 
 /// Recompute the saved/exported receipt text from current authorization.
 /// Revoking a protected excerpt before export removes it from this output.
 #[allow(dead_code)] // Wired to the review retention command by the central patch request.
 pub(crate) fn export_composition(composition: &ReviewComposition<'_>) -> String {
-    compose(composition, "Review receipt · retained selection").text
+    compose(composition, "Review receipt · retained selection", true).text
 }
 
 #[cfg(test)]
@@ -1144,9 +1183,8 @@ mod tests {
         };
         let preview = preview_composition(&composition);
         for marker in [
-            "Scope  Source \"harness.codex\" · Session \"session\" · Turn \"turn\" · Worker Workerless · Trace None · Snapshot 9 · Coverage Current revisions",
+            "Scope  Exact recorded turn · workerless · Current revisions · loaded page excerpts",
             "Redaction  Explicit selection only",
-            "Receipt  \"receipt-7\"",
             "Keep the failing test and the follow-up edit.",
             "Checks passed",
             "Omitted 1 protected excerpt(s) · authorization revoked",
@@ -1157,6 +1195,35 @@ mod tests {
                 preview.text.contains(marker),
                 "missing {marker}\n{}",
                 preview.text
+            );
+        }
+        for forbidden in [
+            "harness.codex",
+            "\"session\"",
+            "\"turn\"",
+            "receipt-7",
+            "Snapshot 9",
+            "Source  ",
+        ] {
+            assert!(
+                !preview.text.contains(forbidden),
+                "default preview leaked technical identity {forbidden}\n{}",
+                preview.text
+            );
+        }
+        let technical = technical_references(&composition);
+        for (label, value) in [
+            ("Source", "\"harness.codex\""),
+            ("Session", "\"session\""),
+            ("Turn", "\"turn\""),
+            ("Snapshot", "9"),
+            ("Receipt", "\"receipt-7\""),
+        ] {
+            assert!(
+                technical
+                    .iter()
+                    .any(|(name, actual)| *name == label && actual == value),
+                "{label} {value}: {technical:?}"
             );
         }
         assert_eq!(preview.included_excerpts.len(), 1);
@@ -1216,6 +1283,12 @@ mod tests {
             redaction_acknowledged: true,
         });
         assert!(before.contains("PRIVATE-DETAIL-TEXT"), "{before}");
+        assert!(before.contains("References"), "{before}");
+        assert!(before.contains("Source  \"harness.codex\""), "{before}");
+        assert!(before.contains("Receipt  \"receipt-7\""), "{before}");
+        assert!(before.contains("References"), "{before}");
+        assert!(before.contains("Source  \"harness.codex\""), "{before}");
+        assert!(before.contains("Receipt  \"receipt-7\""), "{before}");
 
         // Revocation happens before the export is written.
         excerpts[1].authorized = false;
