@@ -9392,7 +9392,10 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 visible_text(&status)
             };
-            if workspace.message.is_some()
+            if draw_findings && workspace.message.is_none() && workspace.pending.is_none() {
+                // The findings browser owns its hint row; a second back/page
+                // legend on the blank row below only repeats the same keys.
+            } else if workspace.message.is_some()
                 || workspace.pending.is_some()
                 || status.starts_with("Loading history")
             {
