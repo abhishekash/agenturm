@@ -3858,7 +3858,12 @@ fn load_workspace_history_with_sources(
                 Some(view),
                 coverage,
             );
-            session_display::add_context(&mut snapshot, &panes.overview, &session);
+            session_display::add_context_for_view(
+                &mut snapshot,
+                &panes.overview,
+                &session,
+                view == SessionView::Overview,
+            );
             let references =
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);

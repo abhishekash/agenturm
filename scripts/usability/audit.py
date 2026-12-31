@@ -96,7 +96,7 @@ FIXED = {
     "Linked runs": [],
     "Handoff draft": [],
     "Handoff after resize": [],
-    "Inspector overview": [],
+    "Inspector overview": ["Outstanding risk", "Next inspection"],
     "Inspector details": ["Runtime", "Review"],
     "Inspector prompts": ["Enter to read"],
     "Inspector work log": ["User request"],
@@ -261,7 +261,7 @@ def replay(f, width, height, save_cells, check_fixed):
         key("\r")
         key("\x1b")
         wait("Checkout review")
-        sample("Inspector overview", "\r", "Reported edits", tab="Overview")
+        sample("Inspector overview", "\r", "Outstanding risk", "Next inspection", tab="Overview")
         sample("Inspector prompts", "\t", "Enter to read", tab="Prompts",
                absent=("Inspect the checkout", "Triage the checkout"))
         key("\r")

@@ -8,6 +8,7 @@
 //! limits behind the explicit technical references toggle. Missing values are
 //! omitted rather than rendered as "Unreported" filler.
 
+use crate::session_evidence::decision_brief::{self, CompletionBrief};
 use crate::session_evidence::summary::{
     self,
     priority::{self, PriorityKind},
@@ -127,12 +128,44 @@ pub(super) fn request_excerpt(text: Option<&str>, disclosure: RequestDisclosure)
 /// Overview post-processing for the shared inspector pane: replace repeated
 /// or filler rows with ranked recorded concerns, compact intent and only
 /// decision-relevant uncertainty.
+#[cfg(test)]
 pub(super) fn add_context(snapshot: &mut Snapshot, pane: &ExtensionId, session: &RecordedSession) {
+    add_context_for_view(snapshot, pane, session, true);
+}
+
+/// Build Overview rows for a specific session view. The completion brief is
+/// reduced only when Overview is actually shown, keeping other tabs cheap.
+pub(super) fn add_context_for_view(
+    snapshot: &mut Snapshot,
+    pane: &ExtensionId,
+    session: &RecordedSession,
+    include_brief: bool,
+) {
     let rows = {
         let evidence = scoped_evidence(snapshot, session);
         let summary = summary_for(session, &evidence, snapshot.observations_truncated);
         let latest = latest_rows(&evidence);
-        overview_rows(session, &summary, &latest, snapshot.observations_truncated)
+        let brief = if include_brief {
+            decision_brief::session_overview_owner(session, &evidence).map(|owner| {
+                decision_brief::project_session_overview_brief(
+                    &evidence,
+                    &summary,
+                    &owner,
+                    Some(snapshot.history_snapshot_id),
+                    None,
+                    snapshot.observations_truncated,
+                )
+            })
+        } else {
+            None
+        };
+        overview_rows(
+            session,
+            &summary,
+            &latest,
+            snapshot.observations_truncated,
+            brief.as_ref(),
+        )
     };
     if let Some(pane) = snapshot.panes.get_mut(pane) {
         pane.rows = rows;
@@ -219,9 +252,55 @@ fn overview_rows(
     summary: &WorkSummary,
     rows: &[&Observation],
     truncated: bool,
+    brief: Option<&CompletionBrief>,
 ) -> Vec<MetricRow> {
     let mut output = Vec::new();
     let leads = priority::rank(summary);
+    if let Some(brief) = brief {
+        // Keep only immediate action/activity leads; the completion brief now
+        // owns outcome risk, checks, recovery, freshness and next inspection.
+        for lead in &leads {
+            if matches!(
+                lead.kind,
+                PriorityKind::PendingInput | PriorityKind::ActiveOperation
+            ) {
+                output.push(MetricRow {
+                    label: lead.kind.label().into(),
+                    value: lead.row_value(),
+                });
+            }
+        }
+        output.extend(brief.overview_rows());
+        let identity = session_identity(
+            session,
+            rows,
+            truncated,
+            RequestDisclosure::NotAuthorized,
+            None,
+        );
+        output.push(MetricRow {
+            label: "Intent".into(),
+            value: identity.headline(),
+        });
+        if leads
+            .iter()
+            .any(|lead| lead.kind == PriorityKind::ActiveOperation)
+            && let Some(activity) = native_last_activity(session)
+            && !output.iter().any(|row| row.value.contains(&activity))
+        {
+            output.push(MetricRow {
+                label: "Latest step".into(),
+                value: activity,
+            });
+        }
+        if let Some(changes) = summary.reported_changes.known() {
+            output.push(MetricRow {
+                label: "Reported edits".into(),
+                value: reported_changes_overview(changes),
+            });
+        }
+        return output;
+    }
     for lead in &leads {
         output.push(MetricRow {
             label: lead.kind.label().into(),
@@ -1226,6 +1305,53 @@ mod tests {
     }
 
     #[test]
+    fn session_display_overview_completed_without_checks_is_unconfirmed() {
+        let mut session = session();
+        session.project_path = Some("/work/alpha".into());
+        session.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let snapshot_rows = vec![
+            observation(
+                "edit",
+                10_000_000_000,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 1,
+                    ..FileEdit::default()
+                }),
+            ),
+            observation(
+                "complete",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        let mut snapshot = snapshot_with(snapshot_rows);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        add_context(&mut snapshot, &overview, &session);
+        let rows = &snapshot.panes[&overview].rows;
+        assert!(
+            row_value(rows, "Outstanding risk")
+                .is_some_and(|value| value.contains("completed without a recorded check")),
+            "{rows:?}"
+        );
+        assert!(
+            row_value(rows, "Recorded checks").is_some_and(|value| value.contains("None recorded")),
+            "{rows:?}"
+        );
+        assert!(
+            row_value(rows, "Next inspection")
+                .is_some_and(|value| value.contains("record an applicable check")),
+            "{rows:?}"
+        );
+        assert!(row_value(rows, "Intent").is_some());
+        assert!(row_value(rows, "Reported edits").is_some());
+        assert!(row_value(rows, "Outcome").is_none());
+        assert!(row_value(rows, "Checks").is_none());
+    }
+
+    #[test]
     fn session_display_overview_keeps_quiet_running_run_calm() {
         let mut session = session();
         session.state = Some("running".into());
@@ -1242,9 +1368,19 @@ mod tests {
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
         add_context(&mut snapshot, &overview, &session);
         let rows = &snapshot.panes[&overview].rows;
-        assert_eq!(
-            row_value(rows, "Outcome"),
-            Some("Agent running · no current check recorded in this scope")
+        let risk = row_value(rows, "Outstanding risk").expect("risk row");
+        assert!(risk.starts_with("Unconfirmed"), "{risk}");
+        assert!(!risk.contains("Failed") && !risk.contains("Interrupted"));
+        assert!(
+            row_value(rows, "Recorded checks").is_some_and(|value| value.contains("None recorded"))
+        );
+        assert!(
+            row_value(rows, "Next inspection")
+                .is_some_and(|value| value.contains("record an applicable check"))
+        );
+        assert!(
+            row_value(rows, "Intent")
+                .is_some_and(|value| value.starts_with("alpha · Agent · started "))
         );
         assert!(row_value(rows, "Needs action").is_none());
         assert!(row_value(rows, "Failure").is_none());
