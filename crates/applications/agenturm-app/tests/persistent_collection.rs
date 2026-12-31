@@ -75,6 +75,7 @@ impl Fixture {
             .env("XDG_RUNTIME_DIR", self.0.join("xdg-runtime"))
             .env("TERM", "xterm")
             .env("PATH", path)
+            .env("AGENTURM_CLASSIC_HOME", "1")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("AGENTURM_CONTENT_CONFIG");
         command

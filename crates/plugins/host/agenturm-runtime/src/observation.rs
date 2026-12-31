@@ -302,6 +302,17 @@ fn project_record(record: ObservationRecord, source_id: &str) -> Result<Option<R
                 result: check.result,
             }
         }
+        ObservationFact::ArtifactRevision(artifact) => {
+            if identity.scope != ObservationScope::Session
+                || identity.session_id.as_deref().is_none_or(str::is_empty)
+                || !artifact.is_valid()
+            {
+                return Err(RuntimeError::new(
+                    "source artifact revision metadata is invalid",
+                ));
+            }
+            ObservationKind::ArtifactRevision(artifact)
+        }
         ObservationFact::PullRequestRaised(result) => {
             if !is_anchored_pull_request(&result.repository, result.number, &identity) {
                 return Err(RuntimeError::new(
@@ -781,6 +792,144 @@ mod tests {
         batch["records"][0]["payload"]["arguments"] = json!({"secret": "private"});
         let error = parse_source_batch(&batch.to_string(), "harness.codex").unwrap_err();
         assert!(!error.to_string().contains("private"));
+    }
+
+    #[test]
+    fn artifact_revision_admission_requires_bounded_metadata_and_exact_scope() {
+        let source = "harness.zeta-artifact-revision";
+        let mut batch = json!({
+            "type":"batch","protocol":1,"source_id":source,"cursor":"artifact-revision",
+            "records":[{
+                "event_id":"artifact-rev-a","revision":0,"kind":"artifact_revision",
+                "time_ns":"100",
+                "identity":{
+                    "session_id":"session-shared",
+                    "worker_id":"worker-alpha",
+                    "turn_id":"turn-shared"
+                },
+                "payload":{
+                    "artifact_kind":"workspace",
+                    "revision":{
+                        "state":"known",
+                        "value":format!("sha256:{}", "a".repeat(64))
+                    },
+                    "origin":"producer_declared",
+                    "linked_fact":{
+                        "event_id":"check-pass-a",
+                        "revision":0,
+                        "operation_id":"op-check-a"
+                    }
+                }
+            }]
+        });
+        let decoded = parse_source_batch(&batch.to_string(), source).unwrap();
+        assert_eq!(decoded.observations.len(), 1);
+        let event = &decoded.observations[0];
+        assert_eq!(event.identity.session_id.as_deref(), Some("session-shared"));
+        assert!(matches!(
+            &event.kind,
+            ObservationKind::ArtifactRevision(artifact)
+                if artifact.artifact_kind == "workspace"
+                    && artifact.linked_fact.as_ref().is_some_and(|link| {
+                        link.event_id == "check-pass-a"
+                            && link.revision == 0
+                            && link.operation_id.as_deref() == Some("op-check-a")
+                    })
+        ));
+
+        let original = batch["records"][0].clone();
+        for (field, invalid) in [
+            ("identity", json!(null)),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"../private",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"producer_declared"
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"/tmp/private"},
+                    "origin":"producer_declared"
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known"},
+                    "origin":"producer_declared"
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"unknown","value":"sha256:aaaa"},
+                    "origin":"producer_declared"
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"inferred"
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"producer_declared",
+                    "linked_fact":{"event_id":"../private","revision":0}
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"producer_declared",
+                    "linked_fact":{"event_id":"check-pass-a","revision":-1}
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"producer_declared",
+                    "linked_fact":{
+                        "event_id":"check-pass-a",
+                        "revision":0,
+                        "operation_id":"../private"
+                    }
+                }),
+            ),
+            (
+                "payload",
+                json!({
+                    "artifact_kind":"workspace",
+                    "revision":{"state":"known","value":"sha256:aaaa"},
+                    "origin":"producer_declared",
+                    "raw_path":"PRIVATE_PATH_SENTINEL"
+                }),
+            ),
+        ] {
+            batch["records"][0] = original.clone();
+            batch["records"][0][field] = invalid;
+            let error = parse_source_batch(&batch.to_string(), source).unwrap_err();
+            assert!(
+                !error.to_string().contains("PRIVATE_PATH_SENTINEL"),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("private"), "{error}");
+        }
     }
 
     #[test]

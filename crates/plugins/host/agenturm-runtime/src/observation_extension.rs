@@ -575,6 +575,7 @@ fn kind_name(kind: &ObservationKind) -> &'static str {
         ObservationKind::TraceProgress(_) => "trace-progress",
         ObservationKind::Lifecycle { .. } => "lifecycle",
         ObservationKind::Check { .. } => "check",
+        ObservationKind::ArtifactRevision(_) => "artifact-revision",
         ObservationKind::PullRequestRaised { .. } => "pull-request-raised",
         ObservationKind::Relationship { .. } => "relationship",
         ObservationKind::WorkerSpawn(_) => "worker-spawn",

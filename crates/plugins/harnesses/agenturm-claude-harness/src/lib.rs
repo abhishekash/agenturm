@@ -12,4 +12,5 @@ pub use roster::{
     ClaudeSessionProjection, ROSTER_FORMAT, SESSION_LABELS, SESSION_ROSTER, project_session,
 };
 
+pub mod capability;
 pub mod tracing_setup;

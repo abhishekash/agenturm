@@ -1,0 +1,1071 @@
+{
+  "contract_version": 1,
+  "cases": [
+    {
+      "name": "same_revision_pass",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-a",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-a",
+            "event_id": "check-pass-a",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-a",
+            "event_id": "check-pass-a",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-rev-a",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-a",
+            "event_id": "check-pass-a",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-a",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          },
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "name": "pass_before_edit",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-a",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "origin": "authorized_workspace_capture",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-b",
+            "revision": 0,
+            "observed_at_unix_ns": 300,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-before-edit",
+            "event_id": "check-pass-before-edit",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-before-edit",
+            "event_id": "check-pass-before-edit",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-rev-a",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-edit-after-pass",
+            "event_id": "edit-after-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 300,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "origin": "authorized_workspace_capture",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-rev-b",
+                "revision": 0,
+                "observed_at_unix_ns": 300,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-before-edit",
+            "event_id": "check-pass-before-edit",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "change",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-edit-after-pass",
+            "event_id": "edit-after-pass",
+            "revision": 0,
+            "observed_at_unix_ns": 300,
+            "snapshot_id": 7
+          },
+          "role": "contradicting"
+        }
+      ]
+    },
+    {
+      "name": "failed_same_revision",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-failed",
+            "event_id": "check-failed-same-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-failed",
+            "event_id": "check-failed-same-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-rev-failed",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-failed",
+            "event_id": "check-failed-same-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-failed",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          },
+          "role": "supporting"
+        }
+      ]
+    },
+    {
+      "name": "missing_revision",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "unknown"
+          },
+          "origin": "unknown",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-missing-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "withheld"
+          },
+          "origin": "withheld",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-withheld-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 110,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-missing-revision",
+            "event_id": "check-pass-missing-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-missing-revision",
+            "event_id": "check-pass-missing-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "unknown"
+              },
+              "origin": "unknown",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-missing-revision",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-missing-revision",
+            "event_id": "check-pass-missing-revision",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        }
+      ]
+    },
+    {
+      "name": "inferred_scope_and_withheld_links",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-rev-e",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-inferred",
+            "event_id": "check-pass-inferred",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "inferred_from_scope",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-inferred",
+            "event_id": "check-pass-inferred",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-rev-e",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        },
+        {
+          "basis": "withheld",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-inferred",
+            "event_id": "check-pass-inferred",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "withheld"
+          }
+        },
+        {
+          "basis": "unknown",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-inferred",
+            "event_id": "check-pass-inferred",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "unknown"
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "artifact_link",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "operation_id": "op-check-inferred",
+            "event_id": "check-pass-inferred",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "context"
+        }
+      ]
+    },
+    {
+      "name": "partial_capture",
+      "capture": [
+        {
+          "scope": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "snapshot_id": 7
+          },
+          "state": "partial",
+          "evidence": {
+            "state": "partial",
+            "page_truncated": true,
+            "collection_truncated": true,
+            "retained_observations": 12,
+            "receipt_sequence": 4,
+            "snapshot_id": 7,
+            "reasons": [
+              "earlier_observations_omitted",
+              "collection_limit_reached",
+              "pending_status_unknown"
+            ]
+          },
+          "classes": [
+            {
+              "class": "prompts",
+              "state": "partial",
+              "observed": {
+                "state": "known",
+                "value": 2
+              },
+              "expected": {
+                "state": "known",
+                "value": 5
+              },
+              "reasons": ["collector_delayed"]
+            },
+            {
+              "class": "commands",
+              "state": "unsupported",
+              "observed": {
+                "state": "not_applicable"
+              },
+              "expected": {
+                "state": "not_applicable"
+              },
+              "reasons": ["unsupported_by_source"]
+            },
+            {
+              "class": "checks",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 3
+              },
+              "expected": {
+                "state": "known",
+                "value": 3
+              },
+              "reasons": []
+            },
+            {
+              "class": "reported_edits",
+              "state": "metadata_only",
+              "observed": {
+                "state": "unknown"
+              },
+              "expected": {
+                "state": "known",
+                "value": 4
+              },
+              "reasons": ["metadata_only"]
+            },
+            {
+              "class": "delegated_worker_links",
+              "state": "captured",
+              "observed": {
+                "state": "known",
+                "value": 1
+              },
+              "expected": {
+                "state": "known",
+                "value": 1
+              },
+              "reasons": []
+            },
+            {
+              "class": "revision_links",
+              "state": "unavailable",
+              "observed": {
+                "state": "unknown"
+              },
+              "expected": {
+                "state": "unknown"
+              },
+              "reasons": ["revision_linkage_unavailable"]
+            }
+          ],
+          "classes_truncated": false,
+          "reasons": [
+            "metadata_only",
+            "unsupported_by_source",
+            "revision_linkage_unavailable"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "duplicate_session_ids_across_sources",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-alpha",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.beta",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "artifact-beta",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-alpha",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.fixture.beta",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-beta",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-alpha",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-alpha",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.beta",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-beta",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.beta",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-alpha",
+                "turn_id": "turn-shared-9f02",
+                "event_id": "artifact-beta",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-alpha",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        },
+        {
+          "kind": "check",
+          "fact": {
+            "source_id": "harness.fixture.beta",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-alpha",
+            "turn_id": "turn-shared-9f02",
+            "event_id": "check-beta",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "role": "primary"
+        }
+      ]
+    },
+    {
+      "name": "reused_turn_ids_across_workers",
+      "artifact_revisions": [
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-a",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "artifact-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "artifact_kind": "workspace",
+          "revision": {
+            "state": "known",
+            "value": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          "origin": "producer_declared",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-b",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "artifact-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "checks": [
+        {
+          "category": "test",
+          "result": "passed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-a",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "check-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        },
+        {
+          "category": "test",
+          "result": "failed",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-b",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "check-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          }
+        }
+      ],
+      "artifact_links": [
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-a",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "check-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-a",
+                "turn_id": "turn-reused-4b5c",
+                "event_id": "artifact-worker-a",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        },
+        {
+          "basis": "recorded",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-b",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "check-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 200,
+            "snapshot_id": 7
+          },
+          "artifact": {
+            "state": "known",
+            "value": {
+              "artifact_kind": "workspace",
+              "revision": {
+                "state": "known",
+                "value": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "origin": "producer_declared",
+              "fact": {
+                "source_id": "harness.fixture.alpha",
+                "session_id": "session-shared-7c1e",
+                "worker_id": "worker-b",
+                "turn_id": "turn-reused-4b5c",
+                "event_id": "artifact-worker-b",
+                "revision": 0,
+                "observed_at_unix_ns": 100,
+                "snapshot_id": 7
+              }
+            }
+          }
+        }
+      ],
+      "review_evidence": [
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-a",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "artifact-worker-a",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          },
+          "role": "supporting"
+        },
+        {
+          "kind": "artifact_revision",
+          "fact": {
+            "source_id": "harness.fixture.alpha",
+            "session_id": "session-shared-7c1e",
+            "worker_id": "worker-b",
+            "turn_id": "turn-reused-4b5c",
+            "event_id": "artifact-worker-b",
+            "revision": 0,
+            "observed_at_unix_ns": 100,
+            "snapshot_id": 7
+          },
+          "role": "supporting"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,239 @@
+{
+  "contract_version": 1,
+  "fixture_id": "agenturm-8gr.2.decision-home",
+  "ticket": "agenturm-8gr.2",
+  "fixed_time_utc": "2026-12-30T09:00:00.000Z",
+  "fixed_time_unix_ns": 1798621200000000000,
+  "canary": {
+    "marker": "__DECISION_HOME_CANARY__",
+    "value_location": "legacy_archive.json#private_canary_probe.canary_value",
+    "never_in_ordinary_views": true,
+    "never_in_public_decision_metadata": true
+  },
+  "files": {
+    "journeys": "adversarial_journeys.json",
+    "configured_provider": "configured_provider.json",
+    "configured_plugin": "configured_plugin.json",
+    "configured_provider_batch": "configured_provider_batch.json",
+    "legacy_archive": "legacy_archive.json"
+  },
+  "counts": {
+    "scenarios": 11,
+    "sessions": 33,
+    "events": 587,
+    "wrong_decisions": 177,
+    "configured_provider_batch_records": 7,
+    "legacy_archive_records": 5
+  },
+  "minimums": {
+    "sessions": 25,
+    "events": 501
+  },
+  "scenarios": [
+    "same_title_owners",
+    "worker_ambiguity",
+    "explicit_wait",
+    "quiet_tool",
+    "stale_collector",
+    "reordered_retry",
+    "late_edit",
+    "no_project",
+    "restricted_cause",
+    "permission_reversal",
+    "empty_source"
+  ],
+  "expected_decisions": [
+    {
+      "scenario": "same_title_owners",
+      "decision_id": "decision:same_title_owners:harness.zeta-decision-home.configured:session-same-title-alpha:worker-alpha-1:turn-same-title-alpha:op-same-title-alpha",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-same-title-alpha",
+        "worker_id": "worker-alpha-1",
+        "turn_id": "turn-same-title-alpha",
+        "operation_id": "op-same-title-alpha"
+      },
+      "category": "ready_for_review",
+      "kind": "recorded_check_failed",
+      "reason": "Recorded check failed",
+      "revision_verdict": "failed_for_recorded_revision",
+      "human_time": "2026-12-30 09:02:00"
+    },
+    {
+      "scenario": "worker_ambiguity",
+      "decision_id": "decision:worker_ambiguity:harness.zeta-decision-home.configured:session-worker-ambiguous:worker-blue-01:turn-reused-blue:op-blue-01-check",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-worker-ambiguous",
+        "worker_id": "worker-blue-01",
+        "turn_id": "turn-reused-blue",
+        "operation_id": "op-blue-01-check"
+      },
+      "category": "ready_for_review",
+      "kind": "recorded_check_failed",
+      "reason": "Worker check failed; worker display name is ambiguous",
+      "revision_verdict": "failed_for_recorded_revision",
+      "human_time": "2026-12-30 09:02:20"
+    },
+    {
+      "scenario": "explicit_wait",
+      "decision_id": "decision:explicit_wait:harness.zeta-decision-home.configured:session-explicit-wait:worker-wait:turn-explicit-wait:op-explicit-wait",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-explicit-wait",
+        "worker_id": "worker-wait",
+        "turn_id": "turn-explicit-wait",
+        "operation_id": "op-explicit-wait"
+      },
+      "category": "needs_response",
+      "kind": "pending_request",
+      "reason": "Explicit wait for operator approval",
+      "revision_verdict": "no_applicable_check_recorded",
+      "human_time": "2026-12-30 09:03:10"
+    },
+    {
+      "scenario": "quiet_tool",
+      "decision_id": "decision:quiet_tool:harness.zeta-decision-home.configured:session-quiet-tool:worker-quiet:turn-quiet-tool:op-quiet-tool",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-quiet-tool",
+        "worker_id": "worker-quiet",
+        "turn_id": "turn-quiet-tool",
+        "operation_id": "op-quiet-tool"
+      },
+      "category": "working",
+      "kind": "agent_running",
+      "reason": "Tool call started with no recorded result; quiet work is not failure",
+      "revision_verdict": "no_applicable_check_recorded",
+      "human_time": "2026-12-30 09:05:30"
+    },
+    {
+      "scenario": "stale_collector",
+      "decision_id": "decision:stale_collector:harness.alpha-decision-home.legacy:session-stale-collector:worker-stale:turn-stale-collector:op-stale-collector",
+      "exact_owner": {
+        "source_id": "harness.alpha-decision-home.legacy",
+        "session_id": "session-stale-collector",
+        "worker_id": "worker-stale",
+        "turn_id": "turn-stale-collector",
+        "operation_id": "op-stale-collector"
+      },
+      "category": "collection_attention",
+      "kind": "incomplete_capture_coverage",
+      "reason": "Collector snapshot is stale; last snapshot has no failure",
+      "revision_verdict": "revision_or_coverage_unknown",
+      "human_time": "2026-12-30 09:03:30"
+    },
+    {
+      "scenario": "reordered_retry",
+      "decision_id": "decision:reordered_retry:harness.zeta-decision-home.configured:session-reordered-retry:worker-retry:turn-reordered-retry:op-reordered-retry",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-reordered-retry",
+        "worker_id": "worker-retry",
+        "turn_id": "turn-reordered-retry",
+        "operation_id": "op-reordered-retry"
+      },
+      "category": "ready_for_review",
+      "kind": "recorded_check_passed",
+      "reason": "Retry check passed after an earlier recorded failure",
+      "revision_verdict": "passed_for_recorded_revision",
+      "human_time": "2026-12-30 09:07:00"
+    },
+    {
+      "scenario": "late_edit",
+      "decision_id": "decision:late_edit:harness.zeta-decision-home.configured:session-late-edit:worker-edit:turn-late-edit:op-late-edit",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-late-edit",
+        "worker_id": "worker-edit",
+        "turn_id": "turn-late-edit",
+        "operation_id": "op-late-edit"
+      },
+      "category": "ready_for_review",
+      "kind": "agent_completed_with_stale_check",
+      "reason": "Passing check predates a late recorded edit",
+      "revision_verdict": "passed_before_later_change",
+      "human_time": "2026-12-30 09:08:40"
+    },
+    {
+      "scenario": "no_project",
+      "decision_id": "decision:no_project:harness.beta-decision-home.synthetic:session-no-project:worker-noproject:turn-no-project:op-no-project",
+      "exact_owner": {
+        "source_id": "harness.beta-decision-home.synthetic",
+        "session_id": "session-no-project",
+        "worker_id": "worker-noproject",
+        "turn_id": "turn-no-project",
+        "operation_id": "op-no-project"
+      },
+      "category": "ready_for_review",
+      "kind": "recorded_check_failed",
+      "reason": "Recorded check failed; no project recorded",
+      "revision_verdict": "failed_for_recorded_revision",
+      "human_time": "2026-12-30 09:04:20"
+    },
+    {
+      "scenario": "restricted_cause",
+      "decision_id": "decision:restricted_cause:harness.zeta-decision-home.configured:session-restricted-cause:worker-restricted:turn-restricted-cause:op-restricted-cause",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-restricted-cause",
+        "worker_id": "worker-restricted",
+        "turn_id": "turn-restricted-cause",
+        "operation_id": "op-restricted-cause"
+      },
+      "category": "ready_for_review",
+      "kind": "agent_failed",
+      "reason": "Recorded failure; cause restricted",
+      "revision_verdict": "no_applicable_check_recorded",
+      "human_time": "2026-12-30 09:04:40"
+    },
+    {
+      "scenario": "permission_reversal",
+      "decision_id": "decision:permission_reversal:harness.zeta-decision-home.configured:session-permission-reversal:worker-permission:turn-permission-reversal:op-permission-reversal",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.configured",
+        "session_id": "session-permission-reversal",
+        "worker_id": "worker-permission",
+        "turn_id": "turn-permission-reversal",
+        "operation_id": "op-permission-reversal"
+      },
+      "category": "ready_for_review",
+      "kind": "permission_reversal_recorded",
+      "reason": "Permission decision reversed to denied",
+      "revision_verdict": "no_applicable_check_recorded",
+      "human_time": "2026-12-30 09:05:30"
+    },
+    {
+      "scenario": "empty_source",
+      "decision_id": "decision:empty_source:harness.zeta-decision-home.empty:no-session:no-worker:no-turn:no-operation",
+      "exact_owner": {
+        "source_id": "harness.zeta-decision-home.empty",
+        "session_id": null,
+        "worker_id": null,
+        "turn_id": null,
+        "operation_id": null
+      },
+      "category": "collection_attention",
+      "kind": "incomplete_capture_coverage",
+      "reason": "Configured source has no recorded events",
+      "revision_verdict": "revision_or_coverage_unknown",
+      "human_time": "2026-12-30 09:00:00"
+    }
+  ],
+  "configured_provider": {
+    "plugin_id": "fixture.decision-home.configured",
+    "capability_id": "capability.decision-home.configured",
+    "source_id": "harness.zeta-decision-home.configured",
+    "origin": "configured"
+  },
+  "legacy_archive": {
+    "file": "legacy_archive.json",
+    "source_id": "harness.alpha-decision-home.legacy",
+    "preserved": true,
+    "upgraded_in_place": false
+  },
+  "verification": {
+    "generator": "python3 -B generate_fixtures.py --check",
+    "validator": "python3 -B validate_fixtures.py"
+  }
+}

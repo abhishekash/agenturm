@@ -1,6 +1,10 @@
 //! Session navigation over immutable history pages supplied by the host.
 
 use super::*;
+use crate::decision_privacy::PrivacyNotice;
+use crate::decision_refresh::{
+    DecisionRefreshCoordinator, HomeRefreshMode, RefreshAction, RefreshContext,
+};
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
@@ -58,6 +62,26 @@ pub enum WorkspaceSource {
     #[default]
     Live,
     Archive,
+}
+
+fn evidence_inbox_opt_in() -> bool {
+    std::env::var_os("AGENTURM_EVIDENCE_INBOX")
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Reversible classic-Home preference. Unsetting the variable restores the
+/// decision-first Home on the next launch.
+fn classic_home_preference() -> bool {
+    std::env::var_os("AGENTURM_CLASSIC_HOME")
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Whether the default Home opens the decision-first surface for this launch.
+/// Native/archive callers opt in; `AGENTURM_CLASSIC_HOME=1` restores classic.
+pub fn decision_home_enabled(opt_in: bool) -> bool {
+    opt_in && !classic_home_preference()
 }
 
 impl WorkspaceSource {
@@ -276,6 +300,20 @@ pub enum WorkspaceRequest {
     Work(WorkCommand),
     MetricHistory(Box<agenturm_kernel::retained_history::MetricHistoryQuery>),
     ReviewVisibility(bool),
+    EvidenceInbox,
+    DecisionHome {
+        saved: bool,
+        selected: Option<evidence_inbox::InboxOwnerKey>,
+        filter: evidence_inbox::InboxFilter,
+    },
+    DecisionVisitAck {
+        saved: bool,
+        request: Box<decision_visits::VisitActionRequest>,
+    },
+    DecisionVisitUndo {
+        saved: bool,
+        request: Box<decision_visits::VisitUndoRequest>,
+    },
     History {
         selection: HistorySelection,
         before: Option<ObservationPosition>,
@@ -296,7 +334,30 @@ pub enum WorkspaceResponse {
     Work(WorkResult),
     MetricHistory(agenturm_kernel::retained_history::MetricHistoryPage),
     ReviewVisibility(bool),
+    EvidenceInbox(Box<evidence_inbox::InboxState>),
+    DecisionHome(Box<DecisionHomePage>),
+    DecisionVisitState(Box<decision_visits::VisitState>),
     History(HistoryPage),
+}
+
+/// Typed Home page projection returned by the app's off-thread reader. All
+/// fields are safe for presentation; exact identities stay in typed state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecisionHomePage {
+    pub input: evidence_inbox::decision_home::DecisionHomeInput,
+    pub selected_owner: Option<evidence_inbox::InboxOwnerKey>,
+    pub health: Option<decision_health::DecisionHealthState>,
+    pub visits: Option<decision_visits::VisitState>,
+    pub reviews: std::collections::BTreeMap<
+        agenturm_kernel::exception_candidates::ExceptionCandidateId,
+        evidence_inbox::decision_review::DecisionReviewInput,
+    >,
+    pub notice: Option<String>,
+    pub sessions_loaded: usize,
+    pub source_failed: bool,
+    pub saved: bool,
+    /// True for the bounded first-paint projection; false for complete evidence.
+    pub progressive: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1174,6 +1235,9 @@ enum Change {
         cancelled: bool,
     },
     ReviewVisibility,
+    EvidenceInbox,
+    DecisionHome,
+    DecisionVisit,
     MarkReviewed(RecordedSession),
     Work(Option<WorkAnchor>),
     ReviewCopy,
@@ -1215,6 +1279,9 @@ impl Change {
                 | Self::LatestHistory
                 | Self::RefreshPermissions(_)
                 | Self::MetricHistory { .. }
+                | Self::EvidenceInbox
+                | Self::DecisionHome
+                | Self::DecisionVisit
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::InvestigationMetadata { .. }
@@ -1318,6 +1385,27 @@ struct Workspace {
     view_io: view_io::ViewIo,
     agents: AgentList,
     home: HomeCursor,
+    inbox_state: Option<evidence_inbox::InboxState>,
+    decision_home: Option<evidence_inbox::decision_home::DecisionHomePresenter>,
+    decision_health: Option<decision_health::DecisionHealthState>,
+    decision_visits: Option<decision_visits::VisitState>,
+    decision_reviews: std::collections::BTreeMap<
+        agenturm_kernel::exception_candidates::ExceptionCandidateId,
+        evidence_inbox::decision_review::DecisionReviewInput,
+    >,
+    decision_review: Option<evidence_inbox::decision_review::DecisionReviewState>,
+    decision_home_notice: Option<String>,
+    decision_sessions_loaded: usize,
+    decision_source_failed: bool,
+    decision_saved: bool,
+    decision_loaded: bool,
+    decision_full_loaded: bool,
+    decision_selection_touched: bool,
+    refresh_coordinator: DecisionRefreshCoordinator,
+    next_refresh_generation: u64,
+    active_refresh_generation: Option<u64>,
+    manual_decision_refresh_notice: bool,
+    candidate_home: bool,
     request_detail: Option<RequestDetail>,
     source: WorkspaceSource,
     newer_sessions: VecDeque<SessionCatalog>,
@@ -1350,6 +1438,8 @@ struct Workspace {
     cancel_backfill: bool,
     tracing_available: bool,
     tracing_request: bool,
+    first_visit: crate::first_visit::FirstVisit,
+    privacy: PrivacyNotice,
     pending_task_search: bool,
     generation: u64,
     pending_generation: Option<u64>,
@@ -1365,6 +1455,24 @@ impl Workspace {
             view_io: view_io::ViewIo::default(),
             agents: AgentList::default(),
             home: HomeCursor::default(),
+            inbox_state: None,
+            decision_home: None,
+            decision_health: None,
+            decision_visits: None,
+            decision_reviews: std::collections::BTreeMap::new(),
+            decision_review: None,
+            decision_home_notice: None,
+            decision_sessions_loaded: 0,
+            decision_source_failed: false,
+            decision_saved: false,
+            decision_loaded: false,
+            decision_full_loaded: false,
+            decision_selection_touched: false,
+            refresh_coordinator: DecisionRefreshCoordinator::new(),
+            next_refresh_generation: 0,
+            active_refresh_generation: None,
+            manual_decision_refresh_notice: false,
+            candidate_home: false,
             request_detail: None,
             source: WorkspaceSource::default(),
             newer_sessions: VecDeque::new(),
@@ -1397,6 +1505,8 @@ impl Workspace {
             cancel_backfill: false,
             tracing_available: false,
             tracing_request: false,
+            first_visit: crate::first_visit::FirstVisit::new(false),
+            privacy: PrivacyNotice::first_use(),
             pending_task_search: false,
             generation: 0,
             pending_generation: None,
@@ -1460,7 +1570,13 @@ impl Workspace {
         if !self.roster_active()
             || self.roster_refresh.is_some()
             || self.browsing_older
-            || (self.home.active && self.home.browsing_requests)
+            || (self.home.active
+                && (self.home.browsing_requests
+                    || self.inbox_state.is_some()
+                    || matches!(
+                        self.pending,
+                        Some(Change::EvidenceInbox | Change::DecisionHome | Change::DecisionVisit)
+                    )))
             || self.agents.paused
         {
             return false;
@@ -1479,6 +1595,107 @@ impl Workspace {
         self.request(sender, request, Change::RefreshSessions);
         self.roster_wake_at = raised_at.filter(|_| timings);
         true
+    }
+
+    fn decision_home_refresh_mode(&self) -> Option<HomeRefreshMode> {
+        if !self.candidate_home
+            || !self.home.active
+            || !(self.decision_home.is_some() || matches!(self.pending, Some(Change::DecisionHome)))
+        {
+            return None;
+        }
+        Some(if self.source == WorkspaceSource::Archive {
+            HomeRefreshMode::SavedArchive
+        } else {
+            HomeRefreshMode::DecisionHome
+        })
+    }
+
+    fn finish_decision_refresh(&mut self, applied: bool) {
+        if let Some(generation) = self.active_refresh_generation.take() {
+            self.refresh_coordinator
+                .request_finished(generation, applied);
+        }
+        self.manual_decision_refresh_notice = false;
+    }
+
+    fn refresh_visible_if_due(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        _wake_at: Option<Instant>,
+        _timings: bool,
+    ) -> bool {
+        let Some(mode) = self.decision_home_refresh_mode() else {
+            return false;
+        };
+        let blocked_by_other_view = !self.history.is_empty()
+            || self.request_detail.is_some()
+            || self.work.is_some()
+            || self.investigation.is_some()
+            || self.prompt.is_some()
+            || self.prompt_nav.is_some()
+            || self.palette.is_open()
+            || self.help.is_open()
+            || self.inbox_state.is_some()
+            || self.home.browsing_requests
+            || self.decision_review.is_some()
+            || self
+                .decision_visits
+                .as_ref()
+                .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail);
+        let context = RefreshContext {
+            now: Instant::now(),
+            mode,
+            home_in_flight: self.pending.is_some()
+                || self.refresh_coordinator.is_in_flight()
+                || self.foreground_read.is_some(),
+            roster_in_flight: self.roster_refresh.is_some(),
+            paused: self.agents.paused,
+            manual_due: false,
+            blocked_by_other_view,
+        };
+        match self.refresh_coordinator.decide(&context) {
+            RefreshAction::RefreshDecisionHome => {
+                let selected = self.decision_home.as_ref().and_then(|presenter| {
+                    presenter.selected_row().map(|row| row.owner_key.clone())
+                });
+                let filter = self
+                    .decision_home
+                    .as_ref()
+                    .map_or(evidence_inbox::InboxFilter::All, |presenter| {
+                        presenter.navigation().filter()
+                    });
+                let manual_notice = std::mem::take(&mut self.manual_decision_refresh_notice);
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionHome {
+                        saved: self.source == WorkspaceSource::Archive,
+                        selected,
+                        filter,
+                    },
+                    Change::DecisionHome,
+                );
+                if matches!(self.pending, Some(Change::DecisionHome)) {
+                    self.next_refresh_generation = self.next_refresh_generation.wrapping_add(1);
+                    if self.next_refresh_generation == 0 {
+                        self.next_refresh_generation = 1;
+                    }
+                    let generation = self.next_refresh_generation;
+                    self.active_refresh_generation = Some(generation);
+                    self.refresh_coordinator.request_started(generation);
+                    if manual_notice {
+                        self.message = Some("Refreshing decision home…".into());
+                    }
+                    return true;
+                }
+                self.manual_decision_refresh_notice = false;
+                false
+            }
+            RefreshAction::RefreshRoster | RefreshAction::None => {
+                self.manual_decision_refresh_notice = false;
+                false
+            }
+        }
     }
 
     fn roster_stamp(&self) -> RosterStamp {
@@ -1518,6 +1735,7 @@ impl Workspace {
         }
         self.pending = None;
         self.pending_generation = None;
+        self.finish_decision_refresh(false);
         true
     }
 
@@ -1571,6 +1789,22 @@ impl Workspace {
             })
         {
             return false;
+        }
+        if !completion.finished {
+            let Ok(WorkspaceResponse::DecisionHome(page)) = completion.result else {
+                return false;
+            };
+            if !page.progressive || !matches!(self.pending, Some(Change::DecisionHome)) {
+                return false;
+            }
+            // Very small bounded pages reach complete evidence almost
+            // immediately. Keep the loading frame until that full response
+            // instead of flashing a pending-evidence summary first.
+            if page.sessions_loaded <= 4 {
+                return false;
+            }
+            self.apply_decision_home_progress(*page);
+            return true;
         }
         self.foreground_read = None;
         self.finish(completion.result);
@@ -1789,6 +2023,9 @@ impl Workspace {
         }
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
+            if matches!(change, Change::DecisionHome) {
+                self.finish_decision_refresh(false);
+            }
             if !matches!(
                 change,
                 Change::RequestLive(_)
@@ -1863,6 +2100,45 @@ impl Workspace {
                     browser.mark_selected_permission_required();
                 }
                 self.message = Some(error);
+            }
+            (Change::DecisionHome, Err(error)) if self.candidate_home => {
+                let reduction = agenturm_kernel::exception_candidates::reduce_exception_candidates(
+                    &[],
+                    &[],
+                    false,
+                );
+                let queue = evidence_inbox::InboxQueue::build(
+                    &reduction,
+                    &evidence_inbox::InboxCatalog::default(),
+                    &evidence_inbox::InboxRouteLookup::default(),
+                );
+                let input = evidence_inbox::decision_home::DecisionHomeInput::new(
+                    queue,
+                    evidence_inbox::InboxAvailability::Ready,
+                )
+                .with_source_label(if self.source == WorkspaceSource::Archive {
+                    "Saved history"
+                } else {
+                    "Live"
+                });
+                let mut presenter =
+                    evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+                presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
+                self.decision_home = Some(presenter);
+                self.decision_health = None;
+                self.decision_visits = None;
+                self.decision_reviews.clear();
+                self.decision_review = None;
+                self.decision_home_notice = None;
+                self.decision_sessions_loaded = 0;
+                self.decision_source_failed = true;
+                self.decision_saved = self.source == WorkspaceSource::Archive;
+                self.decision_loaded = true;
+                self.decision_full_loaded = false;
+                self.decision_selection_touched = false;
+                self.home.active = true;
+                self.message = Some(public_diagnostic(error, "Could not load decision history"));
+                self.finish_decision_refresh(true);
             }
             (_, Err(error)) => {
                 let error = public_diagnostic(
@@ -2184,6 +2460,17 @@ impl Workspace {
                     nav.fail("Prompt reader returned an unexpected page");
                 }
             }
+            (Change::EvidenceInbox, Ok(WorkspaceResponse::EvidenceInbox(state))) => {
+                self.inbox_state = Some(*state);
+                self.message = None;
+            }
+            (Change::DecisionHome, Ok(WorkspaceResponse::DecisionHome(page))) => {
+                self.apply_decision_home(*page);
+                self.finish_decision_refresh(true);
+            }
+            (Change::DecisionVisit, Ok(WorkspaceResponse::DecisionVisitState(state))) => {
+                self.decision_visits = Some(*state);
+            }
             (Change::Work(target), Ok(WorkspaceResponse::Work(data))) => {
                 if let Some(work) = &mut self.work {
                     work.apply(data);
@@ -2254,12 +2541,48 @@ impl Workspace {
         self.request_detail = None;
         let view = match destination {
             Destination::Home | Destination::Agents => {
-                self.home.active = destination == Destination::Home;
+                let home = destination == Destination::Home;
+                self.home.active = home;
                 self.home.browsing_requests = false;
                 self.home.frame_revision = None;
                 self.history.clear();
                 self.generation = self.generation.wrapping_add(1);
+                self.inbox_state = None;
+                self.decision_home = None;
+                self.decision_health = None;
+                self.decision_visits = None;
+                self.decision_reviews.clear();
+                self.decision_review = None;
+                self.decision_home_notice = None;
+                self.decision_sessions_loaded = 0;
+                self.decision_source_failed = false;
+                self.decision_loaded = false;
+                self.decision_full_loaded = false;
+                self.decision_selection_touched = false;
                 self.message = None;
+                if home && evidence_inbox_opt_in() {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::EvidenceInbox,
+                        Change::EvidenceInbox,
+                    );
+                    if self.pending.is_some() {
+                        self.message = Some("Loading review inbox…".into());
+                    }
+                } else if home && self.candidate_home {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::DecisionHome {
+                            saved: self.source == WorkspaceSource::Archive,
+                            selected: None,
+                            filter: evidence_inbox::InboxFilter::All,
+                        },
+                        Change::DecisionHome,
+                    );
+                    if self.pending.is_some() {
+                        self.message = Some("Loading decision home…".into());
+                    }
+                }
                 return;
             }
             Destination::Host => {
@@ -2631,6 +2954,234 @@ impl Workspace {
             self.refresh_after = Instant::now();
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    fn activate_decision_home(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        request: evidence_inbox::InboxActionRequest,
+    ) {
+        if request.action.target.scope().session_id.is_some() {
+            self.activate_inbox(sender, request);
+        } else {
+            self.message = Some(format!(
+                "Selected action: {}",
+                visible_text(&request.action.label)
+            ));
+        }
+    }
+
+    fn activate_decision_review(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        action: evidence_inbox::decision_review::DecisionReviewAction,
+    ) {
+        match action {
+            evidence_inbox::decision_review::DecisionReviewAction::InspectRetainedFailure {
+                request,
+                ..
+            }
+            | evidence_inbox::decision_review::DecisionReviewAction::OpenReview { request }
+            | evidence_inbox::decision_review::DecisionReviewAction::Existing { request } => {
+                self.activate_inbox(sender, *request);
+            }
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog { target } => {
+                self.decision_review = None;
+                if let Some(presenter) = self.decision_home.as_mut() {
+                    presenter.restore_origin();
+                }
+                let _ = target;
+                self.switch_view(sender, Destination::Activity);
+            }
+        }
+    }
+
+    fn handle_visit_event(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        event: decision_visits::VisitEvent,
+    ) {
+        match event {
+            decision_visits::VisitEvent::None
+            | decision_visits::VisitEvent::OpenDetail
+            | decision_visits::VisitEvent::Back => {}
+            decision_visits::VisitEvent::Exit => {
+                self.decision_visits = None;
+                self.decision_review = None;
+                self.decision_home = None;
+                self.decision_health = None;
+                self.home.active = false;
+                self.navigate(sender, Destination::Agents);
+            }
+            decision_visits::VisitEvent::Acknowledge(request) => {
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionVisitAck {
+                        saved: self.source == WorkspaceSource::Archive,
+                        request,
+                    },
+                    Change::DecisionVisit,
+                );
+                if self.pending.is_some() {
+                    self.message = Some("Marking reviewed…".into());
+                }
+            }
+            decision_visits::VisitEvent::Undo(request) => {
+                self.request(
+                    sender,
+                    WorkspaceRequest::DecisionVisitUndo {
+                        saved: self.source == WorkspaceSource::Archive,
+                        request,
+                    },
+                    Change::DecisionVisit,
+                );
+                if self.pending.is_some() {
+                    self.message = Some("Undoing review…".into());
+                }
+            }
+        }
+    }
+
+    fn activate_inbox(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        request: evidence_inbox::InboxActionRequest,
+    ) {
+        let target = request.action.target;
+        match target {
+            evidence_inbox::InboxActionTarget::Request { scope, fact } => {
+                let entry = self.agents.catalog.as_ref().and_then(|catalog| {
+                    for session in &catalog.sessions {
+                        if session.harness_id != scope.source_id.as_str()
+                            || Some(session.session_id.as_str()) != scope.session_id.as_deref()
+                        {
+                            continue;
+                        }
+                        for entry in &session.pending_requests {
+                            if entry.owner.source == scope.source_id.as_str()
+                                && Some(entry.owner.session.as_str()) == scope.session_id.as_deref()
+                                && entry.owner.worker == scope.worker_id
+                                && fact.as_ref().is_none_or(|fact| {
+                                    entry.event_id == fact.event_id
+                                        && entry.revision == fact.revision
+                                })
+                            {
+                                return Some(entry.clone());
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(entry) = entry {
+                    self.open_request(sender, entry, RequestCaller::Home);
+                } else {
+                    self.message =
+                        Some("The selected request is no longer in this recorded page".into());
+                }
+            }
+            evidence_inbox::InboxActionTarget::ReviewChronology { scope, evidence } => {
+                if let Some(turn) = self.inbox_turn(&scope, &evidence) {
+                    self.home.active = true;
+                    self.open(sender, HistorySelection::TurnReview(Box::new(turn)));
+                } else {
+                    self.message =
+                        Some("Exact turn chronology is unavailable for this scope".into());
+                }
+            }
+            evidence_inbox::InboxActionTarget::RecordedFailure { scope, evidence } => {
+                let session = self.inbox_session(&scope);
+                let anchor = WorkAnchor {
+                    source: scope.source_id.as_str().to_owned(),
+                    session: scope.session_id.clone().unwrap_or_default(),
+                    worker: scope.worker_id.clone(),
+                    turn: scope.turn_id.clone(),
+                };
+                let history_identity = session.and_then(|row| row.history_identity.clone());
+                let snapshot_id = evidence
+                    .first()
+                    .and_then(|reference| reference.fact.snapshot_id)
+                    .or_else(|| session.map(|row| row.snapshot_id));
+                let Some(snapshot_id) = snapshot_id else {
+                    self.message =
+                        Some("Recorded failure evidence has no readable snapshot".into());
+                    return;
+                };
+                let local_history_file = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.local_history_file);
+                let investigation = Investigation::recorded_failures(
+                    anchor,
+                    history_identity,
+                    snapshot_id,
+                    local_history_file,
+                );
+                self.start_investigation(sender, investigation);
+            }
+            evidence_inbox::InboxActionTarget::CollectionDiagnostics { .. } => {
+                self.open_collection_diagnostics();
+            }
+            evidence_inbox::InboxActionTarget::VerifiedNativeReturn { .. }
+            | evidence_inbox::InboxActionTarget::SafeResumeCopy { .. } => {
+                self.message = Some(
+                    "No verified native route is attached to this read-only inbox snapshot; no command was executed"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn inbox_session(
+        &self,
+        scope: &agenturm_kernel::exception_candidates::ExceptionScope,
+    ) -> Option<&RecordedSession> {
+        let catalog = self.agents.catalog.as_ref()?;
+        let session_id = scope.session_id.as_deref()?;
+        catalog.sessions.iter().find(|row| {
+            row.harness_id == scope.source_id.as_str()
+                && row.session_id == session_id
+                && (row.worker_id == scope.worker_id || row.worker_id.is_none())
+        })
+    }
+
+    fn inbox_turn(
+        &self,
+        scope: &agenturm_kernel::exception_candidates::ExceptionScope,
+        evidence: &[agenturm_kernel::evidence_contracts::EvidenceReference],
+    ) -> Option<RecordedTurn> {
+        let session = self.inbox_session(scope);
+        if let Some(review) = session.and_then(|row| row.home_evidence.review.as_deref())
+            && review.turn.worker_id == scope.worker_id
+            && scope
+                .turn_id
+                .as_deref()
+                .is_none_or(|turn| review.turn.turn_id == turn)
+        {
+            return Some(review.turn.clone());
+        }
+        let turn_id = scope
+            .turn_id
+            .clone()
+            .or_else(|| session.and_then(|row| row.turn_id.clone()))?;
+        let snapshot_id = evidence
+            .first()
+            .and_then(|reference| reference.fact.snapshot_id)
+            .or_else(|| session.map(|row| row.snapshot_id))?;
+        let observed_at_unix_ns = evidence
+            .first()
+            .and_then(|reference| reference.fact.observed_at_unix_ns)
+            .or_else(|| session.map(|row| row.updated_at_unix_ns))
+            .unwrap_or(0);
+        Some(RecordedTurn {
+            harness_id: scope.source_id.as_str().to_owned(),
+            session_id: scope.session_id.clone()?,
+            turn_id,
+            worker_id: scope.worker_id.clone(),
+            snapshot_id,
+            observed_at_unix_ns,
+            lifecycle: None,
+        })
     }
 
     fn home_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
@@ -3402,11 +3953,8 @@ impl Workspace {
             return true;
         }
         if self.help.is_open() {
-            if keymap::plain(key) == Some(KeyCode::Char('q')) && self.prompt.is_none() {
-                return true;
-            }
-            self.help.key(key);
-            return false;
+            let outcome = self.help.key(key);
+            return self.prompt.is_none() && outcome == help::HelpOutcome::Quit;
         }
         if self.palette.is_open() {
             return match self.palette.key(key) {
@@ -3426,6 +3974,12 @@ impl Workspace {
         // focus cycle and Escape precede navigator sections and the reader.
         if self.inspect_picker.is_open() {
             return self.inspect_picker_key(sender, key);
+        }
+        if self.candidate_home
+            && (self.home.active || self.privacy.details_open())
+            && self.privacy.handle_key(key)
+        {
+            return false;
         }
         // Explicit shell navigation must remain available while an inline
         // prompt is loading or displayed. Navigation closes the reader and
@@ -3453,6 +4007,191 @@ impl Workspace {
             }
             if let Some(destination) = keymap::destination(code) {
                 self.switch_view(sender, destination);
+                return false;
+            }
+        }
+        if self.home.active
+            && self.history.is_empty()
+            && self.work.is_none()
+            && self.prompt.is_none()
+            && self.decision_home.is_some()
+        {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            if code == KeyCode::Char('q') {
+                return true;
+            }
+            if self.decision_review.is_some() {
+                let text_entry = self.focus().text_entry();
+                let event = self
+                    .decision_review
+                    .as_mut()
+                    .expect("decision review checked")
+                    .handle_key_event(key, text_entry);
+                match event {
+                    evidence_inbox::decision_review::DecisionReviewEvent::None => {}
+                    evidence_inbox::decision_review::DecisionReviewEvent::ReturnToOrigin {
+                        ..
+                    } => {
+                        self.decision_review = None;
+                        if let Some(presenter) = self.decision_home.as_mut() {
+                            presenter.restore_origin();
+                        }
+                        self.message = None;
+                    }
+                    evidence_inbox::decision_review::DecisionReviewEvent::Activate(action) => {
+                        self.activate_decision_review(sender, action);
+                    }
+                }
+                return false;
+            }
+            if self
+                .decision_visits
+                .as_ref()
+                .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail)
+            {
+                let event = self
+                    .decision_visits
+                    .as_mut()
+                    .expect("visit detail checked")
+                    .handle_key(code);
+                self.handle_visit_event(sender, event);
+                return false;
+            }
+            let candidate_key = matches!(
+                code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Char(
+                        'j' | 'k' | 'f' | '0'
+                            ..='4' | '#' | 'r' | 'R' | 'm' | 'M' | 'u' | 'U' | 'w' | 'W'
+                    )
+            );
+            if candidate_key {
+                self.decision_selection_touched = true;
+                if matches!(code, KeyCode::Char('r' | 'R')) {
+                    self.manual_decision_refresh_notice = true;
+                    self.refresh_coordinator.note_manual_refresh();
+                    return false;
+                }
+                if matches!(code, KeyCode::Char('m' | 'M' | 'u' | 'U' | 'w' | 'W'))
+                    && let Some(visits) = self.decision_visits.as_mut()
+                {
+                    let event = if matches!(code, KeyCode::Char('w' | 'W'))
+                        && visits.view == decision_visits::VisitView::Compact
+                    {
+                        visits.handle_key(KeyCode::Enter)
+                    } else {
+                        visits.handle_key(code)
+                    };
+                    self.handle_visit_event(sender, event);
+                    return false;
+                }
+                if code == KeyCode::Enter {
+                    let selected_id = self.decision_home.as_ref().and_then(|presenter| {
+                        presenter.selected_row().map(|row| row.candidate_id.clone())
+                    });
+                    if let Some(input) = selected_id
+                        .as_ref()
+                        .and_then(|id| self.decision_reviews.get(id).cloned())
+                    {
+                        let opened = {
+                            let presenter =
+                                self.decision_home.as_mut().expect("decision home checked");
+                            evidence_inbox::decision_review::DecisionReviewState::open_from_navigation(
+                                presenter.navigation_mut(),
+                                input,
+                            )
+                        };
+                        if let Some(review) = opened {
+                            self.decision_review = Some(review);
+                            self.message = None;
+                            return false;
+                        }
+                    }
+                }
+                let text_entry = self.focus().text_entry();
+                let event = self
+                    .decision_home
+                    .as_mut()
+                    .expect("decision home checked")
+                    .handle_key_event(key, text_entry);
+                match event {
+                    evidence_inbox::InboxEvent::None
+                    | evidence_inbox::InboxEvent::OpenInspector
+                    | evidence_inbox::InboxEvent::Back => {}
+                    evidence_inbox::InboxEvent::Exit => {
+                        self.decision_home = None;
+                        self.decision_health = None;
+                        self.decision_visits = None;
+                        self.decision_reviews.clear();
+                        self.decision_review = None;
+                        self.home.active = false;
+                        self.navigate(sender, Destination::Agents);
+                    }
+                    evidence_inbox::InboxEvent::Activate(request) => {
+                        self.activate_decision_home(sender, *request);
+                    }
+                }
+                return false;
+            }
+        }
+        if self.home.active
+            && self.history.is_empty()
+            && self.work.is_none()
+            && self.prompt.is_none()
+            && self.inbox_state.is_some()
+        {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            if code == KeyCode::Char('q') {
+                return true;
+            }
+            let inbox_key = matches!(
+                code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Char('j' | 'k' | 'f' | '0' | '1' | '2' | '3' | '4' | '#' | 'r')
+            );
+            if inbox_key {
+                if code == KeyCode::Char('r') {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::EvidenceInbox,
+                        Change::EvidenceInbox,
+                    );
+                    return false;
+                }
+                let event = self
+                    .inbox_state
+                    .as_mut()
+                    .expect("inbox state checked")
+                    .handle_key(code);
+                match event {
+                    evidence_inbox::InboxEvent::None
+                    | evidence_inbox::InboxEvent::OpenInspector
+                    | evidence_inbox::InboxEvent::Back => {}
+                    evidence_inbox::InboxEvent::Exit => {
+                        self.inbox_state = None;
+                        self.home.active = false;
+                        self.navigate(sender, Destination::Agents);
+                    }
+                    evidence_inbox::InboxEvent::Activate(request) => {
+                        self.activate_inbox(sender, *request);
+                    }
+                }
                 return false;
             }
         }
@@ -4882,11 +5621,19 @@ impl Workspace {
                 keymap::Context::Form => "Export form",
             }
         };
-        let empty_decisions = self.empty_decisions();
-        let mut sections = keymap::help_sections(context, |action| {
-            !empty_decisions || action.id != keymap::id::TASK_DECISION_SUPERSEDE
-        });
+        let mut sections = {
+            let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
+            model.help_sections()
+        };
+        sections.push(decision_commands::decision_routes_section());
         let mut current = Vec::new();
+        if self.home.active && self.inbox_state.is_some() {
+            current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
+        }
+        if self.home.active && self.decision_home.is_some() {
+            current.push("m Mark reviewed · w View changes · u Undo".into());
+            current.push("Decision Home: ↑↓ select · Enter open · Esc back · w View changes · m Mark reviewed · u Undo · R refresh · # references · f or 0-4 filter · i privacy details".into());
+        }
         if self.backfill.is_some() {
             current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
         }
@@ -5233,6 +5980,162 @@ impl Workspace {
             .collect()
     }
 
+    fn first_visit_facts(&self) -> crate::first_visit::ContentFacts {
+        let catalog = self.agents.catalog.as_ref();
+        let decision_active = self.candidate_home && self.decision_home.is_some();
+        let loaded_rows = if decision_active {
+            self.decision_sessions_loaded
+        } else {
+            catalog.map_or(0, |catalog| catalog.sessions.len())
+        };
+        let notice = catalog
+            .and_then(|catalog| catalog.notice.as_deref())
+            .unwrap_or_default();
+        let pending = self.pending.is_some() || self.roster_refresh.is_some();
+        let filtered = if decision_active {
+            self.decision_home.as_ref().is_some_and(|presenter| {
+                presenter.navigation().filter() != evidence_inbox::InboxFilter::All
+            })
+        } else {
+            !self.agents.search.is_empty()
+                || self.agents.filter != Filter::All
+                || self.agents.failed_runs_only
+                || self.agents.session_scope.is_some()
+                || self.agents.time_scope == TimeScope::Today
+        };
+        let unavailable = if decision_active {
+            self.decision_source_failed && loaded_rows == 0 && !pending
+        } else {
+            catalog.is_none() && !pending && self.message.is_some()
+        };
+        crate::first_visit::ContentFacts {
+            reading: pending && loaded_rows == 0,
+            discovering: pending && loaded_rows == 0,
+            unavailable,
+            stale: !decision_active
+                && (notice.contains("showing saved history") || notice.contains("Saved history")),
+            filtered,
+            saved_only: if decision_active {
+                self.decision_saved || self.source == WorkspaceSource::Archive
+            } else {
+                self.source == WorkspaceSource::Archive || notice.contains("discovery disabled")
+            },
+            loaded_rows,
+            visible_rows: if decision_active {
+                self.decision_home
+                    .as_ref()
+                    .map_or(0, |presenter| presenter.view().len())
+            } else {
+                self.agents.visible.len()
+            },
+        }
+    }
+
+    fn apply_decision_home(&mut self, page: DecisionHomePage) {
+        let DecisionHomePage {
+            input,
+            selected_owner,
+            health,
+            visits,
+            reviews,
+            notice,
+            sessions_loaded,
+            source_failed,
+            saved,
+            progressive: _,
+        } = page;
+        self.decision_health = health;
+        self.decision_visits = visits;
+        self.decision_reviews = reviews;
+        self.decision_home_notice = notice.clone();
+        self.decision_sessions_loaded = sessions_loaded;
+        self.decision_source_failed = source_failed;
+        self.decision_saved = saved;
+        self.decision_loaded = true;
+        let adopt_full_selection = !self.decision_full_loaded
+            && !self.decision_selection_touched
+            && self.decision_review.is_none();
+        if let Some(presenter) = self.decision_home.as_mut() {
+            presenter.update(input);
+            if adopt_full_selection && let Some(owner) = selected_owner {
+                presenter.select_owner(&evidence_inbox::DecisionOwnerKey::Owner(owner));
+            }
+        } else {
+            let mut presenter = evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+            presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
+            if let Some(owner) = selected_owner
+                && let Some(row) = presenter
+                    .view()
+                    .rows()
+                    .iter()
+                    .find(|row| row.owner_key == owner)
+            {
+                let id = row.candidate_id.clone();
+                presenter.select_id(&id);
+            }
+            self.decision_home = Some(presenter);
+        }
+        self.decision_full_loaded = true;
+        if let Some(health) = self.decision_health.as_mut() {
+            let origin = self
+                .decision_home
+                .as_ref()
+                .and_then(|presenter| presenter.selected_row())
+                .map(|row| row.copy.reason.clone());
+            health.set_model_origin(origin.map(decision_health::ModelOrigin::new));
+        }
+        self.message = notice;
+    }
+
+    fn apply_decision_home_progress(&mut self, page: DecisionHomePage) {
+        let DecisionHomePage {
+            input,
+            selected_owner,
+            health,
+            visits,
+            reviews,
+            notice,
+            sessions_loaded,
+            source_failed,
+            saved,
+            progressive: _,
+        } = page;
+        if self.decision_home.is_some() {
+            if let Some(presenter) = self.decision_home.as_mut() {
+                presenter.update(input);
+            }
+            if health.is_some() {
+                self.decision_health = health;
+            }
+            if visits.is_some() {
+                self.decision_visits = visits;
+            }
+            self.decision_reviews = reviews;
+        } else {
+            self.decision_health = health;
+            self.decision_visits = visits;
+            self.decision_reviews = reviews;
+            let mut presenter = evidence_inbox::decision_home::DecisionHomePresenter::new(input);
+            presenter.set_exit_route(evidence_inbox::DecisionExitRoute::Agents);
+            if let Some(owner) = selected_owner
+                && let Some(row) = presenter
+                    .view()
+                    .rows()
+                    .iter()
+                    .find(|row| row.owner_key == owner)
+            {
+                let id = row.candidate_id.clone();
+                presenter.select_id(&id);
+            }
+            self.decision_home = Some(presenter);
+        }
+        self.decision_home_notice = notice;
+        self.decision_sessions_loaded = sessions_loaded;
+        self.decision_source_failed = source_failed;
+        self.decision_saved = saved;
+        self.decision_loaded = true;
+    }
+
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
         if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
             return Some("No decision version is selected");
@@ -5465,44 +6368,38 @@ impl Workspace {
         }
     }
 
+    fn command_state(&mut self, id: &str) -> decision_commands::CommandState {
+        if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
+            decision_commands::CommandState::Hidden
+        } else if let Some(reason) = self.action_unavailable(id) {
+            decision_commands::CommandState::Disabled(reason)
+        } else {
+            decision_commands::CommandState::Enabled
+        }
+    }
+
     fn palette_entries(&mut self) -> Vec<palette::Entry> {
         let tracing_available = self.tracing_available;
         let context = self.context();
-        let empty_decisions = self.empty_decisions();
-        keymap::actions(context)
-            .filter(|action| {
-                action.id != keymap::id::PALETTE
-                    && !keymap::PALETTE_EXCLUDED.contains(&action.id)
-                    && !(empty_decisions && action.id == keymap::id::TASK_DECISION_SUPERSEDE)
-            })
-            .map(|action| {
-                let unavailable = self.action_unavailable(action.id);
-                let label = if action.id == keymap::id::LIVE_PAUSE && self.agents.paused {
-                    "Resume live updates"
+        let paused = self.agents.paused;
+        let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
+        model.palette_entries_with(
+            |command| {
+                if command.id() == keymap::id::LIVE_PAUSE && paused {
+                    "Resume live updates".to_owned()
                 } else {
-                    action.label
-                };
-                match unavailable {
-                    Some(reason) => {
-                        palette::Entry::unavailable(action.id, label, reason, action.group.label())
-                    }
-                    None => palette::Entry::command(
-                        action.id,
-                        label,
-                        action.detail,
-                        action.group.label(),
-                    ),
+                    command.label().to_owned()
                 }
-            })
-            .chain(tracing_available.then(|| {
+            },
+            tracing_available.then(|| {
                 palette::Entry::command(
                     "manage-local-tracing",
                     "Manage local tracing",
                     "Choose which harnesses export local traces and metrics",
                     "Settings",
                 )
-            }))
-            .collect()
+            }),
+        )
     }
 
     fn open_palette(&mut self) {
@@ -6195,7 +7092,13 @@ pub fn run_workspace_with_roster_signal(
 }
 
 type ReadLoader<'a> = Box<
-    dyn FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send + 'a,
+    dyn FnMut(
+            WorkspaceRequest,
+            Arc<AtomicBool>,
+            &mut dyn FnMut(WorkspaceResponse) -> bool,
+        ) -> Result<WorkspaceResponse, String>
+        + Send
+        + 'a,
 >;
 
 type RefreshLoader<'a> = Box<
@@ -6241,6 +7144,10 @@ pub fn run_workspace_with_readers(
 pub struct WorkspaceControls<'a> {
     pub tracing: Option<Box<dyn crate::tracing_setup::Setup>>,
     pub backfill: Option<Box<dyn Fn(bool) -> BackfillProgress + Send + 'a>>,
+    /// Open the decision-first Home by default. Remote/legacy callers keep
+    /// this false unless they explicitly opt in; `AGENTURM_CLASSIC_HOME=1`
+    /// provides a reversible classic-Home escape hatch at launch.
+    pub decision_home: bool,
 }
 
 #[derive(Default)]
@@ -6252,6 +7159,42 @@ struct BackfillDisplay {
 pub fn run_workspace_with_tracing(
     load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     read: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
+    progressive_refresh: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
+    stop: Arc<AtomicBool>,
+    roster_changed: Option<Arc<RosterWakeSignal>>,
+    source: WorkspaceSource,
+    controls: WorkspaceControls<'_>,
+) -> io::Result<WorkspaceExit> {
+    let mut read = read;
+    run_workspace_internal(
+        load,
+        Some((
+            Box::new(move |request, cancel, _publish| read(request, cancel)),
+            Box::new(progressive_refresh),
+        )),
+        stop,
+        roster_changed,
+        source,
+        controls,
+    )
+}
+
+/// Run with progressive foreground and background readers. The foreground
+/// lane may publish real first-paint progress before returning its final
+/// response; stale progress is fenced by the UI ticket and generation checks.
+pub fn run_workspace_with_progressive_tracing(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    read: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
     progressive_refresh: impl FnMut(
         WorkspaceRequest,
         Arc<AtomicBool>,
@@ -6281,6 +7224,7 @@ fn run_workspace_internal(
     source: WorkspaceSource,
     controls: WorkspaceControls<'_>,
 ) -> io::Result<WorkspaceExit> {
+    let decision_home_enabled = decision_home_enabled(controls.decision_home);
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
         && !std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -6303,7 +7247,7 @@ fn run_workspace_internal(
             });
         });
         let readers = readers.map(|(read, refresh)| WorkspaceReaders {
-            foreground: reader::Reader::spawn(scope, read),
+            foreground: reader::Reader::spawn_progressive(scope, read),
             refresh: reader::Reader::spawn_progressive(scope, refresh),
         });
         let backfill = controls.backfill.map(|read| {
@@ -6326,13 +7270,43 @@ fn run_workspace_internal(
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.source = source;
+            workspace.candidate_home = decision_home_enabled;
+            workspace.readers = readers;
+            workspace.include_reviews = include_reviews;
+            // The documented opt-in must open the review inbox directly. A
+            // hidden palette step was a usability dead end, not a feature.
+            if evidence_inbox_opt_in() {
+                workspace.home.active = true;
+                workspace.request(
+                    &request,
+                    WorkspaceRequest::EvidenceInbox,
+                    Change::EvidenceInbox,
+                );
+                if workspace.pending.is_some() {
+                    workspace.message = Some("Loading review inbox…".into());
+                }
+            } else if workspace.candidate_home {
+                workspace.home.active = true;
+                workspace.request(
+                    &request,
+                    WorkspaceRequest::DecisionHome {
+                        saved: source == WorkspaceSource::Archive,
+                        selected: None,
+                        filter: evidence_inbox::InboxFilter::All,
+                    },
+                    Change::DecisionHome,
+                );
+                if workspace.pending.is_some() {
+                    workspace.message = Some("Loading decision home…".into());
+                }
+            }
             workspace.view_io.clipboard_cancel = Arc::clone(&stop);
             workspace.tracing_available = controls.tracing.is_some();
+            workspace.first_visit =
+                crate::first_visit::FirstVisit::new(workspace.tracing_available);
             let mut tracing = controls
                 .tracing
                 .map(|s| crate::tracing_setup::Picker::start(scope, s));
-            workspace.readers = readers;
-            workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
             let idle_poll = Duration::from_millis(80);
@@ -6366,6 +7340,8 @@ fn run_workspace_internal(
                     .backfill
                     .is_some_and(|job| job.state == BackfillState::Running);
                 dirty |= workspace.poll_clipboard_copy();
+                let first_visit_facts = workspace.first_visit_facts();
+                workspace.first_visit.observe(first_visit_facts, None);
 
                 if let Some(t) = tracing.as_mut() {
                     if std::mem::take(&mut workspace.tracing_request) {
@@ -6432,10 +7408,23 @@ fn run_workspace_internal(
                     );
                     dirty = true;
                 }
-                dirty |= workspace.refresh_permissions_if_due(&request, roster_changed.as_deref());
-                dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
-                dirty |=
-                    workspace.refresh_roster_if_due(&request, roster_changed.as_deref(), timings);
+                let decision_surface = workspace.decision_home_refresh_mode().is_some();
+                if decision_surface {
+                    let wake_at = roster_changed.as_deref().and_then(RosterWakeSignal::take);
+                    if wake_at.is_some() {
+                        workspace.refresh_coordinator.note_history_change();
+                    }
+                    dirty |= workspace.refresh_visible_if_due(&request, wake_at, timings);
+                } else {
+                    dirty |=
+                        workspace.refresh_permissions_if_due(&request, roster_changed.as_deref());
+                    dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
+                    dirty |= workspace.refresh_roster_if_due(
+                        &request,
+                        roster_changed.as_deref(),
+                        timings,
+                    );
+                }
                 dirty |= workspace.expire_prompt(Instant::now());
                 let tracing_visible = workspace.prompt.is_none()
                     && !workspace
@@ -6456,7 +7445,7 @@ fn run_workspace_internal(
                     && prompt_loading_since
                         .is_some_and(|started| started.elapsed() < PROMPT_LOADING_RENDER_DELAY);
                 if dirty && !defer_loading_render {
-                    result_poll = Duration::from_millis(8);
+                    result_poll = Duration::from_millis(2);
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
                     if active.is_some() {
@@ -6486,6 +7475,20 @@ fn run_workspace_internal(
                     }
                     workspace.acknowledge_redaction();
                     drop(gate);
+                    let decision_home_useful =
+                        !workspace.candidate_home || workspace.decision_home.is_some();
+                    if workspace.prompt.is_none()
+                        && workspace.inbox_state.is_none()
+                        && decision_home_useful
+                        && !appearance.active()
+                    {
+                        workspace.first_visit.note_value_presented();
+                        if workspace.first_visit.take_offer()
+                            && let Some(t) = tracing.as_mut()
+                        {
+                            t.offer();
+                        }
+                    }
                     if workspace
                         .prompt_nav
                         .as_ref()
@@ -6551,6 +7554,15 @@ fn run_workspace_internal(
                     .prompt_nav
                     .as_ref()
                     .is_some_and(|nav| nav.read_pending() && !nav.reader_open());
+                // The first decision Home projection is a bounded local read
+                // whose summary must surface before the full follow-up can
+                // occupy the UI poll interval. Keep that initial wait short;
+                // once the full page has loaded, normal idle backoff resumes.
+                let first_decision_home = !workspace.decision_full_loaded
+                    && matches!(workspace.pending, Some(Change::DecisionHome));
+                if first_decision_home {
+                    result_poll = Duration::from_millis(1);
+                }
                 let wait = prompt_body_wait(prompt_shell_frame, Instant::now(), awaiting_body)
                     .unwrap_or_else(|| {
                         next_poll_wait(prompt_waiting, waiting, result_poll, idle_poll)
@@ -6794,6 +7806,9 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         workspace.pointer.clear_frame();
         workspace.inspect_picker.draw(frame, &mut workspace.pointer);
     }
+    if workspace.candidate_home {
+        workspace.privacy.draw(frame);
+    }
     if workspace.help.is_open() || workspace.palette.is_open() {
         workspace.pointer.clear_frame();
     }
@@ -6837,6 +7852,47 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
         .style(surface(theme::palette().surface)),
         area,
     );
+}
+
+fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
+    let area = frame.area();
+    if area.width < 60 || area.height < 18 {
+        return;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(notice) = &workspace.decision_home_notice {
+        parts.push(notice.clone());
+    }
+    let visits_summary = workspace.decision_visits.as_ref().and_then(|visits| {
+        let summary = decision_visits::counts_summary(visits.counts);
+        (!summary.is_empty()).then_some((summary, visits.counts.total()))
+    });
+    if let Some((summary, _)) = visits_summary.as_ref() {
+        parts.push(format!("While away · {summary}"));
+    }
+    if workspace.first_visit.state().is_some() {
+        if let Some(line) = workspace.first_visit.status_line() {
+            parts.push(line);
+        }
+    } else if visits_summary.is_none()
+        && let Some(visits) = &workspace.decision_visits
+    {
+        let _ = visits;
+        parts.push("While away · No changes".to_owned());
+    }
+    if let Some(health) = &workspace.decision_health
+        && parts.is_empty()
+        && (health.model().has_attention() || health.model().coverage_limited())
+    {
+        parts.push(format!("Health · {}", health.model().strip_summary()));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let text = format!(" {}", parts.join(" · "));
+    let clipped = theme::clip_cells(&text, usize::from(area.width));
+    let row = Rect::new(area.x, area.y + 1, area.width, 1);
+    frame.render_widget(Paragraph::new(clipped).style(theme::muted()), row);
 }
 
 fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
@@ -7476,12 +8532,55 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         }
         return;
     }
+    if workspace.home.active && workspace.decision_review.is_some() {
+        let area = frame.area();
+        if let Some(review) = workspace.decision_review.as_mut() {
+            review.set_viewport(area.width, area.height);
+        }
+        if let Some(review) = workspace.decision_review.as_ref() {
+            evidence_inbox::decision_review::draw(frame, review);
+        }
+        return;
+    }
+    if workspace.home.active
+        && workspace
+            .decision_visits
+            .as_ref()
+            .is_some_and(|visits| visits.view == decision_visits::VisitView::Detail)
+    {
+        if let Some(visits) = workspace.decision_visits.as_ref() {
+            decision_visits::draw(frame, visits);
+        }
+        return;
+    }
+    if workspace.home.active && workspace.decision_home.is_some() {
+        let area = frame.area();
+        if let Some(presenter) = workspace.decision_home.as_mut() {
+            presenter.set_viewport(area.width, area.height);
+            presenter.draw(frame);
+        }
+        draw_decision_home_overlays(frame, workspace);
+        return;
+    }
+    if workspace.home.active
+        && let Some(inbox) = workspace.inbox_state.as_mut()
+    {
+        let area = frame.area();
+        inbox.set_viewport(area.width, area.height);
+        evidence_inbox::draw(frame, inbox);
+        return;
+    }
     let notice = workspace
         .agents
         .catalog
         .as_ref()
         .and_then(|catalog| catalog.notice.as_deref());
-    let message = workspace.message.as_deref().or(notice).map(str::to_owned);
+    let message = workspace
+        .message
+        .as_deref()
+        .or(notice)
+        .map(str::to_owned)
+        .or_else(|| workspace.first_visit.status_line());
     if workspace.home.active {
         workspace.home.frame_revision = Some(workspace.agents.home_revision);
         command_center::home::draw(
@@ -14437,5 +15536,82 @@ mod tests {
             "{screen}"
         );
         assert!(!screen.contains("s · command source"), "{screen}");
+    }
+}
+
+#[cfg(test)]
+mod inbox_route_tests {
+    use super::*;
+    use crate::evidence_inbox::{InboxAvailability, InboxCatalog, InboxRouteLookup, InboxState};
+    use agenturm_kernel::exception_candidates::reduce_exception_candidates;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn empty_inbox_state() -> InboxState {
+        let reduction = reduce_exception_candidates(&[], &[], false);
+        InboxState::from_reduction(
+            &reduction,
+            &InboxCatalog::default(),
+            &InboxRouteLookup::default(),
+            InboxAvailability::Ready,
+        )
+    }
+
+    fn screen(workspace: &mut Workspace, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_workspace(frame, workspace))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn opt_in_inbox_renders_in_home_route_and_esc_returns_to_agents() {
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        workspace.inbox_state = Some(empty_inbox_state());
+        let rendered = screen(&mut workspace, 80, 24);
+        assert!(rendered.contains("Agenturm · Review"), "{rendered}");
+        assert!(rendered.contains("No runs need review"), "{rendered}");
+        let (sender, requests) = mpsc::channel();
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!workspace.home.active);
+        assert!(workspace.inbox_state.is_none());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn opt_in_inbox_keys_filter_and_request_reload_without_leaving_shell() {
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        workspace.inbox_state = Some(empty_inbox_state());
+        let (sender, requests) = mpsc::channel();
+        assert!(!workspace.key(
+            &sender,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SHIFT)
+        ));
+        assert_eq!(
+            workspace.inbox_state.as_ref().unwrap().filter(),
+            crate::evidence_inbox::InboxFilter::NeedsResponse
+        );
+        assert!(!workspace.key(
+            &sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT)
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::EvidenceInbox)
+        ));
+        assert!(workspace.pending.is_some());
+        let rendered = screen(&mut workspace, 60, 18);
+        assert!(rendered.contains("Agenturm · Review"), "{rendered}");
+        assert!(rendered.contains("Needs you"), "{rendered}");
     }
 }

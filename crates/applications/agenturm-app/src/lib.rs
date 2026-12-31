@@ -14,14 +14,22 @@ mod backfill;
 pub use attention_native::NativeOptions as NativeAttentionOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod broker_cli;
+pub mod capability_report;
+pub mod capture_diagnostics;
 mod cockpit_host;
 mod cockpit_startup;
 mod cockpit_workflows;
 mod content_preview;
+mod decision_dispatch;
+mod decision_health;
+mod decision_loader;
+mod decision_page;
+mod decision_visits;
 mod discovery;
 mod doctor;
 mod eval_detail_cli;
 mod eval_import;
+mod evidence_inbox_page;
 mod findings;
 mod handoff_export;
 mod history_change_watch;
@@ -326,6 +334,7 @@ pub enum Command {
     ServeTraces(TraceReceiverOptions),
     Run(TraceRunOptions),
     Collect(ConfiguredCollectOptions),
+    CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions),
     Discover {
         sessions_per_harness: usize,
         follow: bool,
@@ -966,6 +975,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         Some("discover") => parse_discover_options(&args[1..]),
         Some("doctor") => doctor::parse(&args[1..]).map(Command::Doctor),
         Some("collect") => parse_collect_options(&args[1..]).map(Command::Collect),
+        Some("capture-diagnostics") => parse_capture_diagnostics_options(&args[1..]),
         Some("service") => parse_service_options(&args[1..]).map(Command::Service),
         Some("ingest-usage") => parse_ingest_options(&args[1..], None).map(Command::Ingest),
         Some("serve-traces") => trace_receiver::parse(&args[1..]).map(Command::ServeTraces),
@@ -987,6 +997,53 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         }
         _ => Err(usage()),
     }
+}
+
+fn parse_capture_diagnostics_options(args: &[String]) -> Result<Command, String> {
+    let usage = || {
+        "usage: agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>]".to_owned()
+    };
+    let mut db = None;
+    let mut json = false;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" if !json => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--limit" => {
+                let flag = args[index].as_str();
+                let value = args.get(index + 1).ok_or_else(usage)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(usage());
+                }
+                if flag == "--db" {
+                    if db.replace(PathBuf::from(value)).is_some() {
+                        return Err(usage());
+                    }
+                } else {
+                    let parsed = value.parse::<usize>().map_err(|_| usage())?;
+                    if parsed == 0 || parsed > capture_diagnostics::MAX_CAPTURE_DIAGNOSTICS_LIMIT {
+                        return Err(usage());
+                    }
+                    if limit.replace(parsed).is_some() {
+                        return Err(usage());
+                    }
+                }
+                index += 2;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::CaptureDiagnostics(
+        capture_diagnostics::CaptureDiagnosticsOptions {
+            db: db.ok_or_else(usage)?,
+            json,
+            limit: limit.unwrap_or(capture_diagnostics::DEFAULT_CAPTURE_DIAGNOSTICS_LIMIT),
+        },
+    ))
 }
 
 fn parse_discover_options(mut args: &[String]) -> Result<Command, String> {
@@ -1842,7 +1899,7 @@ fn parse_ingest_options(
 }
 
 fn usage() -> String {
-    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory> [--compact-v4]] | agenturm restore --bundle <directory> --output <new-directory> [--compact-v4] | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
+    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory> [--compact-v4]] | agenturm restore --bundle <directory> --output <new-directory> [--compact-v4] | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
 }
 
 fn parse_backup_command(args: &[String]) -> Result<Command, String> {
@@ -2016,7 +2073,9 @@ pub fn execute_cockpit_with_extensions(
     let mut app = AgenturmApp::default_composition();
     install_process_extensions(&mut app, &extensions)?;
     // Report an invalid explicit archive before entering the terminal, and
-    // let the refresh worker reuse that read-only connection.
+    // reuse that validated read-only connection for the first Home request
+    // instead of paying a second schema validation on the startup path.
+    let decision_home = agenturm_ui::decision_home_enabled(true);
     let archive_database = db.and_then(roster_refresh::database_stamp);
     let archive = db
         .map(Store::open_read_only)
@@ -2039,10 +2098,15 @@ pub fn execute_cockpit_with_extensions(
         });
         Ok::<_, String>(startup)
     };
-    let lane = |mut app: AgenturmApp| {
-        let mut store: Option<Store> = None;
-        let mut database = None;
-        move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
+    let lane = |mut app: AgenturmApp,
+                initial: Option<(Store, Option<roster_refresh::DatabaseStamp>)>| {
+        let (mut store, mut database) = match initial {
+            Some((store, database)) => (Some(store), database),
+            None => (None, None),
+        };
+        move |request: WorkspaceRequest,
+              cancel: Arc<AtomicBool>,
+              publish: &mut dyn FnMut(WorkspaceResponse) -> bool| {
             let startup = open()?;
             if cancel.load(Ordering::Acquire) {
                 return Err("History read cancelled".into());
@@ -2103,6 +2167,7 @@ pub fn execute_cockpit_with_extensions(
                         request,
                         || startup.notice(),
                         native_sources.as_ref(),
+                        publish,
                         &cancel,
                     )
                 })
@@ -2110,14 +2175,23 @@ pub fn execute_cockpit_with_extensions(
         }
     };
     let ui_stop = Arc::new(AtomicBool::new(false));
-    let mut commands = lane(AgenturmApp::default_composition());
-    let foreground = lane(app);
-    let mut roster_store = archive;
-    let mut roster_database = archive_database;
+    // The default decision Home starts on the foreground lane, so hand it
+    // the already validated archive connection. Classic Home starts on the
+    // roster refresh lane and keeps the archive there; whichever lane does
+    // not receive it opens its own connection lazily if it is ever used.
+    let (foreground_seed, initial_roster_store, initial_roster_database) = if decision_home {
+        (archive.map(|store| (store, archive_database)), None, None)
+    } else {
+        (None, archive, archive_database)
+    };
+    let mut commands = lane(AgenturmApp::default_composition(), None);
+    let foreground = lane(app, foreground_seed);
+    let mut roster_store = initial_roster_store;
+    let mut roster_database = initial_roster_database;
     let mut roster_revision = None;
     let mut first_roster = true;
-    let exit = agenturm_ui::run_workspace_with_tracing(
-        |request| commands(request, Arc::clone(&ui_stop)),
+    let exit = agenturm_ui::run_workspace_with_progressive_tracing(
+        |request| commands(request, Arc::clone(&ui_stop), &mut |_| true),
         foreground,
         |request, cancel, publish| {
             let conditional = match request {
@@ -2241,6 +2315,7 @@ pub fn execute_cockpit_with_extensions(
                 Box::<tracing_setup::LocalSetup>::default()
                     as Box<dyn agenturm_ui::tracing_setup::Setup>
             }),
+            decision_home: true,
         },
     )
     .map_err(|error| error.to_string())?;
@@ -2304,9 +2379,10 @@ fn workspace_response(
     notice: impl FnOnce() -> Option<String>,
     stop: &AtomicBool,
 ) -> Result<WorkspaceResponse, String> {
-    workspace_response_with_sources(app, store, db, request, notice, None, stop)
+    workspace_response_with_sources(app, store, db, request, notice, None, &mut |_| true, stop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_response_with_sources(
     app: &mut AgenturmApp,
     store: &impl HistoryReader,
@@ -2314,6 +2390,7 @@ fn workspace_response_with_sources(
     request: WorkspaceRequest,
     notice: impl FnOnce() -> Option<String>,
     native_sources: Option<&discovery::SourceAuthority>,
+    publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
     stop: &AtomicBool,
 ) -> Result<WorkspaceResponse, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2398,6 +2475,102 @@ fn workspace_response_with_sources(
                 );
             }
             Ok(WorkspaceResponse::ReviewSaved)
+        }
+        WorkspaceRequest::EvidenceInbox => crate::evidence_inbox_page::build_inbox_state(store, db)
+            .map(|state| WorkspaceResponse::EvidenceInbox(Box::new(state))),
+        WorkspaceRequest::DecisionHome {
+            saved,
+            selected,
+            filter,
+        } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            }
+            .with_selected_owner(selected)
+            .with_filter(filter);
+            let page = crate::decision_loader::load_decision_progressively(
+                store,
+                db,
+                &options,
+                stop,
+                &mut |summary| {
+                    let input = crate::decision_page::decision_home_input(&summary);
+                    let reviews = crate::decision_page::decision_reviews(&summary);
+                    let selected_owner = summary.selected_owner();
+                    let source_failed = !summary.source_failures.is_empty();
+                    let sessions_loaded = summary.sessions_loaded;
+                    let saved = summary.is_saved();
+                    let notice = crate::decision_page::decision_home_notice(&summary);
+                    publish(WorkspaceResponse::DecisionHome(Box::new(
+                        agenturm_ui::DecisionHomePage {
+                            input,
+                            selected_owner,
+                            health: None,
+                            visits: None,
+                            reviews,
+                            notice,
+                            sessions_loaded,
+                            source_failed,
+                            saved,
+                            progressive: true,
+                        },
+                    )))
+                },
+            )
+            .map_err(|failure| failure.message)?;
+            let input = crate::decision_page::decision_home_input(&page);
+            let reviews = crate::decision_page::decision_reviews(&page);
+            let visits = crate::decision_page::decision_visit_state(&page, db);
+            let selected_owner = page.selected_owner();
+            let source_failed = !page.source_failures.is_empty();
+            let sessions_loaded = page.sessions_loaded;
+            let saved = page.is_saved();
+            let health = Some(page.health.clone());
+            let notice = if page.selected_owner_missing {
+                Some("The selected run left this page; kept the nearest recorded row.".into())
+            } else {
+                crate::decision_page::decision_home_notice(&page)
+            };
+            Ok(WorkspaceResponse::DecisionHome(Box::new(
+                agenturm_ui::DecisionHomePage {
+                    input,
+                    selected_owner,
+                    health,
+                    visits,
+                    reviews,
+                    notice,
+                    sessions_loaded,
+                    source_failed,
+                    saved,
+                    progressive: false,
+                },
+            )))
+        }
+        WorkspaceRequest::DecisionVisitAck { saved, request } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            };
+            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
+                .map_err(|failure| failure.message)?;
+            crate::decision_page::decision_visit_ack(&page, db, &request)
+                .map(|state| WorkspaceResponse::DecisionVisitState(Box::new(state)))
+                .ok_or_else(|| "Review state is unavailable".into())
+        }
+        WorkspaceRequest::DecisionVisitUndo { saved, request } => {
+            let options = if saved {
+                crate::decision_page::DecisionPageOptions::saved()
+            } else {
+                crate::decision_page::DecisionPageOptions::live()
+            };
+            let page = crate::decision_page::load_decision_page(store, db, &options, stop)
+                .map_err(|failure| failure.message)?;
+            crate::decision_page::decision_visit_undo(&page, db, &request)
+                .map(|state| WorkspaceResponse::DecisionVisitState(Box::new(state)))
+                .ok_or_else(|| "Review state is unavailable".into())
         }
         WorkspaceRequest::ReviewVisibility(value) => Ok(WorkspaceResponse::ReviewVisibility(value)),
         WorkspaceRequest::MetricHistory(query) => store
@@ -2953,6 +3126,29 @@ trait HistoryReader: ObservationStore {
     ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
         Ok(None)
     }
+    /// Bounded indexed lifecycle summary for the decision Home summary page.
+    /// Readers backed by a local `Store` reuse its optimized summary query;
+    /// other readers return `None` and callers keep summary rows pending.
+    fn query_decision_summary(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionSummaryQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionSummaryPage>, String> {
+        match self.session_title_store() {
+            Some(store) => store
+                .query_decision_summary(query)
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
+    }
+    /// Optional batched decision observation window. Default readers return
+    /// `None`, preserving their existing bounded per-session read and failure
+    /// isolation path.
+    fn query_decision_observation_window(
+        &self,
+        _query: &agenturm_store::decision_summary::DecisionWindowQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionWindowPage>, String> {
+        Ok(None)
+    }
     fn review_ledger(
         &self,
         marker: &std::path::Path,
@@ -3036,6 +3232,15 @@ trait HistoryReader: ObservationStore {
     ) -> Result<agenturm_store::SessionPage, String> {
         self.query_sessions(query)
     }
+    /// Bounded catalog preview without lifecycle/relationship fact lookups.
+    /// `None` means the reader or store cannot serve the preview and callers
+    /// must use the full roster path.
+    fn query_decision_roster_preview(
+        &self,
+        _limit: usize,
+    ) -> Result<Option<agenturm_store::SessionPage>, String> {
+        Ok(None)
+    }
     fn query_linked_traces(
         &self,
         query: &ObservationQuery,
@@ -3068,6 +3273,18 @@ impl HistoryReader for Store {
         query: &agenturm_store::request_index_page::RequestQuery,
     ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
         Store::query_pending_requests(self, query, None).map_err(|error| error.to_string())
+    }
+    fn query_decision_summary(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionSummaryQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionSummaryPage>, String> {
+        Store::query_decision_summary(self, query).map_err(|error| error.to_string())
+    }
+    fn query_decision_observation_window(
+        &self,
+        query: &agenturm_store::decision_summary::DecisionWindowQuery,
+    ) -> Result<Option<agenturm_store::decision_summary::DecisionWindowPage>, String> {
+        Store::query_decision_observation_window(self, query).map_err(|error| error.to_string())
     }
     fn review_ledger(
         &self,
@@ -3165,6 +3382,16 @@ impl HistoryReader for Store {
         query: &SessionQuery,
     ) -> Result<agenturm_store::SessionPage, String> {
         Store::query_roster_sessions(self, query).map_err(|error| error.to_string())
+    }
+    fn query_decision_roster_preview(
+        &self,
+        limit: usize,
+    ) -> Result<Option<agenturm_store::SessionPage>, String> {
+        Store::decision_roster_preview(self, limit)
+            .map(|page| {
+                (page.snapshot_id.watermark() != 0 || !page.sessions.is_empty()).then_some(page)
+            })
+            .map_err(|error| error.to_string())
     }
     fn query_linked_traces(
         &self,
@@ -4294,6 +4521,11 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                     "cache_write_tokens":cache_write_tokens,
                     "total_tokens":total_tokens,
                 }),
+                ObservationKind::ArtifactRevision(artifact) => {
+                    let mut evidence = serde_json::json!(artifact);
+                    evidence["kind"] = serde_json::json!("artifact_revision");
+                    evidence
+                }
             };
             serde_json::json!({
                 "harness_id":row.harness_id.as_str(),
@@ -5962,6 +6194,7 @@ pub fn render(command: Command) -> String {
             "       agenturm doctor [--json] [--db <path>] [--config <json-path>]\n",
             "       agenturm collect --config <json-path> --db <path>\n",
             "       agenturm collect --config <json-path> --db <path> --watch [--interval-ms <100..60000>]\n",
+            "       agenturm capture-diagnostics --db <path> [--json] [--limit <1..16384>]\n",
             "       agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>\n",
             "       agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>\n",
             "\n",
@@ -6012,7 +6245,7 @@ pub fn render(command: Command) -> String {
             String::new()
         }
         Command::Ingest(_) | Command::ImportTraces(_) | Command::ImportJsonl(_) | Command::WatchJsonl(_) | Command::Evals(_) | Command::ServeTraces(_) | Command::Run(_) => String::new(),
-        Command::Collect(_) => String::new(),
+        Command::Collect(_) | Command::CaptureDiagnostics(_) => String::new(),
         Command::Service(_) => String::new(),
     }
 }
@@ -7377,6 +7610,60 @@ mod tests {
         assert!(snapshot.metrics.is_empty());
         assert!(snapshot.panes.is_empty());
         assert!(snapshot.failures.is_empty());
+    }
+
+    #[test]
+    fn capture_diagnostics_cli_parses_bounded_saved_history_options() {
+        assert_eq!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+            ])
+            .unwrap(),
+            Command::CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions {
+                db: PathBuf::from("state.sqlite"),
+                json: false,
+                limit: capture_diagnostics::DEFAULT_CAPTURE_DIAGNOSTICS_LIMIT,
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--json".into(),
+                "--limit".into(),
+                "64".into(),
+            ])
+            .unwrap(),
+            Command::CaptureDiagnostics(capture_diagnostics::CaptureDiagnosticsOptions {
+                db: PathBuf::from("state.sqlite"),
+                json: true,
+                limit: 64,
+            })
+        );
+        assert!(parse_command(&["capture-diagnostics".into()]).is_err());
+        assert!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--limit".into(),
+                "0".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_command(&[
+                "capture-diagnostics".into(),
+                "--db".into(),
+                "state.sqlite".into(),
+                "--limit".into(),
+                "20000".into(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -2,7 +2,16 @@
 //! the recorded owner's terminal on the receiver host through an explicitly
 //! configured authenticated route.
 
-use agenturm_ui::{RequestActions, ResumeRuntime, WorkAnchor};
+use agenturm_ui::{RequestActions, RequestEntry, ResumeRuntime, WorkAnchor};
+use terminal_route::ProbeOutcome;
+#[allow(unused_imports)]
+pub(super) use terminal_route::{
+    HandoffIdentity, LiveTarget, PendingHandoff, PlatformLimitation, RouteState, SourceLimitation,
+    StaleReason,
+};
+
+pub(crate) mod decision_return;
+mod terminal_route;
 
 const INVALID_RESUME: &str =
     "This request has no verifiable native resume command for its provider or session identifier.";
@@ -39,6 +48,22 @@ impl NativeRuntime {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
             && (!matches!(self, Self::Kiro) || session.starts_with("sess_"))
     }
+
+    fn copy_runtime(self) -> Option<ResumeRuntime> {
+        match self {
+            Self::Codex => Some(ResumeRuntime::Codex),
+            Self::Claude => Some(ResumeRuntime::Claude),
+            Self::Kiro => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::Kiro => "Kiro",
+        }
+    }
 }
 
 impl<'a> NativeRoute<'a> {
@@ -46,62 +71,121 @@ impl<'a> NativeRoute<'a> {
         owner: &'a WorkAnchor,
         authority: Option<&crate::discovery::SourceAuthority>,
     ) -> Result<Self, String> {
+        Self::bind_classified(owner, authority).map_err(|state| state.message().to_owned())
+    }
+
+    fn bind_classified(
+        owner: &'a WorkAnchor,
+        authority: Option<&crate::discovery::SourceAuthority>,
+    ) -> Result<Self, RouteState> {
         if owner.worker.is_some() {
-            return Err(
-                "This request belongs to a worker. Its native terminal could not be verified."
-                    .into(),
-            );
+            return Err(RouteState::UnsupportedWorker);
         }
         let plugin = authority
             .and_then(|authority| authority.handoff_plugin(&owner.source))
-            .ok_or("No unique configured native source was verified for this request")?;
+            .ok_or(RouteState::UnsupportedSource {
+                reason: SourceLimitation::NoUniqueSourceBinding,
+            })?;
         let runtime = match plugin.as_str() {
             agenturm_runtime::CODEX_PLUGIN_ID => NativeRuntime::Codex,
             crate::discovery::CLAUDE_PLUGIN_ID => NativeRuntime::Claude,
             crate::discovery::KIRO_PLUGIN_ID => NativeRuntime::Kiro,
-            _ => return Err(INVALID_RESUME.into()),
+            _ => {
+                return Err(RouteState::UnsupportedSource {
+                    reason: SourceLimitation::UnsupportedPlugin,
+                });
+            }
         };
         if !runtime.accepts(&owner.session) {
-            return Err(INVALID_RESUME.into());
+            return Err(RouteState::UnsupportedSource {
+                reason: SourceLimitation::InvalidSessionIdentifier,
+            });
         }
         Ok(Self { owner, runtime })
     }
 
-    pub(super) fn resume_runtime(&self) -> Option<ResumeRuntime> {
-        match self.runtime {
-            NativeRuntime::Codex => Some(ResumeRuntime::Codex),
-            NativeRuntime::Claude => Some(ResumeRuntime::Claude),
-            NativeRuntime::Kiro => None,
+    /// Classify the full typed route state for an exact source/session owner,
+    /// including static eligibility, current route evidence and live target.
+    #[allow(dead_code)]
+    pub(super) fn state_of(
+        owner: &'a WorkAnchor,
+        authority: Option<&crate::discovery::SourceAuthority>,
+    ) -> RouteState {
+        match Self::bind_classified(owner, authority) {
+            Ok(route) => route.state(),
+            Err(state) => state,
         }
+    }
+
+    pub(super) fn state(&self) -> RouteState {
+        let outcome = self.probe(false);
+        terminal_route::route_state_from_probe(outcome, self.runtime.copy_runtime())
+    }
+
+    /// Recheck exact receiver/request identity and the freshly probed target
+    /// immediately before presenting a prepared handoff. Never presents a
+    /// stale target or a resumed command automatically.
+    #[allow(dead_code)]
+    pub(super) fn confirm_handoff(
+        &self,
+        pending: &PendingHandoff,
+        receiver_identity: Option<&str>,
+        current_request: &RequestEntry,
+    ) -> RouteState {
+        pending.confirm(receiver_identity, current_request, self.state())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn pending_handoff(
+        &self,
+        receiver_identity: Option<&str>,
+        request: &RequestEntry,
+    ) -> PendingHandoff {
+        PendingHandoff::capture(receiver_identity, request, self.state())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn handoff_identity(
+        receiver_identity: Option<&str>,
+        request: &RequestEntry,
+    ) -> HandoffIdentity {
+        HandoffIdentity::of(receiver_identity, request)
+    }
+
+    pub(super) fn resume_runtime(&self) -> Option<ResumeRuntime> {
+        // Only a safe fallback presents a copyable resume command. A verified
+        // live target never offers one that could duplicate the live session.
+        self.state().copy_runtime()
     }
 
     pub(super) fn actions(&self) -> RequestActions {
-        let locate = self.locate_inner(false).is_ok();
-        RequestActions {
-            locate,
-            copy_resume: self.resume_runtime().is_some(),
-            launch_label: (!locate).then(|| match self.runtime {
-                NativeRuntime::Codex => "Codex".into(),
-                NativeRuntime::Claude => "Claude Code".into(),
-                NativeRuntime::Kiro => "Kiro".into(),
-            }),
-        }
+        self.state().actions(Some(self.runtime.label()))
     }
 
     pub(super) fn locate(&self) -> Result<String, String> {
-        self.locate_inner(true)
+        match self.probe(true) {
+            ProbeOutcome::Verified(target) => Ok(format!(
+                "Selected tmux pane {}. Respond in the agent terminal.",
+                target.pane
+            )),
+            outcome => {
+                let state =
+                    terminal_route::route_state_from_probe(outcome, self.runtime.copy_runtime());
+                Err(state.message().into())
+            }
+        }
     }
 
-    fn locate_inner(&self, focus: bool) -> Result<String, String> {
+    fn probe(&self, focus: bool) -> ProbeOutcome {
         let (executable, fixed) = self.runtime.command();
         #[cfg(target_os = "linux")]
         {
-            linux::locate(executable, fixed, &self.owner.session, focus)
+            linux::probe(executable, fixed, &self.owner.session, focus)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (executable, fixed, &self.owner.session, focus);
-            Err("Live terminal routing is available on Linux".into())
+            ProbeOutcome::Unavailable(terminal_route::PlatformLimitation::UnsupportedOs)
         }
     }
 }
@@ -197,6 +281,10 @@ pub(crate) fn forget_saved_route(endpoint: std::net::SocketAddr) -> Result<(), S
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::terminal_route::{
+        self, LiveTarget, LocalPane, PlatformLimitation, ProbeOutcome, ProcessRecord, StaleReason,
+        TmuxFailure,
+    };
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -208,6 +296,7 @@ mod linux {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    #[allow(dead_code)]
     const NO_ROUTE: &str = "No unique live tmux pane was verified. Open this session in its native terminal. If the execution is on a receiver host, configure an authenticated host route with --route-file <path> --save-route and reopen the cockpit.";
     const REMOTE_NO_ROUTE: &str = "No unique live tmux pane was verified on the receiver host through the configured route. Open this session in its native terminal there.";
     const REMOTE_UNAVAILABLE: &str = "The configured host route did not answer with the expected bounded output. Verify the route command and its authentication; this cockpit never guesses or selects a remote pane.";
@@ -219,12 +308,7 @@ mod linux {
     const ROUTE_DEADLINE: Duration = Duration::from_secs(5);
     const MAX_SAVED_ROUTE_BYTES: u64 = 8 * 1024;
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct Process {
-        pid: u32,
-        parent: u32,
-        start: u64,
-    }
+    type Process = ProcessRecord;
 
     pub(super) fn load_route_file(path: &Path) -> Result<Vec<String>, String> {
         let file = fs::OpenOptions::new()
@@ -752,23 +836,32 @@ exit 0",
         encoded
     }
 
-    pub(super) fn locate(
+    /// One bounded local probe. It resolves a unique tmux pane whose process
+    /// ancestry contains the exact native resume command, then rechecks the
+    /// process generation, command line and pane pid immediately before
+    /// returning (and again after focusing when the operator explicitly asked
+    /// to select the pane).
+    pub(super) fn probe(
         executable: &str,
         fixed: &[&str],
         session: &str,
         focus: bool,
-    ) -> Result<String, String> {
+    ) -> ProbeOutcome {
         let mut words: Vec<&str> = vec![executable];
         words.extend(fixed);
         words.push(session);
         let expected: &[&str] = &words;
-        let uid = fs::metadata("/proc/self").map_err(|_| NO_ROUTE)?.uid();
-        let proc_entries = fs::read_dir("/proc").map_err(|_| NO_ROUTE)?;
+        let Ok(uid) = fs::metadata("/proc/self").map(|metadata| metadata.uid()) else {
+            return ProbeOutcome::Unavailable(PlatformLimitation::TmuxProbeFailed);
+        };
+        let Ok(proc_entries) = fs::read_dir("/proc") else {
+            return ProbeOutcome::Unavailable(PlatformLimitation::TmuxProbeFailed);
+        };
         let mut roots = BTreeSet::new();
         let mut processes = BTreeMap::new();
         for (count, entry) in proc_entries.enumerate() {
             if count >= MAX_PROCESS_ENTRIES {
-                return Err("Process discovery limit reached. Use the native terminal.".into());
+                return ProbeOutcome::Unavailable(PlatformLimitation::TmuxProbeFailed);
             }
             let Ok(entry) = entry else { continue };
             let Some(pid) = entry
@@ -788,7 +881,7 @@ exit 0",
             }
         }
         if roots.is_empty() {
-            return Err(NO_ROUTE.into());
+            return ProbeOutcome::NoCandidate;
         }
         for &pid in &roots {
             let mut current = pid;
@@ -803,66 +896,86 @@ exit 0",
                 current = ancestor.parent;
             }
         }
-        let inventory = tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"])?;
-        let mut candidates = inventory.lines().filter_map(|line| {
-            let (id, pid) = line.split_once(' ')?;
-            let digits = id.strip_prefix('%')?;
-            let pid = pid.parse::<u32>().ok()?;
-            (!digits.is_empty()
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-                && processes.contains_key(&pid))
-            .then_some((id, pid))
-        });
-        let (pane, pane_pid) = candidates.next().ok_or(NO_ROUTE)?;
-        if candidates.next().is_some() {
-            return Err(NO_ROUTE.into());
-        }
-        // Re-read both the pane's process generation and the exact resume
-        // command after inventory before changing terminal focus.
-        let mut verified = false;
-        for &root in &roots {
-            let mut current = root;
-            if !read_limited(
-                &Path::new("/proc").join(root.to_string()).join("cmdline"),
-                8192,
-            )
-            .is_some_and(|command| exact_resume(&command, expected))
-            {
-                continue;
-            }
-            for _ in 0..MAX_ANCESTORS {
-                let Some(recorded) = processes.get(&current) else {
-                    break;
-                };
-                if process(current) != Some(*recorded) {
-                    break;
+        let inventory = match tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]) {
+            Ok(inventory) => inventory,
+            Err(failure) => return ProbeOutcome::Unavailable(failure.limitation()),
+        };
+        let panes = inventory
+            .lines()
+            .take(MAX_PROCESS_ENTRIES)
+            .filter_map(|line| {
+                let (pane, pane_pid) = line.split_once(' ')?;
+                if !terminal_route::valid_pane_id(pane) {
+                    return None;
                 }
-                if current == pane_pid {
-                    verified = true;
-                    break;
+                let pane_pid = pane_pid.parse::<u32>().ok()?;
+                Some(LocalPane {
+                    pane: pane.to_owned(),
+                    pane_pid,
+                })
+            })
+            .collect::<Vec<_>>();
+        let target = match terminal_route::resolve_local_target(&roots, &processes, &panes) {
+            ProbeOutcome::Verified(target) => target,
+            outcome => return outcome,
+        };
+        if let Err(outcome) = recheck_target(&target, expected) {
+            return outcome;
+        }
+        if focus {
+            for args in [
+                ["select-window", "-t", target.pane.as_str()],
+                ["select-pane", "-t", target.pane.as_str()],
+            ] {
+                if let Err(failure) = tmux(&args) {
+                    return match failure {
+                        TmuxFailure::Missing => {
+                            ProbeOutcome::Unavailable(PlatformLimitation::NoTmux)
+                        }
+                        TmuxFailure::Failed => ProbeOutcome::Stale(StaleReason::TargetVanished),
+                    };
                 }
-                current = recorded.parent;
+            }
+            // Recheck the exact current target after focusing, immediately
+            // before the handoff message is presented to the operator.
+            if let Err(outcome) = recheck_target(&target, expected) {
+                return outcome;
             }
         }
-        if !verified {
-            return Err(NO_ROUTE.into());
-        }
-        if tmux(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?
-            .trim()
-            .parse::<u32>()
-            .ok()
-            != Some(pane_pid)
-        {
-            return Err(NO_ROUTE.into());
-        }
-        if !focus {
-            return Ok(String::new());
-        }
-        tmux(&["select-window", "-t", pane])?;
-        tmux(&["select-pane", "-t", pane])?;
-        Ok(format!(
-            "Selected tmux pane {pane}. Respond in the agent terminal."
-        ))
+        ProbeOutcome::Verified(target)
+    }
+
+    fn recheck_target(target: &LiveTarget, expected: &[&str]) -> Result<(), ProbeOutcome> {
+        let current_root = process(target.process_pid);
+        let root_cmdline_matches = read_limited(
+            &Path::new("/proc")
+                .join(target.process_pid.to_string())
+                .join("cmdline"),
+            8192,
+        )
+        .is_some_and(|command| exact_resume(&command, expected));
+        let current_pane_pid = match tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            target.pane.as_str(),
+            "#{pane_pid}",
+        ]) {
+            Ok(text) => text.trim().parse::<u32>().ok(),
+            Err(TmuxFailure::Missing) => {
+                return Err(ProbeOutcome::Unavailable(PlatformLimitation::NoTmux));
+            }
+            Err(TmuxFailure::Failed) => {
+                return Err(ProbeOutcome::Stale(StaleReason::TargetVanished));
+            }
+        };
+        terminal_route::verify_local_target(
+            target,
+            root_cmdline_matches,
+            current_root,
+            current_pane_pid,
+        )
+        .map_err(ProbeOutcome::Stale)
     }
 
     fn read_limited(path: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -875,7 +988,7 @@ exit 0",
         (bytes.len() <= limit).then_some(bytes)
     }
 
-    fn process(pid: u32) -> Option<Process> {
+    fn process(pid: u32) -> Option<ProcessRecord> {
         let raw = read_limited(&Path::new("/proc").join(pid.to_string()).join("stat"), 4096)?;
         let raw = std::str::from_utf8(&raw).ok()?;
         let (_, suffix) = raw.rsplit_once(')')?;
@@ -883,7 +996,7 @@ exit 0",
         if *fields.first()? == "Z" {
             return None;
         }
-        Some(Process {
+        Some(ProcessRecord {
             pid,
             parent: fields.get(1)?.parse().ok()?,
             start: fields.get(19)?.parse().ok()?,
@@ -906,14 +1019,17 @@ exit 0",
         executable == expected[0] && words.eq(expected[1..].iter().map(|arg| arg.as_bytes()))
     }
 
-    fn tmux(args: &[&str]) -> Result<String, String> {
+    fn tmux(args: &[&str]) -> Result<String, TmuxFailure> {
         let mut child = Command::new("tmux")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| NO_ROUTE)?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => TmuxFailure::Missing,
+                _ => TmuxFailure::Failed,
+            })?;
         let mut stdout = child.stdout.take().expect("tmux output piped").take(65537);
         let reader = thread::spawn(move || {
             let mut text = Vec::new();
@@ -927,15 +1043,18 @@ exit 0",
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(NO_ROUTE);
+                    break Err(TmuxFailure::Failed);
                 }
             }
         };
-        let bytes = reader.join().map_err(|_| NO_ROUTE)?.map_err(|_| NO_ROUTE)?;
-        if !status?.success() || bytes.len() > 65536 {
-            return Err(NO_ROUTE.into());
+        let bytes = reader
+            .join()
+            .map_err(|_| TmuxFailure::Failed)?
+            .map_err(|_| TmuxFailure::Failed)?;
+        if !status.map_err(|_| TmuxFailure::Failed)?.success() || bytes.len() > 65536 {
+            return Err(TmuxFailure::Failed);
         }
-        String::from_utf8(bytes).map_err(|_| NO_ROUTE.into())
+        String::from_utf8(bytes).map_err(|_| TmuxFailure::Failed)
     }
 
     #[cfg(test)]
@@ -1367,6 +1486,96 @@ esac
                 load_saved_route(endpoint, "receiver-identity")
                     .unwrap()
                     .is_none()
+            );
+        }
+
+        #[test]
+        fn typed_state_covers_identical_sessions_across_sources_and_worker_only_requests() {
+            use crate::workflow_route::terminal_route::{RouteState, SourceLimitation};
+
+            let authority = SourceAuthority {
+                follow: None,
+                sources: vec![
+                    AuthorizedSource {
+                        source_id: "harness.codex.local".into(),
+                        plugin_id: agenturm_runtime::CODEX_PLUGIN_ID.into(),
+                        source_root: PathBuf::new(),
+                    },
+                    AuthorizedSource {
+                        source_id: "harness.claude.local".into(),
+                        plugin_id: crate::discovery::CLAUDE_PLUGIN_ID.into(),
+                        source_root: PathBuf::new(),
+                    },
+                ],
+                codex_home: None,
+                provider_display_names: Default::default(),
+                roster_formats: Default::default(),
+            };
+            let owner = |source: &str, session: &str, worker: Option<&str>| WorkAnchor {
+                source: source.into(),
+                session: session.into(),
+                worker: worker.map(str::to_owned),
+                turn: Some("turn".into()),
+            };
+            // The exact same native session identifier on two sources binds to
+            // each source's own configured provider and expected command.
+            let codex_owner = owner("harness.codex.local", "session-22", None);
+            let codex = NativeRoute::bind(&codex_owner, Some(&authority)).unwrap();
+            let claude_owner = owner("harness.claude.local", "session-22", None);
+            let claude = NativeRoute::bind(&claude_owner, Some(&authority)).unwrap();
+            assert_eq!(codex.runtime.command(), ("codex", &["resume"][..]));
+            assert_eq!(claude.runtime.command(), ("claude", &["--resume"][..]));
+            for source in ["harness.codex.local", "harness.claude.local"] {
+                let state =
+                    NativeRoute::state_of(&owner(source, "session-22", None), Some(&authority));
+                assert!(matches!(state, RouteState::SafeResumeCopyFallback { .. }));
+                assert!(!state.message().contains("session-22"));
+            }
+            // A worker request never resolves to the parent or any guessed pane.
+            let worker = owner("harness.codex.local", "session-22", Some("worker-a"));
+            assert_eq!(
+                NativeRoute::state_of(&worker, Some(&authority)),
+                RouteState::UnsupportedWorker
+            );
+            assert!(NativeRoute::bind(&worker, Some(&authority)).is_err());
+            assert!(
+                !NativeRoute::state_of(&worker, Some(&authority))
+                    .actions(Some("Codex"))
+                    .locate
+            );
+            // Duplicate configured source bindings stay unverified rather than
+            // guessing which provider owns the session.
+            let mut duplicate = authority.clone();
+            duplicate.sources.push(duplicate.sources[0].clone());
+            assert_eq!(
+                NativeRoute::state_of(
+                    &owner("harness.codex.local", "session-22", None),
+                    Some(&duplicate),
+                ),
+                RouteState::UnsupportedSource {
+                    reason: SourceLimitation::NoUniqueSourceBinding
+                }
+            );
+            // Unsupported provider identifiers never offer a handoff action.
+            let unsupported = SourceAuthority {
+                follow: None,
+                sources: vec![AuthorizedSource {
+                    source_id: "harness.codex.local".into(),
+                    plugin_id: "fixture.independent-adapter".into(),
+                    source_root: PathBuf::new(),
+                }],
+                codex_home: None,
+                provider_display_names: Default::default(),
+                roster_formats: Default::default(),
+            };
+            assert_eq!(
+                NativeRoute::state_of(
+                    &owner("harness.codex.local", "session-22", None),
+                    Some(&unsupported),
+                ),
+                RouteState::UnsupportedSource {
+                    reason: SourceLimitation::UnsupportedPlugin
+                }
             );
         }
     }

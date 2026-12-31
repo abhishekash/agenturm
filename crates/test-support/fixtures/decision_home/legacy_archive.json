@@ -1,0 +1,153 @@
+{
+  "contract_version": 1,
+  "archive_id": "fixture.decision-home.legacy-archive",
+  "format": {
+    "kind": "legacy-history",
+    "schema_version": 35,
+    "archive_version": 1,
+    "preserved": true,
+    "upgraded_in_place": false,
+    "compatible_with": "agenturm-history/v1-observation-contracts"
+  },
+  "fixed_time_utc": "2026-12-30T09:00:00.000Z",
+  "fixed_time_unix_ns": 1798621200000000000,
+  "source_id": "harness.alpha-decision-home.legacy",
+  "expected_legacy_owner": {
+    "source_id": "harness.alpha-decision-home.legacy",
+    "session_id": "session-legacy-archive",
+    "worker_id": null,
+    "turn_id": "turn-legacy-archive",
+    "operation_id": null
+  },
+  "legacy_work_summary": {
+    "contract_version": 1,
+    "scope": {
+      "source_session": {
+        "source_id": "harness.alpha-decision-home.legacy",
+        "session_id": "session-legacy-archive"
+      },
+      "turn_worker": {
+        "turn_id": "turn-legacy-archive"
+      }
+    },
+    "source_session": {
+      "recorded_state": {
+        "state": "unknown"
+      },
+      "relationship": {
+        "state": "absent"
+      }
+    },
+    "evidence_coverage": {
+      "state": "partial",
+      "page_truncated": true,
+      "collection_truncated": true,
+      "reasons": [
+        "earlier_observations_omitted",
+        "collection_limit_reached"
+      ]
+    }
+  },
+  "legacy_observation_batch": {
+    "type": "batch",
+    "protocol": 1,
+    "source_id": "harness.alpha-decision-home.legacy",
+    "cursor": "legacy-cursor-decision-home-1",
+    "records": [
+      {
+        "event_id": "legacy-usage-1",
+        "revision": 0,
+        "time_ns": "1798621230000000000",
+        "identity": {
+          "session_id": "session-legacy-archive",
+          "turn_id": "turn-legacy-archive"
+        },
+        "kind": "usage",
+        "payload": {
+          "input_tokens": 12,
+          "output_tokens": 4,
+          "total_tokens": 16
+        }
+      },
+      {
+        "event_id": "legacy-tool-start-1",
+        "revision": 0,
+        "time_ns": "1798621231000000000",
+        "identity": {
+          "session_id": "session-legacy-archive",
+          "turn_id": "turn-legacy-archive",
+          "operation_id": "legacy-op-1"
+        },
+        "kind": "tool",
+        "payload": {
+          "category": "shell",
+          "result": "started"
+        }
+      },
+      {
+        "event_id": "legacy-tool-finish-1",
+        "revision": 0,
+        "time_ns": "1798621232000000000",
+        "identity": {
+          "session_id": "session-legacy-archive",
+          "turn_id": "turn-legacy-archive",
+          "operation_id": "legacy-op-1"
+        },
+        "kind": "tool",
+        "payload": {
+          "category": "shell",
+          "result": "succeeded"
+        }
+      },
+      {
+        "event_id": "legacy-check-1",
+        "revision": 1,
+        "time_ns": "1798621233000000000",
+        "identity": {
+          "session_id": "session-legacy-archive",
+          "turn_id": "turn-legacy-archive"
+        },
+        "kind": "check",
+        "payload": {
+          "category": "test",
+          "result": "passed"
+        }
+      },
+      {
+        "event_id": "legacy-lifecycle-1",
+        "revision": 0,
+        "time_ns": "1798621234000000000",
+        "identity": {
+          "session_id": "session-legacy-archive",
+          "turn_id": "turn-legacy-archive"
+        },
+        "kind": "lifecycle",
+        "payload": {
+          "state": "completed"
+        }
+      }
+    ]
+  },
+  "legacy_native_record": {
+    "format": "legacy-jsonl-record/0",
+    "synthetic": true,
+    "rows": [
+      {
+        "id": "legacy-usage-1",
+        "session": "session-legacy-archive",
+        "at_ns": "1798621230000000000"
+      },
+      {
+        "id": "legacy-check-1",
+        "session": "session-legacy-archive",
+        "at_ns": "1798621233000000000"
+      }
+    ]
+  },
+  "private_canary_probe": {
+    "marker": "__DECISION_HOME_CANARY__",
+    "canary_value": "decision-home-canary-not-for-display",
+    "never_project": true,
+    "note": "Synthetic raw archive sentinel only; ordinary views, decisions and public metadata must never contain this value."
+  }
+}

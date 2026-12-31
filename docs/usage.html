@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Using Agenturm</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1 id="using-agenturm">Using Agenturm</h1>
+<p>Agenturm is a <strong>local coding-agent review inbox</strong> and terminal observability cockpit. Its default decision Home answers three questions from retained local evidence: <strong>who needs me</strong>, <strong>what changed</strong>, and <strong>what should I check</strong>. It is not an agent orchestrator, test runner or CI service. See <a href="#scope-and-non-claims">scope and non-claims</a> and the <a href="reviews/decision-compatibility.md">R2 runtime compatibility matrix</a> (<a href="reviews/decision-compatibility.html">offline HTML</a>).</p>
+<h2 id="who-needs-me-what-changed-what-should-i-check">Who needs me, what changed, what should I check</h2>
+<h3 id="who-needs-me">Who needs me?</h3>
+<p><code>Needs a response</code> leads Home with recorded requests waiting for your response. Each row is one exact run or worker owner and shows a safe task label, project and runtime context, a plain-language reason, the recorded time and the one action <code>Enter</code> will take. Workers keep their own rows and never inherit a parent or sibling session's evidence.</p>
+<p>A recorded wait is not inferred from silence. <code>Capture</code> attention, such as a partial page or a metadata-only gap, is available under its own filter (<code>4</code>) and never crowds the primary run queue. A recorded check failure, source read failure and agent lifecycle failure stay distinct; <code>unsupported</code>, <code>metadata_only</code>, <code>unavailable</code>, <code>partial</code>, <code>unknown</code>, <code>inferred</code>, <code>withheld</code> and stale states are not collapsed into zero, failure or success.</p>
+<p>Opening the Home page from saved history does not answer a request, widen a grant, start collection, read native transcripts, probe a terminal route or execute a command. Request actions are explicit, and the default saved-history inbox snapshot attaches no verified live terminal route.</p>
+<h3 id="what-changed">What changed?</h3>
+<p>When you return to a history with new activity, the <code>While away</code> summary shows changes since your last deliberate review baseline: waiting, finished, recovered and needs-verification changes. A first visit with no changes does not fabricate a backlog.</p>
+<ul>
+<li>Press <code>w</code> (<code>View changes</code>) to open the change drill-down. In the drill-down, <code>↑</code>/<code>↓</code> or <code>j</code>/<code>k</code> move, <code>Enter</code> folds or unfolds a group, <code>m</code> marks the selected group or entry reviewed, <code>M</code> marks all displayed changes reviewed, and <code>Esc</code> returns to Home.</li>
+<li>From Home, <code>m</code> (<code>Mark reviewed</code>) marks the currently displayed changes reviewed and advances that displayed baseline; on a first visit with changes the same control starts tracking. <code>u</code> (<code>Undo</code>) restores the previous baseline and revokes only the keys added by the latest review.</li>
+<li>Opening Home or viewing changes does not clear them. A change that arrives during an acknowledgement stays pending. If the displayed change list is partial or truncated, whole-display marking is refused with a note to review individual items; use <code>w</code> and mark the specific group or entry instead.</li>
+<li>If review state is read-only or damaged, changes remain visible but <code>m</code> and <code>u</code> fail closed with a notice. Review state is stored in private sidecar files beside the history database (see <a href="#first-use-access-privacy-retention-and-safe-sharing">privacy and safe sharing</a>); it never changes verification, evidence or the underlying request.</li>
+</ul>
+<h3 id="what-should-i-check">What should I check?</h3>
+<p>Press <code>Enter</code> on a row to open its decision review. The review leads with the answer and retained-evidence boundary:</p>
+<ul>
+<li>plain-language decision status and headline;</li>
+<li><code>Retained evidence only · checkout not verified</code>;</li>
+<li>subject, owner, recorded time, recovery state (including a linked earlier failed attempt recovered by a later pass), reported target when disclosure allows it (otherwise an explicit withheld reason), missing cause, recommended check and coverage;</li>
+<li>recorded checks with their timing beside artifact linkage (exact source link, different revision, timing only, conflicting or absent);</li>
+<li>linked incidents and later attempts, then actions: <code>Enter</code> for the primary action, <code>V</code> for <code>Review the work</code>, <code>2</code> for <code>Work log</code>, and <code>#</code> for technical provenance.</li>
+</ul>
+<p><code>#</code> shows exact references (source, session, event, revision, snapshot and recorded note) only inside that explicit technical view. Ordinary rows keep raw identifiers, paths, commands and payloads out. <code>Esc</code> closes provenance first, then returns to Home with the same selection, filter, scroll and order; if the origin run left the page, the nearest recorded row is kept and Home says so.</p>
+<p>Each row advertises one safe next action:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Selected run</th>
+<th>Action shown</th>
+<th>What activation does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pending request, no verified live route</td>
+<td><code>Read the request</code></td>
+<td>Opens the recorded request in saved evidence when it is still in the loaded page. It never guesses a terminal, answers the request or executes a command.</td>
+</tr>
+<tr>
+<td>Pending request, verified live route attached by the shell</td>
+<td><code>Return to the agent</code></td>
+<td>Uses only the typed verified route after the shell's immediate fresh recheck; never auto-executes. This route is not attached to the saved-history inbox snapshot.</td>
+</tr>
+<tr>
+<td>Pending request with copy fallback</td>
+<td><code>Copy resume command</code></td>
+<td>Copy-only fallback for a verified exact main-session request; the screen never runs the command or approves the request.</td>
+</tr>
+<tr>
+<td>Recorded failure (run or worker)</td>
+<td><code>Recorded failures</code></td>
+<td>Opens the exact recorded failure scope and snapshot without widening to a sibling owner.</td>
+</tr>
+<tr>
+<td>Running, completed, stale-check or recovered run</td>
+<td><code>Review the work</code></td>
+<td>Opens exact-owner review chronology; a worker never inherits a session view.</td>
+</tr>
+<tr>
+<td>Capture or summary coverage gap</td>
+<td><code>Check capture status</code></td>
+<td>Opens collection diagnostics; it does not enable capture or change collection scope.</td>
+</tr>
+</tbody>
+</table></div>
+<p>With no attached verified live route, the review states <code>No live terminal route was verified.</code> If a return or copy action is activated without an attached route, the shell reports <code>No verified native route is attached to this read-only inbox snapshot; no command was executed</code>. A worker, ambiguous target, vanished target, unsupported source or unavailable platform stays an explicit limitation. Copying a resume command never resumes the conversation.</p>
+<h3 id="what-finished-means">What finished means</h3>
+<p><code>Recently finished</code> is a narrow retained-evidence label, not a correctness or checkout claim. It appears for a completed run with a recorded passing check or a passing verdict for the exact recorded revision, with no later-change warning. <code>Ready for review</code> keeps completed work that needs judgment: a check that passed before a later reported change, a recorded failed check or tool action, a failed or interrupted run, and unknown or partial verification.</p>
+<p>A recorded pass describes the recorded revision and scope only. It never verifies the present worktree, proves an independent check ran, certifies a release, or establishes that unrecorded work was absent. The run detail always carries <code>Retained evidence only · checkout not verified</code>; <code>current_worktree_verified</code> is always false.</p>
+<h2 id="open-the-inbox-default-saved-database-and-switches">Open the inbox: default, saved database and switches</h2>
+<h3 id="default-local-decision-home">Default local decision Home</h3>
+<pre><code class="language-sh">agenturm
+</code></pre>
+<p>The local cockpit opens the decision Home by default from the managed history. Its header shows the source mode (<code>Live</code> or <code>Saved history</code>) and row position. Live discovery and backfill remain governed by the existing collection and privacy rules; opening, filtering, refreshing, marking reviewed or reviewing a row does not itself start collection or read native transcripts.</p>
+<p>To inspect one explicit saved history file:</p>
+<pre><code class="language-sh">agenturm cockpit --db ./history.sqlite
+</code></pre>
+<p>An explicit <code>--db</code> path opens <strong>saved-history mode</strong>: the header reads <code>Saved history</code>, the first-use status reads <code>Saved history only</code>, and <code>R</code> is shown as <code>Refresh saved history</code>. Live discovery, collection and the optional tracing setup are disabled for that launch. <code>agenturm inspect --db ./history.sqlite</code> opens the same explicit saved history UI. Reading a saved page leaves the database's observations and collection scope unchanged.</p>
+<h3 id="classic-fallback-legacy-opt-in-and-remote-limit">Classic fallback, legacy opt-in and remote limit</h3>
+<pre><code class="language-sh">AGENTURM_CLASSIC_HOME=1 agenturm
+AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
+</code></pre>
+<ul>
+<li><code>AGENTURM_CLASSIC_HOME=1</code> opens the classic Agents workflow instead of the decision Home. Unset it to restore the decision Home on the next launch. Accepted truthy values are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>.</li>
+<li><code>AGENTURM_EVIDENCE_INBOX=1</code> opens the older opt-in review inbox (accepted values <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>). It shows one row per run with its own filters and actions; raw identifiers stay behind <code>#</code> in its inspector. If both variables are set, the legacy inbox takes precedence at startup.</li>
+<li>Remote attach (<code>agenturm cockpit --endpoint ... --token-file ...</code>) and broker cockpit clients keep the classic Agents view and their limited metadata reader; the local decision Home is not the remote default.</li>
+<li>Press <code>Esc</code> from decision Home to return to the classic Agents view in the same session. In the legacy opt-in inbox, <code>Esc</code> from the queue returns to Agents.</li>
+</ul>
+<p>Rollback is local and requires no migration: switch the variable or launch the previous binary against the same history. No inbox action changes schema, retention policy, saved preferences, content grants or stored observations. Review sidecars described below are additive local files; leave them in place to preserve your reviewed baseline.</p>
+<h3 id="keys">Keys</h3>
+<p>The Home footer is compact; press <code>?</code> or <code>F1</code> for the full current keymap. Text-entry focus suspends these plain shortcuts.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>↑</code>/<code>↓</code> or <code>j</code>/<code>k</code></td>
+<td>Move between runs</td>
+</tr>
+<tr>
+<td><code>Home</code>/<code>End</code>, <code>PageUp</code>/<code>PageDown</code>, <code>Tab</code>/<code>Shift+Tab</code></td>
+<td>Move within the Home list or between sections</td>
+</tr>
+<tr>
+<td><code>Enter</code></td>
+<td>Open the selected run's decision review, or activate the advertised action; in the change drill-down, fold or unfold a group</td>
+</tr>
+<tr>
+<td><code>Esc</code></td>
+<td>Close privacy details or provenance; return to Home with the same selection/filter/order; from Home, return to classic Agents; from the change drill-down, return to Home</td>
+</tr>
+<tr>
+<td><code>w</code></td>
+<td><code>View changes</code>: open the <code>While away</code> change drill-down when a summary is present</td>
+</tr>
+<tr>
+<td><code>m</code></td>
+<td><code>Mark reviewed</code> the displayed while-away changes (or start tracking on a first visit); in the drill-down, mark the selected group or entry</td>
+</tr>
+<tr>
+<td><code>M</code></td>
+<td>In the change drill-down, mark all displayed changes reviewed</td>
+</tr>
+<tr>
+<td><code>u</code> or <code>U</code></td>
+<td><code>Undo</code> the latest review; the while-away summary returns</td>
+</tr>
+<tr>
+<td><code>R</code> (also <code>r</code>)</td>
+<td>Refresh the loaded page from saved history; preserves selection and filter, and does not run collection</td>
+</tr>
+<tr>
+<td><code>f</code></td>
+<td>Cycle the filter</td>
+</tr>
+<tr>
+<td><code>0</code> <code>1</code> <code>2</code> <code>3</code> <code>4</code></td>
+<td>Direct filters: All, Needs you, Review, Working, Capture</td>
+</tr>
+<tr>
+<td><code>#</code></td>
+<td>Show or hide technical references in the run detail; in the legacy opt-in inbox inspector, toggle notes and references. Ordinary Home rows never paint raw identifiers.</td>
+</tr>
+<tr>
+<td><code>i</code></td>
+<td>Open read-only privacy details; <code>i</code> or <code>Esc</code> closes them; <code>↑</code>/<code>↓</code> or <code>j</code>/<code>k</code> and <code>PageUp</code>/<code>PageDown</code> scroll</td>
+</tr>
+<tr>
+<td><code>?</code> or <code>F1</code></td>
+<td>Help</td>
+</tr>
+<tr>
+<td><code>q</code></td>
+<td>Quit the cockpit</td>
+</tr>
+</tbody>
+</table></div>
+<p>Counts and filter scope stay visible in the header/status line. A bounded page is marked <code>Partial history</code>. If review state is read-only, the screen says changes are shown but cannot be marked reviewed; no silent write occurs.</p>
+<h2 id="first-use-strip-optional-setup-and-local-tracing">First-use strip, optional setup and local tracing</h2>
+<p>The first Home frame is useful before any setup is requested. A compact nonblocking privacy strip sits at the bottom (<code>Privacy · local history can contain private prompts and tool output · i details</code>). <code>i</code> opens read-only guidance covering local prompts, retention and cleanup, and exports; it creates no grant, changes no settings and is not an acknowledgement wall.</p>
+<p>On a first interactive live launch, the optional <code>Local tracing</code> offer appears <strong>after</strong> Home has presented useful content or status:</p>
+<ul>
+<li>Press <code>E</code> to enable local OpenTelemetry traces and metrics for detected, supported harnesses.</li>
+<li>Press <code>S</code> to skip future prompts.</li>
+<li>Press <code>Esc</code> to decide on your next launch.</li>
+<li>Press <code>Ctrl+P</code> and search for <code>Manage local tracing</code> to open the picker again.</li>
+</ul>
+<p>The picker leaves harness settings untouched until you explicitly apply. Use <code>↑</code>/<code>↓</code> to select a row and <code>Space</code> to include or exclude it; <code>Enter</code> applies the draft and <code>Esc</code> discards it. Each row reports its own result. Start a new harness session after applying, and keep the cockpit or its collector running while using that session. <code>Configured · next session</code> records a settings change; the picker checks the local receiver when enabling a harness. Open <strong>Traces</strong> and <strong>Metrics</strong> to inspect received data. An older managed trace-only setup shows <code>Add metrics on apply</code> when an upgrade is available.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Harness</th>
+<th>Verified setup version</th>
+<th>What enabling changes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Claude Code</td>
+<td>2.1.331</td>
+<td>Enables native beta tracing in user settings and points trace and metrics exporters at the local collector. <a href="https://code.claude.com/docs/en/monitoring-usage">Claude Code monitoring</a></td>
+</tr>
+<tr>
+<td>Codex</td>
+<td>0.172.0</td>
+<td>Adds native OTLP/HTTP trace and metrics exporters to user configuration. <a href="https://developers.openai.com/codex/config-reference/">Codex configuration</a></td>
+</tr>
+<tr>
+<td>OpenCode</td>
+<td>2.2.5</td>
+<td>Adds a local server plugin that records prompt admission and a prompt count with its session ID. <a href="https://opencode.ai/docs/build/plugins/server">OpenCode server hooks</a></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td>1.7.0</td>
+<td>Adds a local extension that records a span and a duration measurement for each completed agent run with its session ID. <a href="https://docs.pi.dev/latest/extensions">Pi extensions</a></td>
+</tr>
+</tbody>
+</table></div>
+<p>Pi and OpenCode send structural spans and measurements without prompt text, arguments or tool results. Turning either off removes its Agenturm extension. For Claude Code and Codex, turning tracing off removes Agenturm's exporter settings. The picker leaves conflicting settings in place and explains disabled rows. Codex batches exports and a short-lived session can exit before a batch arrives. Other versions require qualification; Kiro appears read-only and its trace setup is unavailable. These verified setup versions are not live reader qualification.</p>
+<p>The collector accepts OTLP/HTTP on loopback at <code>/v1/traces</code>, <code>/v1/logs</code> and <code>/v1/metrics</code>. The embedded collector defaults to port <code>14318</code>; <code>AGENTURM_OTLP_PORT</code> selects a different local port. The receiver is loopback-only; payload and log text capture require separate explicit permission and an owner-only token file. See the <a href="receiver.md">receiver guide</a>.</p>
+<h2 id="metadata-limits-and-partial-history">Metadata limits and partial history</h2>
+<ul>
+<li><strong>Bounded page:</strong> the decision Home reads at most 24 sessions, up to 500 observations per session and up to 128 owner rows per page. Omitted sessions, truncated observation pages and bound-limited owner/task expansion set <code>Partial history</code> or an explicit coverage note. A missing row can be page or capture truncation, unsupported capture or an absent event; do not turn that into an agent-failure conclusion.</li>
+<li><strong>Missing facts stay missing:</strong> where metadata did not capture a path, command, directory, exit code or arguments, rows say so rather than guessing. Exact owner identity is <code>(source, session, worker)</code>; associations are never invented from title or session alone, and a worker never inherits a session view.</li>
+<li><strong>Safe labels:</strong> ordinary views show task, project basename, runtime and safe worker labels, recorded times and one typed action. Raw source, session, worker, turn, event and operation identifiers stay out of ordinary rows and appear only behind <code>#</code> in the run detail.</li>
+<li><strong>Metadata-only and capture gaps:</strong> permission denied, metadata-only, unavailable, partial, unsupported, unknown, inferred, withheld and stale states stay separate. Opening saved history or diagnostics does not change collection scope or enable capture.</li>
+<li><strong>Native backfill:</strong> Agenturm backfills up to the 10 most recently updated native sessions per runtime within the last 48 hours. Older and out-of-cap sessions remain readable in History wherever Agenturm already holds evidence. Opening saved history leaves collection scope unchanged; there is no older-backfill override.</li>
+<li><strong>Task labels:</strong> explicit native names and saved task titles win. On Linux and macOS, <code>AGENTURM_INFER_TASK_NAMES=1</code> opts in to showing one bounded first-request line (at most 80 characters) as the task label for native sessions that record no explicit name; that label may appear in screenshots.</li>
+</ul>
+<h2 id="scope-and-non-claims">Scope and non-claims</h2>
+<p>Agenturm describes retained local evidence. It is intentionally limited:</p>
+<ul>
+<li><strong>Local review inbox, not an orchestrator.</strong> It does not launch, steer, pause or approve agents; answer requests; execute a copied resume command; rerun checks or tests; or verify the present worktree, checkout or release.</li>
+<li><strong>Evaluation imports, not experiment execution.</strong> <code>agenturm import-evals --file results.json --db ./history.sqlite --source-id otlp.example</code> and <code>agenturm evals --db ./history.sqlite --source-id otlp.example</code> inspect existing imported evaluation outcomes. They do not run evaluations, experiments, benchmarks or agents.</li>
+<li><strong>Structural OTLP inspection, not automatic instrumentation.</strong> <code>agenturm run</code> and <code>serve-traces</code> receive OTLP/HTTP traces, logs and metrics and inspect a narrow structural span projection. The program must already use an OpenTelemetry SDK and OTLP exporter, or you must explicitly configure one of the supported harness tracing setups. Agenturm does not inject instrumentation, patch the program or turn payload capture on implicitly; private payload/log capture has separate permission and token controls.</li>
+<li><strong>Not a CI substitute.</strong> Recorded checks, review receipts, decision verdicts and <code>Recently finished</code> rows describe retained evidence for a recorded revision and exact scope. They do not run CI, certify the present checkout, provide independent attestation or certify a release.</li>
+<li><strong>No productivity claim.</strong> Human value is unmeasured; the <a href="usability/decision-trial.md">blinded decision trial</a> and operator pilot are not run. Automated PTY stories, synthetic fixtures and the <a href="reviews/decision-compatibility.md">R2 compatibility matrix</a> are not human evidence or live qualification: R2 reports <strong>0 live-qualified</strong> cells, most cells <code>unknown</code> or <code>synthetic-only</code>, some <code>unsupported</code>, and Kiro native permission capture unrun. No time-saved, adoption or productivity claim is made.</li>
+</ul>
+<h2 id="first-use-access-privacy-retention-and-safe-sharing">First-use access, privacy, retention and safe sharing</h2>
+<p>Full boundaries are in <a href="privacy.md">privacy and capture boundaries</a> and <a href="default-prompt-history.html">local prompt history</a>.</p>
+<h3 id="first-use-access-and-revocation-limits">First-use access and revocation limits</h3>
+<ul>
+<li>The first-use privacy strip is nonblocking; <code>i</code> opens static read-only guidance and changes no setting, capture or grant.</li>
+<li>On Linux and macOS, local prompt history opens without an enable step, display timeout or acknowledgement, including after a prior content revocation. Prompts are bounded and terminal-sanitized, not heuristically secret-filtered; exact source, session and event checks still apply.</li>
+<li>Tool payloads, commands, edits, telemetry and evaluations keep separate permissions. A grant is exact to one content kind and source.</li>
+<li><code>agenturm content revoke --db ./history.sqlite --source-id &lt;source-id&gt;</code> revokes other private-content access for that source, such as tool payloads. It does <strong>not</strong> disable local prompt reading on Linux or macOS and does <strong>not</strong> erase native logs or stored history. Opening the inbox, previewing content or exporting never creates or widens a grant.</li>
+</ul>
+<h3 id="retention-and-cleanup">Retention and cleanup</h3>
+<ul>
+<li>Managed collection retains evidence indefinitely until a retention limit or explicit cleanup removes it; standalone receivers and imports leave retained evidence in place.</li>
+<li>Inspect saved policy with <code>agenturm retention status --db ./history.sqlite</code>. Preview cleanup with <code>agenturm storage cleanup --dry-run --db ./history.sqlite</code> and apply only after reviewing the returned short-lived preview token: <code>agenturm storage cleanup --apply --use-saved --preview &lt;token&gt; --db ./history.sqlite</code>. Back up the history and workspace first.</li>
+<li>Retention is <strong>logical deletion, not guaranteed secure erasure</strong>. Deleted content may remain in SQLite free pages, journals, filesystem snapshots or backups. Protect the database, native logs, review sidecars and backups as sensitive files.</li>
+<li><code>Mark reviewed</code> and the while-away baseline live in private sidecar files beside the history database (<code>&lt;history&gt;.decision_visits.json</code> and <code>&lt;history&gt;.decision_bookmarks.sqlite</code>). They store bounded exact-identity review metadata, counts and timestamps, not task labels, prompts, paths, commands or payload text; keep them with the database as sensitive project metadata. Revoking content access does not erase them.</li>
+</ul>
+<h3 id="safe-sharing">Safe sharing</h3>
+<ul>
+<li>Native session records, telemetry, prompts, commands, paths, tool inputs/results and evaluation details can all contain private project data. Treat the local database and its backups as sensitive.</li>
+<li>Press <code>x</code> for the export privacy preview. No file is created until explicit confirmation. Exports include currently loaded selected evidence, not complete session history, can contain private recorded text and are <strong>not</strong> an additional redaction pass. New files are owner-only and existing files are not overwritten.</li>
+<li>Review evidence and exports before sharing; screenshots can include task labels. The local <code>ui.json</code> preferences file stores only the selected theme; <code>AGENTURM_UI_PREFERENCES=0</code> disables persistence, including the separate review-visibility toggle. It does not store searches, scope, filters or credentials.</li>
+<li>Local inspection introduces no cloud service, model call or website upload. The receiver is loopback-only; the local token is not a sandbox against other processes running as the same OS user.</li>
+</ul>
+<h2 id="recent-backfill-and-saved-history">Recent backfill and saved history</h2>
+<p>Agenturm backfills up to the 10 most recently updated native sessions per runtime, within the last 48 hours. Older and out-of-cap sessions remain readable in History wherever Agenturm already holds evidence. Opening saved history leaves collection scope unchanged. There is no older-backfill override.</p>
+<p>Open <strong>Work log</strong> (press <strong>2</strong> from the classic Agents view, or <strong>2</strong> in a decision review detail) for backfill state and the current phase. Press <strong>C</strong> while the Work log table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.</p>
+<h2 id="recorded-findings-and-collection-diagnostics">Recorded findings and collection diagnostics</h2>
+<p><strong>7 Recorded findings</strong> shows grouped recorded failure metadata across authorized sources. It is not live collector health. On an exact occurrence, press <strong>s</strong> only when the receipt offers a source route; the existing proof and content-grant checks still apply and no capture is enabled by opening a receipt. Where no route is offered, the receipt states only what the reader can establish: <strong>Recorded metadata only</strong>, <strong>Not captured</strong>, <strong>Unsupported for this evidence</strong>, <strong>Source unavailable</strong> or <strong>Permission required</strong>; otherwise it gives one truthful generic state and one safe next action to check the owning agent or configured exporter.</p>
+<p><strong>d Collection diagnostics</strong> opens the collection-status report: source read errors, saved-history state, freshness/coverage and the recent-backfill limit. A source collection error is shown separately from recorded agent failures, and source errors stay visible alongside the failed session. Opening saved history, or this report, does not start collection or change collection scope.</p>
+<h2 id="storage-budget-preferences">Storage budget preferences</h2>
+<p>Use the storage commands to inspect a history, save a budget preference, and preview cleanup without changing data:</p>
+<pre><code class="language-sh">agenturm storage configure --profile balanced --max-size-mib 250 --db ./history.sqlite
+agenturm storage status --db ./history.sqlite
+agenturm storage status --db ./history.sqlite --json
+agenturm storage cleanup --dry-run --db ./history.sqlite
+</code></pre>
+<p><code>configure</code> writes a saved preference. A profile preset resets an earlier size override; an override supplied with the preset wins, while an override by itself keeps the selected preset. Run <code>status</code> again after restarting Agenturm to verify the saved preference. To change it, configure another preset or pass a new <code>--max-size-mib</code> value. The Settings screen also has a deliberate two-step profile save; <strong>Esc</strong> cancels a staged choice, and preview/navigation do not save it. The available presets are <code>lightweight</code>, <code>balanced</code>, and <code>observatory</code>.</p>
+<p>The saved byte limit and pressure warning are <strong>advisory only</strong>. They report measured physical allocation against the saved budget; warnings include the exact overage. Saving does not activate retention, delete data, schedule a job, checkpoint SQLite, or throttle collection. The separate active policy shown by status continues to control automatic maintenance.</p>
+<p>To reclaim free pages, stop Agenturm processes using this history and run <code>storage compact --if-over-budget --dry-run</code> first. The apply command checks the saved limit and skips work without a finite limit, below budget, or when no free pages exist. It never expires observations and cannot shrink live data. It is safe to schedule in an offline maintenance window.</p>
+<p>To delete expired observations, explicitly initialize workspace protection for a history that has never tracked pins, review a saved-policy cleanup preview, then apply the returned short-lived preview token. Cleanup uses the preset's age limits and may delete eligible history even below the byte budget. Missing or unverifiable saved-task or pinned-evidence state blocks deletion. Back up the history and workspace first. See the <a href="storage-preferences.html">offline storage guide</a> for exact commands and retention limits.</p>
+<p>If measurement or saved preference state is unavailable, status reports <code>unknown</code> with a reason rather than treating it as zero or unlimited. Unlimited is shown only for an explicitly unlimited saved budget. Configure writes can be refused when the database is read-only, busy, unsupported, or the request is stale; a refused write leaves the previous saved preference in place. See the <a href="storage-preferences.html">offline storage preferences guide</a> for the complete command reference.</p>
+<h2 id="developer-work-log">Developer work log</h2>
+<p>The session inspector's <strong>Work log</strong> (key <strong>s</strong>, or <strong>2</strong> for all authorized sources) is a chronological account of what one agent did: the user request, file operations and reported edits, commands and checks with their results, MCP calls, worker delegation, permission requests, pull requests and the turn outcome. Start and finish records for one operation appear once; an unfinished operation stays <strong>Started</strong>.</p>
+<p>The log uses retained evidence only. Where metadata did not capture a path, command, directory, exit code or arguments, the row says so instead of guessing, and no usage, cost, metric, host or trace rows appear (those keep their own views). Press <strong>Enter</strong> for the selected operation's recorded detail, <strong>/</strong> to filter the loaded actions, <strong>f</strong> to cycle Files, Commands, Checks, MCP and Errors, <strong>W</strong> to scope to the main agent or one worker derived from the loaded page, and <strong>#</strong> to show technical references. Private command, edit and MCP payloads still load only through the existing grant reveal (<strong>C</strong>/<strong>e</strong>/<strong>M</strong>) for the exact selected operation; the work-log page itself is filtered to work evidence before its limit, so telemetry cannot crowd it out.</p>
+<h2 id="recorded-failures">Recorded failures</h2>
+<p>Select a row in <strong>Agents</strong> and press <strong>N</strong> or choose <strong>Recorded failures</strong> in the command palette to start a search of the selected run's retained failure metadata. Press <strong>Esc</strong> to return to the same row and filters. An empty results page can still have more history to scan.</p>
+<p><strong>E Failed/interrupted runs</strong> filters the Agents roster. A run can complete after a failed check and passing retry and still have recorded failures. To filter the work log's loaded actions, use its separate <strong>f → Errors</strong> filter.</p>
+<h2 id="prompt-history">Prompt history</h2>
+<p>Press <strong>P</strong> from the agent list or choose <strong>Prompts</strong> in the inspector. The latest request opens automatically; use <strong>[</strong> and <strong>]</strong> to move through the prompts. Local prompt text opens without an enable step, including after a prior content revocation. The reader stays open until closed or another prompt is selected; there is no display timeout or acknowledgement. Tool payloads remain separately permissioned.</p>
+<p>The default live cockpit follows the bundled discovery roots. A managed collector supplies its own configuration. To pin an embedded cockpit to a custom collection, place the configuration in <code>live-sources.json</code> beside <code>history.sqlite</code>. If you previously used <code>sources.json</code> there to select live sources, copy it to <code>live-sources.json</code>. Explicit archive reads still use <code>sources.json</code> or <code>AGENTURM_CONTENT_CONFIG</code>.</p>
+<p>See <a href="default-prompt-history.html">local prompt history and privacy boundaries</a>. Native prompt reading is available on Linux and macOS.</p>
+<h2 id="collect-opentelemetry-from-a-process">Collect OpenTelemetry from a process</h2>
+<p><code>agenturm run</code> starts a local receiver, configures standard OTLP/HTTP environment variables for the selected process, and stores the received data in a SQLite database:</p>
+<pre><code class="language-sh">agenturm run --db ./history.sqlite --source-id otlp.example -- ./your-agent
+</code></pre>
+<p>The selected program must already use an OpenTelemetry SDK and OTLP exporter. The launcher does not inject an SDK or modify the program. It forwards the program's standard input, output, exit status, and termination signals.</p>
+<p>To send data to an already-running authenticated receiver instead:</p>
+<pre><code class="language-sh">agenturm run \
+  --endpoint http://127.0.0.1:14318 \
+  --token-file /path/to/receiver.token \
+  -- ./your-agent
+</code></pre>
+<p>The receiver owns storage and source identity. See the <a href="receiver.md">receiver guide</a> for authentication, JSONL watching, migration, payload-capture permissions, and retention details.</p>
+<h2 id="releases">Releases</h2>
+<p>The <a href="../CHANGELOG.md">changelog</a> summarizes changes. Versioned notes for past releases are kept in <a href="releases/"><code>docs/releases</code></a>.</p>
+<footer><a href="usage.md">Markdown source</a></footer></main></body></html>

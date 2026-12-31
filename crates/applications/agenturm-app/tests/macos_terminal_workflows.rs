@@ -238,6 +238,7 @@ fn base_env<'a>(
         ("LANG", "C.UTF-8".into()),
         ("TERM", "xterm-256color".into()),
         ("TMPDIR", history.root.as_os_str().to_os_string()),
+        ("AGENTURM_CLASSIC_HOME", "1".into()),
     ]
 }
 
@@ -417,6 +418,7 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
                 history.home.join("config").to_str().unwrap(),
             ),
             ("TMPDIR", history.root.to_str().unwrap()),
+            ("AGENTURM_CLASSIC_HOME", "1"),
         ],
         132,
         38,
@@ -585,6 +587,7 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
             ("XDG_STATE_HOME", home.join("state").to_str().unwrap()),
             ("XDG_CONFIG_HOME", home.join("config").to_str().unwrap()),
             ("TMPDIR", fixture.root().to_str().unwrap()),
+            ("AGENTURM_CLASSIC_HOME", "1"),
         ],
         132,
         38,
@@ -1159,6 +1162,7 @@ fn v2_g07_terminal_restores_pty_for_q_ctrl_c_and_external_signals() {
                     history.home.join("config").to_str().unwrap(),
                 ),
                 ("TMPDIR", history.root.to_str().unwrap()),
+                ("AGENTURM_CLASSIC_HOME", "1"),
             ],
             100,
             28,
@@ -1298,6 +1302,7 @@ fn pty_interrupt_during_launch_restores_terminal_and_reaps_child() {
                 history.home.join("config").to_str().unwrap(),
             ),
             ("TMPDIR", history.root.to_str().unwrap()),
+            ("AGENTURM_CLASSIC_HOME", "1"),
         ],
         100,
         28,
@@ -1358,6 +1363,7 @@ fn external_signal_during_cockpit_restores_terminal_and_reaps_child() {
                     history.home.join("config").to_str().unwrap(),
                 ),
                 ("TMPDIR", history.root.to_str().unwrap()),
+                ("AGENTURM_CLASSIC_HOME", "1"),
             ],
             100,
             28,
@@ -1541,6 +1547,7 @@ exit 0
                 history.home.join("config").to_str().unwrap(),
             ),
             ("TMPDIR", history.root.to_str().unwrap()),
+            ("AGENTURM_CLASSIC_HOME", "1"),
         ],
         100,
         28,
@@ -1775,6 +1782,7 @@ fn tmux_command(tmux: &Path, socket: &Path, home: &Path, args: &[&str]) -> Outpu
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
+        .env("AGENTURM_CLASSIC_HOME", "1")
         .env_remove("TMUX")
         .output()
         .expect("run isolated tmux")

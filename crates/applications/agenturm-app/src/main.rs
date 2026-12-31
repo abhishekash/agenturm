@@ -336,6 +336,15 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::CaptureDiagnostics(options) => {
+            match agenturm_app::capture_diagnostics::execute_capture_diagnostics(&options) {
+                Ok(output) => print!("{output}"),
+                Err(message) => {
+                    eprintln!("capture diagnostics failed: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         Command::Service(action) => match execute_service(&action) {
             Ok(message) => print!("{message}"),
             Err(message) => {

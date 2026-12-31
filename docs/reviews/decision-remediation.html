@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Decision Home remediation final report (FIX-7)</title><style>
+:root{color-scheme:light dark;--bg:#f5f3ee;--paper:#fff;--fg:#25232b;--muted:#635d6c;--line:#dcd6e3;--accent:#644190;--tint:#f2ecfa;--warn:#8a3b12;--warnbg:#fff1e5}
+@media(prefers-color-scheme:dark){:root{--bg:#15131a;--paper:#201c27;--fg:#eee9f4;--muted:#bdb3c9;--line:#44394f;--accent:#d1afff;--tint:#30243e;--warn:#ffb27d;--warnbg:#3a2418}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:1080px;margin:32px auto;padding:36px clamp(18px,4vw,44px);background:var(--paper);border:1px solid var(--line);border-radius:16px}
+h1{font-size:clamp(1.7rem,4.5vw,2.5rem);line-height:1.15;letter-spacing:-.03em;margin-top:0}
+h2{font-size:1.35rem;line-height:1.3;margin-top:2.1em;padding-top:.35em;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;line-height:1.35;margin-top:1.6em}
+a{color:var(--accent);text-underline-offset:3px;overflow-wrap:anywhere}
+p,li,td,th{overflow-wrap:anywhere}
+li{margin:.45em 0}
+code{font-size:.88em;background:var(--tint);padding:.13em .32em;border-radius:4px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--tint);padding:16px;border-radius:8px;font-size:.86em;line-height:1.5;overflow-x:auto}
+pre code{padding:0;background:transparent}
+.table-wrap{overflow-x:auto;margin:1em 0;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:.9em;min-width:640px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:var(--tint);font-weight:600}
+tbody tr:nth-child(even){background:color-mix(in srgb,var(--tint) 35%,transparent)}
+blockquote{margin:1em 0;padding:.2em 1em;border-left:4px solid var(--accent);background:var(--tint)}
+footer{margin-top:2.5em;padding-top:1em;border-top:1px solid var(--line);color:var(--muted);font-size:.9em}
+@media(max-width:720px){main{margin:0;padding:22px 16px;border:0;border-radius:0}table{min-width:560px}}
+</style></head><body><main><h1>Decision Home remediation final report (FIX-7)</h1>
+<p><strong>Date:</strong> 2026-12-31<br />
+<strong>Ticket:</strong> <code>agenturm-8gr.48</code> (FIX-7 · Freeze and requalify remediation candidate)<br />
+<strong>Local branch:</strong> <code>decision-home/8gr-remediation</code><br />
+<strong>Integration worktree:</strong> <code>/home/abhishekash/abhi-codes/agentic/agenturm-decision-home/wt-remediation</code><br />
+<strong>Validated product/test SHA:</strong> <code>ea359cbcd1275ab4830edf629b1535a1ba9ccdc7</code><br />
+<strong>Pinned baseline:</strong> <code>9d65937daff73dcfde59098bef606e9613b1aa3f</code><br />
+<strong>Host:</strong> Linux 7.0.0-44-generic x86-64 · 11th Gen Intel Core i7-1165G7 @ 2.80 GHz (8 logical CPUs) · 16,449,536,000 B RAM · <code>agenturm 0.3.32</code><br />
+<strong>Scope:</strong> local-only remediation qualification. No push, PR, remote, release, CI dispatch, or <code>main</code> merge was performed. All measurements and acceptance results are synthetic/automated; no human or live qualification was run. This report is a docs-only follow-up after the validated product/test SHA.</p>
+<h2 id="bottom-line">Bottom line</h2>
+<p>The remediation candidate <strong>passes every pre-registered automated B8/E3 startup, RSS, responsiveness, input-thread, and live-refresh gate</strong> at <code>ea359cbc</code> while keeping the pinned baseline and harness thresholds unchanged.</p>
+<ul>
+<li>All <strong>8 of 8</strong> matched small/large cold-p50 and warm-p95 startup/RSS metrics are within the <strong>≤10%</strong> regression budget; only one metric (large cold RSS) is above baseline, at <strong>+2.775%</strong>.</li>
+<li>Default Decision Home now paints a decoded selectable row at <strong>10.24 ms warm / 12.37 ms cold median</strong> on the small fixture (time-to-useful probe), while complete evidence follows at <strong>72.95 ms warm / 142.98 ms cold median</strong>.</li>
+<li>Scroll key-to-paint p95 is <strong>2.97–3.37 ms</strong> small and <strong>2.86–3.09 ms</strong> large (gate <code>&lt;100 ms</code>), with <strong>0</strong> non-terminal reads on the input thread.</li>
+<li>Live refresh regressions pass <strong>12/12</strong>: committed updates appear without <code>R</code>, paused collectors do not leak updates or cycles, and an idle Decision Home measured <strong>0 logical read bytes</strong>, <strong>0.238% CPU</strong>, <strong>0 FD delta</strong>, and <strong>0 repaints</strong> over 4.2 s in the live-refresh idle case.</li>
+<li>Full validation passes: formatting, workspace clippy, locked workspace tests, <strong>132/132</strong> terminal acceptance rows, <strong>12/12</strong> live-refresh rows, <strong>9/9</strong> decision boundaries, <strong>10/10</strong> artifact identity, parity self-check <strong>6/6</strong>, and compatibility drift check <strong>exit 0</strong>.</li>
+</ul>
+<p><strong>Release disposition:</strong> this is still a <strong>local remediation candidate</strong>, not a release recommendation. Human gates F2/F3 and native/live evidence remain untested and open; F2/F3/P1–P4 and the epic remain open. See <a href="#limitations-and-untested-gates">Limitations and untested gates</a>.</p>
+<h2 id="status-at-a-glance">Status at a glance</h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Result</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Formatting</td>
+<td><strong>PASS</strong></td>
+<td><code>cargo fmt --all -- --check</code> exit 0</td>
+</tr>
+<tr>
+<td>Workspace clippy</td>
+<td><strong>PASS</strong></td>
+<td><code>cargo clippy --workspace --all-targets --locked -- -D warnings</code> exit 0</td>
+</tr>
+<tr>
+<td>Locked workspace tests</td>
+<td><strong>PASS</strong></td>
+<td><code>cargo test --workspace --locked -- --test-threads=1</code> with runtime binaries: <strong>2937 passed, 0 failed, 30 ignored</strong> (<code>/tmp/opencode/rem-final-workspace-test.log</code>)</td>
+</tr>
+<tr>
+<td>E1 terminal acceptance</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_acceptance.py</code>: <strong>132/132</strong> rows; required gates all 0; suites 42/42, 12/12, 54/54, 24/24</td>
+</tr>
+<tr>
+<td>FIX-5 live refresh/resource regressions</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_live_refresh.py</code>: <strong>12/12</strong> cases, 0 failed/errors; idle budgets passed</td>
+</tr>
+<tr>
+<td>E2 privacy/extension boundaries</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_boundaries</code>: <strong>9/9</strong> passed</td>
+</tr>
+<tr>
+<td>R1 artifact identity</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_artifact_identity</code>: <strong>10/10</strong> passed</td>
+</tr>
+<tr>
+<td>B8 harness parity</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_load_parity.py --self-check</code>: <strong>6/6</strong> checks passed</td>
+</tr>
+<tr>
+<td>R2 compatibility drift</td>
+<td><strong>PASS</strong></td>
+<td><code>decision_compatibility.py --check</code> exit 0; 0 live-qualified cells</td>
+</tr>
+<tr>
+<td>E3 startup/RSS budget</td>
+<td><strong>PASS</strong></td>
+<td>All 8 small/large metrics ≤10% regression; matched release reports <code>overall=pass</code>, eligible <code>True</code></td>
+</tr>
+<tr>
+<td>Scroll / input-thread gates</td>
+<td><strong>PASS</strong></td>
+<td>Scroll p95 2.86–3.37 ms; non-terminal input-thread reads 0; paused collector 0 cycles</td>
+</tr>
+<tr>
+<td>Human/live gates (F2, F3)</td>
+<td><strong>NOT RUN</strong></td>
+<td>Manual tickets <code>agenturm-8gr.33</code>, <code>.34</code> remain open</td>
+</tr>
+<tr>
+<td>Later follow-ons (P1–P4)</td>
+<td><strong>UNTOUCHED</strong></td>
+<td><code>agenturm-8gr.35</code>–<code>.37</code>, <code>.41</code> remain open; epic remains open</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="exact-builds-binaries-and-evidence-identity">Exact builds, binaries, and evidence identity</h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Build</th>
+<th>Source</th>
+<th>Profile</th>
+<th style="text-align:right">Size (B)</th>
+<th>SHA-256</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Baseline <code>agenturm</code></td>
+<td><code>9d65937d</code> (pinned baseline)</td>
+<td>release</td>
+<td style="text-align:right">32,470,688</td>
+<td><code>7e4e15c5439b7efae8ec812ebb4e5f30b364e88a0e89571c2215c1dba3a093c9</code></td>
+</tr>
+<tr>
+<td>Candidate <code>agenturm</code></td>
+<td><code>ea359cbc</code> (final tree)</td>
+<td>release</td>
+<td style="text-align:right">30,222,576</td>
+<td><code>79523311fdc9cb594e6956845e87a37dd7cf607195e57f42fd07b029d4b71146</code></td>
+</tr>
+<tr>
+<td><code>agenturm-plugin-host</code></td>
+<td>both release builds</td>
+<td>release</td>
+<td style="text-align:right">891,064</td>
+<td><code>16c9eb4dd8c5126ffda519673949f5c3047b3243a3918bc80348199b05645155</code></td>
+</tr>
+<tr>
+<td>Candidate debug <code>agenturm</code> (acceptance/live archive)</td>
+<td><code>ea359cbc</code></td>
+<td>debug</td>
+<td style="text-align:right">378,652,112</td>
+<td><code>a9c5cf6c7074c814158cea460905150232934e9b773b6a9dabc2778a44760c6d</code></td>
+</tr>
+<tr>
+<td>Candidate debug <code>agenturm-plugin-host</code></td>
+<td><code>ea359cbc</code></td>
+<td>debug</td>
+<td style="text-align:right">12,046,360</td>
+<td><code>b03d7b034fa9e592ef66a5e88a721fcea2f9cb64ff289ccf1a83b32d23b839aa</code></td>
+</tr>
+<tr>
+<td>Standalone synthetic fixture adapter</td>
+<td>fixture workspace</td>
+<td>debug</td>
+<td style="text-align:right">10,997,208</td>
+<td><code>fcf33461b6465f47d995154f4f67a09c9410377c094ff7c3686456b1bcb94f5c</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>The candidate release binary was built from the final tree with the committed release profile in <code>Cargo.toml</code>: <strong>thin LTO</strong>, <strong><code>codegen-units = 1</code></strong>, and <strong><code>opt-level = &quot;z&quot;</code></strong>. The final release copy is <code>/tmp/opencode/rem-final-release/release/agenturm</code>; its SHA-256 matches the binary recorded in the large candidate report (built at <code>/tmp/opencode/rem-lto-target/release/agenturm</code> before being copied to the retained final path). The baseline release copy is <code>/tmp/opencode/rem-baseline-release-target/release/agenturm</code>.</p>
+<pre><code class="language-sh"># Candidate release build (external target; run from the integration worktree)
+CARGO_TARGET_DIR=/tmp/opencode/rem-lto-target \
+  bash /home/abhishekash/abhi-codes/agentic/agenturm-tools/run-cargo.sh \
+  cargo build --release -p agenturm-app --bin agenturm --locked
+
+# Candidate debug/runtime binaries used for acceptance, live refresh, boundaries/artifact/prompt tests
+CARGO_TARGET_DIR=/tmp/opencode/agenturm-8gr-target-integration \
+  bash /home/abhishekash/abhi-codes/agentic/agenturm-tools/run-cargo.sh \
+  cargo build --workspace --bins --locked
+</code></pre>
+<p>The pinned baseline release build was produced earlier from <code>9d65937daff73dcfde59098bef606e9613b1aa3f</code> with the same host/toolchain using the same release profile (its <code>agenturm</code> SHA-256 is recorded above and matches the profile report). The plugin host is byte-identical between baseline and candidate.</p>
+<h2 id="matched-workload-method-and-fixtures">Matched workload method and fixtures</h2>
+<p>All performance numbers come from the unmodified committed <code>scripts/usability/decision_load.py</code> (no threshold, sample-size, workload, or baseline changes). Both runs used the <strong>decision-bearing</strong> workload, <code>seed=35035</code>, <code>80x24</code> PTY, <code>collector_interval_ms=100</code>, <code>cold_runs=5</code>, <code>warm_runs=20</code>, <code>warmup_runs=1</code>, and default scenarios (<code>start_cold</code>, <code>start_warm</code>, <code>idle_archive</code>, <code>idle_collector</code>, <code>scroll_ingest</code>, <code>scroll_paused_collector</code>, <code>input_thread_probe</code>).</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>Observations / sessions / sources</th>
+<th style="text-align:right">DB size (B)</th>
+<th style="text-align:right">Seed seconds</th>
+<th>Fixture digest</th>
+<th>Candidate report</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Small</td>
+<td>20,000 / 200 / 4</td>
+<td style="text-align:right">14,540,800</td>
+<td style="text-align:right">3.390</td>
+<td><code>07b39a21cfcc0fe69916beaafe2331790f0973b2b8dda8478059af9c3cdf37a4</code></td>
+<td><code>/tmp/opencode/rem-candidate-small-final.json</code></td>
+</tr>
+<tr>
+<td>Large</td>
+<td>1,000,000 / 400 / 16</td>
+<td style="text-align:right">705,556,480</td>
+<td style="text-align:right">286.391</td>
+<td><code>f831830188b01da19ffbdb1ded00ac48c007d1337116a7250982261404143bb5</code></td>
+<td><code>/tmp/opencode/rem-candidate-large-nocorr.json</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>Matched baseline reports are <code>/tmp/opencode/rem-baseline-small-final.json</code> and <code>/tmp/opencode/rem-baseline-large-final.json</code>. Both candidate reports have <code>gates.overall = pass</code>, <code>gates.run_eligible_for_candidate_claims = true</code>, and comparable host/parameter/workload metadata. Cold runs call <code>posix_fadvise(POSIX_FADV_DONTNEED)</code> on history DB/WAL/SHM before each launch (executable/shared libraries and filesystem metadata stay warm; root <code>drop_caches</code> is not used). Warm runs use one unmeasured warmup followed by 20 measured launches. Startup latency is spawn-to-first decoded selectable <code>›</code> row; RSS is VmHWM at roster observation. The report records 90% percentile-bootstrap CIs for p95 timing and raw sample ranges; RSS medians/p95 use the recorded VmHWM samples.</p>
+<pre><code class="language-sh"># Candidate small (final release binary)
+UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_load.py \
+  --binary /tmp/opencode/rem-final-release/release/agenturm \
+  --bin-dir /tmp/opencode/rem-final-release/release \
+  --workload-definition decision-bearing --sizes small \
+  --baseline /tmp/opencode/rem-baseline-small-final.json \
+  --label candidate-small-final-ea359cbc \
+  --report /tmp/opencode/rem-candidate-small-final.json
+
+# Candidate large (same final SHA; report metadata path was the external build dir)
+UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_load.py \
+  --binary /tmp/opencode/rem-lto-target/release/agenturm \
+  --bin-dir /tmp/opencode/rem-lto-target/release \
+  --workload-definition decision-bearing --sizes large \
+  --baseline /tmp/opencode/rem-baseline-large-final.json \
+  --label candidate-large-nocorr \
+  --report /tmp/opencode/rem-candidate-large-nocorr.json --seed-timeout-s 1800
+</code></pre>
+<h2 id="startup-and-rss-all-eight-matched-metrics">Startup and RSS: all eight matched metrics</h2>
+<p>The <code>≤10%</code> gate compares candidate against the pinned baseline on the same host/workload. Negative deltas are improvements (lower latency/RSS); the gate threshold is baseline × 1.10.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Fixture / metric</th>
+<th style="text-align:right">Baseline</th>
+<th style="text-align:right">Candidate</th>
+<th style="text-align:right">Delta</th>
+<th>Budget result</th>
+<th>Uncertainty / spread</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Small cold startup p50</td>
+<td style="text-align:right">16.314 ms</td>
+<td style="text-align:right">12.952 ms</td>
+<td style="text-align:right"><strong>−20.611%</strong></td>
+<td>PASS</td>
+<td>n=5; candidate 12.418–16.954 ms (MAD 0.534); baseline 16.236–16.973 ms</td>
+</tr>
+<tr>
+<td>Small cold RSS p50</td>
+<td style="text-align:right">17,862,656 B (17.035 MiB)</td>
+<td style="text-align:right">16,695,296 B (15.922 MiB)</td>
+<td style="text-align:right"><strong>−6.535%</strong></td>
+<td>PASS</td>
+<td>n=5; candidate 16,474,112–16,744,448 B; baseline 17,547,264–18,030,592 B</td>
+</tr>
+<tr>
+<td>Small warm startup p95</td>
+<td style="text-align:right">15.605 ms</td>
+<td style="text-align:right">14.491 ms</td>
+<td style="text-align:right"><strong>−7.140%</strong></td>
+<td>PASS</td>
+<td>n=20; p95 CI90 [12.752, 15.351] ms; candidate range 10.339–15.351 ms</td>
+</tr>
+<tr>
+<td>Small warm RSS p95</td>
+<td style="text-align:right">18,153,472 B (17.312 MiB)</td>
+<td style="text-align:right">16,744,448 B (15.969 MiB)</td>
+<td style="text-align:right"><strong>−7.762%</strong></td>
+<td>PASS</td>
+<td>n=20; candidate range 16,523,264–16,752,640 B; baseline range 17,674,240–18,587,648 B</td>
+</tr>
+<tr>
+<td>Large cold startup p50</td>
+<td style="text-align:right">15.155 ms</td>
+<td style="text-align:right">14.507 ms</td>
+<td style="text-align:right"><strong>−4.278%</strong></td>
+<td>PASS</td>
+<td>n=5; candidate 14.431–20.999 ms (MAD 0.076); baseline 14.664–20.229 ms</td>
+</tr>
+<tr>
+<td>Large cold RSS p50</td>
+<td style="text-align:right">16,089,088 B (15.344 MiB)</td>
+<td style="text-align:right">16,535,552 B (15.770 MiB)</td>
+<td style="text-align:right"><strong>+2.775%</strong></td>
+<td>PASS</td>
+<td>n=5; candidate 16,457,728–16,568,320 B; baseline 15,970,304–17,735,680 B</td>
+</tr>
+<tr>
+<td>Large warm startup p95</td>
+<td style="text-align:right">15.404 ms</td>
+<td style="text-align:right">13.676 ms</td>
+<td style="text-align:right"><strong>−11.223%</strong></td>
+<td>PASS</td>
+<td>n=20; p95 CI90 [11.140, 13.979] ms; candidate range 10.621–13.979 ms</td>
+</tr>
+<tr>
+<td>Large warm RSS p95</td>
+<td style="text-align:right">18,710,528 B (17.844 MiB)</td>
+<td style="text-align:right">16,625,664 B (15.855 MiB)</td>
+<td style="text-align:right"><strong>−11.143%</strong></td>
+<td>PASS</td>
+<td>n=20; candidate range 16,359,424–16,650,240 B; baseline range 18,087,936–18,763,776 B</td>
+</tr>
+</tbody>
+</table></div>
+<p>Only large cold RSS regressed versus baseline, by <strong>+2.775%</strong> (well inside the +10% budget). Large cold RSS p50 candidate spread is tight (16.46–16.57 MB), while baseline has one 17.74 MB outlier; the baseline median remains the gate reference. Small warm p95 is the narrowest latency improvement at −7.140%, still inside budget. Raw sample arrays and bootstrap CIs are preserved in the reported JSON files; report metadata records host load averages at run start/end (<code>small candidate 3.335 → 2.388</code>; <code>large candidate 1.888 → 1.052</code>), and the host was otherwise quiet during timing.</p>
+<p><strong>Before/after context:</strong> the F1 candidate (<code>b744c61f</code> / D2 <code>b744c61f</code> evidence in <a href="decision-candidate.md">decision-candidate.md</a>) failed all eight startup/RSS metrics (e.g. small cold 207.53 ms vs 15.56 ms baseline; large cold 1739.36 ms vs 21.75 ms; large warm RSS 39.83 MiB vs 17.37 MiB). Those historical numbers came from a different run/host window and are context only; the table above is the final matched baseline-versus-candidate requalification at <code>ea359cbc</code>.</p>
+<h3>Logical/physical startup reads</h3>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Metric</th>
+<th style="text-align:right">Small baseline</th>
+<th style="text-align:right">Small candidate</th>
+<th style="text-align:right">Large baseline</th>
+<th style="text-align:right">Large candidate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cold logical reads p50 (<code>rchar</code>, B)</td>
+<td style="text-align:right">385,949</td>
+<td style="text-align:right">164,625</td>
+<td style="text-align:right">533,305</td>
+<td style="text-align:right">250,629</td>
+</tr>
+<tr>
+<td>Cold physical reads p50 (<code>read_bytes</code>, B)</td>
+<td style="text-align:right">364,544</td>
+<td style="text-align:right">180,224</td>
+<td style="text-align:right">606,208</td>
+<td style="text-align:right">311,296</td>
+</tr>
+<tr>
+<td>Warm logical reads p50 (<code>rchar</code>, B)</td>
+<td style="text-align:right">504,733</td>
+<td style="text-align:right">164,625</td>
+<td style="text-align:right">840,605</td>
+<td style="text-align:right">250,629</td>
+</tr>
+<tr>
+<td>Warm physical reads p50 (<code>read_bytes</code>, B)</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">0</td>
+</tr>
+</tbody>
+</table></div>
+<p>The summary path now reads only the sparse lifecycle index for the bounded session page; it no longer performs 24×500 observation fan-out before the first useful row. The new monotonic <code>observation_corrections</code> metadata flag lets freshly seeded/never-corrected stores skip per-session correction index probes while older stores and stores that have admitted a correction keep the full checks; snapshot/retirement semantics remain intact.</p>
+<h2 id="responsiveness-input-thread-idle-and-paused-collector-evidence">Responsiveness, input-thread, idle, and paused-collector evidence</h2>
+<p>All numbers below are from the same final matched candidate reports; baseline values are shown for context. Both builds were release.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Gate / measurement</th>
+<th style="text-align:right">Small baseline</th>
+<th style="text-align:right">Small candidate</th>
+<th style="text-align:right">Large baseline</th>
+<th style="text-align:right">Large candidate</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scroll p95, active ingest (ms)</td>
+<td style="text-align:right">2.765</td>
+<td style="text-align:right"><strong>2.973</strong> (CI90 [2.846, 3.439])</td>
+<td style="text-align:right">2.491</td>
+<td style="text-align:right"><strong>3.091</strong> (CI90 [2.990, 4.732])</td>
+<td>PASS (<code>&lt;100</code>)</td>
+</tr>
+<tr>
+<td>Scroll p95, paused collector (ms)</td>
+<td style="text-align:right">2.526</td>
+<td style="text-align:right"><strong>3.368</strong> (CI90 [3.118, 5.473])</td>
+<td style="text-align:right">3.706</td>
+<td style="text-align:right"><strong>2.858</strong> (CI90 [2.753, 2.911])</td>
+<td>PASS (<code>&lt;100</code>)</td>
+</tr>
+<tr>
+<td>Input-thread non-terminal reads</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right"><strong>0</strong> (12 terminal/IPC reads)</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right"><strong>0</strong> (12 terminal/IPC reads)</td>
+<td>PASS (<code>0</code>)</td>
+</tr>
+<tr>
+<td>Paused collector cycles</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right"><strong>0</strong></td>
+<td style="text-align:right">0</td>
+<td style="text-align:right"><strong>0</strong></td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>Paused collector CPU</td>
+<td style="text-align:right">0.0%</td>
+<td style="text-align:right"><strong>0.0%</strong></td>
+<td style="text-align:right">0.0%</td>
+<td style="text-align:right"><strong>0.0%</strong></td>
+<td>PASS</td>
+</tr>
+<tr>
+<td><code>idle_collector</code> refresh cycles over 5 s</td>
+<td style="text-align:right">49 (9.799/s)</td>
+<td style="text-align:right"><strong>48 (9.600/s)</strong></td>
+<td style="text-align:right">43 (8.599/s)</td>
+<td style="text-align:right"><strong>43 (8.599/s)</strong></td>
+<td>No storm</td>
+</tr>
+<tr>
+<td><code>idle_collector</code> collector logical reads</td>
+<td style="text-align:right">19,992 B</td>
+<td style="text-align:right"><strong>19,584 B</strong></td>
+<td style="text-align:right">70,864 B</td>
+<td style="text-align:right"><strong>70,864 B</strong></td>
+<td>No source advance</td>
+</tr>
+<tr>
+<td><code>idle_archive</code> UI screen changes / paint events</td>
+<td style="text-align:right">2 / 2</td>
+<td style="text-align:right"><strong>0 / 0</strong></td>
+<td style="text-align:right">2 / 2</td>
+<td style="text-align:right"><strong>1 / 1</strong></td>
+<td>PASS (no periodic repaint)</td>
+</tr>
+</tbody>
+</table></div>
+<p>The <code>scroll_ingest</code> and <code>scroll_paused_collector</code> scenarios demonstrate that scrolling stays responsive under active collector ingestion and when the separate collector is <code>SIGSTOP</code>ped; the paused collector emits zero refresh reports and zero CPU during the window. The <code>input_thread_probe</code> traces the cockpit main/input thread over scrolling and observed <strong>0</strong> history/WAL/SHM/source/config/non-terminal reads (threshold 0).</p>
+<p><strong>Idle archive note (measured honestly):</strong> on the small fixture, candidate <code>idle_archive</code> over 5 s measured 4,096 logical read bytes (819 B/s), 0.2% CPU, 0 physical reads, 0 FD delta, 0 UI paints, and 0 screen changes (baseline 0 B, 0.0%). On the 1M-observation large fixture, candidate <code>idle_archive</code> measured <strong>73,764,864 logical read bytes (43,937,792 physical)</strong>, 7.4% CPU, 218.996 wakeups/s, 1 paint / 1 screen change, and <strong>0 FD delta</strong> over 5 s; baseline large measured 8,192 B, 0.2% CPU, 2 paints. This large-fixture delta is a <strong>one-time post-first-paint progressive full-evidence hydration</strong> (bounded 24×500 observation window) completing inside the 5 s idle observation window, not a periodic refresh storm: there are no repeated paints or FD changes, the process quits cleanly, and the live-refresh idle budget (0 read bytes, 0.238% CPU, 0 FD delta, 0 paints over 4.2 s) passes on the post-hydration archive fixture. It is recorded here as a residual observation rather than hidden; it does not change the pre-registered startup/RSS gates.</p>
+<h3>Time to useful evidence</h3>
+<p>PTY probe <code>/tmp/opencode/time_to_useful.py</code> on the retained matched small fixture (<code>/tmp/opencode/rem-final-small-run/fixtures/small</code>), 5 runs per mode. First selectable is the first decoded <code>›</code> row; complete evidence is the first frame after pending/loading copy clears.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Mode</th>
+<th style="text-align:right">First selectable median [min–max]</th>
+<th style="text-align:right">Complete evidence median [min–max]</th>
+<th style="text-align:right">Gap (median)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Warm</td>
+<td style="text-align:right"><strong>10.238 ms</strong> [9.037–10.617]</td>
+<td style="text-align:right"><strong>72.945 ms</strong> [68.745–74.233]</td>
+<td style="text-align:right">62.707 ms</td>
+</tr>
+<tr>
+<td>Cold</td>
+<td style="text-align:right"><strong>12.372 ms</strong> [11.543–14.026]</td>
+<td style="text-align:right"><strong>142.977 ms</strong> [132.066–148.012]</td>
+<td style="text-align:right">130.605 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>Raw probes: <code>/tmp/opencode/rem-time-to-useful-warm.json</code>, <code>/tmp/opencode/rem-time-to-useful-cold.json</code>. The default Home therefore becomes useful (selectable owner/row) promptly, while full evidence arrives progressively without blocking the input thread. The summary path shows honest pending copy until full evidence; brief intermediate summaries on tiny pages are suppressed so usage-only histories keep the capture-attention banner rather than a false “No runs need review”.</p>
+<h2 id="what-changed-in-remediation">What changed in remediation</h2>
+<ul>
+<li><strong>FIX-1 — profile (closed):</strong> recorded the E3 startup/RSS/archive-read and hidden-refresh baseline in <a href="decision-remediation-profile.md">decision-remediation-profile.md</a> / <a href="decision-remediation-profile.html">.html</a>.</li>
+<li><strong>FIX-2 — bounded summary and indexed reads (closed):</strong> added <code>query_decision_summary</code> and bounded <code>query_decision_observation_window</code> in <code>agenturm-store</code>, using the sparse lifecycle/observation indexes and fixed prepared statements over bounded keys, preserving exact snapshot/retirement/correction semantics, legacy/compat paths, and compact-store support. Added the monotonic <code>observation_corrections</code> metadata flag for provably correction-free stores.</li>
+<li><strong>FIX-3 — progressive DecisionLoader and UI (closed):</strong> progressive summary publish/replace/fallback, rendezvous reader lane, bounded summary and full-page enrichment; pending copy, tiny-page flash suppression, full-result selection adoption only when untouched, selection-context layout preservation, and capture-attention handling for usage-only histories.</li>
+<li><strong>FIX-4 — live refresh coordinator (closed):</strong> pure refresh coordinator and history watcher wiring; committed changes refresh Decision Home without manual <code>R</code>; stale responses are ignored; paused collectors do not trigger updates; no roster refresh storm while Home is active.</li>
+<li><strong>FIX-5 — live refresh/resource harness (closed):</strong> independent black-box PTY/resource regressions in <code>scripts/usability/decision_live_refresh.py</code> (12 cases covering late wait/resolution/failure/retry, same-title owners, worker ambiguity, paused/resume, bursts/out-of-order, owner change, denied/revoked content, detail return/restore, 25+ sessions/501+ events bounded disclosure, and idle budgets).</li>
+<li><strong>FIX-6 — stock harness parity + workload definitions (closed):</strong> <code>decision_load.py</code> now supports explicit <code>usage-only</code> (honest <code>no_selectable_rows</code> capture-attention state) and <code>decision-bearing</code> workloads; parity self-check passes 6/6 with unchanged thresholds/sample sizes and matched fixture digest/counts.</li>
+<li><strong>FIX-7 — freeze/requalify (this report):</strong> final source freeze at <code>ea359cbc</code>, full automated requalification, release profile/code-footprint tuning, and honest report.</li>
+</ul>
+<p>Preserved behavior: exact-owner selection/position/reviewed state, classic mode (<code>AGENTURM_CLASSIC_HOME=1</code>), legacy opt-in (<code>AGENTURM_EVIDENCE_INBOX=1</code>), saved-history <code>--db</code> mode, privacy/canary boundaries, no extra capture/Git/provider branches, and no schema migration for existing histories (only fresh-store metadata key; older stores keep full correction checks).</p>
+<h2>Validation commands and results at <code>ea359cbc</code></h2>
+<p>All logs/archives referenced below are outside the repository under <code>/tmp/opencode</code>; the worktree was clean at the validated SHA when the evidence archives were produced.</p>
+<pre><code class="language-sh">cd /home/abhishekash/abhi-codes/agentic/agenturm-decision-home/wt-remediation
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Runtime binaries for env-gated process/prompt tests (same configured-collection setup as CI)
+export AGENTURM_RUNTIME_PLUGIN_HOST=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-plugin-host
+export AGENTURM_RUNTIME_APP=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm
+export AGENTURM_RUNTIME_PI_ADAPTER=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-pi-harness
+export AGENTURM_RUNTIME_CODEX_ADAPTER=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-codex-harness
+export AGENTURM_RUNTIME_CLAUDE_ADAPTER=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-claude-harness
+export AGENTURM_RUNTIME_KIRO_ADAPTER=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-kiro-harness
+export AGENTURM_RUNTIME_OPENCODE_ADAPTER=/tmp/opencode/agenturm-8gr-target-integration/debug/agenturm-opencode-harness
+export AGENTURM_RUNTIME_STANDALONE_ADAPTER=/tmp/opencode/standalone-harness-target/debug/standalone-test-harness
+export AGENTURM_TEST_PYTHON=/tmp/opencode/agenturm-pyte-venv/bin/python
+
+cargo test --workspace --locked -- --test-threads=1
+
+UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_acceptance.py \
+  --bin-dir /tmp/opencode/agenturm-8gr-target-integration/debug \
+  --expected-sha ea359cbcd1275ab4830edf629b1535a1ba9ccdc7 \
+  --output-json /tmp/opencode/rem-final-acceptance.json \
+  --output-md /tmp/opencode/rem-final-acceptance.md
+
+UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_live_refresh.py \
+  --bin-dir /tmp/opencode/agenturm-8gr-target-integration/debug \
+  --output-json /tmp/opencode/rem-final-live-refresh.json \
+  --output-md /tmp/opencode/rem-final-live-refresh.md
+
+cargo test --locked -p agenturm-app --test decision_boundaries -- --test-threads=1
+cargo test --locked -p agenturm-app --test decision_artifact_identity -- --test-threads=1
+
+UV_OFFLINE=1 uv run --no-project --with pyte==0.8.2 python -B \
+  scripts/usability/decision_load_parity.py --self-check \
+  --binary /tmp/opencode/rem-final-release/release/agenturm \
+  --baseline-binary /tmp/opencode/rem-baseline-release-target/release/agenturm
+
+python3 -B scripts/usability/decision_compatibility.py --check
+</code></pre>
+<p>Results:</p>
+<ul>
+<li><strong>Formatting:</strong> exit 0.</li>
+<li><strong>Clippy:</strong> exit 0 (<code>finished dev profile</code>; no warnings with <code>-D warnings</code>).</li>
+<li><strong>Locked workspace tests:</strong> <strong>2937 passed, 0 failed, 30 ignored</strong> (<code>/tmp/opencode/rem-final-workspace-test.log</code>). The run used runtime binaries and the synthetic standalone harness, plus <code>AGENTURM_RUNTIME_EXTENSION_FIXTURE</code>; <code>--test-threads=1</code> was used because parallel workspace test child-process fork/orphan inheritance causes transient writer-lease <code>WouldBlock</code> flakes in unrelated tests. Ignored entries are opt-in benchmarks, manual macOS GUI helpers, and explicit real-PTY tests, not counted as passes.</li>
+<li><strong>Acceptance:</strong> <strong>132/132</strong> rows passed, 0 failed; <code>decision_home_journey_matrix</code> 42/42, <code>classic_baseline_control</code> 12/12, <code>er12_cockpit_regression</code> 54/54, <code>acceptance_routes</code> 24/24. Required gates all 0 (<code>wrong_owner_jumps</code>, <code>false_verified_outcomes</code>, <code>broken_back</code>, <code>hidden_verification_gaps</code>, <code>raw_id_leaks_in_ordinary_views</code>); observed recovery/chronology/state-mutation gates all 0; <code>gate_status: PASS</code>; evidence class automated synthetic PTY only. Archive <code>/tmp/opencode/rem-final-acceptance.json</code> + <code>.md</code>.</li>
+<li><strong>Live refresh:</strong> <strong>12/12</strong> cases passed, 0 failed/errors; idle metrics <code>io_logical_read_bytes_delta=0</code>, <code>cpu_percent=0.238</code>, <code>open_fds_delta=0</code>, <code>screen_changes_delta=0</code>, <code>paint_events_delta=0</code> over 4.2 s (<code>/tmp/opencode/rem-final-live-refresh.json</code> + <code>.md</code>).</li>
+<li><strong>Decision boundaries:</strong> <strong>9/9</strong> passed (<code>/tmp/opencode/rem-final-boundaries.log</code>).</li>
+<li><strong>Artifact identity:</strong> <strong>10/10</strong> passed (<code>/tmp/opencode/rem-final-artifact.log</code>).</li>
+<li><strong>Parity:</strong> <strong>6/6</strong> passed; usage-only aggregate reports <code>no_selectable_rows</code> without timeout; decision-bearing fixture digest/counts match across baseline and candidate builds (<code>/tmp/opencode/rem-final-parity.log</code>).</li>
+<li><strong>Compatibility drift:</strong> exit 0; 6 providers/78 ER cells, <strong>0 live-qualified</strong>, 48 synthetic-only, 15 unsupported, 15 unknown; candidate 9-category matrix 7 rows / 0 supported / 0 partial / 8 unsupported / 55 unknown; release <code>0.3.32</code> 63 unknown; committed compatibility docs match generator output (<code>/tmp/opencode/rem-final-compat.log</code>).</li>
+<li><strong>Performance:</strong> candidate small and large reports both <code>overall=pass</code>, <code>run_eligible_for_candidate_claims=true</code>; all eight metrics above; scroll/input/paused gates all pass; see <code>/tmp/opencode/rem-candidate-small-final.json</code>, <code>/tmp/opencode/rem-candidate-large-nocorr.json</code>, and matched baseline reports.</li>
+</ul>
+<h3>Classic/legacy compatibility proof</h3>
+<p>The acceptance run includes 12/12 classic baseline control rows under <code>AGENTURM_CLASSIC_HOME=1</code> and 54/54 ER-12 cockpit regression rows under classic fallback, plus 24/24 acceptance routes across sizes/modes. Live refresh and boundary suites exercise the decision-first Home, selected-owner/position restoration, privacy restrictions, and content grant/revoke boundaries. Existing classic-only PTY suites in the workspace deliberately opt into <code>AGENTURM_CLASSIC_HOME=1</code>; default decision-first behavior is covered by the acceptance matrix and live-refresh regressions.</p>
+<h2 id="limitations-and-untested-gates">Limitations and untested gates</h2>
+<p>These gaps are not hidden or waived:</p>
+<ol>
+<li><strong>F2 real blinded developer pilot (<code>agenturm-8gr.33</code>) — not run.</strong> No participants, diary entries, comparison scorecards, human timings, or productivity/speed claims exist. All acceptance/performance/refresh evidence is automated synthetic PTY replay.</li>
+<li><strong>F3 native return on supported systems (<code>agenturm-8gr.34</code>) — not run.</strong> No native macOS/Windows terminal, pasteboard/OSC backend, real provider handoff, live route verification, or native GUI run was performed. Saved-history routes remain read-only fallback; no native command is auto-executed.</li>
+<li><strong>R2 live qualification remains zero.</strong> Bundled/configured descriptors report 6 providers / 78 cells with <strong>0 live-qualified</strong>; candidate 9-category matrix has 8 unsupported and 55 unknown; release <code>0.3.32</code> has 63 unknown; Kiro permissions remain unknown/unrun. Synthetic fixtures are never live qualification.</li>
+<li><strong>Platform/harness scope:</strong> Linux + pyte PTY renderer only; other terminal font/wrap implementations, real native prompt reading, external configured process collection, live remote/broker auth/transport, scheduled retention/time-expiry, physical legacy schema fixtures, and non-Linux/macOS platforms were not exercised here. Acceptance/debug evidence is not a release build; performance evidence is release-only on this host.</li>
+<li><strong>Large fixture idle hydration:</strong> the 1M-observation <code>idle_archive</code> window includes one-time post-first-paint full-evidence hydration (73.8 MB logical / 43.9 MB physical over 5 s, 7.4% CPU, 0 FD delta, no repeated paint). It is not a refresh storm; the post-hydration live-refresh idle budget passes, and startup/RSS gates pass. It is reported as a residual measurement rather than omitted.</li>
+<li><strong>No scope expansion:</strong> evaluation imports only, structural OTLP inspection only, no automatic instrumentation, no experiment execution, no CI substitute, and no productivity guarantee. Remote/broker callers keep classic limited reader behavior. Exports are not redacted; retention is logical deletion, not guaranteed secure erasure. Native prompt reading on Linux/macOS remains independent of tool grants; revocation blocks tool payload kinds without erasing native logs/history.</li>
+<li><strong>No release/push/merge:</strong> the branch remains local-only; <code>main</code> and remote branches were not modified. F2/F3, P1–P4 (<code>agenturm-8gr.35</code>–<code>.37</code>, <code>.41</code>), and the epic (<code>agenturm-8gr</code>) remain open.</li>
+</ol>
+<h2 id="beads-status">Beads status</h2>
+<p>Closed remediation tickets: <code>agenturm-8gr.42</code> (FIX-1), <code>.43</code> (FIX-2), <code>.44</code> (FIX-3), <code>.45</code> (FIX-4), <code>.46</code> (FIX-5), <code>.47</code> (FIX-6), and <code>.48</code> (FIX-7; closed with this report). Open: epic <code>agenturm-8gr</code>; manual/later gates <code>.33</code> (F2), <code>.34</code> (F3), <code>.35</code> (P1), <code>.36</code> (P2), <code>.37</code> (P3), <code>.41</code> (P4). No manual/later ticket was dispatched or closed.</p>
+<h2 id="launch-classic-fallback-and-rollback">Launch, classic fallback, and rollback</h2>
+<pre><code class="language-sh"># final retained release binary
+/tmp/opencode/rem-final-release/release/agenturm --version   # agenturm 0.3.32
+
+# default decision-first Home on a saved archive (read-only saved mode)
+/tmp/opencode/rem-final-release/release/agenturm cockpit --db ./history.sqlite
+
+# default decision-first Home with live managed collection
+/tmp/opencode/rem-final-release/release/agenturm
+
+# classic fallback
+AGENTURM_CLASSIC_HOME=1 /tmp/opencode/rem-final-release/release/agenturm
+
+# legacy evidence-inbox opt-in (takes startup precedence)
+AGENTURM_EVIDENCE_INBOX=1 /tmp/opencode/rem-final-release/release/agenturm cockpit --db ./history.sqlite
+</code></pre>
+<ul>
+<li><strong>Default Home:</strong> decision-first Home; saved <code>--db</code> mode shows saved-only status and does not discover live providers or probe worktrees.</li>
+<li><strong>Classic/legacy:</strong> unset <code>AGENTURM_CLASSIC_HOME</code> to return to decision-first Home; <code>AGENTURM_EVIDENCE_INBOX=1</code> keeps the legacy opt-in path; remote/broker callers keep the classic limited reader.</li>
+<li><strong>Rollback:</strong> unset the env switch or launch the previous binary against the same history. No existing-history schema migration is required; decision bookmarks/visit state remain additive sidecars alongside the history and should be left in place to preserve reviewed baselines. Read-only/damaged sidecars fail closed with a notice.</li>
+<li><strong>Privacy-safe operation:</strong> opening Home does not collect, grant, probe a live route, or execute commands. Use <code>x</code> to preview exports before exporting; exports may contain sensitive recorded text. Use <code>#</code> for technical provenance behind receipt hops.</li>
+</ul>
+<h2 id="references">References</h2>
+<ul>
+<li><a href="decision-remediation-profile.md">Remediation profile report (FIX-1)</a> · <a href="decision-remediation-profile.html">offline HTML</a></li>
+<li><a href="decision-candidate.md">F1 candidate validation and historical blockers</a> · <a href="decision-candidate.html">offline HTML</a></li>
+<li><a href="decision-performance.md">E3 responsiveness baseline</a> · <a href="decision-performance.html">offline HTML</a></li>
+<li><a href="decision-compatibility.md">R2 runtime compatibility matrix</a> · <a href="decision-compatibility.html">offline HTML</a></li>
+<li><a href="../usage.md">Usage guide</a> · <a href="../usage.html">offline HTML</a> · <a href="../../README.md">README</a> · <a href="../../README.html">offline HTML</a></li>
+<li>Evidence archives: <code>/tmp/opencode/rem-candidate-small-final.json</code>, <code>/tmp/opencode/rem-candidate-large-nocorr.json</code>, <code>/tmp/opencode/rem-baseline-small-final.json</code>, <code>/tmp/opencode/rem-baseline-large-final.json</code>, <code>/tmp/opencode/rem-final-acceptance.json</code>, <code>/tmp/opencode/rem-final-live-refresh.json</code>, <code>/tmp/opencode/rem-time-to-useful-warm.json</code>, <code>/tmp/opencode/rem-time-to-useful-cold.json</code></li>
+<li>Harnesses: <code>scripts/usability/decision_load.py</code>, <code>scripts/usability/decision_live_refresh.py</code>, <code>scripts/usability/decision_acceptance.py</code>, <code>scripts/usability/decision_load_parity.py</code>, <code>scripts/usability/decision_compatibility.py</code></li>
+</ul>
+<footer><a href="decision-remediation.md">Markdown source</a></footer></main></body></html>

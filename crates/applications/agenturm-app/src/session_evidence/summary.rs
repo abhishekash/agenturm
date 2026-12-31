@@ -717,7 +717,8 @@ fn action_for(row: &Observation) -> Option<(WorkActionKind, ActionResult, &'stat
         | ObservationKind::OtlpActivityLog(_)
         | ObservationKind::OtlpErrorLog(_)
         | ObservationKind::InternalReview(_)
-        | ObservationKind::Relationship { .. } => return None,
+        | ObservationKind::Relationship { .. }
+        | ObservationKind::ArtifactRevision(_) => return None,
     };
     Some(mapped)
 }

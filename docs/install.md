@@ -43,13 +43,14 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 On Linux and macOS, open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-## Upgrading to 0.3.32
+## Upgrading to 0.3.33
 
 Quit older cockpits and stop older collectors before running the curl
-installer again. Confirm `agenturm --version` reports `agenturm 0.3.32`, then
-start a new cockpit. Existing 0.3.30 and 0.3.31 histories need no migration.
-See the [0.3.32 release notes](releases/rust-0.3.32.html) for running agents
-first and support for larger OpenCode databases.
+installer again. Confirm `agenturm --version` reports `agenturm 0.3.33`, then
+start a new cockpit. Existing 0.3.30, 0.3.31 and 0.3.32 histories need no
+migration. See the [0.3.33 release notes](releases/rust-0.3.33.html) for the
+decision-first Home, progressive startup, live refresh and failure-triage
+changes.
 
 ## Compatibility with older histories
 

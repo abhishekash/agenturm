@@ -13,6 +13,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HelpOutcome {
+    /// Help is not open, so the key belongs to the enclosing view.
+    Ignored,
+    Consumed,
+    Close,
+    Quit,
+}
+
 /// Keep wrap whitespace in the chunks so reflow can still locate a byte
 /// offset in the original display line. The renderer hides trailing gaps.
 fn word_chunks(text: &str, width: usize) -> Vec<String> {
@@ -66,6 +75,8 @@ pub(crate) struct Help {
     scroll: usize,
     viewport_height: usize,
     viewport_width: usize,
+    query: String,
+    search_editing: bool,
 }
 
 impl Help {
@@ -88,6 +99,16 @@ impl Help {
         &self.lines
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_searching(&self) -> bool {
+        self.search_editing || !self.query.is_empty()
+    }
+
     pub(crate) fn open(
         &mut self,
         title: impl Into<String>,
@@ -96,6 +117,8 @@ impl Help {
         self.open = true;
         self.title = title.into();
         self.scroll = 0;
+        self.query.clear();
+        self.search_editing = false;
         self.lines.clear();
         for (heading, entries) in sections {
             if !self.lines.is_empty() {
@@ -118,16 +141,75 @@ impl Help {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.scroll = 0;
+        self.query.clear();
+        self.search_editing = false;
     }
 
-    /// Returns true when the key was consumed by the help overlay.
-    pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
+    /// Applies one key while help is open. Escape/F1/? close, q requests quit,
+    /// and `/` opens the help search input. While search is editing, printable
+    /// keys (including q and ?) stay literal search text.
+    pub(crate) fn key(&mut self, key: KeyEvent) -> HelpOutcome {
         if !self.open {
-            return false;
+            return HelpOutcome::Ignored;
         }
         let code = crate::keymap::plain(key).unwrap_or(KeyCode::Null);
+        if self.search_editing {
+            match code {
+                KeyCode::Esc | KeyCode::F(1) => {
+                    self.close();
+                    return HelpOutcome::Close;
+                }
+                KeyCode::Enter => {
+                    self.search_editing = false;
+                    self.clamp();
+                    return HelpOutcome::Consumed;
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.scroll = 0;
+                    self.clamp();
+                    return HelpOutcome::Consumed;
+                }
+                _ => {}
+            }
+            if key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('a' | 'A' | 'u' | 'U'))
+            {
+                self.query.clear();
+                self.scroll = 0;
+                self.clamp();
+                return HelpOutcome::Consumed;
+            }
+            if let Some(character) = crate::keymap::text_key(key) {
+                if self.query.len() + character.len_utf8() <= 128 {
+                    self.query.push(character);
+                    self.scroll = 0;
+                    self.clamp();
+                }
+                return HelpOutcome::Consumed;
+            }
+            self.scroll_key(code);
+            self.clamp();
+            return HelpOutcome::Consumed;
+        }
         match code {
-            KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?') => self.close(),
+            KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?') => {
+                self.close();
+                return HelpOutcome::Close;
+            }
+            KeyCode::Char('q') => return HelpOutcome::Quit,
+            KeyCode::Char('/') => {
+                self.search_editing = true;
+                self.scroll = 0;
+            }
+            _ => self.scroll_key(code),
+        }
+        self.clamp();
+        HelpOutcome::Consumed
+    }
+
+    fn scroll_key(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(self.page()),
@@ -136,8 +218,6 @@ impl Help {
             KeyCode::End => self.scroll = self.wrapped_len(),
             _ => {}
         }
-        self.clamp();
-        true
     }
 
     fn page(&self) -> usize {
@@ -148,15 +228,85 @@ impl Help {
         word_chunks(&line.text, self.viewport_width.max(1))
     }
 
+    fn line_matches(line: &HelpLine, words: &[String]) -> bool {
+        let text = line.text.to_lowercase();
+        words.iter().all(|word| text.contains(word))
+    }
+
+    /// The visible lines after applying the compact search filter. Headings are
+    /// retained only with matching entries; the canonical wrapped ordering is
+    /// unchanged so scroll anchors keep working during resize.
+    fn displayed_lines(&self) -> Vec<HelpLine> {
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            return self.lines.clone();
+        }
+        let words = query
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut output = Vec::new();
+        let mut index = 0;
+        while index < self.lines.len() {
+            let line = &self.lines[index];
+            if !line.heading {
+                if !line.text.is_empty() && Self::line_matches(line, &words) {
+                    if !output.is_empty() {
+                        output.push(HelpLine {
+                            text: String::new(),
+                            heading: false,
+                        });
+                    }
+                    output.push(line.clone());
+                }
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < self.lines.len()
+                && !self.lines[end].heading
+                && !self.lines[end].text.is_empty()
+            {
+                end += 1;
+            }
+            let heading_matches = Self::line_matches(line, &words);
+            let entries = if heading_matches {
+                self.lines[index + 1..end].to_vec()
+            } else {
+                self.lines[index + 1..end]
+                    .iter()
+                    .filter(|entry| Self::line_matches(entry, &words))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if heading_matches || !entries.is_empty() {
+                if !output.is_empty() {
+                    output.push(HelpLine {
+                        text: String::new(),
+                        heading: false,
+                    });
+                }
+                output.push(line.clone());
+                output.extend(entries);
+            }
+            index = end;
+        }
+        output
+    }
+
     fn wrapped_len(&self) -> usize {
-        self.lines.iter().map(|line| self.chunks(line).len()).sum()
+        self.displayed_lines()
+            .iter()
+            .map(|line| self.chunks(line).len())
+            .sum()
     }
 
     /// Logical line and byte offset within its escaped display text. Reflow
     /// keeps this anchor instead of treating a wrapped row as a stable identity.
     fn anchor(&self) -> (usize, usize) {
+        let lines = self.displayed_lines();
         let mut row = 0;
-        for (index, line) in self.lines.iter().enumerate() {
+        for (index, line) in lines.iter().enumerate() {
             let mut byte = 0;
             for chunk in self.chunks(line) {
                 if row == self.scroll {
@@ -170,10 +320,12 @@ impl Help {
     }
 
     fn restore_anchor(&mut self, anchor: (usize, usize)) {
+        let lines = self.displayed_lines();
+        let width = self.viewport_width.max(1);
         let mut row = 0;
-        for (index, line) in self.lines.iter().enumerate() {
+        for (index, line) in lines.iter().enumerate() {
             let mut byte = 0;
-            let chunks = self.chunks(line);
+            let chunks = word_chunks(&line.text, width);
             for (part, chunk) in chunks.iter().enumerate() {
                 if index == anchor.0 && (byte + chunk.len() > anchor.1 || part + 1 == chunks.len())
                 {
@@ -217,6 +369,24 @@ impl Help {
         }
         let inner = block.inner(body);
         frame.render_widget(block, body);
+        let searching = self.is_searching();
+        let (search_area, inner) = if searching && inner.height > 1 {
+            let [search, content] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+            (Some(search), content)
+        } else {
+            (None, inner)
+        };
+        if let Some(search) = search_area {
+            crate::components::draw_field(
+                frame,
+                search,
+                "Search",
+                &self.query,
+                "type to find help…",
+                self.search_editing,
+            );
+        }
         let anchor = self.anchor();
         let width_changed = self.viewport_width != usize::from(inner.width);
         self.viewport_width = usize::from(inner.width);
@@ -226,7 +396,8 @@ impl Help {
         }
         self.clamp();
         let mut lines = Vec::new();
-        for line in &self.lines {
+        let displayed = self.displayed_lines();
+        for line in &displayed {
             for mut chunk in self.chunks(line) {
                 chunk.truncate(chunk.trim_end().len());
                 lines.push(if line.heading {
@@ -236,23 +407,38 @@ impl Help {
                 });
             }
         }
-        frame.render_widget(
-            // Skip in usize space; Paragraph's u16 scroll would wrap long help.
-            Paragraph::new(lines.into_iter().skip(self.scroll).collect::<Vec<_>>())
-                .style(surface(theme::palette().surface)),
-            inner,
-        );
+        if lines.is_empty() && !self.query.trim().is_empty() {
+            frame.render_widget(
+                Paragraph::new("No matching help lines · Backspace or Esc").style(theme::muted()),
+                inner,
+            );
+        } else {
+            frame.render_widget(
+                // Skip in usize space; Paragraph's u16 scroll would wrap long help.
+                Paragraph::new(lines.into_iter().skip(self.scroll).collect::<Vec<_>>())
+                    .style(surface(theme::palette().surface)),
+                inner,
+            );
+        }
         frame.render_widget(
             Paragraph::new(crate::components::hints(
                 footer,
-                if footer.width >= 56 {
+                if footer.width >= 62 {
                     &[
                         ("↑↓ / PgUp/PgDn", "read"),
+                        ("/", "search"),
+                        ("Esc, F1 or ?", "close help"),
+                        ("q", "quit"),
+                    ]
+                } else if footer.width >= 56 {
+                    &[
+                        ("↑↓ / PgUp/PgDn", "read"),
+                        ("/", "find"),
                         ("Esc, F1 or ?", "close help"),
                         ("q", "quit"),
                     ]
                 } else {
-                    &[("Esc / F1", "close"), ("↑↓", "read")]
+                    &[("Esc / F1", "close"), ("↑↓", "read"), ("/", "find")]
                 },
                 |_, _| {},
             ))
@@ -359,10 +545,13 @@ mod tests {
                 assert!(before.1 < after.1 + chunk.len());
             }
         }
-        help.key(KeyEvent::new(
-            KeyCode::Esc,
-            crossterm::event::KeyModifiers::NONE,
-        ));
+        assert_eq!(
+            help.key(KeyEvent::new(
+                KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            HelpOutcome::Close
+        );
         assert!(!help.is_open());
     }
 
@@ -410,7 +599,7 @@ mod tests {
         }
     }
 
-    fn help() -> Help {
+    fn sample_help() -> Help {
         let mut help = Help::default();
         help.open(
             "Session inspector",
@@ -419,36 +608,142 @@ mod tests {
         help
     }
 
+    fn plain(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn control(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::CONTROL)
+    }
+
     #[test]
     fn help_opens_scrolls_and_returns_without_mutating_anything_else() {
-        let mut help = help();
+        let mut help = sample_help();
         assert!(help.is_open());
-        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
-        assert!(help.key(key(KeyCode::Down)));
+        assert_eq!(help.key(plain(KeyCode::Down)), HelpOutcome::Consumed);
         assert!(help.scroll() >= 1);
-        assert!(help.key(key(KeyCode::PageDown)));
-        assert!(help.key(key(KeyCode::Home)));
+        assert_eq!(help.key(plain(KeyCode::PageDown)), HelpOutcome::Consumed);
+        assert_eq!(help.key(plain(KeyCode::Home)), HelpOutcome::Consumed);
         assert_eq!(help.scroll(), 0);
-        assert!(help.key(key(KeyCode::Char('?'))));
+        assert_eq!(help.key(plain(KeyCode::Char('?'))), HelpOutcome::Close);
         assert!(!help.is_open());
+        assert_eq!(help.key(plain(KeyCode::Esc)), HelpOutcome::Ignored);
     }
 
     #[test]
     fn help_is_readable_at_standard_and_compact_sizes() {
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
-            let mut help = help();
+            let mut help = sample_help();
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| help.draw(frame)).unwrap();
-            let text: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
+            let text = text(&terminal);
             assert!(text.contains("Help · Session inspector"), "{width}: {text}");
             assert!(text.contains("↑↓ / PgUp/PgDn read"), "{width}: {text}");
             assert!(text.contains("F1 or ? close help"), "{width}: {text}");
+            assert!(
+                text.contains(if width >= 62 { "/ search" } else { "/ find" }),
+                "{width}: {text}"
+            );
+            assert!(text.contains("q quit"), "{width}: {text}");
         }
+    }
+
+    #[test]
+    fn help_search_input_filters_lines_and_keeps_literal_text_at_compact_sizes() {
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+            let mut help = Help::default();
+            help.open(
+                "Session review",
+                vec![
+                    (
+                        "NAVIGATION",
+                        vec![
+                            "1  Agents  ·  Open the session roster".into(),
+                            "2  Work log  ·  Chronological recorded actions".into(),
+                        ],
+                    ),
+                    (
+                        "DECISION ROUTES",
+                        vec![
+                            "N  Recorded failures  ·  Recorded failure evidence for the exact run or worker"
+                                .into(),
+                            "Ctrl+R / V  Review the work  ·  Chronological checks, edits and outcomes for the exact run or turn"
+                                .into(),
+                        ],
+                    ),
+                ],
+            );
+            assert_eq!(help.key(plain(KeyCode::Char('/'))), HelpOutcome::Consumed);
+            for character in "recorded failures".chars() {
+                assert_eq!(
+                    help.key(plain(KeyCode::Char(character))),
+                    HelpOutcome::Consumed
+                );
+            }
+            assert_eq!(help.query(), "recorded failures");
+            assert!(help.is_searching());
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| help.draw(frame)).unwrap();
+            let rendered = text(&terminal);
+            assert!(rendered.contains("Search"), "{width}: {rendered}");
+            assert!(
+                rendered.contains("recorded failures"),
+                "{width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("Recorded failures"),
+                "{width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("worker") || height < 12,
+                "compact wrap keeps the last word visible: {width}: {rendered}"
+            );
+            assert!(!rendered.contains("Work log"), "{width}: {rendered}");
+            assert!(!rendered.contains("1  Agents"), "{width}: {rendered}");
+
+            // Backspace re-filters; Ctrl+U clears; Enter commits without
+            // closing, and Esc always closes from the search field.
+            assert_eq!(help.key(plain(KeyCode::Backspace)), HelpOutcome::Consumed);
+            assert_eq!(help.query(), "recorded failure");
+            assert_eq!(help.key(control(KeyCode::Char('u'))), HelpOutcome::Consumed);
+            assert_eq!(help.query(), "");
+            assert!(help.wrapped_len() > 0);
+            assert_eq!(help.key(plain(KeyCode::Enter)), HelpOutcome::Consumed);
+            assert!(!help.is_searching());
+            assert_eq!(help.key(plain(KeyCode::Esc)), HelpOutcome::Close);
+            assert!(!help.is_open());
+        }
+    }
+
+    #[test]
+    fn help_search_accepts_literal_q_and_question_mark_while_other_keys_quit_or_close() {
+        let mut help = sample_help();
+        assert_eq!(help.key(plain(KeyCode::Char('/'))), HelpOutcome::Consumed);
+        for character in "why q?".chars() {
+            assert_eq!(
+                help.key(plain(KeyCode::Char(character))),
+                HelpOutcome::Consumed
+            );
+            assert!(help.is_open());
+        }
+        assert_eq!(help.query(), "why q?");
+        assert_eq!(help.key(plain(KeyCode::Enter)), HelpOutcome::Consumed);
+        assert_eq!(help.key(plain(KeyCode::Char('q'))), HelpOutcome::Quit);
+        assert_eq!(help.key(plain(KeyCode::Esc)), HelpOutcome::Close);
+        assert!(!help.is_open());
+        let mut help = sample_help();
+        assert_eq!(help.key(plain(KeyCode::Char('q'))), HelpOutcome::Quit);
+        assert_eq!(help.key(plain(KeyCode::F(1))), HelpOutcome::Close);
+        assert!(!help.is_open());
+        let mut help = sample_help();
+        assert_eq!(help.key(plain(KeyCode::Esc)), HelpOutcome::Close);
+        assert!(!help.is_open());
+
+        // Esc closes even while search text is still being edited.
+        let mut help = sample_help();
+        help.key(plain(KeyCode::Char('/')));
+        help.key(plain(KeyCode::Char('x')));
+        assert_eq!(help.key(plain(KeyCode::Esc)), HelpOutcome::Close);
+        assert!(!help.is_open());
     }
 }

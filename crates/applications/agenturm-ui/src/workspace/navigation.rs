@@ -505,27 +505,23 @@ pub(super) fn view_bar(
     pointer: &mut Pointer,
 ) {
     let full = area.width >= 78;
-    let compact = area.width >= 60;
     let prefix = " ";
     let mut x = area.x + prefix.len() as u16;
     let mut spans = vec![Span::styled(prefix, theme::muted())];
     let primary = [
         (
             keymap::NAVIGATION[0].0,
-            "Agents",
-            "Agts",
+            crate::decision_commands::destination_label(Destination::Agents),
             Some(Destination::Agents),
         ),
         (
             keymap::NAVIGATION[1].0,
-            "Work log",
-            "Log",
+            crate::decision_commands::destination_label(Destination::Activity),
             Some(Destination::Activity),
         ),
-        (keymap::INSPECT_PICKER_KEY, "Inspect", "Insp", None),
+        (keymap::INSPECT_PICKER_KEY, "Inspect", None),
     ];
-    for (key, label, tiny, destination) in primary {
-        let label = if compact { label } else { tiny };
+    for (key, label, destination) in primary {
         let text = if destination == Some(Destination::Activity) && pointer.backfilling {
             if full {
                 "2 Work log · Backfilling".to_owned()

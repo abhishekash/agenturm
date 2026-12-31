@@ -1,5 +1,16 @@
 # Changelog
 
+## Rust 0.3.33 — decision-first Home
+
+- The cockpit opens on a decision-first Home built from retained local evidence: **Needs a response** leads with recorded requests, **While away** compares changes against your last deliberate review baseline, and **Enter** opens a review with the plain-language status, reason, recorded time, recovery, missing cause, recommended check and one safe next action. Exact owner rows keep workers separate; `#` reveals technical provenance only when requested.
+- `Mark reviewed` and `u` undo store bounded exact-identity review state in private local sidecar files beside the history database. `AGENTURM_CLASSIC_HOME=1`, `Esc` from Home, and `AGENTURM_EVIDENCE_INBOX=1` preserve classic Agents, the legacy opt-in inbox and rollback without a schema migration.
+- Startup publishes a bounded indexed summary before full evidence and completes evidence progressively. Live history commits refresh the Home without manual `R`, while paused collectors and idle views stay quiet. Matched synthetic release checks pass all eight startup/RSS regression budgets, scroll p95 stays below 100 ms, and the input thread performs no non-terminal reads.
+- Failure triage opens recorded failures for the selected run in one action, pages retained failure evidence before the result limit, keeps exact worker/turn scope, separates collection diagnostics, shows readable occurrence and review chronology, and explains metadata-only or unavailable evidence honestly.
+- Storage budgets gain explicit preview-confirmed cleanup batches and conditional offline compaction when over budget. Saved preferences remain advisory and never activate automatic retention.
+- Privacy boundaries stay explicit: no false all-clear or current-checkout verification, bounded pages marked `Partial history`, read-only saved-history mode, local prompt history without an acknowledgement wall, and exports only after preview confirmation.
+
+[See the full release notes and qualification boundaries](docs/releases/rust-0.3.33.html)
+
 ## Rust 0.3.32 — running agents first
 
 - Agents and Home put confirmed running work before requests and review items. A stale running report stays available in the roster without appearing as current work.

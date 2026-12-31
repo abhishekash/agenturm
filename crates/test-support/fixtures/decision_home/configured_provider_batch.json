@@ -1,0 +1,137 @@
+{
+  "type": "batch",
+  "protocol": 1,
+  "source_id": "harness.zeta-decision-home.configured",
+  "cursor": "cursor-decision-home-configured-1",
+  "records": [
+    {
+      "event_id": "st-check-alpha-failed",
+      "revision": 0,
+      "time_ns": "1798621320000000000",
+      "identity": {
+        "session_id": "session-same-title-alpha",
+        "worker_id": "worker-alpha-1",
+        "turn_id": "turn-same-title-alpha",
+        "operation_id": "op-same-title-alpha"
+      },
+      "kind": "check",
+      "payload": {
+        "category": "test",
+        "result": "failed"
+      }
+    },
+    {
+      "event_id": "ew-request-approval",
+      "revision": 0,
+      "time_ns": "1798621390000000000",
+      "identity": {
+        "session_id": "session-explicit-wait",
+        "worker_id": "worker-wait",
+        "turn_id": "turn-explicit-wait",
+        "operation_id": "op-explicit-wait"
+      },
+      "kind": "native_request",
+      "payload": {
+        "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "request_kind": "approval",
+        "state": "requested"
+      }
+    },
+    {
+      "event_id": "pr-decision-allowed",
+      "revision": 0,
+      "time_ns": "1798621510000000000",
+      "identity": {
+        "session_id": "session-permission-reversal",
+        "worker_id": "worker-permission",
+        "turn_id": "turn-permission-reversal",
+        "operation_id": "op-permission-reversal"
+      },
+      "kind": "permission_decision",
+      "payload": {
+        "request_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "decision": "allowed",
+        "capability": "write_files",
+        "target": "generated-reports",
+        "scope": "session",
+        "origin": "user"
+      }
+    },
+    {
+      "event_id": "pr-decision-denied",
+      "revision": 0,
+      "time_ns": "1798621530000000000",
+      "identity": {
+        "session_id": "session-permission-reversal",
+        "worker_id": "worker-permission",
+        "turn_id": "turn-permission-reversal",
+        "operation_id": "op-permission-reversal"
+      },
+      "kind": "permission_decision",
+      "payload": {
+        "request_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "decision": "denied",
+        "capability": "write_files",
+        "target": "generated-reports",
+        "scope": "session",
+        "origin": "rule"
+      }
+    },
+    {
+      "event_id": "rr-check-passed",
+      "revision": 0,
+      "time_ns": "1798621620000000000",
+      "identity": {
+        "session_id": "session-reordered-retry",
+        "worker_id": "worker-retry",
+        "turn_id": "turn-reordered-retry",
+        "operation_id": "op-reordered-retry"
+      },
+      "kind": "check",
+      "payload": {
+        "category": "test",
+        "result": "passed"
+      }
+    },
+    {
+      "event_id": "rr-artifact-rev",
+      "revision": 0,
+      "time_ns": "1798621615000000000",
+      "identity": {
+        "session_id": "session-reordered-retry",
+        "worker_id": "worker-retry",
+        "turn_id": "turn-reordered-retry",
+        "operation_id": "op-reordered-retry"
+      },
+      "kind": "artifact_revision",
+      "payload": {
+        "artifact_kind": "workspace",
+        "revision": {
+          "state": "known",
+          "value": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "origin": "producer_declared",
+        "linked_fact": {
+          "event_id": "rr-check-passed",
+          "revision": 0,
+          "operation_id": "op-reordered-retry"
+        }
+      }
+    },
+    {
+      "event_id": "rc-lifecycle-failed",
+      "revision": 0,
+      "time_ns": "1798621480000000000",
+      "identity": {
+        "session_id": "session-restricted-cause",
+        "worker_id": "worker-restricted",
+        "turn_id": "turn-restricted-cause",
+        "operation_id": "op-restricted-cause"
+      },
+      "kind": "lifecycle",
+      "payload": {
+        "state": "failed"
+      }
+    }
+  ]
+}

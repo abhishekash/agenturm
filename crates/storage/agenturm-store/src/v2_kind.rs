@@ -62,8 +62,9 @@ pub const KIND_CODE_TRACE_SPAN_SUMMARY: i64 = 27;
 pub const KIND_CODE_USAGE: i64 = 28;
 pub const KIND_CODE_WORKER_LAUNCH: i64 = 29;
 pub const KIND_CODE_WORKER_SPAWN: i64 = 30;
+pub const KIND_CODE_ARTIFACT_REVISION: i64 = 31;
 
-pub const KIND_CODES: [i64; 30] = [
+pub const KIND_CODES: [i64; 31] = [
     KIND_CODE_ACTIVITY,
     KIND_CODE_CHECK,
     KIND_CODE_CREDIT_USAGE,
@@ -94,6 +95,7 @@ pub const KIND_CODES: [i64; 30] = [
     KIND_CODE_USAGE,
     KIND_CODE_WORKER_LAUNCH,
     KIND_CODE_WORKER_SPAWN,
+    KIND_CODE_ARTIFACT_REVISION,
 ];
 
 /// Reserved code that never identifies an admitted lifecycle state.
@@ -309,6 +311,7 @@ pub fn kind_code(kind: &ObservationKind) -> Result<i64, KindCodeError> {
         ObservationKind::CreditUsage { .. } => Ok(KIND_CODE_CREDIT_USAGE),
         ObservationKind::ReportedCost(_) => Ok(KIND_CODE_REPORTED_COST),
         ObservationKind::SpanTokenUsage(_) => Ok(KIND_CODE_SPAN_TOKEN_USAGE),
+        ObservationKind::ArtifactRevision(_) => Ok(KIND_CODE_ARTIFACT_REVISION),
     }
 }
 
@@ -438,6 +441,7 @@ pub fn kind_spec(code: i64) -> Result<KindCodeSpec, KindCodeError> {
         KIND_CODE_USAGE => "usage",
         KIND_CODE_WORKER_LAUNCH => "worker_launch",
         KIND_CODE_WORKER_SPAWN => "worker_spawn",
+        KIND_CODE_ARTIFACT_REVISION => "artifact_revision",
         _ => return Err(KindCodeError::UnsupportedKindCode(code)),
     };
     Ok(KindCodeSpec { code, name })
@@ -489,6 +493,7 @@ pub fn kind_code_for_name(name: &str) -> Result<i64, KindCodeError> {
         "usage" => KIND_CODE_USAGE,
         "worker_launch" => KIND_CODE_WORKER_LAUNCH,
         "worker_spawn" => KIND_CODE_WORKER_SPAWN,
+        "artifact_revision" => KIND_CODE_ARTIFACT_REVISION,
         _ => return Err(KindCodeError::UnsupportedKindName(name.to_owned())),
     };
     Ok(code)

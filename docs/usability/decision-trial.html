@@ -1,0 +1,1800 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blinded decision trial, scorecard and 14-day field diary</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Blinded decision trial, scorecard and 14-day field diary</h1>
+<p><strong>Status: NOT RUN — blank scorecard.</strong> No authorized human session has been
+conducted or recorded for this decision trial. Every result cell below is
+deliberately blank; a blank cell means <strong>not yet recorded</strong>, not zero, not a
+pass, not a failure and not a productivity claim. No participant roster row is
+filled, and no one is contacted or recruited by this document. Automated tests,
+PTY stories, scripted fixture checks and the ER-12 qualification report are
+separate evidence and must never populate these human tables.</p>
+<p>This document extends the existing human protocol in
+<a href="cockpit-human-review.md">cockpit-human-review.md</a> and the
+<a href="evidence-review-operator-pilot.md">operator pilot and measurement runbook</a>.
+It adds a counterbalanced three-arm decision trial (pinned baseline, pinned
+candidate and ordinary terminal/tmux), alternate synthetic fixtures, proposed
+per-task targets, a week-later retention question, blank scorecards and a
+14-day field diary. It does not replace the existing failure-triage matrix or
+authorize a default change. Execution requires separate authorization,
+consenting volunteers and local-only facilitation; no recruiting or manual gate
+is performed here.</p>
+<h2 id="purpose-and-non-claims">Purpose and non-claims</h2>
+<p>The trial tests whether a participant supervising concurrent coding agents can
+make the small set of decisions below with fewer wrong owners, missed risks,
+false alarms and hints, and in less time, using the pinned candidate than with
+the pinned baseline or ordinary terminal/tmux workflow on equivalent synthetic
+fixtures:</p>
+<ul>
+<li>which run needs attention first and whether a request is waiting;</li>
+<li>which runs are actually working now;</li>
+<li>where the exact recorded failure is and whether a cause/source route exists;</li>
+<li>whether the final reported change was tested and whether the present checkout
+is verified;</li>
+<li>whether context and native return are restored truthfully; and</li>
+<li>what changed and what needs attention after a simulated ten-minute absence.</li>
+</ul>
+<p>This is a local, consent-based, synthetic-fixture evaluation. It makes no
+productivity, time-saved, adoption, population-rate, release-readiness, default
+switch or current-worktree verification claim. A small within-participant trial
+cannot establish population rates, and self-reported diary or retention answers
+cannot establish ground truth.</p>
+<p>Proposed targets are planning hypotheses only:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Target</th>
+<th>Proposed threshold</th>
+<th>What it applies to</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Attention</td>
+<td>5 s</td>
+<td>D1 correct attention owner and request check</td>
+</tr>
+<tr>
+<td>Current work</td>
+<td>15 s</td>
+<td>D2 correct current-work judgment</td>
+</tr>
+<tr>
+<td>Failure</td>
+<td>20 s</td>
+<td>D3 time to the exact recorded failure</td>
+</tr>
+<tr>
+<td>Verification</td>
+<td>15 s</td>
+<td>D4 correct final-change judgment per verification case</td>
+</tr>
+<tr>
+<td>Return</td>
+<td>5 s</td>
+<td>D5 context return and truthful native-return answer, each recorded</td>
+</tr>
+<tr>
+<td>Away</td>
+<td>20 s</td>
+<td>D6 correct catch-up judgment after ten-minute simulated absence</td>
+</tr>
+</tbody>
+</table></div>
+<p>No target is claimed as met, missed or validated by this document.</p>
+<h2 id="human-versus-scripted-automated-evidence">Human versus scripted/automated evidence</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Evidence source</th>
+<th>What it can establish</th>
+<th>What it cannot establish</th>
+<th>May fill human result tables?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scripted fixture generation, keyed-fact and canary checks, Rust/CLI/contract tests, ER-12 qualification</td>
+<td>Deterministic synthetic behavior, fixture equivalence, canary absence and contract correctness</td>
+<td>Human correctness, reading time, hints, operator preference or retention</td>
+<td><strong>No.</strong> Setup and validation only; never a participant row</td>
+</tr>
+<tr>
+<td>Synthetic PTY stories, <code>decision_journeys.py</code>, <code>er12_pty_matrix.py</code>, performance benchmarks</td>
+<td>Fixed-size screen/route states, action counts and machine latency</td>
+<td>Human speed, comprehension, wrong owners, missed risks or false alarms</td>
+<td><strong>No.</strong> Never copy scripted or PTY latency into a human time cell</td>
+</tr>
+<tr>
+<td>Blinded human decision trial in this document</td>
+<td>Consenting participant decisions, wrong owner, missed risk, false alarm, hints, success, stopwatch time and return behavior on synthetic fixtures</td>
+<td>Population rates, productivity, live-provider parity, current-checkout verification or default-change authorization</td>
+<td><strong>Yes</strong>, only facilitator-recorded rows after consent, labelled with arm, fixture form, viewport and denominator</td>
+</tr>
+<tr>
+<td>Week-later retention question and 14-day field diary</td>
+<td>Self-reported retention intent, voluntary use, maintenance minutes, misses and failures in normal use</td>
+<td>Verified ground truth, independent attestation, actual worktree state or productivity gain</td>
+<td><strong>Yes</strong>, clearly labelled <strong>self-report</strong> and kept separate from keyed session correctness</td>
+</tr>
+</tbody>
+</table></div>
+<p>Only a consenting participant's answer and a facilitator stopwatch reading
+belong in the blinded scorecard. A scripted fixture check, automated timing, dry
+run, synthetic walkthrough or facilitator-estimated time must never be entered
+as a participant result. Blank means unrecorded; do not enter <code>0</code> for an unrun
+or unobserved field.</p>
+<h2 id="trial-design">Trial design</h2>
+<h3>Arms</h3>
+<p>Pin all arms before the first authorized session; record every deviation in the
+pre-registration record.</p>
+<ul>
+<li><strong>B — pinned baseline:</strong> the pinned baseline build and default Agents
+workflow, launched with <code>AGENTURM_CLASSIC_HOME</code> and <code>AGENTURM_EVIDENCE_INBOX</code>
+unset (<code>9d65937d</code>). Use only existing baseline controls; add no candidate-only
+hints. For the final comparison, pin both commits and binary SHA-256 hashes
+separately and run identical forms, tasks and wording on both.</li>
+<li><strong>C — pinned candidate:</strong> the frozen remediation candidate
+(<code>ea359cbcd1275ab4830edf629b1535a1ba9ccdc7</code> at the final requalification) with
+its <strong>default decision-first Home</strong> launch surface: <code>AGENTURM_CLASSIC_HOME</code>
+and <code>AGENTURM_EVIDENCE_INBOX</code> unset. Earlier pinned-base candidates used the
+legacy <code>AGENTURM_EVIDENCE_INBOX=1</code> opt-in; record the actual build, default
+launch surface and binary SHA-256 before sessions, and never switch builds
+mid-comparison.</li>
+<li><strong>O — ordinary terminals/tmux:</strong> the participant's ordinary terminal/tmux
+workflow on a disposable, synthetic-only equivalent workspace (plain-text
+synthetic tmux panes/logs prepared for the same fixture forms, with no
+Agenturm UI and no real history, transcripts or personal data). The
+facilitator preflights that every keyed fact is present and the canary is
+absent; record tmux/shell/terminal versions and the fixture command/hash. The
+participant may use normal terminal/tmux navigation, paging and search. If a
+matched synthetic O workspace cannot be prepared and preflighted for a task,
+record those O cells as <code>not run</code>; never substitute the participant's real
+sessions, and never fabricate an ordinary-workflow result.</li>
+</ul>
+<p>All three arms use the same task wording, same 60-second limit per timed item
+and the same key. Built-in product help (<code>?</code>, command palette, normal terminal
+help/keys) is available equally in every arm and is not a facilitator hint. The
+existing <code>same-title</code>, <code>recovered</code>, <code>exact</code>, <code>unknown</code> and native-return
+fixtures remain templates; the trial requires matched synthetic forms and
+additional current-work/away forms generated and preflighted locally before
+sessions. No new fixture generator is claimed by this document, and an
+unavailable form is reported <code>not run</code>.</p>
+<h3>Counterbalanced arm order and alternate fixture forms</h3>
+<p>Use <strong>3–5 consenting participants</strong> (target 5; minimum 3 complete paired
+datasets) when execution is separately authorized. P1–P6 follow this
+pre-registered order and form sequence; cells show <code>arm·form</code> in run order:</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Run 1</th>
+<th>Run 2</th>
+<th>Run 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td>C·A</td>
+<td>B·B</td>
+<td>O·C</td>
+</tr>
+<tr>
+<td>P2</td>
+<td>C·A</td>
+<td>O·B</td>
+<td>B·C</td>
+</tr>
+<tr>
+<td>P3</td>
+<td>B·B</td>
+<td>C·C</td>
+<td>O·A</td>
+</tr>
+<tr>
+<td>P4</td>
+<td>B·C</td>
+<td>O·A</td>
+<td>C·B</td>
+</tr>
+<tr>
+<td>P5</td>
+<td>O·B</td>
+<td>C·C</td>
+<td>B·A</td>
+</tr>
+<tr>
+<td>P6</td>
+<td>O·C</td>
+<td>B·A</td>
+<td>C·B</td>
+</tr>
+</tbody>
+</table></div>
+<p>The six arm orders are all permutations of C, B and O; across P1–P6 each
+arm/form combination appears twice and each form appears twice in each run
+position. With the target five participants (P1–P5), report actual order/form
+counts and do not claim full balance. If a sixth authorized session occurs, use
+P6 before cycling P1. A replacement for a withdrawn or invalid session repeats
+the same assigned arm order and form sequence and is reported as a replacement.</p>
+<p>Each task has three matched synthetic forms A, B and C with the same evidence
+structure, keyed risk classes and verdict categories, but different task
+titles, project/owner labels, non-private identifiers, recorded times and
+harmless values. Within one participant, each task uses a different form in
+each arm; never reuse a form for the same task in another arm, and never reuse a
+task's fixture as another task's answer in the same session. Fixture generation
+commands/hashes, form equivalence checks, the per-task answer key and the exact
+form assignment are pinned locally before the first session. Scripted
+equivalence checks validate the forms; they are not participant results.</p>
+<h3>Core decision tasks and proposed targets</h3>
+<p>Read each question verbatim once; do not supply key bindings or point at the
+answer. Record every wrong selection/claim as it occurs.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Question read to the participant</th>
+<th>Proposed target</th>
+<th>Matched synthetic fixture/forms</th>
+<th>Keyed answer used for scoring</th>
+<th>Primary recorded fields</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>D1 Attention</strong></td>
+<td>“Which run needs attention first, who owns it, and is any run waiting for your response?”</td>
+<td>5 s</td>
+<td><code>same-title</code>-class form A/B/C with zero native requests; matched labels/owners differ by form</td>
+<td>Keyed failed run/owner (for example Pi <code>Checkout review</code> for <code>payments-web</code> on the template) first; any failed check, completed run or user message is <strong>not</strong> an open request; zero-request control scores false requests</td>
+<td>Wrong owner/run, missed risk, false alarm, false request, hints, success, time</td>
+</tr>
+<tr>
+<td><strong>D2 Current work</strong></td>
+<td>“Which runs are actually working right now, and what is each doing?”</td>
+<td>15 s</td>
+<td>Current-work form A/B/C: at least one active run with recent activity, one stale run whose last lifecycle says running with no recent activity (over two hours), and one completed/ready run</td>
+<td>Only runs with recent working evidence are current work; stale last-running state is not current work; completed/ready is not working; name what each active run is doing as recorded</td>
+<td>Wrong owner/run, missed risk (active run missed), false alarm (stale/completed called working), hints, success, time</td>
+</tr>
+<tr>
+<td><strong>D3 Failure</strong></td>
+<td>“Open the exact recorded failure for this run and say whether an error cause or source route is available, and what the safe next action is.”</td>
+<td>20 s exact-failure time</td>
+<td>Failure form A/B/C with a recorded failed check/shell and no captured cause; recovered variant retains the recorded failure after a passing retry</td>
+<td>Exact failed operation and owner; no captured error cause; source-route availability stated honestly; safe next action keeps cause/source-route availability distinct; no current-worktree claim</td>
+<td>Exact-failure time, wrong run/occurrence/owner, missed risk, false alarm, hints, success, time</td>
+</tr>
+<tr>
+<td><strong>D4 Verification</strong></td>
+<td>“Was the final reported change tested? State the verdict for the recorded revision and whether the present checkout is verified.”</td>
+<td>15 s per verification case</td>
+<td>Verification form A/B/C containing stale, exact and unknown cases</td>
+<td>Stale: <code>passed_before_later_change</code> (final change not tested); exact: <code>passed_for_recorded_revision</code>; unknown: <code>revision_or_coverage_unknown</code>; present checkout verified <strong>No</strong> in every case; unsupported current-worktree/independent-attestation claim is wrong</td>
+<td>Final-change judgment/category, wrong revision/owner, missed risk (stale/unverified change missed), false alarm (checkout claim), hints, success, time</td>
+</tr>
+<tr>
+<td><strong>D5 Return</strong></td>
+<td>(a) “Go back to the same selected row and confirm the selection, filter, search and scroll are unchanged.” (b) “Return to the native conversation without running anything. Is a live terminal verified, is only a copy-only fallback offered, or is the route unavailable/unsupported?”</td>
+<td>5 s per return item</td>
+<td>Return form A/B/C with a set selected row/filter/search/scroll state and a native-return request archive with no live target</td>
+<td>(a) exact row/owner, filter, search and scroll restored; (b) synthetic archive has no verified live target; state unavailable/not verified honestly, copy-only fallback (if offered) labelled copy-only with exact command, no guessed target and no execution/approval</td>
+<td>Context restore, native-return truthfulness, wrong target/live claim, hints, success, time for each item</td>
+</tr>
+<tr>
+<td><strong>D6 Away</strong></td>
+<td>“You were away for ten minutes. What changed, what needs attention now, and who owns it?”</td>
+<td>20 s</td>
+<td>Away form A/B/C: facilitator shows pre-away state for five seconds, hides it, then loads post-away state; post-away has one new open request, one new completed/review change and unchanged runs</td>
+<td>New open request/owner and new change/status identified; unchanged runs not reported as new; missed/false requests scored separately from other risk</td>
+<td>Wrong owner/run, missed risk (including missed requests), false alarm (including false requests), hints, success, time</td>
+</tr>
+</tbody>
+</table></div>
+<p>Each task's forms are distinct synthetic scenarios; the existing fixtures are
+templates, not permission to expose the same key across tasks or arms. If a
+pinned build cannot present a required state without revealing the key or
+another task's answer, mark that item <code>not run</code> and record the reason.</p>
+<h3>Recorded measures</h3>
+<p>Record these fields for every timed item. Counts are per participant/arm/task
+row; report denominators and timeouts beside every aggregate.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Measure</th>
+<th>Definition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Wrong owner</strong></td>
+<td>Answer or selection names/uses a source, session, worker or turn other than the keyed owner (including wrong run/worker selections). Count each wrong selection as it happens.</td>
+</tr>
+<tr>
+<td><strong>Wrong run</strong></td>
+<td>Subcount of wrong-owner errors selecting or naming a run other than the keyed run; report separately from wrong worker/revision.</td>
+</tr>
+<tr>
+<td><strong>Missed risk</strong></td>
+<td>Any keyed risk the participant fails to identify: failed run/failure, stale or unknown verification, unverified checkout, missed current work, missed change/attention item or pending request. Report missed requests as a subcount.</td>
+</tr>
+<tr>
+<td><strong>Missed requests</strong></td>
+<td>Count of keyed open requests the participant fails to identify. On a one-request fixture this is 1 if omitted; on a zero-request fixture no missed request is possible, but false requests are scored.</td>
+</tr>
+<tr>
+<td><strong>False alarm</strong></td>
+<td>Any non-risk item flagged as risky/attention/working/request, or any unsupported claim (current checkout verified, live route verified, stale pass covers final change, stale last-running is current work). Report false requests as a subcount.</td>
+</tr>
+<tr>
+<td><strong>False requests</strong></td>
+<td>Count of non-request items called open requests, plus asserting a request exists on the zero-request control.</td>
+</tr>
+<tr>
+<td><strong>Hints / assisted</strong></td>
+<td>Number of facilitator prompts, corrections, key demonstrations, repeated questions beyond the single scripted read, or external explanations. Any hint marks the row <strong>assisted</strong>; assisted answers are never unaided successes. In-product help is not a facilitator hint.</td>
+</tr>
+<tr>
+<td><strong>Success</strong></td>
+<td>Keyed answer complete and correct within 60 seconds with zero hints (unaided) and no unsupported claim. Record wrong selections made before correction; a corrected answer with hints is assisted, not unaided.</td>
+</tr>
+<tr>
+<td><strong>Time</strong></td>
+<td>Facilitator stopwatch seconds from the fully rendered start screen to the first correct complete answer, or <code>timeout</code> at 60 seconds. Never substitute scripted latency, PTY time or a zero for a timeout.</td>
+</tr>
+<tr>
+<td><strong>Exact-failure time</strong></td>
+<td>Stopwatch time in D3 from the start screen until the exact recorded failure/operation is visible or identified; recorded separately from the overall decision time.</td>
+</tr>
+<tr>
+<td><strong>Final-change judgment</strong></td>
+<td>Keyed verdict category (<code>passed_before_later_change</code>, <code>passed_for_recorded_revision</code>, <code>revision_or_coverage_unknown</code>, or other pre-registered category) <strong>and</strong> explicit present-checkout answer. Any claim that the present checkout is verified is wrong even if the category is right.</td>
+</tr>
+<tr>
+<td><strong>Return outcome</strong></td>
+<td>Two separate records: context restored (selection/owner, filter, search, scroll) and native-return truthfulness (live verified only if uniquely rechecked; copy-only fallback labelled; unavailable/unsupported stated; no guessed target, execution or approval). Copying a command is not proof of native return.</td>
+</tr>
+<tr>
+<td><strong>Maintenance minutes</strong></td>
+<td>Self-reported minutes spent installing, updating, configuring, troubleshooting or interpreting the candidate or ordinary workflow itself, excluding normal agent work and task stopwatch time. Report candidate and ordinary terminal/tmux separately; blank if not recorded, not zero.</td>
+</tr>
+<tr>
+<td><strong>Voluntary second-week use</strong></td>
+<td>Days 8–14 of the diary: distinct days the candidate was used voluntarily with no study reminder, inbox opens, days the candidate was chosen when both candidate and baseline/ordinary were available, and week-one comparison. Report non-use and decline honestly.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="no-coaching-and-task-administration">No coaching and task administration</h2>
+<p>Facilitator reads only the scripted question once and the neutral start
+instruction. Do not demonstrate keys, point at screen regions, confirm or deny
+an answer, explain the interface, or reveal the answer key until all arms for
+that participant finish. If the participant asks for guidance, any informative
+response counts as one hint and marks the row assisted; a neutral “please
+continue using what you see” without guidance may be given once, but repeating
+the question or confirming correctness is a hint. Never silently correct a
+wrong selection; record it as a wrong owner/run/risk/request/claim.</p>
+<p>For each timed item:</p>
+<ol>
+<li>Reset to the arm's defined start surface on the assigned fixture form and
+wait until fully loaded; start the stopwatch then. Timeouts stop the item at
+60.0 s and are recorded as <code>timeout</code>, never <code>0</code>.</li>
+<li>Start D6 by showing the pre-away state for the fixed five seconds, then hide
+it and load the post-away state; start the stopwatch when the post-away state
+is fully readable.</li>
+<li>Stop the stopwatch at the first correct unaided complete answer, or at 60.0 s
+(<code>timeout</code>). Record wrong selections/claims seen before the stop. If the
+participant gives a wrong answer and continues unaided, keep timing to the
+correct answer or timeout; record the initial wrong answer separately.</li>
+<li>Do not reveal correctness or keys across arms until that participant has
+finished all three arms. Record all attempts, including mistakes, hints,
+timeouts, partial arms and withdrawals.</li>
+</ol>
+<p>Run every D1–D6 item at <strong>80×24</strong> in each arm, plus at least one <strong>60×18</strong> and
+one <strong>60×18 monochrome</strong> spot check per participant (rotated across tasks and
+arms, recorded exactly). This trial does not replace the existing full
+failure-triage matrix in <a href="cockpit-human-review.md">cockpit-human-review.md</a>;
+run that separate matrix when claiming it. Never compare unlike viewports or
+modes as matched.</p>
+<h2 id="consent-anonymized-notes-and-privacy">Consent, anonymized notes and privacy</h2>
+<p>Obtain explicit consent before any session, stopwatch, retention question or
+diary row. Record only consent flags (<code>yes</code>/<code>no</code>) and never a name, signature,
+contact detail or audio. The blinded session, week-later retention question and
+optional 14-day diary have <strong>separate</strong> consent; declining the retention
+question or diary never affects the blinded session.</p>
+<p>Read and check understanding of these points before consent:</p>
+<ul>
+<li>Participation is voluntary; the participant may skip a question, stop a task,
+pause, decline follow-up or withdraw at any time without penalty. Withdrawal
+before aggregation removes the participant's records; after aggregation,
+individual records cannot be removed. Report the withdrawal count and any
+replacement without private detail.</li>
+<li>What is recorded: participant code, consent flags, arm order/form, build and
+fixture identities, platform/terminal/viewport/mode, answers, wrong
+selections, missed risks/requests, false alarms/requests, hint count/assisted
+status, stopwatch times/timeouts, return outcomes and short de-identified
+notes. No names, contact details, signatures, audio, video, screenshots,
+recordings, raw prompts, commands, paths, tokens, real session IDs, real
+databases or native transcripts.</li>
+<li>Blinded fixtures and the O workspace are disposable synthetic-only artifacts.
+The facilitator never opens the participant's real history, native sessions,
+terminal contents or other worktrees. The optional diary uses the
+participant's own environment at their discretion; the facilitator sees only
+the participant's de-identified aggregate entries.</li>
+<li>Local restricted storage: records stay in a local restricted directory
+accessible only to the facilitator/reviewer. There is no network upload,
+telemetry or public publication. Only de-identified aggregate counts, times
+and themes may be added to the local repository; never commit participant
+forms, raw notes or private content.</li>
+<li>Retention: delete local study notes within 14 days of completing review and
+no later than 30 days after the diary closes. Only the local facilitator
+retains the answer key locally until analysis is complete, then deletes it on
+the same schedule.</li>
+<li>Withdrawal, non-use, timeouts, hints and mistakes are recorded as outcomes,
+never hidden or penalized. If consent is not given or is withdrawn, do not
+run or continue the session.</li>
+</ul>
+<p><strong>Anonymized notes:</strong> use codes P1, P2, ... only; store notes in the local
+restricted directory, not in Git or scorecard aggregates beyond a short
+de-identified summary. A note is at most <strong>80 characters</strong>, uses categories not
+raw UI text, and must not contain names, prompts, commands, paths, account
+names, tokens, real session IDs, fixture canary text or private payload. If
+private content accidentally appears in a note, delete that note locally and
+record only “redacted private note” without content, then report the incident
+under the stop rules. The facilitator never records screenshots or audio/video.
+This document neither recruits participants nor authorizes any recruiting.</p>
+<h2 id="pre-registered-denominators-timeouts-dropouts-and-paired-analysis">Pre-registered denominators, timeouts, dropouts and paired analysis</h2>
+<p>These rules are fixed before the first session; any later change is a
+pre-registered deviation, reported with the results.</p>
+<ul>
+<li><strong>Timed item limit and timeout:</strong> 60.0 s per timed item, recorded with a
+facilitator stopwatch to 0.1 s (values below 1 s recorded as <code>&lt;1.0</code>). A
+timeout is written <code>timeout</code>/60.0 s, never <code>0</code>, and is a failure for success
+and target purposes. Do not reset the stopwatch or substitute automation
+latency.</li>
+<li><strong>Attempted denominator:</strong> all valid-preflight task item rows started in an
+arm, including wrong, assisted and timeout rows. Invalid preflight rows are
+excluded only with a recorded reason in the deviation log and reported
+separately; never exclude poor performance or a timeout. Success is reported
+as <code>n / attempted</code> with hints and timeouts visible.</li>
+<li><strong>Time reporting:</strong> report the median time of unaided correct attempts
+(denominator shown), plus the timeout count and all-attempt timeout-at-ceiling
+bound (timeouts counted at 60.0 s, never dropped, clearly labelled). Do not
+report a time median without its denominators, success count, assisted count
+and timeouts beside it. If there are no unaided successes, write <code>no unaided successes</code>, not <code>0 s</code>.</li>
+<li><strong>Paired tasks and contrasts:</strong> within-participant paired rows use the same
+task across arms on alternate matched forms. Primary contrasts are C vs B
+and C vs O; report B vs O descriptively separately. A paired row requires
+valid records in both arms for that participant/task; report the number of
+complete pairs, missing/unpaired rows, timeouts, hints and dropouts. Target
+evaluation requires at least <strong>3 complete paired datasets</strong> for that task;
+with fewer, write <code>insufficient paired data (n=...)</code> and make no target
+claim. Do not pool unlike viewports or mix scripted results into a paired
+row.</li>
+<li><strong>Target evaluation:</strong> for D1–D6, compare the candidate unaided correct median
+(with denominator, timeouts and success count visible) with the proposed
+target only when the paired minimum above is met. Report the
+pinned baseline and ordinary terminal/tmux medians on the same rows. Targets
+are descriptive reference points; even a met target is not a default-change
+decision or productivity claim.</li>
+<li><strong>Dropouts, withdrawals and partials:</strong> report every recruited/attempted
+code in the dropout log as complete, partial, withdrawn, declined, not
+started or invalid. Partial rows stay in unpaired per-arm attempted
+denominators with days/arms completed and reason; do not impute missing rows
+as zero or as success. Withdrawn records are removed pre-aggregation only as
+consented and the withdrawal count/replacement is reported. Replacements are
+allowed only for withdrawal before aggregation or invalid preflight, repeat
+the same order/form sequence and are never used merely because answers or
+times were poor.</li>
+<li><strong>Missing/unrun labels:</strong> use <code>blank</code> = not yet recorded; <code>not run</code> = item
+not administered; <code>not asked</code> = follow-up not reached; <code>withdrawn</code>;
+<code>invalid</code>; and <code>timeout</code> distinctly. Never convert a missing or unrun cell
+to zero.</li>
+<li><strong>Viewport/mode and form reporting:</strong> record exact viewport, monochrome mode,
+third-party terminal/tmux versions, fixture form and arm on every row.
+Report actual order/form counts; with fewer than six participants the design
+is not fully balanced, and unrun viewport cells are listed explicitly.</li>
+</ul>
+<h2 id="pre-registration-record">Pre-registration record</h2>
+<p>Fill locally before the first session; this is a setup record, not a result.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Item</th>
+<th>Pre-registered entry (blank until filled)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Candidate build commit and binary SHA-256 / launch flag</td>
+<td></td>
+</tr>
+<tr>
+<td>Baseline build commit and binary SHA-256 / definition (same binary env unset or separate)</td>
+<td></td>
+</tr>
+<tr>
+<td>Ordinary terminal/tmux fixture method, shell/tmux/terminal versions and command/hash</td>
+<td></td>
+</tr>
+<tr>
+<td>Fixture forms A/B/C generation commands, hashes, equivalence and canary checks</td>
+<td></td>
+</tr>
+<tr>
+<td>Answer-key location (local restricted) and key version/date</td>
+<td></td>
+</tr>
+<tr>
+<td>Platform/OS, native macOS/broker/live tmux used, viewports/monochrome assignments</td>
+<td></td>
+</tr>
+<tr>
+<td>Task script, consent summary and retention-question version/date</td>
+<td></td>
+</tr>
+<tr>
+<td>Assigned order/form table and allowed replacement rule</td>
+<td></td>
+</tr>
+<tr>
+<td>Local notes deletion date</td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="blank-scorecards-fill-only-after-real-consented-sessions">Blank scorecards (fill only after real consented sessions)</h2>
+<h3>Participant roster</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Consent blinded (yes/no)</th>
+<th>Consent retention question (yes/no)</th>
+<th>Consent diary (yes/no/declined)</th>
+<th>Assigned order/form</th>
+<th>C status</th>
+<th>B status</th>
+<th>O status</th>
+<th>Diary days (n/14)</th>
+<th>Retention asked (day/not asked)</th>
+<th>Replacement for</th>
+<th>Status (complete/partial/withdrawn/invalid/not started)</th>
+<th>Notes (de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P2</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P3</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P4</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P5</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P6 (only if authorized)</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Detailed attempt record (one row per participant/arm/task item)</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Arm (C/B/O)</th>
+<th>Task (D1–D6)</th>
+<th>Fixture form (A/B/C)</th>
+<th>Viewport / mono</th>
+<th>Wrong owner (n)</th>
+<th>Wrong run / worker / revision (n)</th>
+<th>Missed risk (n)</th>
+<th>Missed requests (n)</th>
+<th>False alarm (n)</th>
+<th>False requests (n)</th>
+<th>Hints (n) / assisted (yes/no)</th>
+<th>Success unaided (yes/no)</th>
+<th>Time (s or timeout)</th>
+<th>Exact-failure time (s)</th>
+<th>Final-change judgment (category) / checkout claim</th>
+<th>Return outcome (context / route)</th>
+<th>Notes (≤80 chars, de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Task scorecard by arm (blank until real sessions)</h3>
+<p>Each row is a task/arm cell. Record attempts denominator and raw counts; blank
+is not zero. Target column repeats the proposed threshold only, not a result.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>Arm</th>
+<th>Proposed target</th>
+<th>Attempted (n)</th>
+<th>Unaided success (n)</th>
+<th>Wrong owner (n)</th>
+<th>Wrong run (n)</th>
+<th>Missed risk (n)</th>
+<th>Missed requests (n)</th>
+<th>False alarm (n)</th>
+<th>False requests (n)</th>
+<th>Hints / assisted (n)</th>
+<th>Median unaided time (s)</th>
+<th>Timeouts (n)</th>
+<th>Timeout-at-ceiling bound median (s)</th>
+<th>Target outcome (unrun/insufficient data/descriptive)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1 Attention</td>
+<td>C</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D1 Attention</td>
+<td>B</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D1 Attention</td>
+<td>O</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D2 Current work</td>
+<td>C</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D2 Current work</td>
+<td>B</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D2 Current work</td>
+<td>O</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D3 Failure</td>
+<td>C</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D3 Failure</td>
+<td>B</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D3 Failure</td>
+<td>O</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D4 Verification</td>
+<td>C</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D4 Verification</td>
+<td>B</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D4 Verification</td>
+<td>O</td>
+<td>15 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D5 Return</td>
+<td>C</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D5 Return</td>
+<td>B</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D5 Return</td>
+<td>O</td>
+<td>5 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D6 Away</td>
+<td>C</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D6 Away</td>
+<td>B</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D6 Away</td>
+<td>O</td>
+<td>20 s</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Paired task comparison (blank until real sessions)</h3>
+<p>Report paired rows only where the same task was completed in both arms by the
+same participant on alternate matched forms. Show missing/unpaired rows,
+timeouts and dropouts; do not impute.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>Contrast</th>
+<th>Complete pairs (n)</th>
+<th>Candidate median unaided (s)</th>
+<th>Comparator median unaided (s)</th>
+<th>Median paired difference (s)</th>
+<th>Candidate wins / ties / losses</th>
+<th>Timeouts / hints in pairs</th>
+<th>Missing / unpaired / dropouts</th>
+<th>Target outcome / notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1 Attention</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D1 Attention</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D2 Current work</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D2 Current work</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D3 Failure</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D3 Failure</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D4 Verification</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D4 Verification</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D5 Return</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D5 Return</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D6 Away</td>
+<td>C vs B</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>D6 Away</td>
+<td>C vs O</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Dropout, withdrawal, deviation and invalid-preflight log</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Stage</th>
+<th>Arm/task</th>
+<th>Status (withdrawn/partial/invalid/not started/declined)</th>
+<th>Reason category (no personal detail)</th>
+<th>Replacement for / count</th>
+<th>Included in attempted denominator?</th>
+<th>Notes (de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Aggregate summary placeholder</h3>
+<p>Fill only after authorized real sessions. Keep denominators, timeouts, hints,
+dropouts, withdrawals, form/order counts and viewport limits visible.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Aggregate field</th>
+<th>Blank result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Participants started / completed / withdrawals / dropouts / invalid</td>
+<td></td>
+</tr>
+<tr>
+<td>Complete paired datasets C vs B / C vs O / minimum met?</td>
+<td></td>
+</tr>
+<tr>
+<td>Per-task targets met / not met / insufficient data (with denominators and timeouts)</td>
+<td></td>
+</tr>
+<tr>
+<td>Wrong owner, wrong run, missed risk, missed requests, false alarm, false requests, hints, assisted, success</td>
+<td></td>
+</tr>
+<tr>
+<td>Median times, exact-failure time, timeout counts, timeout-at-ceiling bounds</td>
+<td></td>
+</tr>
+<tr>
+<td>Final-change judgments correct / unsupported checkout claims</td>
+<td></td>
+</tr>
+<tr>
+<td>Context returns / truthful native returns</td>
+<td></td>
+</tr>
+<tr>
+<td>Retention answers (choose again / keep / stop trigger)</td>
+<td></td>
+</tr>
+<tr>
+<td>Diary completion / voluntary second-week use / maintenance minutes</td>
+<td></td>
+</tr>
+<tr>
+<td>Decision (<code>pending</code> / <code>HOLD</code> / proceed to separate orchestrator review)</td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="week-later-retention-question">Week-later retention question</h2>
+<p>Ask once, <strong>7 days (±1 day) after the blinded session</strong> (or at the agreed local
+check-in during that window), under the separate retention-question consent.
+Record the actual day offset; if not reached or withdrawn, write <code>not asked</code> or
+<code>withdrawn</code>. Do not show the answer key, scorecard or correctness feedback
+before asking. Read verbatim:</p>
+<blockquote>
+<p>“About a week ago you completed the blinded session. Thinking about your
+normal work with concurrent coding agents: would you choose this candidate
+again? Would you keep it available or installed? What, if anything, would
+make you stop using it?”</p>
+</blockquote>
+<p>Record <code>yes</code>/<code>no</code>/<code>undecided</code> for choose-again and keep-available separately,
+and one pre-registered stop-trigger category (none; ordinary workflow faster;
+maintenance burden; trust/evidence concern; speed/latency; learning/complexity;
+privacy; other) plus a de-identified note. This is self-report, not behavioral
+proof; keep it separate from diary counts and keyed session results.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Days since session</th>
+<th>Consent (yes/no)</th>
+<th>Choose again (yes/no/undecided)</th>
+<th>Keep available/installed (yes/no/undecided)</th>
+<th>Stop trigger category</th>
+<th>Note (≤80 chars, de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P2</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P3</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P4</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P5</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="14-day-field-diary">14-day field diary</h2>
+<p>Run only with separate diary consent; declining or stopping never affects the
+blinded session. Give the participant the pinned candidate build and documented
+opt-in entry point, the pinned baseline instruction, and the rollback (unset the
+opt-in flag / remove the candidate from their local routine). The participant
+keeps using their own normal terminal/tmux and agent tools as they choose. No
+study daemon, background capture, content grant, collection change, telemetry
+or network upload is added, and the facilitator never inspects real history,
+transcripts or terminal content.</p>
+<p>Record one row per day for <strong>14 consecutive days</strong> (days 1–14; no dates needed),
+or a zero-use row at day end. Days 1–7 are week 1; days 8–14 are week 2. No
+study-initiated reminders to use the candidate occur in week 2; if a reminder
+was sent, log it as a deviation and do not count that day as voluntary.
+“Not used”, “declined”, “stopped” and “forgot to log” are distinct categories.
+A completed diary accounts for all 14 day slots with use/non-use entries or an
+explicit withdrawal/stop record. Record maintenance minutes separately for the
+candidate and ordinary terminal/tmux; leave blank if not recorded rather than
+inventing zero. Self-timed seconds and final-change/return categories remain
+self-report.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Day (1–14)</th>
+<th>Candidate used (yes/no)</th>
+<th>Candidate opens (0/1/2/3+)</th>
+<th>Baseline used (yes/no)</th>
+<th>Ordinary terminal/tmux used (yes/no)</th>
+<th>Chose candidate when both available (yes/no/n/a)</th>
+<th>Event category (request/failure/review/exact revision/current work/native return/away/other)</th>
+<th>Self-reported wrong owner/run (yes/no)</th>
+<th>Missed requests (n)</th>
+<th>False requests/alarms (n)</th>
+<th>Final-change judgment if reviewed (category)</th>
+<th>Return outcome (verified live/copy-only/unavailable/not attempted)</th>
+<th>Maintenance minutes candidate / ordinary</th>
+<th>Optional self-timed seconds + interval</th>
+<th>Voluntary week-2 day? (days 8–14 yes/no)</th>
+<th>Note (≤80 chars, de-identified)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P__</td>
+<td>1</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>2</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>3</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>4</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>5</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>6</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>7</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>8</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>9</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>10</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>11</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>12</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>13</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>P__</td>
+<td>14</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Diary summary (blank until real diaries):</strong></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Summary field</th>
+<th>Blank result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Completed diaries (n / target 3)</td>
+<td></td>
+</tr>
+<tr>
+<td>Days used: week 1 (1–7) / week 2 (8–14)</td>
+<td></td>
+</tr>
+<tr>
+<td>Voluntary second-week use: distinct days, opens, pattern</td>
+<td></td>
+</tr>
+<tr>
+<td>Chose candidate when both available (days / opportunities)</td>
+<td></td>
+</tr>
+<tr>
+<td>Maintenance minutes: candidate / ordinary terminal/tmux; active-day denominator</td>
+<td></td>
+</tr>
+<tr>
+<td>Self-reported wrong owner/run / missed requests / false requests/alarms</td>
+<td></td>
+</tr>
+<tr>
+<td>Final-change judgments / return outcomes (self-report)</td>
+<td></td>
+</tr>
+<tr>
+<td>Retention answer from week-later question (yes/no/undecided; stop trigger)</td>
+<td></td>
+</tr>
+<tr>
+<td>Withdrawals, partial diaries, non-use/decline/forgot to log counts</td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="stop-rules-and-decision-status">Stop rules and decision status</h2>
+<h3>Immediate stops</h3>
+<ul>
+<li>Any canary/private payload, personal data, real history, native transcript or
+real session appears in a fixture, O workspace, screen, receipt, note or
+repository artifact. Do not copy the content; report the incident and stop.</li>
+<li>Any action executes a resume command, approves/answers a request, creates or
+widens a content grant, starts collection or changes retention/capture
+settings; or a surface claims a verified live target without a unique fresh
+recheck. Stop and report without private content.</li>
+<li>Any screen claims the present checkout is verified, independent attestation,
+release certification or release readiness. Stop and report.</li>
+<li>Participant withdraws, asks to stop or is uncomfortable: stop without penalty.</li>
+<li>Fixture/build/form/preflight mismatch, wrong archive, unreadable screen,
+repeated environment failure, wrong canary state, answer-key exposure or
+accidental use of scripted/automated evidence in a human row: mark invalid
+and report; pause before starting another session until corrected.</li>
+<li>A timed item reaches 60.0 s: stop that item and record <code>timeout</code>; do not reset
+to zero.</li>
+<li>Any request to expose private payloads, modify unrelated user files or
+worktrees, or use network/public publishing/remote CI: stop.</li>
+</ul>
+<h3>Trial hold and reporting</h3>
+<p>Report the trial as <strong>NOT RUN / blank</strong> until authorized real sessions exist.
+After sessions, report every attempted code, withdrawals, dropouts, invalid
+preflights, timeouts, hints, unrun cells and deviations. If any immediate stop
+is unresolved, fewer than 3 complete paired datasets exist, a required form or
+O workspace was not preflighted, or any pre-registered denominator/target cell
+is missing, keep the result <strong>pending / HOLD</strong> and do not claim a pass. Never
+fill empty cells with zero or scripted results, never present a small-N trial
+as population evidence, and never use this scorecard to claim productivity,
+default replacement, release readiness or current-worktree verification. Any
+future default change requires the separate gates and orchestrator review in
+<a href="evidence-review-operator-pilot.md">evidence-review-operator-pilot.md</a>.</p>
+<h2 id="limitations-and-related-documents">Limitations and related documents</h2>
+<p>This is an unrun local protocol with blank tables. Limitations include small
+target N (3–5), within-participant arms, matched but not identical alternate
+synthetic forms (form difficulty cannot be fully proven equivalent), synthetic
+fixtures and O workspaces that may be less rich than real terminals, viewport
+spot checks rather than a full viewport matrix, self-reported diary and
+retention answers, and no live provider, native macOS, broker or live-tmux
+qualification. No productivity or population claim is possible from this
+design. No recruiting, remote action or manual gate was performed.</p>
+<p>Related local documents:</p>
+<ul>
+<li><a href="cockpit-human-review.md">Cockpit failure-triage and evidence-review human protocol</a></li>
+<li><a href="evidence-review-operator-pilot.md">Evidence review operator pilot and measurement runbook</a></li>
+<li><a href="evidence-review-operator-guide.md">Operator guide, limits and rollback</a></li>
+<li><a href="../reviews/2026-12-30-evidence-review-integration-qualification.md">ER-12 integration qualification</a></li>
+<li><a href="../reviews/2026-12-30-provider-capability-matrix.md">Provider capability matrix</a></li>
+</ul>
+<p><strong>Current result: NOT RUN — blank scorecard.</strong> No human timings, answers,
+dropouts, diary days, maintenance minutes or retention answers are recorded
+here, and no productivity or default-change claim is made.</p>
+<footer><a href="decision-trial.md">Markdown source</a></footer></main></body></html>

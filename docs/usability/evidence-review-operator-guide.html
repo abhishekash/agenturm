@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Evidence review inbox: local operator guide, limits and rollback</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Evidence review inbox: local operator guide, limits and rollback</h1>
+<p><strong>Status: NOT RUN.</strong> Operator value is unmeasured. This guide documents the
+opt-in candidate behavior and how to return to the existing Agents workflow.
+The blinded human review in <a href="cockpit-human-review.md">cockpit-human-review.md</a>
+and the pilot in <a href="evidence-review-operator-pilot.md">evidence-review-operator-pilot.md</a>
+have not been run. Automated qualification results are not human results and
+this guide makes no claim that operators prefer the inbox.</p>
+<h2 id="what-the-opt-in-inbox-is">What the opt-in inbox is</h2>
+<p>With <code>AGENTURM_EVIDENCE_INBOX=1</code>, the candidate opens directly into a compact
+review inbox built from saved history. It is provider-neutral, metadata-first
+and never starts collection, reads native transcripts, creates or widens a
+content grant, approves a request, or executes a resume command.</p>
+<p>The queue shows <strong>one row per run</strong>, not one row per evidence problem. Blocking
+requests lead, followed by review work, running agents, and a separate Capture
+filter. Each row shows the task, owner, a plain-language reason and a short
+status tag. The selected run's summary or <code>Enter</code> detail shows the safe next
+action and recorded time. Raw identifiers stay behind <code>#</code>. A bounded history is
+marked <code>Partial history</code> in the header rather than taking a line away from the
+queue.</p>
+<h3>Queue categories</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Category</th>
+<th>What it groups</th>
+<th>Example reason text</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Needs you</code></td>
+<td>Recorded requests awaiting a response</td>
+<td><code>Waiting for approval</code></td>
+</tr>
+<tr>
+<td><code>Review</code></td>
+<td>Completed work, including stale-check cases</td>
+<td><code>Check passed before a later change</code></td>
+</tr>
+<tr>
+<td><code>Working</code></td>
+<td>Running or working agents</td>
+<td><code>Working</code></td>
+</tr>
+<tr>
+<td><code>Capture</code></td>
+<td>Capture or summary coverage gaps, separate from agent failure</td>
+<td><code>Capture permission denied</code>, <code>Metadata-only · output not captured</code>, <code>Capture is partial</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>A recorded check failure, source read failure and agent lifecycle failure stay
+distinct. <code>unsupported</code>, <code>metadata_only</code>, <code>unavailable</code>, <code>partial</code>, <code>unknown</code>,
+<code>inferred</code>, <code>withheld</code> and stale states are not collapsed into zero, failure or
+success. Approval or review acknowledgement never changes verification. Capture
+checks are available under their own filter and never crowd the primary run
+queue.</p>
+<h3>Controls</h3>
+<p>Open the inbox from the candidate build:</p>
+<pre><code class="language-sh">AGENTURM_EVIDENCE_INBOX=1 agenturm cockpit --db ./history.sqlite
+</code></pre>
+<p>The accepted opt-in values are <code>1</code>, <code>true</code>, <code>TRUE</code> and <code>yes</code>. Without the
+variable the shell uses the unchanged default Agents workflow.</p>
+<ol>
+<li>Launch with the variable set. The review inbox opens directly; no command
+palette step is required.</li>
+<li>Use <code>j</code>/<code>k</code> or the arrow keys to select a row. <code>Home</code>/<code>End</code> and
+<code>PageUp</code>/<code>PageDown</code> move within the visible list.</li>
+<li>Press <code>Enter</code> for the run detail inspector. <code>Esc</code> returns to the queue with
+the same selection, filter, scroll, notes toggle and order; when the origin
+run is no longer present, the nearest row is kept and the screen says so.
+<code>Esc</code> in the queue exits the inbox and returns to Agents.</li>
+<li><code>f</code> cycles the filter; <code>0</code>-<code>4</code> select All, Needs you, Review, Working and
+Capture. The filter bar shows each count.</li>
+<li><code>#</code> toggles notes and technical references in the inspector. <code>r</code>/<code>R</code>
+reloads the inbox from saved history; it does not run collection.</li>
+<li><code>q</code> exits the cockpit.</li>
+</ol>
+<h3>One safe next action per run</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Selected run</th>
+<th>Action shown</th>
+<th>What activation does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pending request (no verified live route attached)</td>
+<td><code>Read the request</code></td>
+<td>Asks the existing shell to open the recorded request when it is still in the loaded page. It never guesses a terminal or acknowledges a request.</td>
+</tr>
+<tr>
+<td>Pending request (verified live route attached by the shell)</td>
+<td><code>Return to the agent</code></td>
+<td>Uses only the typed verified route state after the shell's immediate handoff recheck; never auto-executes.</td>
+</tr>
+<tr>
+<td>Pending request (copy fallback attached)</td>
+<td><code>Copy resume command</code></td>
+<td>Copy-only fallback for a verified exact main-session request; the screen never runs it or approves the request.</td>
+</tr>
+<tr>
+<td>Recorded failure (run or worker)</td>
+<td><code>Inspect the failure</code> / <code>Inspect worker failure</code></td>
+<td>Opens the exact recorded failure scope and snapshot without widening to a sibling owner.</td>
+</tr>
+<tr>
+<td>Completed run</td>
+<td><code>Review the work</code></td>
+<td>Opens exact-turn review for the recorded owner and turn.</td>
+</tr>
+<tr>
+<td>Running run</td>
+<td><code>Inspect current turn</code> / <code>Inspect worker turn</code></td>
+<td>Opens exact-turn review for the recorded owner and turn; a worker never inherits a session view.</td>
+</tr>
+<tr>
+<td>Collection coverage gap</td>
+<td><code>Check capture status</code></td>
+<td>Opens the existing collection diagnostics view; it does not enable capture.</td>
+</tr>
+</tbody>
+</table></div>
+<h3>Current build limit: live native route is not attached to the inbox snapshot</h3>
+<p>The current inbox adapter reads saved history only and deliberately does
+not consult live terminal routing. Every owner therefore starts with the
+explicit <code>Unknown</code> route state (<code>No live terminal route was verified.</code>). If a
+return or copy action is activated without an attached route, the shell reports:</p>
+<p><code>No verified native route is attached to this read-only inbox snapshot; no command was executed</code></p>
+<p>No synthetic or live tmux target is created by the inbox or its fixtures, and
+copy/resume execution remains a separate, explicit operator action in the
+existing request detail. A verified live target is offered only when the shell
+has a unique, freshly rechecked route; a worker, ambiguous target, vanished
+target, unsupported source or unavailable platform stays an explicit
+limitation. Copying a resume command never resumes the conversation, and the
+inbox never runs the command or answers the request.</p>
+<h2 id="capture-diagnostics-cli">Capture diagnostics CLI</h2>
+<pre><code class="language-sh">agenturm capture-diagnostics --db ./history.sqlite
+agenturm capture-diagnostics --db ./history.sqlite --json --limit 2048
+</code></pre>
+<p><code>--limit</code> is bounded to <code>1..=16384</code> (default <code>2048</code>). The command opens the
+existing store read-only and reports one bounded page of saved-history
+diagnostics with per-source capability qualification from registered provider
+descriptors.</p>
+<ul>
+<li>It does not probe providers, read native content, start collection, or create
+or change a content grant.</li>
+<li>It keeps saved history, backfill cap, source error, delayed collection,
+metadata-only, permission denied, unsupported revision linkage, unsupported
+evidence class, collection-limited and unknown coverage separate. Each
+condition carries one safe next action that never enables capture.</li>
+<li>A percentage over a loaded page says so; no global health or complete-history
+claim is made from one source or one page.</li>
+<li>Capability qualification comes from registered descriptors. <code>synthetic-only</code>
+is never promoted to <code>live-qualified</code>, and no descriptor implies live parity
+or current-worktree verification.</li>
+</ul>
+<h2 id="artifact-aware-review-receipt">Artifact-aware review receipt</h2>
+<pre><code class="language-sh">agenturm review --db ./history.sqlite \
+  --harness-id &lt;source-id&gt; --session-id &lt;session-id&gt; --turn-id &lt;turn-id&gt; \
+  --format markdown
+</code></pre>
+<p><code>--format</code> accepts <code>text</code>, <code>json</code>, <code>markdown</code> or <code>html</code>. <code>--output &lt;new-directory&gt;</code>
+exports <code>review.json</code>, <code>review.md</code> and <code>review.html</code> into a new directory
+(existing destinations are refused; the directory is created private). The
+receipt presents retained evidence only:</p>
+<ul>
+<li><code>passed_for_recorded_revision</code> / <code>failed_for_recorded_revision</code>: an explicit
+recorded check is linked to the same recorded artifact revision for the exact
+source/session/worker/turn scope.</li>
+<li><code>passed_before_later_change</code>: a passing check predates a later compatible
+recorded change; the later change is not covered by that pass.</li>
+<li><code>no_applicable_check_recorded</code>: the complete exact scope has no applicable
+recorded check.</li>
+<li><code>revision_or_coverage_unknown</code>: the link, revision, ordering or coverage
+cannot establish an exact recorded-revision result.</li>
+<li><code>current_worktree_verified</code> is always <code>false</code>: the receipt does not verify the
+present checkout, does not provide independent attestation or release
+certification, and does not establish that unrecorded work was absent.</li>
+</ul>
+<p>Only a producer that explicitly records an artifact revision and an exact link
+can produce an exact-revision verdict. The receipt never infers a historical
+revision from wall-clock time or the current worktree.</p>
+<h2 id="known-limits">Known limits</h2>
+<ul>
+<li><strong>Saved-history page, not complete history.</strong> The inbox reads at most 24
+sessions and up to 500 observations per session; truncated sessions or
+observation pages set partial coverage. A missing row can be page or capture
+truncation, unsupported capture or an absent event — the screen must not turn
+that into an agent-failure conclusion.</li>
+<li><strong>No live route attachment in the inbox snapshot.</strong> The read-only inbox
+projection keeps route state explicit and unknown; live tmux/terminal routing
+and the exact handoff recheck must be exercised through their own shell path
+and remain unqualified on live targets.</li>
+<li><strong>Exact revision is narrow by design.</strong> It appears only when the source
+supplies explicit artifact-revision metadata and an exact recorded link.
+Metadata-only, unsupported, missing, inferred, conflicting or partial evidence
+stays <code>revision_or_coverage_unknown</code> or its own explicit state.</li>
+<li><strong>No current-worktree or independent verification.</strong> A passing check or
+receipt describes retained evidence for a recorded revision; it does not
+prove the present checkout passes or that an independent check ran.</li>
+<li><strong>Default Agents behavior is unchanged.</strong> Without the environment variable
+the existing Agents workflow, filters, recorded failures, Review and request
+detail remain the default. The inbox is an opt-in launch projection, not a
+new default.</li>
+<li><strong>Human value is unmeasured.</strong> The blinded human protocol and two-week pilot
+are not run. Automated PTY stories, contract tests and qualification reports
+are not human evidence and do not justify a default switch.</li>
+<li><strong>Platform/provider gaps remain.</strong> Native macOS rendering, live provider
+parity, live native return, remote broker parity and live-provider capture
+coverage remain separately unqualified. The capability matrix's
+<code>synthetic-only</code> cells stay synthetic-only.</li>
+</ul>
+<h2 id="rollback-to-the-existing-agents-workflow">Rollback to the existing Agents workflow</h2>
+<p>Rollback is immediate and local:</p>
+<ol>
+<li>Do not set <code>AGENTURM_EVIDENCE_INBOX</code>, or remove it from the launch command.
+The existing default Agents workflow opens instead. If the inbox is open,
+<code>Esc</code> from the queue also returns to Agents.</li>
+<li>No storage schema, migration, database content, retention policy or content
+grant is changed by the inbox, capture diagnostics, or receipt read/export.
+There is nothing to migrate back and no saved preference to edit.</li>
+<li>If you want the previous binary after a separate install, launch the pinned
+previous binary against the same database. Existing history stays readable.</li>
+<li>Remove only disposable synthetic scratch directories you created for the
+review/pilot. Never delete a real history database, native transcript or
+another user's files as part of rollback.</li>
+<li>If a manual content grant was created outside this flow, use the existing
+grant revocation controls; opening the inbox, diagnostics or receipt never
+creates or widens one.</li>
+</ol>
+<h2 id="related-local-documents">Related local documents</h2>
+<ul>
+<li><a href="cockpit-human-review.md">Human validation protocol</a></li>
+<li><a href="evidence-review-operator-pilot.md">Operator pilot and measurement runbook</a></li>
+<li><a href="../reviews/2026-12-30-evidence-review-integration-qualification.md">ER-12 integration qualification</a></li>
+<li><a href="../reviews/2026-12-30-provider-capability-matrix.md">Provider capability matrix</a></li>
+</ul>
+<footer><a href="evidence-review-operator-guide.md">Markdown source</a></footer></main></body></html>

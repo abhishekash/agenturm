@@ -13,6 +13,8 @@ use agenturm_ui::{
     RecordedSession, SessionView,
 };
 
+pub(crate) mod capture_quality;
+pub(crate) mod decision_brief;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
@@ -2074,6 +2076,9 @@ pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) 
         ObservationKind::Message { role } => ("Message role", role.clone()),
         ObservationKind::Diagnostic { code, severity } => {
             ("Diagnostic", format!("{code} · {severity}"))
+        }
+        ObservationKind::ArtifactRevision(artifact) => {
+            ("Artifact revision", artifact.artifact_kind.clone())
         }
     }
 }

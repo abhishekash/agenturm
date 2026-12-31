@@ -7,9 +7,16 @@
 #![forbid(unsafe_code)]
 
 mod components;
+mod decision_commands;
+pub mod decision_health;
+pub mod decision_privacy;
+pub mod decision_refresh;
+pub mod decision_visits;
 mod display_title;
+pub mod evidence_inbox;
 mod evidence_view;
 mod findings;
+pub mod first_visit;
 mod help;
 mod keymap;
 mod live_receiver;
@@ -91,10 +98,11 @@ pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> Stri
 }
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
-    HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
-    ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
-    SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls, WorkspaceExit,
-    WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView, run_workspace,
+    DecisionHomePage, HistorySelection, HomeEvidence, HomeReview, McpSearchScope,
+    NativeSessionContext, ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion,
+    RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls,
+    WorkspaceExit, WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView,
+    decision_home_enabled, run_workspace, run_workspace_with_progressive_tracing,
     run_workspace_with_readers, run_workspace_with_roster_signal, run_workspace_with_stop,
     run_workspace_with_tracing,
 };

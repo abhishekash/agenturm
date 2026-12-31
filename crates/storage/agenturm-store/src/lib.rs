@@ -58,6 +58,8 @@ mod backup;
 mod bounded_retention;
 pub mod cleanup_preview;
 mod content_grant;
+pub mod decision_bookmarks;
+pub mod decision_summary;
 mod eval_detail;
 mod eval_inventory;
 mod eval_outcome;
@@ -264,6 +266,10 @@ const STORE_MARKER_V4: &str = "agenturm.observation-store.v4";
 const STORE_MARKER_V3: &str = "agenturm.observation-store.v3";
 const STORE_MARKER_V2: &str = "agenturm.observation-store.v2";
 
+/// Monotonic metadata flag: "0" until a store admits any observation revision > 0.
+/// Absence (older stores) keeps the per-candidate correction checks.
+pub(crate) const OBSERVATION_CORRECTIONS_KEY: &str = "observation_corrections";
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObservationKind {
@@ -333,6 +339,7 @@ pub enum ObservationKind {
     },
     ReportedCost(agenturm_kernel::ReportedCost),
     SpanTokenUsage(agenturm_kernel::SpanTokenUsage),
+    ArtifactRevision(agenturm_kernel::ArtifactRevisionObservation),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -568,6 +575,9 @@ impl ObservationBatch {
                         cache_write_tokens: *cache_write_tokens,
                         total_tokens: *total_tokens,
                     },
+                    KernelObservationKind::ArtifactRevision(artifact) => {
+                        ObservationKind::ArtifactRevision(artifact.clone())
+                    }
                 },
             });
         }
@@ -1547,6 +1557,10 @@ impl Store {
                 "INSERT INTO agenturm_store_meta (key, value) VALUES ('format', ?1)",
                 [STORE_MARKER],
             )?;
+            transaction.execute(
+                "INSERT INTO agenturm_store_meta (key, value) VALUES (?1, '0')",
+                [OBSERVATION_CORRECTIONS_KEY],
+            )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             content_grant::create_schema(&transaction, SCHEMA_VERSION)?;
             content_grant::create_receipt_proof_schema(&transaction)?;
@@ -2185,6 +2199,7 @@ impl Store {
         let mut inserted = 0;
         let mut admitted_new_event = false;
         let mut retired_correction = false;
+        let mut saw_correction = false;
         let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
         let mut request_events = Vec::new();
         #[cfg(test)]
@@ -2217,6 +2232,9 @@ impl Store {
                 return Err(StoreError::RequestConflict);
             }
             admitted_new_event = true;
+            if observation.revision > 0 {
+                saw_correction = true;
+            }
             if observation.revision > 0
                 || matches!(
                     &observation.kind,
@@ -2326,6 +2344,13 @@ impl Store {
             // Legacy tombstones carry no receipt sequence. Expire prior
             // snapshots atomically if a tombstone can mask an existing row.
             retention::advance_retention_state(&transaction, None)?;
+        }
+        if saw_correction {
+            transaction.execute(
+                "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [OBSERVATION_CORRECTIONS_KEY],
+            )?;
         }
         session_catalog::backfill::add_deltas(
             &transaction,
@@ -3084,6 +3109,9 @@ impl Store {
                         cache_write_tokens,
                         total_tokens,
                     },
+                    ObservationKind::ArtifactRevision(artifact) => {
+                        KernelObservationKind::ArtifactRevision(artifact)
+                    }
                 },
             });
         }
@@ -3493,6 +3521,19 @@ fn validate_batch(batch: &ObservationBatch) -> Result<()> {
                 || !matches!(result.as_str(), "passed" | "failed" | "unknown"))
         {
             return Err(StoreError::Invalid("check category or result is invalid"));
+        }
+        if let ObservationKind::ArtifactRevision(artifact) = &observation.kind
+            && (observation.identity.scope != StoredScope::Session
+                || observation
+                    .identity
+                    .session_id
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                || !artifact.is_valid())
+        {
+            return Err(StoreError::Invalid(
+                "artifact revision metadata or identity is invalid",
+            ));
         }
         if let ObservationKind::PullRequestRaised { repository, number } = &observation.kind
             && (observation.identity.scope != StoredScope::Session

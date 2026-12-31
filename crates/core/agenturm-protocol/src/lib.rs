@@ -215,4 +215,6 @@ pub mod provider_failure;
 
 pub mod telemetry_summary;
 
+pub mod capability_report;
+
 pub mod native_attention;

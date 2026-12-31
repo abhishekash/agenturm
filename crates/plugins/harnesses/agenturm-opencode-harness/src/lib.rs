@@ -11,4 +11,5 @@ pub use sqlite::{
     prove_patch_part, prove_user_prompts,
 };
 
+pub mod capability;
 pub mod tracing_setup;

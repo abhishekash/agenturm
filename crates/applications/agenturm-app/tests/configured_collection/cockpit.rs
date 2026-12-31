@@ -155,7 +155,7 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
         wait_for_cursor(&db, source, cursor);
     };
 
-    let mut cockpit = Cockpit::launch(APP, &home.0, None, 132, 38);
+    let mut cockpit = Cockpit::launch_classic(APP, &home.0, None, 132, 38);
     cockpit.wait(&["Enable local OpenTelemetry tracing"], &[]);
     cockpit.key("S");
     cockpit.wait(&["Agents"], &["Local tracing"]);
@@ -312,7 +312,7 @@ fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
     fs::create_dir_all(&pi).unwrap();
     fs::write(pi.join("settings.json"), "{}").unwrap();
     let offer = "Enable local OpenTelemetry tracing";
-    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    let mut screen = Cockpit::launch_classic(APP, &home.0, None, 100, 28);
     screen.wait(&[offer], &[]);
     screen.key("j");
     screen.wait(&[offer], &[]);
@@ -322,14 +322,14 @@ fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
     screen.key("\x1b");
     screen.wait(&["Agents"], &[offer]);
     drop(screen);
-    let mut screen = Cockpit::launch(APP, &home.0, None, 60, 18);
+    let mut screen = Cockpit::launch_classic(APP, &home.0, None, 60, 18);
     screen.wait(&[offer], &[]);
     screen.key("E");
     screen.wait(&["Choose harnesses for local traces", "Pi"], &[offer]);
     screen.key("\x1b");
     drop(screen);
 
-    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    let mut screen = Cockpit::launch_classic(APP, &home.0, None, 100, 28);
     screen.wait(&[offer], &[]);
     screen.key("S");
     screen.wait(&["Agents"], &[offer]);
@@ -339,7 +339,7 @@ fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
             .exists()
     );
     drop(screen);
-    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    let mut screen = Cockpit::launch_classic(APP, &home.0, None, 100, 28);
     screen.wait(&["Agents"], &[offer]);
     screen.key(":");
     screen.key("Manage local tracing");
@@ -406,7 +406,7 @@ fn saved_agents_open_while_an_older_writer_holds_the_history() {
              PRAGMA user_version=33;",
         )
         .unwrap();
-    let mut screen = Cockpit::launch(APP, &home.0, None, 132, 38);
+    let mut screen = Cockpit::launch_classic(APP, &home.0, None, 132, 38);
     screen.wait(&["Enable local OpenTelemetry tracing"], &[]);
     screen.key("S");
     screen.wait(

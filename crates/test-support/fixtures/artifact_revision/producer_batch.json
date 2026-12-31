@@ -1,0 +1,48 @@
+{
+  "type": "batch",
+  "protocol": 1,
+  "source_id": "harness.zeta-artifact-revision",
+  "cursor": "cursor-1",
+  "records": [
+    {
+      "event_id": "check-pass-a",
+      "revision": 0,
+      "time_ns": "200",
+      "identity": {
+        "session_id": "session-shared-7c1e",
+        "worker_id": "worker-alpha",
+        "turn_id": "turn-shared-9f02",
+        "operation_id": "op-check-a"
+      },
+      "kind": "check",
+      "payload": {
+        "category": "test",
+        "result": "passed"
+      }
+    },
+    {
+      "event_id": "artifact-rev-a",
+      "revision": 0,
+      "time_ns": "100",
+      "identity": {
+        "session_id": "session-shared-7c1e",
+        "worker_id": "worker-alpha",
+        "turn_id": "turn-shared-9f02"
+      },
+      "kind": "artifact_revision",
+      "payload": {
+        "artifact_kind": "workspace",
+        "revision": {
+          "state": "known",
+          "value": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "origin": "producer_declared",
+        "linked_fact": {
+          "event_id": "check-pass-a",
+          "revision": 0,
+          "operation_id": "op-check-a"
+        }
+      }
+    }
+  ]
+}

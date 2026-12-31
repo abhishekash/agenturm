@@ -12,6 +12,7 @@ pub struct Cockpit {
 }
 
 impl Cockpit {
+    #[allow(dead_code)] // Default decision Home mode for new PTY tests.
     pub fn launch(
         binary: &str,
         home: &Path,
@@ -19,9 +20,34 @@ impl Cockpit {
         width: u16,
         height: u16,
     ) -> Self {
+        Self::launch_with_classic(binary, home, archive, width, height, false)
+    }
+
+    /// Launch the classic Agents control path that legacy cockpit tests assert.
+    pub fn launch_classic(
+        binary: &str,
+        home: &Path,
+        archive: Option<&Path>,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        Self::launch_with_classic(binary, home, archive, width, height, true)
+    }
+
+    fn launch_with_classic(
+        binary: &str,
+        home: &Path,
+        archive: Option<&Path>,
+        width: u16,
+        height: u16,
+        classic: bool,
+    ) -> Self {
         let python = std::env::var_os("AGENTURM_TEST_PYTHON")
             .expect("set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte installed");
         let mut command = Command::new(python);
+        if classic {
+            command.env("AGENTURM_CLASSIC_HOME", "1");
+        }
         command
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),

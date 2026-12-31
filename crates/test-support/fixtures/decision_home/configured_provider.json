@@ -1,0 +1,59 @@
+{
+  "plugin_id": "fixture.decision-home.configured",
+  "display_name": "Synthetic Decision Home Provider",
+  "origin": "configured",
+  "dimensions": [
+    {
+      "dimension": "prompts",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "checks",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "edits",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "errors",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "approvals",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "workers",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "usage",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "revision_evidence",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "terminal_handoff",
+      "provenance": "unsupported"
+    },
+    {
+      "dimension": "local_collection",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "broker_collection",
+      "provenance": "unknown"
+    },
+    {
+      "dimension": "linux_platform",
+      "provenance": "synthetic_only"
+    },
+    {
+      "dimension": "macos_platform",
+      "provenance": "unknown"
+    }
+  ]
+}
