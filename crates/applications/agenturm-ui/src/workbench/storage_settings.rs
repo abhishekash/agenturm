@@ -1084,8 +1084,16 @@ impl Settings {
             )));
             lines.push(Line::from(format!(
                 " Usage (measured): raw allocation {} · disk allocated {}",
-                bytes_text(usage.raw_allocation_bytes, human.raw_allocation.as_deref(), usage.raw_allocation_reason.as_deref()),
-                bytes_text(usage.disk_allocated_bytes, human.disk_allocated.as_deref(), usage.disk_allocated_reason.as_deref()),
+                bytes_text(
+                    usage.raw_allocation_bytes,
+                    human.raw_allocation.as_deref(),
+                    usage.raw_allocation_reason.as_deref()
+                ),
+                bytes_text(
+                    usage.disk_allocated_bytes,
+                    human.disk_allocated.as_deref(),
+                    usage.disk_allocated_reason.as_deref()
+                ),
             )));
             lines.push(Line::from(format!(
                 " Files: main {} · WAL {} · SHM {} · known sidecars {}",
@@ -1104,11 +1112,29 @@ impl Settings {
             }
             lines.push(Line::from(format!(
                 " Active logical: SQLite pages {} · used pages {} · reusable pages {}",
-                bytes_text(usage.active_sqlite_page_bytes, human.sqlite_pages.as_deref(), usage.active_reason.as_deref()),
-                bytes_text(usage.active_used_page_bytes, human.used_pages.as_deref(), usage.active_reason.as_deref()),
+                bytes_text(
+                    usage.active_sqlite_page_bytes,
+                    human.sqlite_pages.as_deref(),
+                    usage.active_reason.as_deref()
+                ),
+                bytes_text(
+                    usage.active_used_page_bytes,
+                    human.used_pages.as_deref(),
+                    usage.active_reason.as_deref()
+                ),
                 match (usage.reusable_pages, usage.reusable_page_bytes) {
-                    (Some(pages), bytes) => format!("{pages} pages / {}", bytes_text(bytes, human.reusable_pages.as_deref(), usage.active_reason.as_deref())),
-                    (None, _) => format!("unknown ({})", usage.active_reason.as_deref().unwrap_or("unavailable")),
+                    (Some(pages), bytes) => format!(
+                        "{pages} pages / {}",
+                        bytes_text(
+                            bytes,
+                            human.reusable_pages.as_deref(),
+                            usage.active_reason.as_deref()
+                        )
+                    ),
+                    (None, _) => format!(
+                        "unknown ({})",
+                        usage.active_reason.as_deref().unwrap_or("unavailable")
+                    ),
                 }
             )));
             lines.push(Line::from(format!(
@@ -1132,7 +1158,9 @@ impl Settings {
             )));
             lines.push(Line::from(format!(
                 " Database: user_version {} · read_only {} · SQLite page bytes {}",
-                option_value(view.user_version), bool_value(view.database_read_only), option_value(view.sqlite_page_bytes)
+                option_value(view.user_version),
+                bool_value(view.database_read_only),
+                option_value(view.sqlite_page_bytes)
             )));
             lines.push(Line::from(""));
             if let Some(preview) = &view.cleanup_preview {
@@ -1162,7 +1190,10 @@ impl Settings {
                     preview.logical_estimate.retained_records,
                     preview.logical_estimate.partial
                 )));
-                lines.push(Line::from(format!(" Estimate note: {}", preview.logical_estimate.note)));
+                lines.push(Line::from(format!(
+                    " Estimate note: {}",
+                    preview.logical_estimate.note
+                )));
             } else {
                 let preview_label = match view.cleanup_preview_refusal() {
                     Some(reason) => format!("Cleanup preview unavailable: {reason}"),
@@ -1177,17 +1208,32 @@ impl Settings {
                 " Maintenance: none running"
             }));
             let profile = match policy.state {
-                StorageProfileState::LegacyUnmanaged => "Legacy history · no managed profile; history remains unlimited".to_owned(),
+                StorageProfileState::LegacyUnmanaged => {
+                    "Legacy history · no managed profile; history remains unlimited".to_owned()
+                }
                 StorageProfileState::ProfileSelected => format!(
                     "selected {} · managed retention",
                     policy.profile.map_or("profile", StorageProfileKind::label)
                 ),
-                StorageProfileState::Invalid => "Profile: invalid · review storage settings".to_owned(),
+                StorageProfileState::Invalid => {
+                    "Profile: invalid · review storage settings".to_owned()
+                }
                 StorageProfileState::Unavailable => "Profile: unavailable".to_owned(),
             };
             lines.push(Line::from(format!(" Profile: {profile}")));
             let budget = match view.saved_preferences.profile {
-                Some(profile) => format!("{} profile · {}", profile.label(), if view.saved_preferences.max_bytes.unlimited == Some(true) { "unlimited".to_owned() } else { size(view.saved_preferences.max_bytes.bytes, view.saved_preferences.max_bytes.mib.as_deref()) }),
+                Some(profile) => format!(
+                    "{} profile · {}",
+                    profile.label(),
+                    if view.saved_preferences.max_bytes.unlimited == Some(true) {
+                        "unlimited".to_owned()
+                    } else {
+                        size(
+                            view.saved_preferences.max_bytes.bytes,
+                            view.saved_preferences.max_bytes.mib.as_deref(),
+                        )
+                    }
+                ),
                 None => "none saved".to_owned(),
             };
             let pressure = match view.saved_preferences.pressure.level {
@@ -1202,17 +1248,35 @@ impl Settings {
             lines.push(Line::from(format!(
                 " Measured: {} used · {} limit",
                 size(usage.raw_allocation_bytes, human.raw_allocation.as_deref()),
-                if policy.limits.max_bytes.unlimited == Some(true) { "unlimited".to_owned() } else { size(policy.limits.max_bytes.bytes, policy.limits.max_bytes.mib.as_deref()) }
+                if policy.limits.max_bytes.unlimited == Some(true) {
+                    "unlimited".to_owned()
+                } else {
+                    size(
+                        policy.limits.max_bytes.bytes,
+                        policy.limits.max_bytes.mib.as_deref(),
+                    )
+                }
             )));
             lines.push(Line::from(format!(
                 " Retention: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
                 age(&policy.limits.operations), age(&policy.limits.telemetry), age(&policy.limits.host_detail), age(&policy.limits.summaries), age(&policy.limits.daily_totals)
             )));
-            let protected_status = if view.protected.complete { "complete" } else { "incomplete" };
+            let protected_status = if view.protected.complete {
+                "complete"
+            } else {
+                "incomplete"
+            };
             lines.push(Line::from(format!(
                 " Protected data: {} · coverage {protected_status} · {}",
-                size(view.protected.known_protected_bytes, human.known_protected.as_deref()),
-                if policy.protected_categories.is_empty() { "categories unknown".to_owned() } else { policy.protected_categories.join(", ") }
+                size(
+                    view.protected.known_protected_bytes,
+                    human.known_protected.as_deref()
+                ),
+                if policy.protected_categories.is_empty() {
+                    "categories unknown".to_owned()
+                } else {
+                    policy.protected_categories.join(", ")
+                }
             )));
             lines.push(Line::from(format!(
                 " Database: {} disk allocated · {} main file · cleanup preview is a dry run",
@@ -1752,5 +1816,84 @@ mod tests {
         let screen = terminal.backend().to_string();
         assert!(screen.contains("Storage settings"));
         assert!(screen.contains("preference saves are disabled"));
+    }
+
+    #[test]
+    fn storage_settings_default_summary_hides_raw_internals_until_hash_details() {
+        let mut view = fixture_view(None);
+        view.policy.state = StorageProfileState::LegacyUnmanaged;
+        view.policy.reason =
+            Some("no storage profile metadata; legacy history remains unlimited".into());
+        view.saved_preferences.pressure.reason = Some("saved_budget_absent".into());
+        view.maintenance = StorageMaintenance {
+            active: false,
+            state: Some("idle"),
+            cutoff_unix_ns: None,
+            batches_committed: None,
+            removed_observations: None,
+            reason: Some("idle maintenance reason marker".into()),
+        };
+        let mut settings = Settings::new(view, false);
+        let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        for readable in [
+            "Legacy history · no managed profile",
+            "Saved budget: none saved",
+            "Measured:",
+            "Maintenance: none running",
+            "Dry run",
+            "cleanup preview",
+        ] {
+            assert!(
+                screen
+                    .to_ascii_lowercase()
+                    .contains(&readable.to_ascii_lowercase()),
+                "missing readable summary {readable}: {screen}"
+            );
+        }
+        for raw in [
+            "legacy_unmanaged",
+            "saved_budget_absent",
+            "no storage profile metadata",
+            "Maintenance: state idle",
+            "idle maintenance reason marker",
+        ] {
+            assert!(
+                !screen.contains(raw),
+                "raw internal '{raw}' leaked on default screen: {screen}"
+            );
+        }
+
+        assert!(matches!(
+            settings.key(key(event::KeyCode::Char('#'))),
+            WorkInput::None
+        ));
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let technical = terminal.backend().to_string();
+        for raw in [
+            "Maintenance: state idle",
+            "Profile: state legacy_unmanaged",
+            "Saved budget reason: saved_budget_absent",
+            "no storage profile metadata",
+        ] {
+            assert!(
+                technical.contains(raw),
+                "technical details should expose sanitized diagnostic '{raw}': {technical}"
+            );
+        }
+        assert!(matches!(
+            settings.key(key(event::KeyCode::Char('#'))),
+            WorkInput::None
+        ));
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        assert!(!terminal.backend().to_string().contains("legacy_unmanaged"));
     }
 }

@@ -20,6 +20,7 @@ pub(super) struct Settings {
     saved_thresholds_pending: bool,
     notice: Option<&'static str>,
     discard_armed: bool,
+    technical: bool,
 }
 
 struct ThresholdDraft {
@@ -40,6 +41,7 @@ impl Settings {
             saved_thresholds_pending: false,
             notice: None,
             discard_armed: false,
+            technical: false,
         }
     }
 
@@ -101,6 +103,11 @@ impl Settings {
             self.discard_armed = false;
         }
         match key.code {
+            KeyCode::Char('#') => {
+                self.technical = !self.technical;
+                self.notice = None;
+                return WorkInput::None;
+            }
             KeyCode::Esc => {
                 if self.dirty() && !self.discard_armed {
                     self.discard_armed = true;
@@ -253,6 +260,12 @@ impl Settings {
                 label_style(),
             ));
         }
+        if self.technical {
+            lines.push(Line::from(format!(
+                " Policy origin · revision {} · snapshot {} · applies to the current live policy only",
+                self.policy.revision, self.authority.snapshot_id
+            )));
+        }
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
@@ -270,7 +283,7 @@ impl Settings {
                     footer,
                 ),
                 crate::components::legend(
-                    "Del clear field (not zero) · z snooze/end · Esc workflow",
+                    "Del clear (not zero) · z snooze · # details · Esc back",
                     footer,
                 ),
                 Line::from(self.notice.or(status).map(visible_text).unwrap_or_else(|| {
@@ -638,5 +651,53 @@ mod tests {
         );
         assert_eq!(saved.notice, Some("Thresholds saved"));
         assert!(!saved.dirty());
+    }
+
+    #[test]
+    fn settings_policy_origin_stays_off_default_and_toggles_with_hash() {
+        let authority = WorkflowNotificationAuthority {
+            history_identity: "visible-history".into(),
+            snapshot_id: 7.into(),
+        };
+        let base = WorkflowNotificationPolicy {
+            revision: 0,
+            ..Default::default()
+        };
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        let mut settings = Settings::new(Box::new(base), authority);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Workflow notification policy"), "{screen}");
+        assert!(!screen.contains("revision 0"), "{screen}");
+        assert!(!screen.contains("snapshot 7"), "{screen}");
+        assert!(!screen.contains("Policy origin"), "{screen}");
+        assert!(screen.contains("# details"), "{screen}");
+
+        assert!(matches!(
+            settings.key(key(KeyCode::Char('#'))),
+            WorkInput::None
+        ));
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Policy origin"), "{screen}");
+        assert!(screen.contains("revision 0"), "{screen}");
+        assert!(screen.contains("snapshot 7"), "{screen}");
+
+        assert!(matches!(
+            settings.key(key(KeyCode::Char('#'))),
+            WorkInput::None
+        ));
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        assert!(
+            !terminal.backend().to_string().contains("Policy origin"),
+            "technical origin hides again"
+        );
     }
 }

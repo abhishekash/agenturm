@@ -675,7 +675,9 @@ pub(super) fn draw_review_export(
         ),
         Line::from(""),
         Line::from("Saves review.md, review.html and review.json."),
-        Line::from("Omissions  Private prompts, transcripts and unselected excerpts are excluded unless explicitly retained."),
+        Line::from(
+            "Omissions  Private prompts, transcripts and unselected excerpts are excluded unless explicitly retained.",
+        ),
         Line::from("Bounded to this exact history scope · partial pages stay labelled."),
         Line::from("Exact history references are kept in the receipt metadata."),
         Line::from(
@@ -1008,5 +1010,68 @@ mod tests {
         workspace.view_io_key(&sender, key(KeyCode::Esc));
         assert!(workspace.view_io.form.is_none());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn forms_review_export_shows_human_scope_coverage_and_omissions_without_raw_ids() {
+        let query = crate::workbench::PinnedReviewQuery {
+            anchor: crate::workbench::WorkAnchor {
+                source: "harness.pi.secret-source".into(),
+                session: "secret-session-uuid".into(),
+                worker: Some("secret-worker-id".into()),
+                turn: Some("secret-turn-id".into()),
+            },
+            snapshot_id: 7.into(),
+            history_identity: "secret-history".into(),
+            version: None,
+            before: None,
+            include_reviews: false,
+            all_workers: false,
+            events: Vec::new(),
+        };
+        let form = ReviewExportForm {
+            query,
+            owner: "Checkout review · Pi".into(),
+            format: ReviewFormat::Markdown,
+            directory: String::new(),
+            message: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal
+            .draw(|frame| draw_review_export(frame, &form, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Scope  Checkout review · Pi"), "{screen}");
+        assert!(
+            screen.contains("Coverage  One recorded worker · Exact recorded turn"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Saves review.md, review.html and review.json."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(
+                "Omissions  Private prompts, transcripts and unselected excerpts are excluded"
+            ),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Exact history references are kept in the receipt metadata."),
+            "{screen}"
+        );
+        for raw in [
+            "secret-source",
+            "secret-session-uuid",
+            "secret-worker-id",
+            "secret-turn-id",
+            "secret-history",
+            "Snapshot 7",
+        ] {
+            assert!(
+                !screen.contains(raw),
+                "raw reference '{raw}' shown on default form: {screen}"
+            );
+        }
     }
 }
