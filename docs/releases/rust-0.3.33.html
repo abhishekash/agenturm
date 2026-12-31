@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agenturm Rust 0.3.33 — decision-first Home</title>
+  <style>
+:root { color-scheme: light dark; --bg:#f6f7fb; --panel:#fff; --ink:#172033; --muted:#526078; --line:#d8deea; --accent:#3157c8; }
+@media (prefers-color-scheme: dark) { :root { --bg:#101522; --panel:#171f30; --ink:#e8edf8; --muted:#aab6cb; --line:#303b50; --accent:#9bb2ff; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:1rem/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+main { width:min(56rem,calc(100% - 2rem)); margin:3rem auto; padding:clamp(1.25rem,4vw,3rem); background:var(--panel); border:1px solid var(--line); border-radius:1rem; }
+h1,h2 { line-height:1.2; } h1 { font-size:clamp(1.8rem,5vw,2.7rem); margin-top:0; } h2 { margin-top:2.2rem; padding-top:.35em; border-top:1px solid var(--line); }
+h3 { margin-top:1.5rem; line-height:1.3; }
+p,li { max-width:80ch; } li { margin:.45em 0; }
+a { color:var(--accent); text-underline-offset:3px; }
+code { font-size:.9em; background:color-mix(in srgb,var(--line) 45%,transparent); padding:.1em .3em; border-radius:4px; }
+footer { color:var(--muted); border-top:1px solid var(--line); margin-top:2.5rem; padding-top:1rem; font-size:.9rem; }
+@media(max-width:600px){ main { margin:0; padding:1.25rem 1rem; border:0; border-radius:0; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Agenturm Rust 0.3.33</h1>
+<h2>Decision-first Home</h2>
+<p>Agenturm now opens on a decision Home built from retained local evidence. It answers three questions before the full archive is read:</p>
+<ul>
+<li><strong>Who needs me?</strong> <code>Needs a response</code> leads with recorded requests waiting for your response. Running, review and recently finished work stay in their own sections, and capture coverage gaps stay under their own filter. Workers keep exact-owner rows and never inherit a parent or sibling session's evidence.</li>
+<li><strong>What changed?</strong> <code>While away</code> compares the loaded page with your last deliberate review baseline. Press <code>w</code> to inspect waiting, finished, recovered and verification-gap changes, <code>m</code> to mark displayed changes reviewed and <code>u</code> to undo the latest review. Opening Home does not clear changes.</li>
+<li><strong>What should I check?</strong> <code>Enter</code> opens a decision review that leads with the plain-language status, reason, recorded time, recovery, missing cause, recommended check, check timing beside artifact linkage and one safe next action. <code>#</code> reveals technical provenance only when requested.</li>
+</ul>
+<p><code>Mark reviewed</code> and the while-away baseline are stored in private local sidecar files beside the history database. They hold bounded exact-identity review metadata, counts and timestamps, never prompt, command, path or payload text. Read-only or damaged sidecars fail closed with a notice.</p>
+<p>Classic Agents remains available with <code>AGENTURM_CLASSIC_HOME=1</code>, by pressing <code>Esc</code> from Home, or by launching the previous binary against the same history. <code>AGENTURM_EVIDENCE_INBOX=1</code> keeps the older opt-in review inbox. Remote attach and broker clients keep the classic Agents view and their limited metadata reader.</p>
+<h2>Progressive startup and live refresh</h2>
+<p>The Home publishes a bounded, indexed summary before loading full evidence, so selectable rows appear promptly on large archives. Full evidence replaces the summary progressively without blocking the input thread, preserving selection, filter, scroll and reviewed state when updates arrive.</p>
+<p>Committed history changes refresh the Home automatically without pressing <code>R</code>. Paused collectors do not trigger updates or refresh cycles, and idle views stay within their read, CPU and file-descriptor budgets. Opening saved history remains read-only and leaves collection scope unchanged.</p>
+<h2>Failure triage and review</h2>
+<ul>
+<li>Selected Agents rows expose a <strong>Recorded failures</strong> shortcut that opens the selected owner's failure evidence in one action, even when a failure was recovered by a later passing retry.</li>
+<li>Retained failure search filters to failure kinds before applying the page limit and offers bounded continuation with explicit scope and snapshot coverage instead of pretending an empty page searched the whole archive.</li>
+<li>Exact worker and turn scopes stay separate; ambiguous or sibling workers never widen to a session view.</li>
+<li>Failure occurrences lead with readable task, owner, time, result and safe action. Records, signals and invocations are labelled distinctly, and collection diagnostics are separated from recorded findings.</li>
+<li>Review chronology shows checks and later reported changes in recorded order with their proof strength. A reported target is not a verified write; a session-scope check is never borrowed into an exact-turn review.</li>
+<li>Compact help, scope labels, empty decisions and saved-task recovery are clearer at 60×18 and 80×24.</li>
+</ul>
+<h2>Storage budgets and explicit maintenance</h2>
+<p>Saved storage budgets now support explicit preview-confirmed cleanup batches and conditional offline compaction when over budget. A cleanup confirmation covers at most 500 candidates, expires after 15 minutes and requires a matching history snapshot, saved limits and selected rows. <code>agenturm storage compact --if-over-budget</code> checks the saved budget under the writer lock and reclaims free SQLite pages only when eligible.</p>
+<p>Saved preferences remain advisory: they never activate automatic retention, delete data, schedule cleanup, throttle collection or change the active maintenance policy. Physical compaction requires an offline history and never expires observations.</p>
+<h2>Privacy, compatibility and qualification</h2>
+<ul>
+<li>Decision Home reads bounded pages (at most 24 sessions, 500 observations per session and 128 owner rows); truncated or partial reads are marked <code>Partial history</code>. Missing facts stay <code>not recorded</code>; a recorded pass describes the recorded revision only and never verifies the present checkout.</li>
+<li>Ordinary rows never paint raw source, session, worker or event identifiers. <code>#</code> reveals exact references only behind an explicit detail view. The first-use privacy strip is nonblocking, tool payload permissions stay separate from local prompt history, and exports require an explicit preview and confirmation.</li>
+<li>Existing 0.3.30–0.3.32 histories use schema 35 and need no migration. Review sidecars are additive local files; no inbox action changes schema, retention policy, saved preferences, content grants or stored observations.</li>
+<li>Automated synthetic validation covers 132 terminal acceptance rows, live-refresh/resource regressions, workspace tests, compatibility drift and matched release startup/RSS gates (all eight small/large metrics within 10% of the pinned baseline, scroll p95 below 100 ms, zero input-thread non-terminal reads). These are synthetic engineering checks, not human productivity evidence.</li>
+<li>Human blinded developer pilot and native platform qualification are not run and are not claimed by these release notes. The runtime compatibility matrix still reports zero live-qualified provider cells; synthetic fixtures are not live qualification.</li>
+</ul>
+<h2>Upgrade</h2>
+<p>Quit older cockpits and stop older collectors before replacing the binary or rerunning the installer. Confirm <code>agenturm --version</code> reports <code>agenturm 0.3.33</code>. Keep a backup before maintenance. See the <a href="../install.html">install guide</a> and <a href="../usage.html">usage guide</a> for installation, classic fallback and privacy-safe operation.</p>
+<footer>Self-contained release notes. No external assets or scripts are required. See also <a href="rust-0.3.33.md">Markdown source</a>.</footer>
+</main>
+</body>
+</html>
