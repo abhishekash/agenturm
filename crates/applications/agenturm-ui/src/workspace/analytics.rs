@@ -51,10 +51,11 @@ impl HistoryAnalytics {
                 "c Copy · x Export · Esc Back · q Quit",
             ),
             Self::Usage(_) => concat!(
-                "v Chart / list view\n",
+                "v Chart / list exact values / project ranking (when recorded projects exist)\n",
                 "s Source mode (only modes with reported data)\n",
                 "t Token counter (only populated counters)\n",
                 "n Tokens / reported cost · C Currency (when mixed)\n",
+                "Ranking: ↑↓ select · Enter open project / exact session scope\n",
                 "B Usage evidence · R Refresh snapshot\n",
                 "c Copy · x Export · Esc Back · q Quit",
             ),
@@ -189,6 +190,31 @@ impl Workspace {
             HistoryAnalytics::Usage(chart) => {
                 if chart.key(code) {
                     self.message = None;
+                    if let Some((source_id, session_id)) = chart.take_open_session() {
+                        let session = self.agents.catalog.as_ref().and_then(|catalog| {
+                            catalog
+                                .sessions
+                                .iter()
+                                .find(|session| {
+                                    session.harness_id == source_id
+                                        && session.session_id == session_id
+                                })
+                                .cloned()
+                        });
+                        if let Some(session) = session {
+                            self.close_prompts();
+                            self.cancel_foreground_read();
+                            self.open(
+                                sender,
+                                HistorySelection::Session(session, SessionView::Usage),
+                            );
+                        } else {
+                            self.message = Some(
+                                "Selected session is not on the loaded roster page · reopen Agents to load it"
+                                    .into(),
+                            );
+                        }
+                    }
                     return true;
                 }
             }
