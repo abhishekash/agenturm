@@ -195,14 +195,16 @@ fn v2_g04_clean() {
         }
     }
 
-    let recent = value(overview, "Recent work").expect("recent work row");
-    assert!(recent.contains("Turn completed"), "{recent}");
+    assert!(
+        value(overview, "Recent work").is_none(),
+        "completion belongs in Outcome"
+    );
     let edits = value(overview, "Reported edits").expect("reported edits row");
     assert!(
         edits.contains("reported edit")
             && edits.contains("added 2")
             && edits.contains("updated 1")
-            && edits.contains("not verified writes"),
+            && edits.contains("write unverified"),
         "{edits}"
     );
     let checks = value(overview, "Checks").expect("checks row");
@@ -523,8 +525,10 @@ fn v2_g04_stale() {
     let overview = overview_rows(&snapshot, &panes);
     let checks = value(overview, "Checks").expect("checks row");
     assert!(checks.contains("Stale"), "{checks}");
-    assert!(checks.contains("later"), "{checks}");
-    assert!(checks.contains("not current verification"), "{checks}");
+    assert!(
+        checks.contains("run lint again after the latest change"),
+        "{checks}"
+    );
     assert!(
         !checks.to_ascii_lowercase().contains("passed"),
         "stale check must not be reported as passed/current: {checks}"
@@ -639,7 +643,7 @@ fn v2_g04_failure() {
             overview_rows(&diagnostic_snapshot, &diagnostic_panes),
             "Outcome"
         )
-        .is_some_and(|outcome| outcome.contains("no recorded check establishes verification")),
+        .is_some_and(|outcome| outcome.contains("completed") && !outcome.contains("verified")),
         "completion without checks must not read as verification"
     );
 }

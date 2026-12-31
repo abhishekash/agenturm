@@ -157,8 +157,9 @@ impl PromptBody {
     }
 
     fn set_original(&mut self, original: bool) {
-        if self.kind == PromptKind::User {
+        if self.kind == PromptKind::User && self.original != original {
             self.original = original;
+            self.lines.clear();
         }
     }
 
@@ -211,10 +212,7 @@ impl PromptBody {
                 "This request contains runtime context only. Press z for the captured text.",
             ),
             Some(text) => Cow::Borrowed(text),
-            None => Cow::Borrowed(
-                "Readable form unavailable · the adapter did not supply a context-block \
-                 normalization.\nPress z for the captured text.",
-            ),
+            None => Cow::Borrowed("Readable form unavailable.\nPress z for the captured text."),
         }
     }
 
@@ -283,8 +281,17 @@ impl PromptBody {
         } else {
             None
         };
-        self.width = width;
-        self.lines = self.build(width);
+        if self.width != width || self.lines.is_empty() {
+            self.width = width;
+            self.lines = self.build(width);
+            self.max_column = self
+                .lines
+                .iter()
+                .map(|line| usize::from(line.text.as_str().cell_width()))
+                .max()
+                .unwrap_or_default()
+                .saturating_sub(width);
+        }
         self.page = height.max(1);
         self.max_row = self.lines.len().saturating_sub(self.page);
         if let Some((source, within)) = anchor {
@@ -293,13 +300,6 @@ impl PromptBody {
         let max_row = self.max_row;
         let row = self.row_mut();
         *row = (*row).min(max_row);
-        self.max_column = self
-            .lines
-            .iter()
-            .map(|line| usize::from(line.text.as_str().cell_width()))
-            .max()
-            .unwrap_or_default()
-            .saturating_sub(width);
         self.column = self.column.min(self.max_column);
     }
 
@@ -515,7 +515,7 @@ impl PromptRequest {
             .as_deref()
             .map(visible_text)
             .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| "User prompt".into())
+            .unwrap_or_else(|| crate::time_format::timestamp(self.observed_at_unix_ns))
     }
 }
 
@@ -593,14 +593,14 @@ impl PromptStatus {
                 earlier_available,
                 limited,
             } => {
-                if *limited
+                if *limited && !*earlier_available
                     && let Some(cap) = retained_cap
                 {
                     return format!("Retained window cap {cap} · older history in Work log");
                 }
                 let mut message = format!("{loaded} loaded · oldest first");
                 if *earlier_available {
-                    message.push_str(" · earlier available");
+                    message.push_str(" · [ at first loads earlier");
                 }
                 message
             }
@@ -904,6 +904,12 @@ impl PromptNavigator {
             // No prior selection: newest first, as Python opens Prompts.
             None => self.requests.len() - 1,
         };
+        // A reader requests another page by stepping back at the oldest
+        // loaded prompt. PageUp in the index instead keeps its selection.
+        if older && self.focus == PromptFocus::Reader && previous == 0 && self.selected > 0 {
+            self.selected -= 1;
+            self.take_reader();
+        }
         self.retained_cap = meta.retained_cap;
         self.earlier_available = meta.earlier_available;
         self.limited = meta.limited;
@@ -1126,6 +1132,13 @@ impl PromptNavigator {
     /// Routes one key while the prompt navigator, chooser or reader owns focus.
     /// The shell must not send this key to the history-page actions.
     pub(crate) fn key(&mut self, code: KeyCode) -> PromptInput {
+        if code == KeyCode::Char('[')
+            && self.selected == 0
+            && self.earlier_available
+            && !self.chooser.open
+        {
+            return PromptInput::LoadEarlier;
+        }
         if self.focus != PromptFocus::Reader && !self.chooser.open {
             match code {
                 KeyCode::PageUp if self.earlier_available => return PromptInput::LoadEarlier,
@@ -1141,6 +1154,17 @@ impl PromptNavigator {
         }
         match self.focus {
             PromptFocus::Reader => match code {
+                KeyCode::Left
+                    if self
+                        .reader
+                        .as_ref()
+                        .is_some_and(|reader| reader.body.original && reader.body.column > 0) =>
+                {
+                    if let Some(reader) = &mut self.reader {
+                        reader.key(code);
+                    }
+                    PromptInput::Handled
+                }
                 KeyCode::Esc if self.direct => self.back(),
                 KeyCode::Left if self.direct && self.requests.is_empty() => self.back(),
                 KeyCode::Left | KeyCode::Esc => {
@@ -1280,7 +1304,7 @@ impl PromptNavigator {
             }
         } else {
             match code {
-                KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') => {
+                KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') => {
                     if self.requests.is_empty() {
                         return PromptInput::NoRequests;
                     }
@@ -1296,7 +1320,7 @@ impl PromptNavigator {
                     self.select_edge(false);
                     PromptInput::Handled
                 }
-                KeyCode::Right => self.read(
+                KeyCode::Enter | KeyCode::Right => self.read(
                     self.current_key()
                         .is_some_and(|key| self.preferred_original(&key)),
                 ),
@@ -1448,13 +1472,21 @@ impl PromptNavigator {
 
     pub(crate) fn hints(&self) -> String {
         let mut hints = match self.focus {
+            PromptFocus::Reader
+                if self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.body.original && reader.body.max_column > 0) =>
+            {
+                "←→ Pan · ↑↓ Scroll · [ ] Previous/next prompt · Esc Back"
+            }
             PromptFocus::Reader => {
                 "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next prompt · z Original · Esc Back"
             }
             PromptFocus::Chooser if self.chooser.open => {
                 "↑↓ Choose · Home/End · Enter/Space Confirm · Esc Cancel"
             }
-            PromptFocus::Chooser => "↑↓ Choose/read · Enter/→ Read · Esc Back",
+            PromptFocus::Chooser => "↑↓ Choose · Enter Read · Esc Back",
             PromptFocus::Navigator => {
                 "↑↓ Read · Enter/→ Read · Home/End · [ ] Previous/next · l Latest · Esc Back"
             }
@@ -1469,9 +1501,17 @@ impl PromptNavigator {
             return self.hints();
         }
         let mut hints = match self.focus {
+            PromptFocus::Reader
+                if self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.body.original && reader.body.max_column > 0) =>
+            {
+                "←→ Pan · ↑↓ Scroll · [ ] Prompts · Esc Back"
+            }
             PromptFocus::Reader => "↑↓ Scroll · [ ] Previous/next · z Original · Esc Back",
             PromptFocus::Chooser if self.chooser.open => "↑↓ · Enter Read · Esc Cancel",
-            PromptFocus::Chooser => "↑↓ Choose/read · Enter/→ Read · Esc Back",
+            PromptFocus::Chooser => "↑↓ Choose · Enter Read · Esc Back",
             PromptFocus::Navigator => "↑↓ Read · Enter Read · Esc Back",
         }
         .to_owned();
@@ -1505,7 +1545,7 @@ impl PromptNavigator {
                 }
                 if self.pointer_chooser.contains(position) {
                     self.focus = PromptFocus::Chooser;
-                    return Some(KeyCode::Enter);
+                    return Some(KeyCode::Char(' '));
                 }
                 None
             }
@@ -1626,7 +1666,7 @@ impl PromptNavigator {
         let title = if self.requests.is_empty() {
             "Requests".to_owned()
         } else {
-            format!("Requests · {} loaded", self.requests.len())
+            "Requests · oldest first".to_owned()
         };
         let block = panel(title);
         let inner = block.inner(area);
@@ -1745,7 +1785,10 @@ impl PromptNavigator {
                 Line::from(visible_text(reason)),
                 Line::styled("R Retry · Esc Back", theme::muted()),
             ],
-            _ => vec![Line::from("Select a prompt to display it.")],
+            _ => vec![
+                Line::from("Enter to read this prompt."),
+                Line::styled("↑↓ read another request", theme::muted()),
+            ],
         }
     }
 
@@ -1795,8 +1838,7 @@ impl PromptNavigator {
                 width.saturating_sub(4),
             ))
         });
-        let mut state = ListState::default()
-            .with_selected(Some(self.chooser.highlighted.min(rows.saturating_sub(1))));
+        let mut state = ListState::default().with_selected(Some(self.chooser.highlighted));
         // Keep the highlighted choice visible when the retained list is long.
         *state.offset_mut() = self.chooser.highlighted.saturating_sub(rows - 1);
         frame.render_stateful_widget(
@@ -2172,9 +2214,9 @@ mod tests {
         let framed = draw(&mut navigator, 80, 24);
         assert!(framed.contains("Request 5 of 5"));
 
-        // Enter opens the chooser, a second Enter confirms the unchanged value.
+        // Space opens the chooser, Enter confirms the unchanged value.
         assert!(matches!(
-            navigator.key(KeyCode::Enter),
+            navigator.key(KeyCode::Char(' ')),
             PromptInput::Handled
         ));
         assert!(navigator.chooser_open());
@@ -2264,6 +2306,57 @@ mod tests {
             after.contains(&marker),
             "resize must keep the visible source line: {marker} vs {after}"
         );
+    }
+
+    #[test]
+    fn panning_back_in_a_long_original_does_not_close_the_prompt() {
+        let mut nav = loaded(vec![request(1)]).0;
+        let (_, epoch) = nav.open_selected_if_needed().unwrap();
+        delivered(&mut nav, epoch, "wide text ".repeat(20));
+        nav.key(KeyCode::Char('z'));
+        draw(&mut nav, 60, 18);
+        assert!(nav.hints_for(60).contains("Pan"));
+        nav.key(KeyCode::Right);
+        assert!(nav.reader_ref().unwrap().body.column > 0);
+        nav.key(KeyCode::Left);
+        assert_eq!(nav.reader_ref().unwrap().body.column, 0);
+    }
+
+    #[test]
+    fn compact_long_history_highlights_and_reads_the_same_request() {
+        let mut nav = loaded((1..=100).map(request).collect()).0;
+        nav.set_layout(60);
+        nav.key(KeyCode::Char(' '));
+        let cells = draw(&mut nav, 60, 18);
+        assert!(cells.contains("› 100 Fixture request 100"), "{cells}");
+        assert!(
+            matches!(nav.key(KeyCode::Enter), PromptInput::Read {entry, ..} if entry.event_id == "event-100")
+        );
+    }
+
+    #[test]
+    fn previous_crosses_the_page_boundary_without_showing_the_old_body() {
+        let mut nav = PromptNavigator::new(scope());
+        nav.open_direct();
+        let token = nav.begin_load();
+        nav.accept_page(
+            token,
+            vec![request(3)],
+            PromptPageMeta {
+                earlier_available: true,
+                ..Default::default()
+            },
+        );
+        let (_, epoch) = nav.open_selected_if_needed().unwrap();
+        delivered(&mut nav, epoch, "newer body".into());
+        assert!(matches!(
+            nav.key(KeyCode::Char('[')),
+            PromptInput::LoadEarlier
+        ));
+        let token = nav.begin_older().unwrap();
+        nav.accept_page(token, vec![request(1), request(2)], Default::default());
+        assert!(!nav.reader_open());
+        assert_eq!(nav.open_selected_if_needed().unwrap().0.event_id, "event-2");
     }
 
     #[test]

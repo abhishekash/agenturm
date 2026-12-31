@@ -1,7 +1,7 @@
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, CheckResult, CoverageReason, CoverageState, OutcomeState,
     OutcomeSummary, ReportedChangesSummary, SummaryValue, VerificationStatus, VerificationSummary,
-    WorkSummary,
+    WorkActionKind, WorkSummary,
 };
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, PaneModel,
@@ -103,7 +103,9 @@ impl TraceOwnerContext {
 
     fn context_rows(&self, scope: &str) -> Vec<MetricRow> {
         let mut rows = Vec::new();
-        if let Some(task) = &self.task {
+        if let Some(task) = &self.task
+            && self.owner.as_ref() != Some(task)
+        {
             rows.push(metric("Task", task.as_str()));
         }
         if let Some(owner) = &self.owner {
@@ -211,6 +213,40 @@ pub(super) fn add_workspace_panes_with_providers(
     let mut evidence: Vec<_> = snapshot.observations.iter().collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
     let scope = ViewScope::Workspace;
+    // Keep the generic overview contribution intact for API consumers. The
+    // cockpit has dedicated event readers for the individual observations.
+    let overview_id = ExtensionId::parse("pane.overview").expect("built-in overview");
+    if let Some(pane) = snapshot.panes.get_mut(&overview_id) {
+        pane.rows.retain(|row| {
+            matches!(
+                row.label.as_str(),
+                "Sessions observed"
+                    | "Sources with history"
+                    | "Tool observations"
+                    | "Check observations"
+            )
+        });
+        let failed = failure_count(&evidence);
+        if failed > 0 {
+            pane.rows.push(metric(
+                "Failure signals",
+                format!("{failed} on this page · 2 opens Work log"),
+            ));
+        }
+        if let Some((row, state)) = evidence.iter().rev().find_map(|row| match &row.kind {
+            ObservationKind::Lifecycle { state, .. } => Some((*row, state)),
+            _ => None,
+        }) {
+            let runtime = providers
+                .get(row.harness_id.as_str())
+                .map(String::as_str)
+                .unwrap_or("Agent");
+            pane.rows.push(metric(
+                "Latest state",
+                format!("{runtime} · {state} · {}", timestamp(row)),
+            ));
+        }
+    }
     let work_log = work_log::project_workspace(
         &evidence,
         snapshot.history_snapshot_id,
@@ -289,6 +325,10 @@ pub(super) fn add_session_panes_for_view(
             row.harness_id.as_str() == source_id
                 && row.identity.scope == ObservationScope::Session
                 && row.identity.session_id.as_deref() == Some(session_id)
+                && session
+                    .worker_id
+                    .as_ref()
+                    .is_none_or(|_| row.identity.worker_id == session.worker_id)
         })
         .collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
@@ -298,7 +338,43 @@ pub(super) fn add_session_panes_for_view(
     let mut details =
         session_details_rows(session, &evidence, &work, snapshot.observations_truncated);
     details.extend(declared_worker_rows(&evidence));
-    let overview = session_overview_rows(session, &evidence, &work);
+    let mut overview = session_overview_rows(session, &evidence, &work);
+    if matches!(
+        view,
+        Some(
+            SessionView::Overview
+                | SessionView::Details
+                | SessionView::Activity
+                | SessionView::Tools
+        )
+    ) {
+        let mut chronology = turn_review::CheckChronology::default();
+        let mut checks = Vec::new();
+        for row in turn_review::chronological(&evidence) {
+            match &row.kind {
+                ObservationKind::FileChange(_) | ObservationKind::FileEdit(_) => {
+                    chronology.change(row.observed_at_unix_ns)
+                }
+                ObservationKind::Check { category, result } => {
+                    chronology.check(row.observed_at_unix_ns);
+                    checks.push(format!(
+                        "{category} {result} {}",
+                        agenturm_ui::work_log::clock_label(row.observed_at_unix_ns)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !checks.is_empty() && work.verification.known().is_none() {
+            overview.push(metric(
+                "Recent checks",
+                checks[checks.len().saturating_sub(2)..].join(" · "),
+            ));
+        }
+        if let Some(note) = chronology.note(review_coverage) {
+            overview.push(metric("After latest change", note));
+        }
+    }
 
     let session_work_log = work_log::project_session(
         &evidence,
@@ -546,7 +622,9 @@ fn session_overview_rows(
     if let Some(failure) = overview_failure(work, session, evidence) {
         rows.push(metric("Failure", failure));
     }
-    if let Some(action) = work.latest_action.known() {
+    if let Some(action) = work.latest_action.known()
+        && !(action.kind == WorkActionKind::Lifecycle && work.outcome.known().is_some())
+    {
         rows.push(metric("Recent work", action_overview(action)));
     }
     if let Some(changes) = work.reported_changes.known() {
@@ -556,17 +634,10 @@ fn session_overview_rows(
         rows.push(metric("Checks", verification_overview(verification)));
     }
     if let Some(outcome) = work.outcome.known() {
-        let mut value = outcome_overview(outcome);
-        if work.verification.known().is_none() {
-            value.push_str(" · no recorded check establishes verification");
-        }
-        rows.push(metric("Outcome", value));
+        rows.push(metric("Outcome", outcome_overview(outcome)));
     }
     if rows.is_empty() {
-        rows.push(metric(
-            "Work",
-            "No recorded work on this page · missing evidence does not establish what the agent did",
-        ));
+        rows.push(metric("Work", "No recorded work on this page"));
     }
     if let Some(warning) = coverage_warning(work) {
         rows.push(metric("Coverage", warning));
@@ -736,7 +807,7 @@ fn reported_changes_overview(changes: &ReportedChangesSummary) -> String {
     if parts.is_empty() {
         return "file changes reported · details unknown".into();
     }
-    parts.push("not verified writes".into());
+    parts.push("write unverified".into());
     parts.join(" · ")
 }
 
@@ -755,10 +826,10 @@ fn verification_overview(verification: &VerificationSummary) -> String {
             let passed =
                 latest_check_categories(verification, |result| result == CheckResult::Passed);
             if passed.is_empty() {
-                "Stale · a later reported change follows the check; not current verification".into()
+                "Stale · run checks again after the latest change".into()
             } else {
                 format!(
-                    "Stale · {} check precedes a later reported change; not current verification",
+                    "Stale · run {} again after the latest change",
                     passed.join(", ")
                 )
             }
@@ -2313,7 +2384,14 @@ mod tests {
                 .find(|row| row.label == label)
                 .unwrap_or_else(|| panic!("missing context {label}"))
         };
-        assert_eq!(context("Task").value, "Checkout review");
+        assert_eq!(
+            table
+                .context
+                .iter()
+                .filter(|row| row.value == "Checkout review")
+                .count(),
+            1
+        );
         assert_eq!(context("Owner").value, "Checkout review");
         assert_eq!(context("Runtime").value, "Pi");
         assert_eq!(
@@ -4020,10 +4098,13 @@ mod tests {
         assert!(value("Failure").contains("Agent turn failed"));
         assert!(value("Failure").contains("tool_error"));
         assert!(value("Failure").contains("Check failed"));
-        assert_eq!(value("Recent work"), "Turn failed");
+        assert!(
+            value("Recent work").is_empty(),
+            "failure already leads the page"
+        );
         assert!(value("Reported edits").contains("reported edit"));
         assert!(value("Reported edits").contains("at least 2"));
-        assert!(value("Reported edits").contains("not verified writes"));
+        assert!(value("Reported edits").contains("write unverified"));
         assert_eq!(value("Checks"), "Failed · other");
         assert_eq!(value("Outcome"), "Agent failed · tool_error");
         assert_eq!(

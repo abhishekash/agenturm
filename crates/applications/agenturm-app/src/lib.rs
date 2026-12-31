@@ -3856,7 +3856,10 @@ fn load_workspace_history_with_sources(
                 coverage,
             );
             session_display::add_context(&mut snapshot, &panes.overview, &session);
+            let references =
+                session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);
+            page.features.session_references = references;
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
                 page.review_pane = panes.review.clone();
@@ -3900,7 +3903,7 @@ fn load_workspace_history_with_sources(
                 page.features.continuation = continuation.map(Box::new);
             }
             if matches!(view, SessionView::Usage) {
-                page.features.usage_history = Some(Box::new(usage_history::load(
+                let mut usage = usage_history::load(
                     store,
                     Some(
                         ExtensionId::parse(session.harness_id.clone())
@@ -3908,7 +3911,13 @@ fn load_workspace_history_with_sources(
                     ),
                     Some(session.session_id.clone()),
                     page.snapshot.history_snapshot_id,
-                )?));
+                )?;
+                usage.scope = format!(
+                    "{} · {} · whole session",
+                    session.display_name(),
+                    session.provider_label()
+                );
+                page.features.usage_history = Some(Box::new(usage));
             }
             if matches!(view, SessionView::Metrics) {
                 page.features.metric_history = Some(Box::new(metric_history::initial(

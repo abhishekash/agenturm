@@ -31,7 +31,7 @@ use crate::inspector_activity::operation_detail;
 pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
-    columns: &[("Time", 3), ("Actor", 2), ("Action", 4), ("Result", 2)],
+    columns: &[("Time", 2), ("Actor", 2), ("Action", 5), ("Result", 2)],
     empty: "No recorded work on this page.",
 };
 
@@ -942,7 +942,10 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             }
             ObservationKind::Activity { category } => {
                 action = WorkLogAction::Diagnostic;
-                label = format!("Activity · {category}");
+                label = category.replace('_', " ");
+                if let Some(first) = label.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
                 result = WorkLogResult::Recorded;
             }
             _ => return None,
@@ -1006,7 +1009,7 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
                             entry.actor.label()
                         )
                     },
-                    entry.label.clone(),
+                    action_label(entry),
                     entry.result.label().to_owned(),
                 ],
                 details: entry_details(entry),
@@ -1021,71 +1024,60 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
             table.native_request_rows.insert(index);
         }
     }
-    let mut context = vec![metric(
-        "Work log",
-        if exact_agent {
-            format!(
-                "Agenturm / Work log · {} · chronological retained actions",
-                page.agent.heading()
-            )
-        } else {
-            "All agents on this page · s opens the exact agent log".into()
-        },
-    )];
-    if page.coverage.partial {
-        context.push(metric(
-            "Coverage",
-            "Partial page · workers derived from loaded evidence, earlier workers may be missing",
-        ));
+    let mut context = Vec::new();
+    if !exact_agent {
+        context.push(metric("Scope", "All agents · s opens this agent’s log"));
     }
-    context.push(metric(
-        "Reading",
-        "Retained evidence only · missing detail is named, never inferred",
-    ));
+    if page.coverage.partial {
+        context.push(metric("Coverage", "Earlier activity may be missing"));
+    }
     table.context = context;
     table
 }
 
+fn action_label(entry: &WorkLogEntry) -> String {
+    match entry.action {
+        WorkLogAction::UserRequest => "User request".into(),
+        WorkLogAction::Command => "Shell command".into(),
+        WorkLogAction::FileOperation => "File operation".into(),
+        WorkLogAction::FileEdit => entry.edit_counts.map_or_else(
+            || {
+                entry
+                    .label
+                    .trim_end_matches(" · target not captured")
+                    .into()
+            },
+            |counts| format!("Edit · {}", counts.summary()),
+        ),
+        WorkLogAction::Check => entry
+            .check_category
+            .as_ref()
+            .map_or_else(|| "Check".into(), |category| format!("Check · {category}")),
+        _ => entry.label.clone(),
+    }
+}
+
 fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
     let mut details = vec![
-        metric("Action", entry.label.clone()),
+        metric("Action", action_label(entry)),
         metric("Result", entry.result.label()),
     ];
     if let Some(reason) = &entry.result_reason {
         details.push(metric("Reason", reason.clone()));
     }
     match entry.action {
-        WorkLogAction::UserRequest => details.push(metric(
-            "Prompt",
-            "Text not captured in the work log · open Prompts (P) for the verified record",
-        )),
+        WorkLogAction::UserRequest => details.push(metric("Prompt", "P opens prompt history")),
         WorkLogAction::FileOperation => {
-            details.push(metric("Target", "Not captured · generic file operation"));
+            details.push(metric("Target", "Path not recorded"));
         }
         WorkLogAction::FileEdit => {
             details.push(metric("Target", "Not captured in retained metadata"));
-            if let Some(counts) = entry.edit_counts {
-                details.push(metric("Change", counts.summary()));
-            }
-            details.push(metric(
-                "Verification",
-                "Reported by the harness · not verified against disk",
-            ));
+            details.push(metric("Verification", "Disk contents not checked"));
         }
         WorkLogAction::Command => {
-            details.push(metric("Command", "Not captured in retained metadata"));
-            details.push(metric("Directory", "Not captured"));
-            details.push(metric("Exit code", "Not captured"));
+            details.push(metric("Missing", "Command text, directory and exit code"));
         }
-        WorkLogAction::Check => {
-            details.push(metric(
-                "Check",
-                entry
-                    .check_category
-                    .clone()
-                    .unwrap_or_else(|| "Category not captured".into()),
-            ));
-        }
+        WorkLogAction::Check => {}
         WorkLogAction::Mcp => {
             details.push(metric(
                 "Server",
@@ -1120,14 +1112,16 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
                 timestamp_at(entry.observed_at_unix_ns),
             ));
         }
-        WorkLogAction::Diagnostic => {
-            details.push(metric("Evidence", "Recorded diagnostic"));
-        }
+        WorkLogAction::Diagnostic => {}
     }
-    if entry.detail.is_some() {
+    if let Some(detail) = &entry.detail {
         details.push(metric(
             "Private detail",
-            "Grant required · C command / e edit / M MCP reveal for this operation",
+            match detail.kind {
+                agenturm_ui::OperationDetailKind::Command => "C command · grant required",
+                agenturm_ui::OperationDetailKind::Edit => "e edit · grant required",
+                agenturm_ui::OperationDetailKind::Mcp => "M MCP · grant required",
+            },
         ));
     } else if matches!(entry.action, WorkLogAction::Command) {
         details.push(metric(
@@ -1406,7 +1400,7 @@ mod tests {
         assert!(
             details
                 .iter()
-                .any(|d| d.label == "Exit code" && d.value == "Not captured")
+                .any(|d| d.label == "Missing" && d.value.contains("exit code"))
         );
     }
 
@@ -1660,7 +1654,7 @@ mod tests {
         assert!(
             details
                 .iter()
-                .any(|d| d.label == "Directory" && d.value == "Not captured")
+                .any(|d| d.label == "Missing" && d.value.contains("directory"))
         );
         assert!(
             details
@@ -1820,7 +1814,7 @@ mod tests {
         );
         let table = evidence_table(&projected, true);
         assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].cells[2], "Command not captured");
+        assert_eq!(table.rows[0].cells[2], "Shell command");
         assert_eq!(table.rows[0].cells[3], "Succeeded");
 
         // Negative control: a proven start without a finish stays Started.

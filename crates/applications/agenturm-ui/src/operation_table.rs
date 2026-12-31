@@ -256,6 +256,8 @@ impl OperationList {
             "# references · t traces · m payload · Esc back"
         } else if self.expanded {
             "# references · ↑↓ scroll · Esc back"
+        } else if self.rows.is_empty() && self.inventory.is_some() {
+            "/ search · i servers · Esc back"
         } else if self.inventory.is_some() {
             "/ search · f server · i inventory · Enter inspect · t trace"
         } else if self.search.active() {
@@ -503,7 +505,7 @@ impl OperationList {
         };
         let (list, detail) = if self.expanded {
             (Rect::default(), content)
-        } else if content.width >= 96 {
+        } else if content.width >= 96 && !self.visible.is_empty() {
             let [left, right] =
                 crate::components::columns(frame, content, Constraint::Percentage(58));
             (left, right)
@@ -535,6 +537,8 @@ impl OperationList {
             if self.visible.is_empty() {
                 let empty = if self.retained_search {
                     "No matching retained calls on this page"
+                } else if self.rows.is_empty() && self.is_mcp() {
+                    "No MCP calls recorded on this page."
                 } else if self.rows.is_empty() {
                     "No recorded operations on this page"
                 } else {
@@ -542,7 +546,12 @@ impl OperationList {
                 };
                 frame.render_widget(Paragraph::new(empty).block(block), list);
             } else {
-                let compact = list.width < 70;
+                let compact = list.width < 70
+                    || (!self.is_mcp()
+                        && !self
+                            .rows
+                            .iter()
+                            .any(|op| op.server.is_some() || op.latency.is_some()));
                 let headings: Vec<&str> = if compact {
                     vec!["UTC", "Tool / method", "Result"]
                 } else {
@@ -611,11 +620,12 @@ impl OperationList {
         let inner = block.inner(detail);
         let mut lines = vec![Line::styled(visible_text(&row.tool), heading_style())];
         for (label, value) in [
-            ("Server", row.server.as_deref().unwrap_or("Unreported")),
-            ("Result", row.result.as_deref().unwrap_or("Unreported")),
-            ("Latency", row.latency.as_deref().unwrap_or("Unreported")),
-            ("Observed", row.time.as_str()),
+            ("Result", Some(row.result.as_deref().unwrap_or("Unknown"))),
+            ("Observed", Some(row.time.as_str())),
+            ("Server", row.server.as_deref()),
+            ("Latency", row.latency.as_deref()),
         ] {
+            let Some(value) = value else { continue };
             lines.push(Line::from(vec![
                 Span::styled(format!("{label:<10}"), label_style()),
                 Span::raw(visible_text(value)),
@@ -625,11 +635,9 @@ impl OperationList {
             .identity
             .as_ref()
             .is_some_and(|id| id.worker_id.is_some());
-        lines.push(Line::from(if has_worker {
-            "Worker    Recorded worker"
-        } else {
-            "Worker    Unreported"
-        }));
+        if has_worker {
+            lines.push(Line::from("Worker    Recorded worker"));
+        }
         let detail_note = if row.mcp_event.is_some() {
             "Target    Call arguments not shown"
         } else {
@@ -1189,8 +1197,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(screen.contains("Result"));
-        assert!(screen.contains("Unreported"));
-        assert!(screen.contains("Worker"));
+        assert!(!screen.contains("Unreported"));
+        assert!(!screen.contains("Worker"));
         assert!(screen.contains("Filter page"));
         assert!(screen.contains("Exact tool and target not shown"));
         let next_rows = ["tool-check", "tool-other"]

@@ -599,12 +599,12 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
     pty.key("\r");
     pty.wait(&["Overview", "Prompts", "Session overview"], &[]);
     pty.key("\x1b[C");
-    let list = pty.wait(&["Requests", "Select a prompt to display it."], &[]);
+    let list = pty.wait(&["Requests", "Enter to read this prompt."], &[]);
     assert!(list.contains("2 loaded"), "{list}");
     pty.resize(80, 24);
     pty.wait(&["Request 2 of 2"], &[]);
     pty.resize(132, 38);
-    pty.wait(&["Requests", "Select a prompt to display it."], &[]);
+    pty.wait(&["Requests", "Enter to read this prompt."], &[]);
 
     // Open the multiline Unicode prompt, resize, and navigate [ / ] while
     // keeping the exact selected request and excluding assistant/tool rows.
@@ -649,7 +649,7 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
     );
     pty.key("\x1b");
     pty.wait(
-        &["Select a prompt to display it."],
+        &["Enter to read this prompt."],
         &[PROMPT_MARKER, macos_fixtures::PI_PROMPT],
     );
     pty.key("\x1b");
