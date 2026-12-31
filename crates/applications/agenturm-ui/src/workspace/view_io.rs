@@ -299,14 +299,19 @@ impl Workspace {
                     let owner = self
                         .selected_session()
                         .map(|session| {
-                            format!(
-                                "{} · {}",
-                                self.agents
-                                    .catalog_labels
-                                    .session_name(session)
-                                    .into_owned(),
-                                session.provider_label()
-                            )
+                            let mut label = self
+                                .agents
+                                .catalog_labels
+                                .session_name(session)
+                                .into_owned();
+                            let runtime = session.provider_label();
+                            if !label.split(" · ").any(|part| part == runtime) {
+                                if !label.is_empty() {
+                                    label.push_str(" · ");
+                                }
+                                label.push_str(runtime);
+                            }
+                            label
                         })
                         .unwrap_or_else(|| "Selected review scope".into());
                     self.view_io.review_form = Some(ReviewExportForm::new(query, owner));

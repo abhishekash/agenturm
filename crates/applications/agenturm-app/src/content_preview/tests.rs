@@ -153,6 +153,32 @@ fn local_prompt_listing_needs_no_grant_even_after_a_prior_revocation() {
 }
 
 #[test]
+fn mixed_grants_between_sources_do_not_cross_authorize_selected_run() {
+    let fixture = Fixture::new();
+    let db = fixture.root.join("history.sqlite");
+    let mut store = Store::open_collector(&db).unwrap();
+    let selected = fixture.scope();
+    store.grant_content(&selected).unwrap();
+    let other_source_fingerprint = agenturm_store::ContentGrantScope::new(
+        selected.source_id().clone(),
+        selected.kind(),
+        [9u8; 32],
+    );
+    assert!(
+        store
+            .current_content_grant(&other_source_fingerprint)
+            .unwrap()
+            .is_none(),
+        "a grant for one source fingerprint must not authorize another source"
+    );
+    assert!(store.current_content_grant(&selected).unwrap().is_some());
+    store
+        .revoke_content(selected.source_id(), selected.kind())
+        .unwrap();
+    assert!(store.current_content_grant(&selected).unwrap().is_none());
+}
+
+#[test]
 fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
     let (Some(host), Some(adapter)) = (
         std::env::var_os("AGENTURM_RUNTIME_PLUGIN_HOST"),

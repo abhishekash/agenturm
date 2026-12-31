@@ -392,6 +392,62 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_user_edit_and_colliding_source_ids_isolate_selected_run() {
+        // Two sources reuse the exact same session/worker/turn IDs while a user
+        // edit occurs concurrently. Scopes stay exact by source and actor.
+        let mut first = legacy_fact(Some("shared-worker"), "source-a-edit", 10, "edit", "src/shared.rs");
+        if let FileFactIdentity::LegacyArchive(reference) = &mut first.identity {
+            reference.source_id = Some("legacy.source-a".into());
+            reference.session_id = Some("shared-session".into());
+            reference.turn_id = Some("shared-turn".into());
+            reference.agent_id = Some("shared-worker".into());
+        }
+        let mut second = legacy_fact(Some("shared-worker"), "source-b-edit", 11, "edit", "src/shared.rs");
+        if let FileFactIdentity::LegacyArchive(reference) = &mut second.identity {
+            reference.source_id = Some("legacy.source-b".into());
+            reference.session_id = Some("shared-session".into());
+            reference.turn_id = Some("shared-turn".into());
+            reference.agent_id = Some("shared-worker".into());
+        }
+        let mut user = legacy_fact(None, "user-edit", 12, "edit", "src/shared.rs");
+        if let FileFactIdentity::LegacyArchive(reference) = &mut user.identity {
+            reference.source_id = Some("legacy.source-b".into());
+            reference.session_id = Some("shared-session".into());
+            reference.turn_id = Some("shared-turn".into());
+            reference.agent_id = None;
+        }
+        let inventory = EditFactInventory {
+            facts: vec![first, second, user],
+            unclassified_file_operations: Vec::new(),
+        };
+        let scopes = group_changes(&inventory);
+        assert_eq!(scopes.len(), 3, "two sources plus concurrent user edit");
+        let selected = scopes
+            .iter()
+            .find(|scope| {
+                scope.scope.source_id.as_deref() == Some("legacy.source-b")
+                    && scope.scope.worker_id.as_deref() == Some("shared-worker")
+            })
+            .expect("selected source/worker scope");
+        let attempts = &selected.path("src/shared.rs").unwrap().attempts;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].identity.event_id(), Some("source-b-edit"));
+        assert_ne!(attempts[0].identity.event_id(), Some("source-a-edit"));
+        assert_ne!(attempts[0].identity.event_id(), Some("user-edit"));
+        let user_scope = scopes
+            .iter()
+            .find(|scope| scope.scope.worker_id.is_none() && scope.scope.source_id.as_deref() == Some("legacy.source-b"))
+            .expect("user edit scope");
+        assert_eq!(user_scope.path("src/shared.rs").unwrap().attempts.len(), 1);
+        assert_eq!(
+            user_scope.path("src/shared.rs").unwrap().attempts[0]
+                .identity
+                .event_id(),
+            Some("user-edit")
+        );
+    }
+
+    #[test]
     fn group_never_groups_reads_or_unclassified_tools_as_path_changes() {
         let mut read = legacy_fact(Some("worker-1"), "read-1", 10, "edit", "src/read.rs");
         read.kind = FileEvidenceKind::RecordedRead;

@@ -109,8 +109,10 @@ fn v2_g02_primary() {
         assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
         workspace.finish(Ok(WorkspaceResponse::History(empty_page())));
         let history = workspace_text(&mut workspace, width, height);
-        let navigation = history.lines().next().expect("history navigation row");
-        assert_three_primary(navigation, &format!("work log {width}×{height}"));
+        assert!(
+            !history.lines().next().unwrap_or_default().contains("1 Agents"),
+            "secondary history view omits the global masthead: {history}"
+        );
     }
 }
 
@@ -238,7 +240,10 @@ fn v2_g02_picker() {
     // From a secondary destination, the primary bar stays three destinations,
     // and cancelling the picker restores the exact secondary view.
     let mcp_origin = workspace_text(&mut workspace, 80, 24);
-    assert_three_primary(mcp_origin.lines().next().unwrap(), "MCP destination 80×24");
+    assert!(
+        !mcp_origin.lines().next().unwrap_or_default().contains("1 Agents"),
+        "secondary MCP view omits the global masthead: {mcp_origin}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     assert_ne!(workspace_text(&mut workspace, 80, 24), mcp_origin);
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -320,13 +325,7 @@ fn v2_g02_picker() {
     ));
     workspace.finish(Ok(WorkspaceResponse::History(empty_page())));
     let metrics_origin = workspace_text(&mut workspace, 80, 24);
-    assert!(mouse_at(
-        &mut workspace,
-        &sender,
-        &metrics_origin,
-        "Inspect",
-        click()
-    ));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     let picker = workspace_text(&mut workspace, 80, 24);
     assert!(mouse_at(&mut workspace, &sender, &picker, "Back", click()));
     assert_eq!(workspace_text(&mut workspace, 80, 24), metrics_origin);
@@ -605,8 +604,8 @@ fn v2_g02_prompts_isolation() {
 
     let origin = workspace_text(&mut workspace, 120, 32);
     assert!(
-        origin.lines().next().unwrap().contains("I Inspect"),
-        "Prompts inspector keeps the primary bar: {origin}"
+        !origin.lines().next().unwrap().contains("I Inspect"),
+        "Prompts inspector owns its compact header without a masthead: {origin}"
     );
 
     // Open from Prompts via the action key. Picker keys win over inline
@@ -665,21 +664,6 @@ fn v2_g02_prompts_isolation() {
     assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
     assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
 
-    // Mouse activation of the primary Inspect control has the same isolation.
-    assert!(mouse_at(
-        &mut workspace,
-        &sender,
-        &origin,
-        "Inspect",
-        click()
-    ));
-    let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
-    assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
-    assert!(requests.try_recv().is_err());
-    assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-    assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
-    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
 }
 
 #[test]

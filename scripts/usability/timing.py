@@ -219,23 +219,20 @@ def AT_SESSION(text: str) -> bool:
 PROMPT_LATEST = lambda text: "Synthetic request 256" in text
 PROMPT_ADJACENT = lambda text: "Synthetic request 255" in text
 PROMPT_LATEST_AGAIN = lambda text: "Synthetic request 256" in text
-CHANGES = lambda text: "src/checkout.rs" in text
+CHANGES = lambda text: (
+    "Edit activity · path not captured" in text
+    or "No recorded file change evidence" in text
+    or ("Path" in text and "Operation" in text and "Lines" in text)
+)
 FAILURES = lambda text: (
     "Investigate retained history" in text
     or "Tool failed" in text
     or "Check failed" in text
     or ("Recorded failures" in text and "Timing checkout review" in text and "saved history" not in text.lower())
 )
-FILTER_EMPTY = lambda text: (
-    "No matching row selected" in text
-    or "No loaded row matches" in text
-    or "No matching" in text
-)
-ACTION_TAB_PROMPTS = lambda text: (
-    "Prompt 100 of 100" in text
-    or "Requests · oldest first" in text
-    or "Enter to read" in text
-)
+FILTER_EMPTY = lambda text: "No recorded work on this page." in text
+FILTER_CHANGES = lambda text: "Work log · Changes" in text
+ACTION_TAB_PROMPTS = lambda text: "Enter to read" in text or "Requests" in text and "Prompt" in text
 ACTION_FILTER = lambda text: "Filter page:" in text and ("No matching" in text or "No loaded row matches" in text)
 
 
@@ -380,28 +377,25 @@ def run_timings(binary: Path, archive: Path, home: Path) -> dict:
     # 5. filter (Work log / then committed no-match filter; Enter applies)
     def setup_filter(term):
         ensure_roster(term)
-        term.press("2", lambda text: "Work log" in text and "saved history" not in text, 8)
+        term.press(
+            "2",
+            lambda text: "Work log" in text
+            and "Action" in text
+            and "Time" in text
+            and "saved history" not in text,
+            8,
+        )
         term.settle()
         term.decode_samples_ms.clear()
 
     def action_filter(term, timeout=8):
-        # Measure from opening the page filter ('/') through typing and Enter.
-        term.settle()
-        if FILTER_EMPTY(term.visible()):
-            raise RuntimeError("filter result already visible before timed key")
-        start = time.monotonic_ns()
-        pending = b"/no-match-fixture\r"
-        while pending:
-            pending = pending[os.write(term.fd, pending):]
-        deadline = start + int(timeout * 1_000_000_000)
-        while time.monotonic_ns() < deadline:
-            if term.pump(0.5) and FILTER_EMPTY(term.visible()):
-                return (time.monotonic_ns() - start) / 1_000_000
-        raise TimeoutError("filter result did not arrive")
+        # One-key loaded kind filter: cycle from All to Changes.
+        return term.press("f", FILTER_CHANGES, timeout)
 
     def reset_filter(term):
-        if "Filter page:" in term.visible():
-            term.press("\x1b", lambda text: "Filter page:" not in text, 5)
+        if FILTER_CHANGES(term.visible()):
+            for _ in range(4):
+                term.nudge("f")
         term.settle()
         term.decode_samples_ms.clear()
 

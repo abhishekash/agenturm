@@ -3174,7 +3174,19 @@ impl Workspace {
             }
             evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog { target } => {
                 // Keep the review presenter alive so Back from the exact
-                // session activity restores the originating alert.
+                // session activity restores the originating alert. The review's
+                // safe subject supplies the admitted task title when the roster
+                // catalog has not loaded yet.
+                let reviewed_task = self
+                    .decision_review
+                    .as_ref()
+                    .map(|state| state.review().subject.task.trim().to_owned())
+                    .filter(|task| {
+                        !task.is_empty()
+                            && !task.starts_with('…')
+                            && task != "Untitled task"
+                            && task != "Unknown runtime"
+                    });
                 let row = self
                     .agents
                     .catalog
@@ -3190,7 +3202,12 @@ impl Workspace {
                     .cloned()
                     .or_else(|| self.session_from_decision_target(&target));
                 match row {
-                    Some(row) => {
+                    Some(mut row) => {
+                        if row.task_title.is_none()
+                            && let Some(task) = reviewed_task
+                        {
+                            row.task_title = Some(task.into());
+                        }
                         self.message = None;
                         self.open(
                             sender,
@@ -8732,11 +8749,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             ..
         }) = workspace.history.last()
         {
-            let area = if navigator.section_navigation_available() {
-                navigation::history_bar(frame, full, Destination::Agents, &mut workspace.pointer)
-            } else {
-                full
-            };
+            // The session inspector owns its compact header; no repeated
+            // global masthead above it.
+            let area = full;
             inspector::draw_prompts(
                 frame,
                 area,
@@ -8807,23 +8822,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         Some(workspace.focus())
     };
     if let Some(view) = workspace.history.last_mut() {
-        let mut area = if matches!(
-            focus,
-            Some(
-                keymap::Focus::HistoryTable
-                    | keymap::Focus::HistorySearch
-                    | keymap::Focus::EvidenceInspection
-            )
-        ) {
-            navigation::history_bar(
-                frame,
-                full,
-                navigation::destination(&view.selection),
-                &mut workspace.pointer,
-            )
-        } else {
-            full
-        };
+        // Secondary views own their compact header: no repeated global
+        // masthead strip above history screens.
+        let mut area = full;
         if matches!(
             view.selection,
             HistorySelection::All(WorkspaceView::Activity)
@@ -9096,7 +9097,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     });
                     if area.width >= 96 {
                         format!(
-                            " Agenturm · MCP · selected {}{} · {} visible children",
+                            " MCP · {}{} · {} visible children",
                             visible_text(&selected_name),
                             parent_name.map_or_else(String::new, |parent| {
                                 format!(" · parent {}", visible_text(&parent))
@@ -9104,10 +9105,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                             child_count
                         )
                     } else {
-                        format!(
-                            " Agenturm · MCP · selected {}",
-                            visible_text(&selected_name)
-                        )
+                        format!(" MCP · {}", visible_text(&selected_name))
                     }
                 }
                 HistorySelection::Session(session, mode) => {
@@ -9124,12 +9122,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                         SessionView::Tools => "tools",
                         SessionView::Mcp => unreachable!("MCP has its own scoped heading"),
                     };
-                    format!(
-                        " Agenturm · {view_name} · selected {}",
-                        visible_text(&session.display_name())
-                    )
+                    format!(" {view_name} · {}", visible_text(&session.display_name()))
                 }
-                _ => format!(" Agenturm   ·   {} observations", view.page.ui.observations),
+                _ => String::new(),
             };
             frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
             draw_view_bar(
@@ -12444,8 +12439,8 @@ mod tests {
                     .iter()
                     .position(|line| line.contains(inspector))
                     .unwrap();
-                assert_eq!(detail_top == 3, width >= 96);
-                assert!(initial[1].contains("partial page"));
+                assert_eq!(detail_top == 2, width >= 96);
+                assert!(initial[0].contains("partial page"));
                 let model = &mut workspace.history.last_mut().unwrap().page.ui;
                 for _ in 0..28 {
                     model.scroll_down();
@@ -13568,14 +13563,7 @@ mod tests {
             workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
                 "Changes",
             ]))));
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(
-                &mut workspace,
-                &sender,
-                &screen,
-                "2 Work log",
-                click
-            ));
+            assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
             assert!(matches!(
                 receiver.try_recv(),
                 Ok(WorkspaceRequest::History {
@@ -13584,14 +13572,7 @@ mod tests {
                 })
             ));
             workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(
-                &mut workspace,
-                &sender,
-                &screen,
-                "1 Agents",
-                click
-            ));
+            assert!(!press(&mut workspace, &sender, KeyCode::Char('1')));
             assert!(workspace.history.is_empty());
             assert_eq!(workspace.agents.current(), Some(&target));
         }
@@ -14668,6 +14649,95 @@ mod tests {
     }
 
     #[test]
+    fn session_info_primary_tabs_and_specialists_via_inspect_picker() {
+        let row = session("harness.codex", "selected", "completed", None);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let (sender, requests) = mpsc::channel();
+        let page = session_history_page(&["Session overview"]);
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row.clone(), SessionView::Overview),
+            page,
+        ));
+        let screen = workspace_text(&mut workspace, 120, 36);
+        for expected in ["Overview", "Prompts", "Changes", "Activity", "Usage"] {
+            assert!(screen.contains(expected), "missing {expected}: {screen}");
+        }
+        let early: String = screen.lines().take(8).collect::<Vec<_>>().join("\n");
+        for specialist in ["Details", "MCP", "Tools", "Permissions"] {
+            assert!(!early.contains(specialist), "{specialist} in primary strip:\n{early}");
+        }
+        // Inspect picker keeps specialists reachable with exact session scope.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
+        let picker = workspace_text(&mut workspace, 120, 36);
+        for expected in ["Details", "MCP", "Operations", "Permissions", "Review", "Metrics", "Traces"] {
+            assert!(picker.contains(expected), "picker missing {expected}: {picker}");
+        }
+        for ch in "details".chars() {
+            assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(selected, SessionView::Details),
+                ..
+            }) if selected.session_id == row.session_id
+        ));
+        // `c` opens Changes from the selected run in one key.
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row, SessionView::Overview),
+            session_history_page(&["Session overview"]),
+        ));
+        let (sender, requests) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('c')));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(_, SessionView::Changes),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn session_info_details_has_no_repeated_title_and_references_toggle_round_trip() {
+        let row = session("harness.codex", "selected", "completed", None);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let mut page = session_history_page(&["Session details"]);
+        let references = vec![MetricRow {
+            label: "Source".into(),
+            value: "harness.codex.selected".into(),
+        }];
+        page.features.session_references = Some(references);
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row, SessionView::Details),
+            page,
+        ));
+        let (sender, _requests) = mpsc::channel();
+        let details = workspace_text(&mut workspace, 120, 36);
+        assert!(details.contains("Session details field"), "{details}");
+        assert!(
+            details
+                .lines()
+                .all(|line| !line.trim_start().starts_with("Session details ")),
+            "inner pane repeated the section title:\n{details}"
+        );
+        assert!(details.contains("Session details value"), "{details}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        let refs = workspace_text(&mut workspace, 120, 36);
+        assert!(refs.contains("harness.codex.selected"), "{refs}");
+        assert!(!refs.contains("Session details field"), "{refs}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        let back = workspace_text(&mut workspace, 120, 36);
+        assert!(back.contains("Session details field"), "{back}");
+        assert!(!back.contains("harness.codex.selected"), "{back}");
+    }
+
+    #[test]
     fn inspector_sections_navigate_enter_and_return_with_the_same_roster_state() {
         let mut selected = session("harness.codex", "selected", "running", None);
         selected.updated_at_unix_ns = SystemTime::now()
@@ -15677,7 +15747,7 @@ mod tests {
     #[test]
     fn prompt_reader_keeps_keyboard_and_pointer_section_navigation_available() {
         for (width, height) in [(60, 24), (80, 24), (120, 32)] {
-            for action in 0..6 {
+            for action in 0..5 {
                 let (mut workspace, _, _) = inline_private_fixture();
                 workspace.history.push(HistoryView::new(
                     HistorySelection::Session(
@@ -15705,12 +15775,12 @@ mod tests {
                     3 => {
                         press(&mut workspace, &sender, KeyCode::Char('1'));
                     }
-                    4 | 5 => {
+                    4 => {
                         assert!(mouse_at(
                             &mut workspace,
                             &sender,
                             &screen,
-                            if action == 4 { "Changes" } else { "1 Ag" },
+                            "Changes",
                             event::MouseEventKind::Down(event::MouseButton::Left)
                         ));
                     }
@@ -15724,7 +15794,7 @@ mod tests {
                     !workspace_text(&mut workspace, width, height)
                         .contains("PRIVATE_FIRST_LINE_MARKER")
                 );
-                if matches!(action, 3 | 5) {
+                if matches!(action, 3) {
                     assert!(workspace.history.is_empty());
                 } else {
                     assert!(
@@ -16780,7 +16850,7 @@ mod decision_route_tests {
         );
         workspace.finish(Ok(WorkspaceResponse::History(page)));
         let screen = tests::workspace_text(&mut workspace, 120, 36);
-        assert!(screen.contains("Work log"), "{screen}");
+        assert!(screen.contains("Activity"), "{screen}");
         assert!(!screen.contains("Decision review"), "{screen}");
         assert!(!workspace.dispatch_key(
             &sender,

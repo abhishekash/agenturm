@@ -497,56 +497,9 @@ impl Browser {
             );
             return;
         }
-        let older = if self.page.has_older {
-            " · ] Older page"
-        } else {
-            " · end of scope"
-        };
-        let count = self.page.groups.len();
-        let label = if count == 1 { "group" } else { "groups" };
-        let (occurrences, signals) = self
-            .page
-            .groups
-            .iter()
-            .flat_map(|group| &group.occurrences)
-            .fold((0, 0), |(occurrences, signals), row| {
-                (occurrences + 1, signals + 1 + row.related_signals.len())
-            });
-        let occurrence_label = if occurrences == 1 {
-            "occurrence"
-        } else {
-            "occurrences"
-        };
-        let coverage = if self.page.evaluation_partial {
-            " · evals partial"
-        } else {
-            ""
-        };
-        let mode = match self.page.retained_mode {
-            RetainedFindingMode::Projected => "eligible records",
-            RetainedFindingMode::BoundedScan => "scanned records",
-        };
-        let signal_count = if signals == occurrences {
-            String::new()
-        } else {
-            format!(" · {signals} signals")
-        };
-        let head =
-            format!("{count} {label} · {occurrences} {occurrence_label}{signal_count}{coverage}");
-        let tail = format!("{} {mode}{older}", self.page.scanned);
-        let full = format!("{head} · {tail}");
-        let split = full.chars().count() > usize::from(area.width);
-        let [summary, body] = Layout::vertical([
-            Constraint::Length(if split { 2 } else { 1 }),
-            Constraint::Min(3),
-        ])
-        .areas(area);
-        let summary_line = if split {
-            format!("{head}\n{tail}")
-        } else {
-            full
-        };
-        frame.render_widget(Paragraph::new(summary_line).style(label_style()), summary);
+        // Counts move into the selected group title and hint strip; no
+        // stacked summary counters above the list.
+        let body = area;
         let body = if matches!(self.level, Level::Groups)
             && let Some(field) = self.filter.field("Filter page:", body.width)
         {
@@ -900,13 +853,13 @@ fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'sta
         ) => "Press s to request the existing grant-checked source",
         None => match row.availability {
             FindingAvailability::RecordedMetadataOnly | FindingAvailability::Unavailable => {
-                "Check the owning agent or configured exporter for raw output"
+                "No direct route recorded; only retained metadata is available here"
             }
             FindingAvailability::NotCaptured => {
-                "Check the owning agent output; raw output was not captured"
+                "Raw output was not captured; no source route is recorded"
             }
             FindingAvailability::Unsupported => {
-                "Use the owning agent terminal or configured exporter for raw output"
+                "Unsupported for this evidence; no source route is recorded"
             }
             FindingAvailability::SourceUnavailable => {
                 "Check the source configuration or reconnect; saved history stays readable"
@@ -915,7 +868,7 @@ fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'sta
                 "Request access through the existing content grant controls; capture stays unchanged"
             }
             FindingAvailability::Available => {
-                "Check the owning agent or configured exporter for raw output"
+                "No direct route recorded for this occurrence"
             }
         },
     }
@@ -1060,19 +1013,13 @@ mod tests {
                     .join("\n")
             };
             let grouped = render(&mut browser);
-            for marker in [
-                "1 group · 2 occurrences",
-                "] Older page",
-                "7 eligible records",
-                "Items",
-                "Recorded fixture",
-                "Codex",
-            ] {
+            for marker in ["Items", "Recorded fixture", "Codex"] {
                 assert!(
                     grouped.contains(marker),
                     "{width}×{height}: {marker}\n{grouped}"
                 );
             }
+            assert!(!grouped.contains("eligible records"), "{grouped}");
             assert!(
                 grouped
                     .lines()
@@ -1402,17 +1349,17 @@ mod tests {
             (
                 FindingAvailability::RecordedMetadataOnly,
                 "Recorded metadata only",
-                "Check the owning agent or configured exporter for raw output",
+                "No direct route recorded; only retained metadata is available here",
             ),
             (
                 FindingAvailability::NotCaptured,
                 "Not captured",
-                "Check the owning agent output; raw output was not captured",
+                "Raw output was not captured; no source route is recorded",
             ),
             (
                 FindingAvailability::Unsupported,
                 "Unsupported for this evidence",
-                "Use the owning agent terminal or configured exporter for raw output",
+                "Unsupported for this evidence; no source route is recorded",
             ),
             (
                 FindingAvailability::SourceUnavailable,
@@ -1427,7 +1374,7 @@ mod tests {
             (
                 FindingAvailability::Unavailable,
                 "Unavailable for this occurrence",
-                "Check the owning agent or configured exporter for raw output",
+                "No direct route recorded; only retained metadata is available here",
             ),
         ] {
             let page = FindingsPage {
@@ -1556,7 +1503,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("Next action  Check the owning agent"),
+            screen.contains("Next action  No direct route recorded"),
             "{screen}"
         );
         assert!(!screen.contains("s source"), "{screen}");

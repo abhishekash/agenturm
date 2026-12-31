@@ -81,23 +81,13 @@ pub(super) fn header(
     let [brand, tabs] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let coverage = if model.truncated {
-        " · partial page"
+        " partial page"
     } else {
         ""
     };
-    let heading = if model
-        .selected_evidence()
-        .is_some_and(EvidenceTable::is_work_log)
-    {
-        // The work log is a reading surface, not a counter: never show
-        // event totals here. Coverage stays explicit instead.
-        format!(" Agenturm   ·   Work log{coverage}")
-    } else {
-        format!(
-            " Agenturm   ·   {} observations{coverage}",
-            model.observations
-        )
-    };
+    // Secondary evidence screens use their exact tab and pane titles; the
+    // global masthead and observation counters are not repeated here.
+    let heading = coverage.to_owned();
     frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
     draw_view_bar(frame, model, tabs, pointer);
 }

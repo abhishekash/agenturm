@@ -2507,20 +2507,16 @@ mod tests {
                 .iter()
                 .any(|detail| { detail.label == "Trace" && detail.value == trace_id })
         );
-        let tokens_of = |table: &EvidenceTable| {
+        let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace, None);
+        assert!(
             table.rows[0]
                 .details
                 .iter()
-                .find(|detail| detail.label == "Root tokens in / out")
-                .map(|detail| detail.value.clone())
-                .unwrap()
-        };
-        let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace, None);
-        assert_eq!(tokens_of(&table), "Unavailable");
+                .all(|detail| detail.label != "Root tokens in / out"),
+            "trace rows omit unrelated root-token inventory"
+        );
         let duplicate = usage(4, Some("root-turn"), 9999);
-        let (_, table) =
-            trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
-        assert_eq!(tokens_of(&table), "Unavailable");
+        let _ = trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
     }
 
     #[test]

@@ -1563,21 +1563,10 @@ fn draw_at(
             Constraint::Length(2),
         ])
         .split(area);
-    let mut header = vec![Span::styled(
-        " Agenturm ",
-        label_style().add_modifier(Modifier::BOLD),
-    )];
-    header.push(Span::raw(format!(" · {} observations", model.observations)));
-    if turn_picker.is_some() {
-        header.push(Span::raw(" · Select a turn"));
-    } else if model.in_turn {
-        header.push(Span::raw(" · Esc back"));
-    } else if model.turn_available {
-        header.push(Span::raw(" · T Turns"));
-    }
+    let mut header: Vec<Span<'_>> = Vec::new();
     if model.truncated {
         header.push(Span::styled(
-            " · older history available",
+            " Older history available",
             theme::foreground(theme::palette().primary),
         ));
     }
@@ -2153,7 +2142,6 @@ mod tests {
             if width < MIN_WIDTH || height < MIN_HEIGHT {
                 assert!(text.contains("Terminal too small"));
             } else {
-                assert!(text.contains("Agenturm"));
                 assert!(text.contains("Activity"));
             }
         }

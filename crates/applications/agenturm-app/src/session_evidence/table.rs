@@ -156,24 +156,6 @@ pub(super) fn trace(
         _ => None,
     };
     let status = root.map_or("Unknown", |(_, span)| span.status.as_str());
-    let tokens = root.and_then(|(row, root)| {
-        let mut matches = evidence.usage.iter().filter(|(usage_row, usage)| {
-            usage.span.span_id == root.span_id
-                && usage.target_source_id == root.target_source_id
-                && usage_row.identity.turn_id == row.identity.turn_id
-                && usage_row.identity.worker_id == row.identity.worker_id
-        });
-        match (matches.next(), matches.next()) {
-            (Some((_, usage)), None) => Some((usage.input_tokens, usage.output_tokens)),
-            _ => None,
-        }
-    });
-    let tokens = tokens
-        .filter(|(input, output)| input.is_some() || output.is_some())
-        .map_or_else(
-            || "Unavailable".into(),
-            |(input, output)| format!("{} / {}", token_count(input), token_count(output)),
-        );
     let count = evidence.spans.len().to_string();
     let duration_ns = trace_wall_duration_ns(&evidence.spans);
     let duration = duration_ns.map_or_else(|| "—".into(), duration_millis);
@@ -238,7 +220,6 @@ pub(super) fn trace(
         "On this page",
         format!("root {status} · {count} span rows"),
     ));
-    details.push(metric("Root tokens in / out", &tokens));
     details.extend(evidence.progress.values().map(|(row, progress)| {
         metric(
             "Latest progress on page",
@@ -357,9 +338,6 @@ pub(super) fn trace_wall_duration_ns(spans: &[(&Observation, &TraceSpan)]) -> Op
     Some(end.saturating_sub(start))
 }
 
-fn token_count(value: Option<u64>) -> String {
-    value.map_or_else(|| "—".into(), |value| value.to_string())
-}
 
 fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
     let mut by_id = HashMap::with_capacity(spans.len());

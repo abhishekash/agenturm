@@ -1049,13 +1049,6 @@ fn series_descriptor(series: &MetricSeries, source: &agenturm_kernel::ExtensionI
     if let Some(scope) = series.scope.as_deref() {
         lines.push(format!("Scope {}", visible_text(scope)));
     }
-    lines.push(format!("Kind {}", series.kind.label()));
-    if series.kind == MetricKind::Sum && series.temporality != MetricTemporality::Unspecified {
-        lines.push(format!("Temporality {}", series.temporality.label()));
-    }
-    if let Some(monotonic) = series.monotonic {
-        lines.push(format!("Monotonic {monotonic}"));
-    }
     lines
 }
 
