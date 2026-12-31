@@ -139,16 +139,17 @@ or unobserved field.</p>
 pre-registration record.</p>
 <ul>
 <li><strong>B — pinned baseline:</strong> the pinned baseline build and default Agents
-workflow, launched without the candidate opt-in flag (<code>AGENTURM_EVIDENCE_INBOX</code>
-unset at the pinned base). Use only existing baseline controls; add no
-candidate-only hints. If a separately built pre-epic baseline is used, pin
-both commits and binary SHA-256 hashes and run identical forms, tasks and
-wording on both.</li>
-<li><strong>C — pinned candidate:</strong> the pinned candidate build with its documented
-opt-in entry point (at the pinned base, <code>AGENTURM_EVIDENCE_INBOX=1</code>; record
-the actual flag and binary SHA-256 before sessions). If a later build changes
-the candidate launch surface, pin and document that build and flag before the
-first session; never switch builds mid-comparison.</li>
+workflow, launched with <code>AGENTURM_CLASSIC_HOME</code> and <code>AGENTURM_EVIDENCE_INBOX</code>
+unset (<code>9d65937d</code>). Use only existing baseline controls; add no candidate-only
+hints. For the final comparison, pin both commits and binary SHA-256 hashes
+separately and run identical forms, tasks and wording on both.</li>
+<li><strong>C — pinned candidate:</strong> the frozen remediation candidate
+(<code>ea359cbcd1275ab4830edf629b1535a1ba9ccdc7</code> at the final requalification) with
+its <strong>default decision-first Home</strong> launch surface: <code>AGENTURM_CLASSIC_HOME</code>
+and <code>AGENTURM_EVIDENCE_INBOX</code> unset. Earlier pinned-base candidates used the
+legacy <code>AGENTURM_EVIDENCE_INBOX=1</code> opt-in; record the actual build, default
+launch surface and binary SHA-256 before sessions, and never switch builds
+mid-comparison.</li>
 <li><strong>O — ordinary terminals/tmux:</strong> the participant's ordinary terminal/tmux
 workflow on a disposable, synthetic-only equivalent workspace (plain-text
 synthetic tmux panes/logs prepared for the same fixture forms, with no
