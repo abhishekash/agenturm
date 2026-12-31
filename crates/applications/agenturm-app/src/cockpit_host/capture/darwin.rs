@@ -79,6 +79,9 @@ pub(crate) fn capture() -> Result<HostSample, String> {
         .and_then(|port| cpu_ticks(port.0));
     let (processes, processes_partial) =
         crate::cockpit_host::process::darwin_host_sample().host_sample_fields();
+    let (disk_free_bytes, disk_total_bytes) = disk_usage()
+        .map(|(free, total)| (Some(free), Some(total)))
+        .unwrap_or((None, None));
     let sample = HostSample {
         boot_id,
         hostname: hostname(),
@@ -90,6 +93,8 @@ pub(crate) fn capture() -> Result<HostSample, String> {
         load_15m_milli: load_milli(2),
         memory_total_bytes: total_memory,
         memory_available_bytes: available_memory,
+        disk_free_bytes,
+        disk_total_bytes,
         processes,
         processes_partial,
     };
@@ -97,6 +102,27 @@ pub(crate) fn capture() -> Result<HostSample, String> {
         return Err("Invalid macOS boot identity or host sample".into());
     }
     Ok(sample)
+}
+
+/// Free/total bytes on the sampled root filesystem. Returns None when statfs
+/// cannot report usable values.
+#[allow(clippy::useless_conversion)] // statfs field widths vary by libc/target.
+pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    let path = CString::new("/").ok()?;
+    let mut stats = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is a valid NUL-terminated string and stats is a valid out
+    // pointer for statfs.
+    let result = unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: statfs succeeded and initialized stats.
+    let stats = unsafe { stats.assume_init() };
+    let block = u64::try_from(stats.f_bsize).ok().filter(|size| *size > 0)?;
+    let total = u64::try_from(stats.f_blocks).ok()?.checked_mul(block)?;
+    let free = u64::try_from(stats.f_bavail).ok()?.checked_mul(block)?;
+    (total > 0 && free <= total).then_some((free, total))
 }
 
 fn sysctl_u64(name: &CStr) -> Option<u64> {

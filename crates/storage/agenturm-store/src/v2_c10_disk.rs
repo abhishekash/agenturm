@@ -2415,6 +2415,8 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
                 load_15m_milli: None,
                 memory_total_bytes: None,
                 memory_available_bytes: None,
+                disk_free_bytes: None,
+                disk_total_bytes: None,
                 processes: Vec::new(),
                 processes_partial: false,
             }),

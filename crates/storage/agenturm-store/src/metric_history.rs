@@ -310,10 +310,19 @@ fn catalog(
                        AND d.source_id=series.source_id
                        AND json_extract(d.kind_json, '$.series_id')=series.series_id
                        AND h.sequence<=?1
-                     ORDER BY h.sequence DESC LIMIT 1) AS description
+                     ORDER BY h.sequence DESC LIMIT 1) AS description,
+                   (SELECT l.kind_json
+                      FROM agenturm_observations l
+                      JOIN agenturm_history_batches lb USING (request_id)
+                     WHERE json_extract(l.kind_json, '$.kind')='metric_point'
+                       AND l.source_id=series.source_id
+                       AND json_extract(l.kind_json, '$.series.id')=series.series_id
+                       AND l.observed_at_unix_ns=series.latest_unix_ns
+                       AND lb.sequence<=?1
+                     ORDER BY l.event_id DESC, l.revision DESC LIMIT 1) AS latest_point
               FROM series
         )
-        SELECT source_id, series_id, metadata, latest_unix_ns, description
+        SELECT source_id, series_id, metadata, latest_unix_ns, description, latest_point
           FROM catalog
          WHERE ?6 IS NULL
             OR instr(lower(source_id), lower(?6))>0
@@ -359,11 +368,31 @@ fn catalog(
         {
             return Err(StoreError::Invalid("stored metric description is invalid"));
         }
+        let latest_unix_ns: u64 = row.get(3)?;
+        let latest_point: Option<String> = row.get(5)?;
+        let latest_value = match latest_point {
+            Some(json) => {
+                let ObservationKind::MetricPoint(point) = serde_json::from_str(&json)? else {
+                    return Err(StoreError::Invalid("stored metric latest point is invalid"));
+                };
+                if point.series.id != key.series_id || !point.is_valid_at(latest_unix_ns) {
+                    return Err(StoreError::Invalid("stored metric latest point is invalid"));
+                }
+                Some(
+                    agenturm_kernel::retained_history::MetricLatestValue::from_data_with_flags(
+                        &point.data,
+                        point.flags,
+                    ),
+                )
+            }
+            None => None,
+        };
         entries.push(MetricSeriesEntry {
             key,
             series,
             description,
-            latest_unix_ns: row.get(3)?,
+            latest_unix_ns,
+            latest_value,
         });
     }
     let next = entries
@@ -886,6 +915,15 @@ mod tests {
         assert_eq!(rows[0].key.source_id, source);
         assert_eq!(rows[0].key.series_id, first);
         assert_eq!(rows[0].latest_unix_ns, 3);
+        assert_eq!(
+            rows[0].latest_value,
+            Some(agenturm_kernel::retained_history::MetricLatestValue {
+                number: Some(MetricNumber::Int(-2)),
+                count: None,
+                sum: None,
+                no_recorded_value: false,
+            })
+        );
         let series = rows[0].key.clone();
         let MetricHistoryPage::Series {
             rows, next: None, ..
@@ -980,5 +1018,71 @@ mod tests {
                 .query_metric_history(&exemplar(other), Some(&allowed))
                 .is_err()
         );
+    }
+    #[test]
+    fn catalog_latest_value_tracks_the_latest_point_and_old_payloads_stay_readable() {
+        let mut store = Store::open(":memory:").unwrap();
+        let source = ExtensionId::parse(OPEN).unwrap();
+        let allowed = [source.clone()].into_iter().collect();
+        let first = "0".repeat(64);
+        let second = "1".repeat(64);
+        commit(
+            &mut store,
+            OPEN,
+            None,
+            "first",
+            vec![
+                point(2, &first, 10),
+                point(5, &first, 25),
+                point(3, &second, 7),
+            ],
+        );
+        let query = MetricHistoryQuery::Series {
+            source_id: None,
+            snapshot_id: None,
+            after: None,
+            search: None,
+            limit: 8,
+        };
+        let MetricHistoryPage::Series { rows, .. } =
+            store.query_metric_history(&query, Some(&allowed)).unwrap()
+        else {
+            panic!("metric catalog")
+        };
+        assert_eq!(rows.len(), 2);
+        let first_entry = rows.iter().find(|row| row.key.series_id == first).unwrap();
+        assert_eq!(first_entry.latest_unix_ns, 5);
+        let latest = first_entry.latest_value.as_ref().unwrap();
+        assert_eq!(latest.number, Some(MetricNumber::Int(25)));
+        assert_eq!(latest.count, None);
+        assert_eq!(latest.sum, None);
+        assert!(!latest.no_recorded_value);
+        let second_entry = rows.iter().find(|row| row.key.series_id == second).unwrap();
+        assert_eq!(
+            second_entry.latest_value.as_ref().unwrap().number,
+            Some(MetricNumber::Int(7))
+        );
+
+        // An older writer's series page without latest_value still decodes.
+        let mut value = serde_json::to_value(MetricHistoryPage::Series {
+            snapshot_id: 1.into(),
+            rows,
+            next: None,
+        })
+        .unwrap();
+        for entry in value["rows"].as_array_mut().unwrap() {
+            assert!(
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("latest_value")
+                    .is_some()
+            );
+        }
+        let old: MetricHistoryPage = serde_json::from_value(value).unwrap();
+        let MetricHistoryPage::Series { rows, .. } = old else {
+            panic!("old series page")
+        };
+        assert!(rows.iter().all(|row| row.latest_value.is_none()));
     }
 }
