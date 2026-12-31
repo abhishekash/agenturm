@@ -14,7 +14,7 @@
 use super::*;
 use crate::workbench::{PromptKind, PromptReceiver, WorkAnchor};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DISPLAY_LIFETIME: Duration = Duration::from_secs(25);
 const TAB_COLUMNS: usize = 8;
@@ -47,6 +47,14 @@ impl PromptPresentation {
             hidden_context,
             truncated: false,
         }
+    }
+
+    /// Presentation for a source-verified user prompt whose adapter did not
+    /// supply separate readable metadata. Only complete leading runtime
+    /// context blocks are structurally identified; the original capture is
+    /// always retained verbatim for the original-layout view.
+    pub(crate) fn captured(text: String) -> Self {
+        Self::legacy_envelopes(text)
     }
 
     pub(crate) fn normalized(
@@ -84,6 +92,13 @@ impl PromptPresentation {
     pub(crate) fn title(&self) -> Option<String> {
         title_from(self.readable_text()?)
     }
+}
+
+fn presentation_matches(presentation: &PromptPresentation, query_lower: &str) -> bool {
+    presentation.original().to_lowercase().contains(query_lower)
+        || presentation
+            .readable_text()
+            .is_some_and(|text| text.to_lowercase().contains(query_lower))
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -231,12 +246,35 @@ impl PromptBody {
                 .collect()
         } else {
             let mut rows = Vec::new();
+            let mut fence: Option<(char, usize)> = None;
             for (source, line) in text.split('\n').enumerate() {
-                for wrapped in wrap_line(&display_line(line), width) {
+                let marker = code_fence_marker(line);
+                let rendered = display_line(line);
+                let preserve_code = fence.is_some() || marker.is_some();
+                if let Some((character, length)) = marker {
+                    match fence {
+                        None => fence = Some((character, length)),
+                        Some((open, minimum)) if open == character && length >= minimum => {
+                            fence = None;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if preserve_code {
+                    // Code blocks keep their own line breaks and indentation.
+                    // Long code lines remain available through original layout
+                    // with horizontal panning instead of being reflowed.
                     rows.push(RenderedLine {
-                        text: wrapped,
+                        text: rendered,
                         source,
                     });
+                } else {
+                    for wrapped in wrap_line(&rendered, width) {
+                        rows.push(RenderedLine {
+                            text: wrapped,
+                            source,
+                        });
+                    }
                 }
             }
             rows
@@ -566,7 +604,6 @@ pub(crate) enum PromptStatus {
         older: bool,
     },
     Loaded {
-        loaded: usize,
         retained_cap: Option<usize>,
         earlier_available: bool,
         limited: bool,
@@ -585,10 +622,8 @@ pub(crate) enum PromptStatus {
 impl PromptStatus {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::Loading { older: true } => "Loading earlier requests…".into(),
-            Self::Loading { older: false } => "Loading prompt history…".into(),
+            Self::Loading { .. } => String::new(),
             Self::Loaded {
-                loaded,
                 retained_cap,
                 earlier_available,
                 limited,
@@ -598,11 +633,7 @@ impl PromptStatus {
                 {
                     return format!("Retained window cap {cap} · older history in Work log");
                 }
-                let mut message = format!("{loaded} loaded · oldest first");
-                if *earlier_available {
-                    message.push_str(" · [ at first loads earlier");
-                }
-                message
+                String::new()
             }
             Self::EmptyScope => "No user prompts were captured for this session.".into(),
             Self::CaptureDisabled => "Content capture is disabled for this source.".into(),
@@ -670,6 +701,32 @@ struct PromptChooser {
     highlighted: usize,
 }
 
+/// Temporary body retained only for an exact loaded identity. `generation`
+/// fences cached content across a revocation, source change or capture-policy
+/// change; the request identity adds revision, scope, snapshot and history.
+#[derive(Clone, Debug)]
+struct CachedBody {
+    snapshot_id: Option<ReadSnapshot>,
+    history_identity: Option<String>,
+    capture: PromptCapture,
+    generation: u64,
+    presentation: PromptPresentation,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PromptSearch {
+    active: bool,
+    editing: bool,
+    query: String,
+    /// Matching request keys, newest first.
+    matches: Vec<(String, u32)>,
+    current: usize,
+    previous_selection: Option<usize>,
+    previous_key: Option<(String, u32)>,
+    previous_focus: Option<PromptFocus>,
+    previous_reader: bool,
+}
+
 pub(crate) struct PromptNavigator {
     scope: PromptScope,
     owner_label: Option<String>,
@@ -679,6 +736,9 @@ pub(crate) struct PromptNavigator {
     chooser: PromptChooser,
     reader: Option<PromptScreen>,
     reader_key: Option<(String, u32)>,
+    bodies: BTreeMap<(String, u32), CachedBody>,
+    preview_generation: u64,
+    search: PromptSearch,
     reading: bool,
     read_error: Option<String>,
     direct: bool,
@@ -716,6 +776,9 @@ impl PromptNavigator {
             chooser: PromptChooser::default(),
             reader: None,
             reader_key: None,
+            bodies: BTreeMap::new(),
+            preview_generation: 0,
+            search: PromptSearch::default(),
             reading: false,
             read_error: None,
             direct: false,
@@ -742,7 +805,49 @@ impl PromptNavigator {
     }
 
     pub(crate) fn set_capture(&mut self, capture: PromptCapture) {
-        self.scope.capture = capture;
+        if self.scope.capture != capture {
+            self.scope.capture = capture;
+        }
+        if capture != PromptCapture::Enabled {
+            self.invalidate_previews();
+        }
+    }
+
+    /// Drops every temporary body and bumps the preview generation so a late
+    /// delivery from an earlier authorization cannot paint old content.
+    pub(crate) fn revoke_previews(&mut self) {
+        self.invalidate_previews();
+    }
+
+    fn invalidate_previews(&mut self) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.bodies.clear();
+        self.search = PromptSearch::default();
+        self.reading = false;
+        self.take_reader();
+    }
+
+    fn clear_search(&mut self) {
+        self.search = PromptSearch::default();
+    }
+
+    fn prune_bodies(&mut self) {
+        let requests = &self.requests;
+        let capture = self.scope.capture;
+        let generation = self.preview_generation;
+        self.bodies.retain(|key, body| {
+            capture == PromptCapture::Enabled
+                && body.capture == PromptCapture::Enabled
+                && body.generation == generation
+                && requests.iter().any(|request| {
+                    request.key() == *key
+                        && request.snapshot_id == body.snapshot_id
+                        && request.history_identity == body.history_identity
+                })
+        });
+        if !self.bodies.is_empty() && self.search.active {
+            self.recompute_matches();
+        }
     }
 
     pub(crate) fn focus(&self) -> PromptFocus {
@@ -883,10 +988,12 @@ impl PromptNavigator {
             ));
         }
         self.merge(requests, older);
+        self.prune_bodies();
         if self.requests.is_empty() {
             self.selected = 0;
             self.status = PromptStatus::EmptyScope;
             self.earlier_available = false;
+            self.invalidate_previews();
             return true;
         }
         self.selected = match selected_key.as_ref() {
@@ -915,7 +1022,6 @@ impl PromptNavigator {
         self.limited = meta.limited;
         self.loading_older = false;
         self.status = PromptStatus::Loaded {
-            loaded: self.requests.len(),
             retained_cap: self.retained_cap,
             earlier_available: self.earlier_available,
             limited: self.limited,
@@ -925,12 +1031,14 @@ impl PromptNavigator {
 
     pub(crate) fn deny(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
+        self.invalidate_previews();
         self.status =
             PromptStatus::Denied(public_diagnostic(reason.into(), "Prompt access was denied"));
     }
 
     pub(crate) fn unavailable(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
+        self.invalidate_previews();
         self.status = PromptStatus::Unavailable(public_diagnostic(
             reason.into(),
             "The prompt source is unavailable",
@@ -938,18 +1046,22 @@ impl PromptNavigator {
     }
 
     pub(crate) fn capture_disabled(&mut self) {
+        self.invalidate_previews();
         self.status = PromptStatus::CaptureDisabled;
     }
 
     pub(crate) fn missing_identity(&mut self) {
+        self.invalidate_previews();
         self.status = PromptStatus::MissingIdentity;
     }
 
     pub(crate) fn missing_capture(&mut self) {
+        self.invalidate_previews();
         self.status = PromptStatus::MissingCapture;
     }
 
     pub(crate) fn out_of_scope(&mut self, reason: impl Into<String>) {
+        self.invalidate_previews();
         self.status = PromptStatus::OutOfScope(public_diagnostic(
             reason.into(),
             "The request scope did not match",
@@ -958,6 +1070,7 @@ impl PromptNavigator {
 
     pub(crate) fn stale(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
+        self.invalidate_previews();
         self.status = PromptStatus::Stale(public_diagnostic(
             reason.into(),
             "Reopen Prompts to refresh the source",
@@ -965,6 +1078,7 @@ impl PromptNavigator {
     }
 
     pub(crate) fn fail(&mut self, reason: impl Into<String>) {
+        self.invalidate_previews();
         self.status = PromptStatus::Error(public_diagnostic(
             reason.into(),
             "The reader could not load this page",
@@ -1047,6 +1161,7 @@ impl PromptNavigator {
             return PromptInput::NoRequests;
         };
         let entry = request.entry();
+        self.clear_search();
         // A new request must not keep the previous body (or its identity).
         self.take_reader();
         self.read_error = None;
@@ -1059,9 +1174,13 @@ impl PromptNavigator {
         }
     }
 
-    /// Opens the selected request after a prompt page arrives. Reused pages
-    /// keep an already visible reader instead of issuing the same read again.
+    /// Opens the selected request only when the caller explicitly entered the
+    /// reader (P opens directly, or Enter/Right selected a prompt). Browsing a
+    /// prompt page never issues an implicit read.
     pub(crate) fn open_selected_if_needed(&mut self) -> Option<(PromptEntry, u64)> {
+        if self.focus != PromptFocus::Reader {
+            return None;
+        }
         let key = self.current_key()?;
         if self.reading || self.reader_key.as_ref() == Some(&key) {
             return None;
@@ -1105,6 +1224,12 @@ impl PromptNavigator {
         self.selected = if older { 0 } else { self.requests.len() - 1 };
     }
 
+    fn drop_stale_reader(&mut self) {
+        if self.reader_key != self.current_key() {
+            self.take_reader();
+        }
+    }
+
     fn toggle_original(&mut self) {
         let Some(key) = self.current_key() else {
             return;
@@ -1129,9 +1254,261 @@ impl PromptNavigator {
         self.read(original)
     }
 
+    fn cached_body(&self, request: &PromptRequest) -> Option<&CachedBody> {
+        let body = self.bodies.get(&request.key())?;
+        (self.scope.capture == PromptCapture::Enabled
+            && body.capture == PromptCapture::Enabled
+            && body.generation == self.preview_generation
+            && body.snapshot_id == request.snapshot_id
+            && body.history_identity == request.history_identity
+            && self.in_scope(request))
+        .then_some(body)
+    }
+
+    fn recompute_matches(&mut self) {
+        let query = self.search.query.trim().to_lowercase();
+        let mut matches = Vec::new();
+        if !query.is_empty() {
+            for request in self.requests.iter().rev() {
+                if let Some(body) = self.cached_body(request)
+                    && presentation_matches(&body.presentation, &query)
+                {
+                    matches.push(request.key());
+                }
+            }
+        }
+        self.search.matches = matches;
+        if self.search.current >= self.search.matches.len() {
+            self.search.current = 0;
+        }
+    }
+
+    fn start_search(&mut self) {
+        if self.search.active {
+            self.search.editing = true;
+            return;
+        }
+        self.search = PromptSearch {
+            active: true,
+            editing: true,
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+            previous_selection: self.selected_index(),
+            previous_key: self.current_key(),
+            previous_focus: Some(self.focus),
+            previous_reader: self.reader_key.is_some() && self.reader_key == self.current_key(),
+        };
+    }
+
+    fn open_cached(&mut self, request: &PromptRequest) -> bool {
+        let Some(body) = self.cached_body(request).cloned() else {
+            return false;
+        };
+        let (delivery, receiver) = crate::workbench::prompt_channel(PromptKind::User);
+        drop(delivery);
+        let mut reader =
+            PromptScreen::new_with_presentation(body.presentation, receiver, Instant::now());
+        if self.preferred_original(&request.key()) {
+            reader.set_original(true);
+        }
+        self.take_reader();
+        self.reader = Some(reader);
+        self.reader_key = Some(request.key());
+        self.reading = false;
+        self.read_error = None;
+        self.focus = PromptFocus::Reader;
+        true
+    }
+
+    fn focus_match(&mut self, index: usize) -> PromptInput {
+        let Some(key) = self.search.matches.get(index).cloned() else {
+            return PromptInput::Handled;
+        };
+        let Some(position) = self
+            .requests
+            .iter()
+            .position(|request| request.key() == key)
+        else {
+            self.recompute_matches();
+            return PromptInput::Handled;
+        };
+        self.selected = position;
+        self.search.current = index;
+        let request = self.requests[position].clone();
+        if self.open_cached(&request) {
+            // A loaded body is already authorized for this exact identity.
+        } else {
+            self.notice = Some("That loaded prompt is no longer available.".into());
+        }
+        PromptInput::Handled
+    }
+
+    fn exit_search_restore(&mut self) -> PromptInput {
+        let previous_key = self.search.previous_key.clone();
+        let previous_selection = self.search.previous_selection;
+        let previous_focus = self.search.previous_focus;
+        let previous_reader = self.search.previous_reader;
+        self.search = PromptSearch::default();
+        if let Some(key) = previous_key {
+            if let Some(index) = self
+                .requests
+                .iter()
+                .position(|request| request.key() == key)
+            {
+                self.selected = index;
+            } else if let Some(index) = previous_selection {
+                self.selected = index.min(self.requests.len().saturating_sub(1));
+            }
+        }
+        self.focus = previous_focus.unwrap_or_else(|| self.default_focus());
+        if previous_reader {
+            if let Some(request) = self.selected_request().cloned() {
+                if self.open_cached(&request) {
+                    self.focus = PromptFocus::Reader;
+                } else if self.reader_key != self.current_key() {
+                    self.take_reader();
+                }
+            }
+        } else if self.reader_key != self.current_key() {
+            self.take_reader();
+        }
+        PromptInput::Handled
+    }
+
+    fn search_key(&mut self, code: KeyCode) -> Option<PromptInput> {
+        if !self.search.active {
+            return None;
+        }
+        if self.search.editing {
+            match code {
+                KeyCode::Esc => return Some(self.exit_search_restore()),
+                KeyCode::Enter => {
+                    self.recompute_matches();
+                    self.search.editing = false;
+                    if self.search.matches.is_empty() {
+                        self.notice = Some(
+                            "No loaded prompt matches this search · search only covers prompts already read in this scope."
+                                .into(),
+                        );
+                        return Some(PromptInput::Handled);
+                    }
+                    self.notice = None;
+                    self.search.current = 0;
+                    return Some(self.focus_match(0));
+                }
+                KeyCode::Backspace => {
+                    self.search.query.pop();
+                    self.recompute_matches();
+                    self.search.current = 0;
+                    return Some(PromptInput::Handled);
+                }
+                KeyCode::Char(character) if !character.is_control() => {
+                    self.search.query.push(character);
+                    self.recompute_matches();
+                    self.search.current = 0;
+                    return Some(PromptInput::Handled);
+                }
+                _ => return Some(PromptInput::Handled),
+            }
+        }
+        match code {
+            KeyCode::Esc => Some(self.exit_search_restore()),
+            KeyCode::Enter | KeyCode::Char('n') => {
+                if self.search.matches.is_empty() {
+                    self.recompute_matches();
+                }
+                if self.search.matches.is_empty() {
+                    return Some(PromptInput::Handled);
+                }
+                let next = (self.search.current + 1) % self.search.matches.len();
+                Some(self.focus_match(next))
+            }
+            KeyCode::Char('N') => {
+                if self.search.matches.is_empty() {
+                    return Some(PromptInput::Handled);
+                }
+                let previous = if self.search.current == 0 {
+                    self.search.matches.len() - 1
+                } else {
+                    self.search.current - 1
+                };
+                Some(self.focus_match(previous))
+            }
+            KeyCode::Char('/') => {
+                self.search.editing = true;
+                Some(PromptInput::Handled)
+            }
+            _ => {
+                // Leaving search by another action clears the transient query
+                // while keeping the current selection.
+                self.clear_search();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn search_editing(&self) -> bool {
+        self.search.active && self.search.editing
+    }
+
+    pub(crate) fn search_active(&self) -> bool {
+        self.search.active
+    }
+
+    pub(crate) fn search_scope_label(&self) -> String {
+        match (&self.scope.worker, &self.scope.turn) {
+            (Some(_), Some(_)) => "worker turn scope".into(),
+            (Some(_), None) => "worker scope".into(),
+            (None, Some(_)) => "selected turn".into(),
+            (None, None) => "this session".into(),
+        }
+    }
+
+    pub(crate) fn search_status_line(&self) -> Option<String> {
+        if !self.search.active {
+            return None;
+        }
+        let scope = self.search_scope_label();
+        if self.search.editing {
+            return Some(format!(
+                "Search loaded prompts · {scope} · /{}_ · Enter search · Esc cancel",
+                self.search.query
+            ));
+        }
+        let count = self.search.matches.len();
+        if count == 0 {
+            return Some(format!("No loaded prompt matches · {scope} · Esc clear"));
+        }
+        Some(format!(
+            "Search loaded prompts · {scope} · /{} · {}/{} · n/N next/previous · Esc clear",
+            self.search.query,
+            self.search.current.min(count - 1) + 1,
+            count
+        ))
+    }
+
     /// Routes one key while the prompt navigator, chooser or reader owns focus.
     /// The shell must not send this key to the history-page actions.
     pub(crate) fn key(&mut self, code: KeyCode) -> PromptInput {
+        if self.search.editing {
+            return self.search_key(code).unwrap_or(PromptInput::Handled);
+        }
+        if self.search.active
+            && let Some(input) = self.search_key(code)
+        {
+            return input;
+        }
+        if code == KeyCode::Char('/')
+            && !self.chooser.open
+            && matches!(
+                self.focus,
+                PromptFocus::Navigator | PromptFocus::Reader | PromptFocus::Chooser
+            )
+        {
+            self.start_search();
+            return PromptInput::Handled;
+        }
         if code == KeyCode::Char('[')
             && self.selected == 0
             && self.earlier_available
@@ -1200,58 +1577,43 @@ impl PromptNavigator {
             PromptFocus::Chooser => self.chooser_key(code),
             PromptFocus::Navigator => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    if self.step(true) {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.step(true);
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if self.step(false) {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.step(false);
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Home => {
-                    let previous = self.selected;
                     self.select_edge(true);
-                    if self.selected != previous {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::End => {
-                    let previous = self.selected;
                     self.select_edge(false);
-                    if self.selected != previous {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Enter | KeyCode::Right => self.read(
                     self.current_key()
                         .is_some_and(|key| self.preferred_original(&key)),
                 ),
                 KeyCode::Char('[') => {
-                    if self.step(true) {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.step(true);
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char(']') => {
-                    if self.step(false) {
-                        self.reopen()
-                    } else {
-                        PromptInput::Handled
-                    }
+                    self.step(false);
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char('l') => {
                     self.select_edge(false);
-                    self.reopen()
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char('z') => {
                     self.toggle_original();
@@ -1314,10 +1676,12 @@ impl PromptNavigator {
                 }
                 KeyCode::Home => {
                     self.select_edge(true);
+                    self.drop_stale_reader();
                     PromptInput::Handled
                 }
                 KeyCode::End => {
                     self.select_edge(false);
+                    self.drop_stale_reader();
                     PromptInput::Handled
                 }
                 KeyCode::Enter | KeyCode::Right => self.read(
@@ -1326,15 +1690,18 @@ impl PromptNavigator {
                 ),
                 KeyCode::Char('[') => {
                     self.step(true);
-                    self.reopen()
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char(']') => {
                     self.step(false);
-                    self.reopen()
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char('l') => {
                     self.select_edge(false);
-                    self.reopen()
+                    self.drop_stale_reader();
+                    PromptInput::Handled
                 }
                 KeyCode::Char('z') => {
                     self.toggle_original();
@@ -1375,6 +1742,7 @@ impl PromptNavigator {
     }
 
     pub(crate) fn fail_read(&mut self, reason: String) {
+        self.invalidate_previews();
         self.reading = false;
         self.read_error = Some(public_diagnostic(
             reason,
@@ -1399,6 +1767,7 @@ impl PromptNavigator {
     }
 
     pub(crate) fn close_reader(&mut self) -> Option<PromptScreen> {
+        self.clear_search();
         let reader = self.take_reader();
         self.focus = self.default_focus();
         reader
@@ -1417,7 +1786,7 @@ impl PromptNavigator {
         self.accept_reader_presentation(
             epoch,
             key,
-            PromptPresentation::normalized(text, None, 0, false),
+            PromptPresentation::captured(text),
             receiver,
             now,
         )
@@ -1435,11 +1804,36 @@ impl PromptNavigator {
             self.notice = Some("Discarded a late prompt delivery for a closed reader.".into());
             return PromptAccepted::Late(PromptLate::Superseded);
         }
-        if self.current_key().as_ref() != Some(&key) {
+        if self.scope.capture != PromptCapture::Enabled {
+            self.notice =
+                Some("Discarded a prompt delivery without enabled content capture.".into());
+            return PromptAccepted::Late(PromptLate::OutOfScope);
+        }
+        let Some(request) = self
+            .requests
+            .iter()
+            .find(|request| request.key() == key)
+            .cloned()
+        else {
+            self.notice =
+                Some("Discarded a prompt delivery that is outside the selected request.".into());
+            return PromptAccepted::Late(PromptLate::OutOfScope);
+        };
+        if self.current_key().as_ref() != Some(&key) || !self.in_scope(&request) {
             self.notice =
                 Some("Discarded a prompt delivery that is outside the selected request.".into());
             return PromptAccepted::Late(PromptLate::OutOfScope);
         }
+        self.bodies.insert(
+            key.clone(),
+            CachedBody {
+                snapshot_id: request.snapshot_id,
+                history_identity: request.history_identity.clone(),
+                capture: self.scope.capture,
+                generation: self.preview_generation,
+                presentation: presentation.clone(),
+            },
+        );
         let original = self.preferred_original(&key) || presentation.readable_text().is_none();
         if original {
             self.original.insert(key.clone());
@@ -1455,7 +1849,7 @@ impl PromptNavigator {
 
     /// Leaves the Prompts section. A late delivery after this call is discarded.
     pub(crate) fn back(&mut self) -> PromptInput {
-        self.take_reader();
+        self.invalidate_previews();
         self.chooser.open = false;
         self.focus = self.default_focus();
         PromptInput::Back
@@ -1478,17 +1872,17 @@ impl PromptNavigator {
                     .as_ref()
                     .is_some_and(|reader| reader.body.original && reader.body.max_column > 0) =>
             {
-                "←→ Pan · ↑↓ Scroll · [ ] Previous/next prompt · Esc Back"
+                "←→ Pan · ↑↓ Scroll · [ ] Previous/next · / Search · z Original · Esc Back"
             }
             PromptFocus::Reader => {
-                "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next prompt · z Original · Esc Back"
+                "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next · z Original · / Search · Esc Back"
             }
             PromptFocus::Chooser if self.chooser.open => {
                 "↑↓ Choose · Home/End · Enter/Space Confirm · Esc Cancel"
             }
-            PromptFocus::Chooser => "↑↓ Choose · Enter Read · Esc Back",
+            PromptFocus::Chooser => "↑↓ Choose · Enter Read · / Search · Esc Back",
             PromptFocus::Navigator => {
-                "↑↓ Read · Enter/→ Read · Home/End · [ ] Previous/next · l Latest · Esc Back"
+                "↑↓ Choose · Enter/→ Read · Home/End · [ ] Previous/next · l Latest · / Search · Esc Back"
             }
         }
         .to_owned();
@@ -1509,10 +1903,10 @@ impl PromptNavigator {
             {
                 "←→ Pan · ↑↓ Scroll · [ ] Prompts · Esc Back"
             }
-            PromptFocus::Reader => "↑↓ Scroll · [ ] Previous/next · z Original · Esc Back",
+            PromptFocus::Reader => "↑↓ Scroll · [ ] Prev/next · z Mode · / Search · Esc Back",
             PromptFocus::Chooser if self.chooser.open => "↑↓ · Enter Read · Esc Cancel",
             PromptFocus::Chooser => "↑↓ Choose · Enter Read · Esc Back",
-            PromptFocus::Navigator => "↑↓ Read · Enter Read · Esc Back",
+            PromptFocus::Navigator => "↑↓ Choose · Enter Read · Esc Back",
         }
         .to_owned();
         self.append_retry_hint(&mut hints);
@@ -1588,8 +1982,11 @@ impl PromptNavigator {
         } else {
             self.draw_compact(frame, body);
         }
+        let status_text = self
+            .search_status_line()
+            .unwrap_or_else(|| self.status_line());
         frame.render_widget(
-            Paragraph::new(roster_cell(&self.status_line(), status.width)).style(theme::muted()),
+            Paragraph::new(roster_cell(&status_text, status.width)).style(theme::muted()),
             status,
         );
         if !self.wide && self.chooser.open {
@@ -1608,9 +2005,7 @@ impl PromptNavigator {
     fn draw_empty(&self, frame: &mut Frame, area: Rect) {
         let mut lines = vec![Line::styled(self.empty_label(), heading_style())];
         match &self.status {
-            PromptStatus::Loading { .. } => {
-                lines.push(Line::from("Reading prompt history from the local source…"));
-            }
+            PromptStatus::Loading { .. } => {}
             PromptStatus::CaptureDisabled => {
                 lines.push(Line::from("Content capture is disabled for this source."));
                 lines.push(Line::styled(
@@ -1663,11 +2058,7 @@ impl PromptNavigator {
     }
 
     fn draw_index(&mut self, frame: &mut Frame, area: Rect) {
-        let title = if self.requests.is_empty() {
-            "Requests".to_owned()
-        } else {
-            "Requests · oldest first".to_owned()
-        };
+        let title = "Requests".to_owned();
         let block = panel(title);
         let inner = block.inner(area);
         let height = usize::from(inner.height);
@@ -1706,7 +2097,7 @@ impl PromptNavigator {
                 "·"
             };
             let text = roster_cell(
-                &format!("{marker}{:02} {}", index + 1, request.label()),
+                &format!("{marker} {}", request.label()),
                 u16::try_from(width).unwrap_or(u16::MAX),
             );
             let line = Line::from(text);
@@ -1737,11 +2128,7 @@ impl PromptNavigator {
 
     fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
         self.pointer_reader = area;
-        let title = if self.requests.is_empty() {
-            "Prompt".to_owned()
-        } else {
-            format!("Prompt {} of {}", self.selected + 1, self.requests.len())
-        };
+        let title = "Prompt".to_owned();
         if self.reader.is_some()
             && self.reader_key == self.current_key()
             && let Some(reader) = &mut self.reader
@@ -1796,7 +2183,7 @@ impl PromptNavigator {
         let [chooser, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         let text = if self.requests.is_empty() {
-            format!("Request 0 of 0 · {}", self.empty_label())
+            format!("Request · {}", self.empty_label())
         } else {
             let highlighted = if self.chooser.open {
                 self.chooser.highlighted
@@ -1804,12 +2191,7 @@ impl PromptNavigator {
                 self.selected
             };
             let marker = if self.chooser.open { "▴" } else { "▾" };
-            format!(
-                "Request {} of {}  ·  {}  {marker}",
-                highlighted + 1,
-                self.requests.len(),
-                self.requests[highlighted].label()
-            )
+            format!("Request · {}  {marker}", self.requests[highlighted].label())
         };
         let mut line = Line::from(roster_cell(&text, chooser.width));
         if self.focus == PromptFocus::Chooser {
@@ -1821,25 +2203,25 @@ impl PromptNavigator {
     }
 
     fn draw_chooser(&mut self, frame: &mut Frame, area: Rect) {
-        let rows = self.requests.len().min(10);
-        if rows == 0 {
+        if self.requests.is_empty() || area.height < 4 {
             return;
         }
+        let max_popup_height = area.height.saturating_sub(1);
+        let max_rows = usize::from(max_popup_height.saturating_sub(2)).clamp(1, 10);
+        let rows = self.requests.len().min(max_rows);
         let width = area.width.saturating_sub(2).clamp(20, 78);
-        let height = u16::try_from(rows + 2)
-            .unwrap_or(u16::MAX)
-            .min(area.height.saturating_sub(1))
-            .max(3);
+        let height = u16::try_from(rows + 2).unwrap_or(u16::MAX);
         let popup = centered(area, width, height);
         crate::components::open_overlay(frame, area, popup);
-        let items = self.requests.iter().enumerate().map(|(index, request)| {
+        let items = self.requests.iter().map(|request| {
             ListItem::new(roster_cell(
-                &format!("{:02} {}", index + 1, request.label()),
+                request.label().as_str(),
                 width.saturating_sub(4),
             ))
         });
         let mut state = ListState::default().with_selected(Some(self.chooser.highlighted));
-        // Keep the highlighted choice visible when the retained list is long.
+        // Keep the highlighted choice visible using the actual rendered row
+        // count after a resize, not the unconstrained 10-row popup.
         *state.offset_mut() = self.chooser.highlighted.saturating_sub(rows - 1);
         frame.render_stateful_widget(
             List::new(items)
@@ -1941,6 +2323,13 @@ fn remove_context(text: &str) -> Option<&str> {
         return None;
     }
     Some(tail)
+}
+
+fn code_fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let character = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let length = trimmed.chars().take_while(|c| *c == character).count();
+    (length >= 3).then_some((character, length))
 }
 
 fn display_line(line: &str) -> String {
@@ -2134,9 +2523,13 @@ mod tests {
         navigator.set_layout(120);
         assert_eq!(navigator.focus(), PromptFocus::Navigator);
         assert_eq!(navigator.selected_ordinal(), Some(5));
+        // Browsing the index alone never reads a body.
+        assert!(navigator.open_selected_if_needed().is_none());
+        // Explicit P opens the reader directly on the latest selected prompt.
+        navigator.open_direct();
         let (entry, epoch) = navigator
             .open_selected_if_needed()
-            .expect("the newest selected prompt opens automatically");
+            .expect("P opens the newest selected prompt");
         assert_eq!(entry.event_id, "event-5");
         assert_eq!(navigator.focus(), PromptFocus::Reader);
         assert!(navigator.read_pending());
@@ -2149,8 +2542,8 @@ mod tests {
             PromptAccepted::Accepted
         );
         let framed = draw(&mut navigator, 120, 32);
-        assert!(framed.contains("Prompt 5 of 5"));
         assert!(framed.contains("Visible line 0"));
+        assert!(!framed.contains("Prompt 5 of 5"));
         assert!(!framed.contains("Source  "));
         assert!(!framed.contains("Enter or Right reads"));
 
@@ -2162,7 +2555,7 @@ mod tests {
         assert_eq!(navigator.selected_ordinal(), before);
         let framed = draw(&mut navigator, 120, 32);
         assert!(navigator.reader().unwrap().first_visible_line().is_some());
-        assert!(framed.contains("Prompt 5 of 5"));
+        assert!(!framed.contains("Prompt 5 of 5"));
 
         let PromptInput::Read { entry, epoch, .. } = navigator.key(KeyCode::Char('[')) else {
             panic!("previous prompt opens directly");
@@ -2182,27 +2575,37 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_prompt_from_the_index_opens_its_text_immediately() {
+    fn choosing_a_prompt_from_the_index_reads_on_enter_without_browsing_bodies() {
         let mut navigator = loaded((1..=3).map(request).collect()).0;
         navigator.set_layout(120);
-        let (entry, epoch) = navigator
-            .open_selected_if_needed()
-            .expect("the latest prompt opens on entry");
+        assert!(navigator.open_selected_if_needed().is_none());
+        let PromptInput::Read { entry, epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("Enter reads the selected prompt");
+        };
         assert_eq!(entry.event_id, "event-3");
         assert_eq!(
             delivered(&mut navigator, epoch, "Latest prompt".into()),
             PromptAccepted::Accepted
         );
+        assert!(draw(&mut navigator, 120, 32).contains("Latest prompt"));
 
         assert!(matches!(
             navigator.key(KeyCode::Left),
             PromptInput::ReaderClosed
         ));
-        let PromptInput::Read { entry, .. } = navigator.key(KeyCode::Up) else {
-            panic!("selecting an index row opens that prompt immediately");
+        // Arrow browsing changes selection only; it neither issues a read nor
+        // paints any body text.
+        assert!(matches!(navigator.key(KeyCode::Up), PromptInput::Handled));
+        assert_eq!(navigator.selected_ordinal(), Some(2));
+        assert!(!navigator.read_pending());
+        assert!(!navigator.reader_open());
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("Enter to read this prompt."));
+        assert!(!framed.contains("Latest prompt"));
+        let PromptInput::Read { entry, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("Enter reads the newly selected prompt");
         };
         assert_eq!(entry.event_id, "event-2");
-        assert_eq!(navigator.selected_ordinal(), Some(2));
     }
 
     #[test]
@@ -2211,8 +2614,10 @@ mod tests {
         navigator.set_layout(80);
         assert_eq!(navigator.focus(), PromptFocus::Chooser);
         assert_eq!(navigator.selected_ordinal(), Some(5));
+        let selected_label = navigator.requests()[4].label();
         let framed = draw(&mut navigator, 80, 24);
-        assert!(framed.contains("Request 5 of 5"));
+        assert!(framed.contains(&format!("Request · {selected_label}")));
+        assert!(!framed.contains("5 of 5"));
 
         // Space opens the chooser, Enter confirms the unchanged value.
         assert!(matches!(
@@ -2232,7 +2637,7 @@ mod tests {
             PromptAccepted::Accepted
         );
         let framed = draw(&mut navigator, 60, 18);
-        assert!(framed.contains("Request 5 of 5"));
+        assert!(framed.contains(&format!("Request · {selected_label}")));
         assert_eq!(navigator.focus(), PromptFocus::Reader);
 
         // A focused reader stays a reader across the breakpoint.
@@ -2244,17 +2649,19 @@ mod tests {
         assert_eq!(navigator.focus(), PromptFocus::Chooser);
         assert_eq!(navigator.selected_ordinal(), Some(5));
 
-        // Space opens; each compact choice stays a single line.
+        // Space opens; each compact choice stays a single line, without
+        // duplicate ordinals or loaded totals.
         navigator.key(KeyCode::Char(' '));
         assert!(navigator.chooser_open());
         let framed = draw(&mut navigator, 60, 18);
-        for index in 1..=5 {
+        for request in navigator.requests() {
             assert!(
-                framed.contains(&format!("Fixture request {index}")),
-                "compact chooser must show request {index}"
+                framed.contains(&request.label()),
+                "compact chooser must show every visible request time"
             );
         }
-        assert!(framed.contains("Request 5 of 5"));
+        assert!(!framed.contains("Request 5 of 5"));
+        assert!(!framed.contains(" 01 "));
         navigator.key(KeyCode::Up);
         assert_eq!(navigator.highlighted(), 3);
         navigator.key(KeyCode::Esc);
@@ -2311,7 +2718,9 @@ mod tests {
     #[test]
     fn panning_back_in_a_long_original_does_not_close_the_prompt() {
         let mut nav = loaded(vec![request(1)]).0;
-        let (_, epoch) = nav.open_selected_if_needed().unwrap();
+        let PromptInput::Read { epoch, .. } = nav.key(KeyCode::Enter) else {
+            panic!("Enter reads");
+        };
         delivered(&mut nav, epoch, "wide text ".repeat(20));
         nav.key(KeyCode::Char('z'));
         draw(&mut nav, 60, 18);
@@ -2327,8 +2736,10 @@ mod tests {
         let mut nav = loaded((1..=100).map(request).collect()).0;
         nav.set_layout(60);
         nav.key(KeyCode::Char(' '));
+        let label = nav.requests()[99].label();
         let cells = draw(&mut nav, 60, 18);
-        assert!(cells.contains("› 100 Fixture request 100"), "{cells}");
+        assert!(cells.contains(&label), "{cells}");
+        assert!(!cells.contains("› 100 "), "{cells}");
         assert!(
             matches!(nav.key(KeyCode::Enter), PromptInput::Read {entry, ..} if entry.event_id == "event-100")
         );
@@ -2822,6 +3233,620 @@ mod tests {
         assert!(!before.contains("Original layout"));
         prompt.key(KeyCode::Char('z'));
         assert_eq!(draw_prompt(&mut terminal, &mut prompt), before);
+    }
+
+    #[test]
+    fn index_rows_show_one_time_or_preview_and_no_ordinals_loaded_counts_or_implicit_reads() {
+        let entries = (1..=12)
+            .map(|index| {
+                let mut entry = request(index);
+                entry.title = None;
+                entry
+            })
+            .collect::<Vec<_>>();
+        let labels = entries.iter().map(PromptRequest::label).collect::<Vec<_>>();
+        let mut navigator = loaded(entries).0;
+        navigator.set_layout(120);
+        assert_eq!(navigator.selected_ordinal(), Some(12));
+        assert_eq!(navigator.status_line(), "");
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("Requests"));
+        assert!(!framed.contains("oldest first"));
+        assert!(!framed.contains("loaded ·"));
+        assert!(!framed.contains(" 01 "));
+        assert!(!framed.contains("Prompt 12"));
+        assert!(framed.contains(&labels[11]));
+        assert!(framed.contains("Enter to read this prompt."));
+        assert!(navigator.open_selected_if_needed().is_none());
+
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Char('['),
+            KeyCode::Char(']'),
+            KeyCode::Char('l'),
+        ] {
+            assert!(matches!(navigator.key(code), PromptInput::Handled));
+            assert!(!navigator.reader_open());
+            assert!(!navigator.read_pending());
+        }
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("Enter to read this prompt."));
+        assert!(!framed.contains("Prompt 12"));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-12");
+    }
+
+    #[test]
+    fn row_11_and_last_row_stay_visible_in_the_index_and_chooser_after_resize() {
+        let entries = (1..=20)
+            .map(|index| {
+                let mut entry = request(index);
+                entry.title = None;
+                entry
+            })
+            .collect::<Vec<_>>();
+        let labels = entries.iter().map(PromptRequest::label).collect::<Vec<_>>();
+        let mut navigator = loaded(entries.clone()).0;
+        navigator.set_layout(120);
+        navigator.key(KeyCode::Home);
+        for _ in 0..10 {
+            navigator.key(KeyCode::Down);
+        }
+        assert_eq!(navigator.selected_ordinal(), Some(11));
+        for (width, height) in [(120, 32), (120, 12), (120, 20), (80, 24)] {
+            let framed = draw(&mut navigator, width, height);
+            if width >= WIDE_PROMPTS_COLUMNS {
+                assert!(
+                    framed.contains(&labels[10]),
+                    "row 11 must remain visible at {width}x{height}\n{framed}"
+                );
+            }
+        }
+        navigator.set_layout(120);
+        navigator.key(KeyCode::End);
+        assert_eq!(navigator.selected_ordinal(), Some(20));
+        for (width, height) in [(120, 32), (120, 12), (80, 24)] {
+            let framed = draw(&mut navigator, width, height);
+            if width >= WIDE_PROMPTS_COLUMNS {
+                assert!(
+                    framed.contains(&labels[19]),
+                    "last row must remain visible at {width}x{height}\n{framed}"
+                );
+            }
+        }
+
+        let mut compact = loaded(entries).0;
+        compact.set_layout(60);
+        compact.key(KeyCode::Char(' '));
+        assert!(compact.chooser_open());
+        compact.key(KeyCode::Home);
+        for _ in 0..10 {
+            compact.key(KeyCode::Down);
+        }
+        assert_eq!(compact.highlighted(), 10);
+        for (width, height) in [(60, 24), (60, 18), (60, 12)] {
+            let framed = draw(&mut compact, width, height);
+            assert!(
+                framed.contains(&labels[10]),
+                "row 11 must remain visible in the chooser at {width}x{height}\n{framed}"
+            );
+        }
+        compact.key(KeyCode::End);
+        assert_eq!(compact.highlighted(), 19);
+        for (width, height) in [(60, 12), (60, 18), (60, 24)] {
+            let framed = draw(&mut compact, width, height);
+            assert!(
+                framed.contains(&labels[19]),
+                "last row must remain visible in the chooser at {width}x{height}\n{framed}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_reader_wraps_prose_preserves_code_and_round_trips_original() {
+        let raw = concat!(
+            "<environment_context>SYNTHETIC_CONTEXT_BLOCK</environment_context>\n",
+            "Build a careful response with enough words that it wraps across the narrow reading column without touching the fenced code below.\n",
+            "```rust\n",
+            "    let literal = \"<environment_context>literal wrapper-like prose</environment_context>\";\n",
+            "    let unicode = \"界 e\u{301} café 🚀\";\n",
+            "```\n",
+            "Literal mid-prose <system-reminder>stays visible</system-reminder>  \n",
+            "Trailing\tindentation\tkept.",
+        )
+        .to_owned();
+        let presentation = PromptPresentation::captured(raw.clone());
+        assert_eq!(presentation.original(), raw);
+        assert_eq!(presentation.hidden_context(), 1);
+        let (_delivery, receiver) = prompt_channel(PromptKind::User);
+        let mut prompt =
+            PromptScreen::new_with_presentation(presentation, receiver, Instant::now());
+        assert!(!prompt.original());
+        let readable = draw_prompt(
+            &mut Terminal::new(TestBackend::new(100, 30)).unwrap(),
+            &mut prompt,
+        );
+        assert!(readable.contains("1 runtime context block hidden"));
+        assert!(!readable.contains("SYNTHETIC_CONTEXT_BLOCK"));
+        assert!(readable.contains("    let literal = \"<environment_context>literal wrapper-like prose</environment_context>\";"));
+        assert!(readable.contains("let unicode"));
+        assert!(
+            prompt
+                .body
+                .lines
+                .iter()
+                .any(|line| line.text == "    let unicode = \"界 e\u{301} café 🚀\";")
+        );
+        assert!(readable.contains("<system-reminder>stays visible</system-reminder>"));
+        assert!(!readable.contains("Readable form unavailable"));
+
+        let body = &prompt.body;
+        let code_rows = body
+            .lines
+            .iter()
+            .filter(|line| line.text.contains("literal wrapper-like prose"))
+            .collect::<Vec<_>>();
+        assert_eq!(code_rows.len(), 1, "code must not be reflowed");
+        assert!(code_rows[0].text.starts_with("    let literal"));
+        let prose_rows = body.lines.iter().filter(|line| line.source == 0).count();
+        assert!(prose_rows > 1, "prose must wrap");
+        let readable_lines = body
+            .lines
+            .iter()
+            .map(|line| (line.text.clone(), line.source))
+            .collect::<Vec<_>>();
+
+        prompt.key(KeyCode::Char('z'));
+        assert!(prompt.original());
+        let original = draw_prompt(
+            &mut Terminal::new(TestBackend::new(100, 30)).unwrap(),
+            &mut prompt,
+        );
+        assert!(original.contains("original layout"));
+        assert!(original.contains("SYNTHETIC_CONTEXT_BLOCK"));
+        assert!(original.contains("    let literal = \"<environment_context>literal wrapper-like prose</environment_context>\";"));
+        assert!(original.contains("<system-reminder>stays visible</system-reminder>"));
+        assert_eq!(prompt.body.presentation.original(), raw);
+        prompt.key(KeyCode::Char('z'));
+        assert!(!prompt.original());
+        let _ = draw_prompt(
+            &mut Terminal::new(TestBackend::new(100, 30)).unwrap(),
+            &mut prompt,
+        );
+        assert_eq!(
+            prompt
+                .body
+                .lines
+                .iter()
+                .map(|line| (line.text.clone(), line.source))
+                .collect::<Vec<_>>(),
+            readable_lines,
+            "toggling modes must round-trip without mutating the wrap layout"
+        );
+        assert_eq!(prompt.body.presentation.original(), raw);
+    }
+
+    #[test]
+    fn live_reader_delivery_uses_structural_readable_presentation() {
+        let mut navigator = loaded(vec![request(1)]).0;
+        navigator.set_layout(120);
+        let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("Enter reads");
+        };
+        let key = navigator.current_key().unwrap();
+        let (_delivery, receiver) = prompt_channel(PromptKind::User);
+        let text = "<environment_context>EXACT CONTEXT</environment_context>\nRead this request.";
+        assert_eq!(
+            navigator.accept_reader(epoch, key, text.into(), receiver, Instant::now()),
+            PromptAccepted::Accepted
+        );
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("Read this request."));
+        assert!(!framed.contains("Readable form unavailable"));
+        assert!(!framed.contains("EXACT CONTEXT"));
+        let reader = navigator.reader_ref().unwrap();
+        assert!(!reader.original());
+        assert_eq!(reader.hidden_context(), 1);
+        navigator.key(KeyCode::Char('z'));
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("EXACT CONTEXT"));
+        assert_eq!(
+            navigator.reader_ref().unwrap().body.presentation.original(),
+            text
+        );
+    }
+
+    #[test]
+    fn denied_read_stays_private_and_does_not_leave_searchable_or_painted_content() {
+        let mut navigator = loaded((1..=3).map(request).collect()).0;
+        navigator.set_layout(120);
+        let PromptInput::Read { entry, epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("read selected");
+        };
+        assert_eq!(entry.event_id, "event-3");
+        let delivered_ok = delivered(&mut navigator, epoch, "PRIVATE_ALPHA_SENTINEL alpha".into());
+        assert_eq!(delivered_ok, PromptAccepted::Accepted);
+        assert!(draw(&mut navigator, 120, 32).contains("PRIVATE_ALPHA_SENTINEL"));
+        navigator.close_reader();
+        assert!(matches!(navigator.key(KeyCode::Up), PromptInput::Handled));
+        let PromptInput::Read {
+            epoch: denied_epoch,
+            ..
+        } = navigator.key(KeyCode::Enter)
+        else {
+            panic!("read selected");
+        };
+        navigator.fail_read("denied source".into());
+        assert!(!navigator.reader_open());
+        assert!(navigator.read_pending() == false);
+        assert!(navigator.bodies.is_empty());
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("denied source"));
+        assert!(!framed.contains("PRIVATE_ALPHA_SENTINEL"));
+        // A late delivery from the superseded epoch cannot paint a body.
+        assert_eq!(
+            delivered(&mut navigator, denied_epoch, "LATE_DENIED_BODY".into()),
+            PromptAccepted::Late(PromptLate::Superseded)
+        );
+        assert!(!draw(&mut navigator, 120, 32).contains("LATE_DENIED_BODY"));
+        // Search only finds loaded authorized bodies; the denied/old body is
+        // never searchable.
+        navigator.key(KeyCode::Char('/'));
+        for character in "alpha".chars() {
+            navigator.key(KeyCode::Char(character));
+        }
+        navigator.key(KeyCode::Enter);
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("No loaded prompt matches"));
+        assert!(!framed.contains("PRIVATE_ALPHA_SENTINEL"));
+    }
+
+    #[test]
+    fn search_only_loaded_authorized_bodies_tracks_scope_and_escape_restores_previous_prompt() {
+        let mut navigator = loaded((1..=3).map(request).collect()).0;
+        navigator.set_layout(120);
+        // Read request 2 and 3 explicitly; request 1 is never loaded.
+        assert!(matches!(
+            navigator.key(KeyCode::Enter),
+            PromptInput::Read { .. }
+        ));
+        navigator.close_reader();
+        let _ = navigator.open_selected_if_needed();
+        let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("read selected");
+        };
+        assert_eq!(
+            delivered(&mut navigator, epoch, "PRIVATE_NEEDLE beta".into()),
+            PromptAccepted::Accepted
+        );
+        // Keep request 2 as previous while Reader is focused? Close and select
+        // request 2, read it, then start search from its reader.
+        navigator.close_reader();
+        assert!(matches!(navigator.key(KeyCode::Up), PromptInput::Handled));
+        let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("read selected");
+        };
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        assert_eq!(
+            delivered(&mut navigator, epoch, "alpha NEEDLE alpha".into()),
+            PromptAccepted::Accepted
+        );
+        assert!(matches!(
+            navigator.key(KeyCode::Char('/')),
+            PromptInput::Handled
+        ));
+        assert!(navigator.search_editing());
+        let edit_line = draw(&mut navigator, 120, 32);
+        assert!(edit_line.contains("Search loaded prompts · this session"));
+        assert!(edit_line.contains("/_"));
+        for character in "needle".chars() {
+            assert!(matches!(
+                navigator.key(KeyCode::Char(character)),
+                PromptInput::Handled
+            ));
+            assert!(!navigator.read_pending());
+        }
+        let line = draw(&mut navigator, 120, 32);
+        assert!(line.contains("/needle_"));
+        let entered = navigator.key(KeyCode::Enter);
+        assert!(matches!(entered, PromptInput::Handled));
+        assert!(navigator.search_active());
+        assert!(!navigator.search_editing());
+        // Matches iterate newest first: event-3 is the first match, loaded
+        // from the authoritative body cache without issuing another Read.
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-3");
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("PRIVATE_NEEDLE beta"));
+        assert!(framed.contains("1/2"));
+        assert!(!framed.contains("alpha NEEDLE alpha"));
+        let next = navigator.key(KeyCode::Char('n'));
+        assert!(matches!(next, PromptInput::Handled));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("alpha NEEDLE alpha"));
+        assert!(framed.contains("2/2"));
+        let previous = navigator.key(KeyCode::Char('N'));
+        assert!(matches!(previous, PromptInput::Handled));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-3");
+        // Escape restores the previous prompt and clears the transient query.
+        assert!(matches!(navigator.key(KeyCode::Esc), PromptInput::Handled));
+        assert!(!navigator.search_active());
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        let restored = draw(&mut navigator, 120, 32);
+        assert_eq!(
+            navigator.reader_ref().unwrap().first_visible_line(),
+            Some("alpha NEEDLE alpha")
+        );
+        assert!(restored.contains("alpha NEEDLE alpha"));
+        assert!(!restored.contains("Search loaded prompts"));
+        // Re-entering search starts with a cleared query.
+        navigator.key(KeyCode::Char('/'));
+        assert!(draw(&mut navigator, 120, 32).contains("/_"));
+
+        // Explicit scope follows worker/turn scope.
+        let mut worker_scope = scope();
+        worker_scope.worker = Some("worker-a".into());
+        worker_scope.turn = Some("turn-1".into());
+        let mut worker = PromptNavigator::new(worker_scope);
+        let token = worker.begin_load();
+        let mut entry = request(1);
+        entry.anchor.worker = Some("worker-a".into());
+        entry.anchor.turn = Some("turn-1".into());
+        assert!(worker.accept_page(token, vec![entry], PromptPageMeta::default()));
+        worker.set_layout(120);
+        worker.key(KeyCode::Char('/'));
+        let line = draw(&mut worker, 120, 32);
+        assert!(line.contains("worker turn scope"));
+    }
+
+    #[test]
+    fn revocation_or_capture_change_invalidates_temporary_bodies_across_a_b_a() {
+        let mut navigator = loaded((1..=3).map(request).collect()).0;
+        navigator.set_layout(120);
+        // A = event-1 body loaded, B = event-3 body loaded.
+        navigator.key(KeyCode::Home);
+        let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("read A");
+        };
+        assert_eq!(
+            delivered(&mut navigator, epoch, "OLD_A_SENTINEL".into()),
+            PromptAccepted::Accepted
+        );
+        navigator.close_reader();
+        navigator.key(KeyCode::End);
+        let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Enter) else {
+            panic!("read B");
+        };
+        assert_eq!(
+            delivered(&mut navigator, epoch, "BODY_B".into()),
+            PromptAccepted::Accepted
+        );
+        navigator.close_reader();
+        // Revoke (or a capture-policy change) drops the temporary results.
+        navigator.revoke_previews();
+        assert!(navigator.bodies.is_empty());
+        assert!(!navigator.reader_open());
+        // A -> B -> A after revocation must not paint old content.
+        navigator.key(KeyCode::Home);
+        assert!(matches!(
+            navigator.key(KeyCode::Enter),
+            PromptInput::Read { .. }
+        ));
+        let framed = draw(&mut navigator, 120, 32);
+        assert!(framed.contains("Loading prompt"));
+        assert!(!framed.contains("OLD_A_SENTINEL"));
+        assert!(!framed.contains("BODY_B"));
+        navigator.close_reader();
+        navigator.set_capture(PromptCapture::Disabled);
+        assert!(navigator.bodies.is_empty());
+        navigator.set_capture(PromptCapture::Enabled);
+        assert!(matches!(
+            navigator.key(KeyCode::Enter),
+            PromptInput::Read { .. }
+        ));
+        assert!(!draw(&mut navigator, 120, 32).contains("OLD_A_SENTINEL"));
+    }
+
+    #[test]
+    fn paging_crosses_100_101_both_directions_and_states_boundary_only_when_reached() {
+        let page_one = (2..=101).map(request).collect::<Vec<_>>();
+        let mut navigator = PromptNavigator::new(scope());
+        let token = navigator.begin_load();
+        assert!(navigator.accept_page(
+            token,
+            page_one,
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: true,
+                limited: false,
+            },
+        ));
+        navigator.set_layout(120);
+        assert!(navigator.status_line().is_empty());
+        assert!(!draw(&mut navigator, 120, 32).contains("loaded ·"));
+        navigator.key(KeyCode::Home);
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        assert!(matches!(
+            navigator.key(KeyCode::Char('[')),
+            PromptInput::LoadEarlier
+        ));
+        let older = navigator.begin_older().unwrap();
+        assert!(navigator.accept_page(
+            older,
+            vec![request(1)],
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: false,
+                limited: false,
+            },
+        ));
+        assert_eq!(navigator.requests().len(), 101);
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        assert!(matches!(
+            navigator.key(KeyCode::Char('[')),
+            PromptInput::Handled
+        ));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-1");
+        assert!(matches!(
+            navigator.key(KeyCode::Char(']')),
+            PromptInput::Handled
+        ));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        // Selection survives an insert arriving while the same request is selected.
+        let reload = navigator.begin_load();
+        let mut with_insert = (1..=101).map(request).collect::<Vec<_>>();
+        with_insert.push(request(102));
+        assert!(navigator.accept_page(
+            reload,
+            with_insert,
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: false,
+                limited: false,
+            },
+        ));
+        assert_eq!(navigator.selected_request().unwrap().event_id, "event-2");
+        assert_eq!(navigator.status_line(), "");
+
+        // A capped window states its boundary only after the last retained
+        // page is reached, never as a whole-history total.
+        let mut capped = PromptNavigator::new(scope());
+        let token = capped.begin_load();
+        assert!(capped.accept_page(
+            token,
+            (157..=256).map(request).collect(),
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: true,
+                limited: true,
+            },
+        ));
+        assert!(capped.status_line().is_empty());
+        let token = capped.begin_older().unwrap();
+        assert!(capped.accept_page(
+            token,
+            (57..=156).map(request).collect(),
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: true,
+                limited: true,
+            },
+        ));
+        assert!(capped.status_line().is_empty());
+        let token = capped.begin_older().unwrap();
+        assert!(capped.accept_page(
+            token,
+            (1..=56).map(request).collect(),
+            PromptPageMeta {
+                retained_cap: Some(256),
+                earlier_available: false,
+                limited: true,
+            },
+        ));
+        assert!(capped.status_line().contains("Retained window cap 256"));
+        assert!(!capped.status_line().contains("loaded"));
+    }
+
+    #[test]
+    #[ignore = "timing fixture: run with --ignored --nocapture"]
+    fn prompt_dispatch_wrap_and_paint_timing_proxy() {
+        use std::time::Instant;
+        let entries = (1..=256)
+            .map(|index| {
+                let mut entry = request(index);
+                entry.title = None;
+                entry
+            })
+            .collect::<Vec<_>>();
+        let mut navigator = loaded(entries).0;
+        navigator.set_layout(120);
+        let first = Instant::now();
+        let _ = draw(&mut navigator, 120, 32);
+        println!(
+            "prompt_timing_ui phase=index_first_paint_120_ms={:.3} prompts=256 terminal=false",
+            first.elapsed().as_secs_f64() * 1000.0
+        );
+        let mut paint = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let _ = draw(&mut navigator, 120, 32);
+            paint.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "prompt_timing_ui phase=index_cached_paint_120_ms samples={paint:?} terminal=false"
+        );
+        let mut dispatch = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..100 {
+                navigator.key(KeyCode::Down);
+            }
+            dispatch.push(start.elapsed().as_secs_f64() * 1000.0 / 100.0);
+        }
+        println!(
+            "prompt_timing_ui phase=index_selection_key_dispatch_ms samples={dispatch:?} terminal=false"
+        );
+
+        let long = format!(
+            "<environment_context>SYNTHETIC_TIMING_CONTEXT</environment_context>\n\
+             {}\n\n```rust\n{}\n```\n{}",
+            "prose with enough synthetic words to wrap across the reading column cleanly. "
+                .repeat(24),
+            (0..30)
+                .map(|index| format!("    let timing_line_{index:02} = \"synthetic code\";"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "final paragraph ".repeat(20),
+        );
+        let presentation = PromptPresentation::captured(long.clone());
+        let mut wrap = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let body =
+                PromptBody::new(PromptPresentation::captured(long.clone()), PromptKind::User);
+            let lines = body.build(120);
+            assert!(!lines.is_empty());
+            wrap.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("prompt_timing_ui phase=wrap_code_preserving_ms samples={wrap:?} terminal=false");
+
+        let mut reader_nav = loaded(vec![request(1)]).0;
+        reader_nav.set_layout(120);
+        let PromptInput::Read { epoch, .. } = reader_nav.key(KeyCode::Enter) else {
+            panic!("Enter reads");
+        };
+        let key = reader_nav.current_key().unwrap();
+        let (_delivery, receiver) = prompt_channel(PromptKind::User);
+        assert_eq!(
+            reader_nav.accept_reader_presentation(
+                epoch,
+                key,
+                presentation,
+                receiver,
+                Instant::now(),
+            ),
+            PromptAccepted::Accepted
+        );
+        let start = Instant::now();
+        let _ = draw(&mut reader_nav, 120, 32);
+        let first_body = start.elapsed().as_secs_f64() * 1000.0;
+        let mut body_paint = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let _ = draw(&mut reader_nav, 120, 32);
+            body_paint.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut body_resize = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let _ = draw(&mut reader_nav, 80, 24);
+            body_resize.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "prompt_timing_ui phase=reader_first_paint_120_ms={first_body:.3} cached_paint_120_ms samples={body_paint:?} reflow_paint_80_ms samples={body_resize:?} terminal=false"
+        );
     }
 
     trait Handled {

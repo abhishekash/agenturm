@@ -234,6 +234,103 @@ pub fn add_assistant_tool_sentinels(fixture: &FixtureRoot) {
     fs::write(&kiro, text).expect("write kiro prompt fixture");
 }
 
+/// Replace the Pi fixture source with many ordered synthetic user prompts in
+/// one session. Reusable by timing fixtures that need a large prompt window.
+pub fn write_many_prompts(fixture: &FixtureRoot, count: usize) {
+    let path = fixture.source_root("pi");
+    let mut text = String::new();
+    text.push_str(&format!(
+        "{}\n",
+        json!({
+            "type": "session", "id": PI_SESSION, "timestamp": "2026-11-20T12:00:00Z",
+            "cwd": fixture.workspace().to_string_lossy(),
+        })
+    ));
+    text.push_str(&format!(
+        "{}\n",
+        json!({"type": "session_info", "sessionId": PI_SESSION, "name": PI_TITLE})
+    ));
+    for index in 0..count {
+        let timestamp = format!("2026-11-20T12:{:02}:{:02}Z", index / 60, index % 60);
+        text.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "message",
+                "id": format!("timing-prompt-{index:03}"),
+                "timestamp": timestamp,
+                "message": {
+                    "role": "user",
+                    "content": format!(
+                        "synthetic timing prompt {index:03} TIMING_PROMPT_{index:03} with enough prose to exercise wrapping in the reader"
+                    ),
+                },
+            })
+        ));
+    }
+    fs::write(&path, text).expect("write many-prompt pi source");
+}
+
+/// Seed unrelated assistant observations into an existing synthetic database
+/// so prompt reads are tested against a large archive. Reusable by timing
+/// fixtures; prints no observation bodies.
+pub fn seed_unrelated_events(db: &Path, count: usize) {
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+    };
+    use agenturm_store::Store;
+    let mut store = Store::open(db).expect("open timing store");
+    let source = ExtensionId::parse("harness.timing-noise").unwrap();
+    let mut previous: Option<String> = None;
+    let mut batch = 0usize;
+    while batch * 2_000 < count {
+        let start = batch * 2_000;
+        let end = (start + 2_000).min(count);
+        let observations = (start..end)
+            .map(|index| Observation {
+                harness_id: source.clone(),
+                event_id: format!("timing-noise-{index:06}"),
+                revision: 0,
+                identity: ObservationIdentity::session("timing-noise-session"),
+                observed_at_unix_ns: u64::try_from(index).unwrap() + 1,
+                kind: ObservationKind::Message {
+                    role: "assistant".into(),
+                },
+            })
+            .collect::<Vec<_>>();
+        let next = format!("timing-noise-cursor-{batch}");
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            previous.as_deref(),
+            &next,
+            &observations,
+        )
+        .expect("commit timing noise");
+        previous = Some(next);
+        batch += 1;
+    }
+}
+
+pub fn built_pi_binaries() -> Option<RuntimeBinaries> {
+    if let Some(binaries) = runtime_binaries() {
+        return Some(binaries);
+    }
+    let dir = PathBuf::from(env!("CARGO_BIN_EXE_agenturm"))
+        .parent()?
+        .to_path_buf();
+    let host = dir.join("agenturm-plugin-host");
+    let adapter = dir.join("agenturm-pi-harness");
+    if !host.is_file() || !adapter.is_file() {
+        return None;
+    }
+    let mut adapters = BTreeMap::new();
+    adapters.insert("pi", adapter);
+    Some(RuntimeBinaries {
+        plugin_host: host,
+        adapters,
+    })
+}
+
 /// Append one new native user row after the committed cursor. The caller
 /// collects again to admit it into history.
 pub fn append_later_user_prompt(fixture: &FixtureRoot, provider: &str, text: &str) {
