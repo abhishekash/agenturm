@@ -113,19 +113,9 @@ pub enum WorkLogAction {
 }
 
 impl WorkLogAction {
-    pub fn filter(self) -> WorkLogFilterKind {
-        match self {
-            Self::FileOperation | Self::FileEdit => WorkLogFilterKind::Files,
-            Self::Command => WorkLogFilterKind::Commands,
-            Self::Check => WorkLogFilterKind::Checks,
-            Self::Mcp => WorkLogFilterKind::Mcp,
-            Self::UserRequest
-            | Self::Delegation
-            | Self::Permission
-            | Self::PullRequest
-            | Self::Lifecycle
-            | Self::Diagnostic => WorkLogFilterKind::Other,
-        }
+    /// The exact Work log filter that isolates this action kind.
+    pub fn is_change(self) -> bool {
+        matches!(self, Self::FileEdit)
     }
 }
 
@@ -163,26 +153,25 @@ impl WorkLogResult {
     }
 }
 
-/// Kind filter cycled with `f` in the work log.
+/// Kind filter cycled with `f` in the work log. Each filter isolates one
+/// decision on the loaded page without reloading history.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorkLogFilter {
     #[default]
     All,
-    Files,
+    Changes,
     Commands,
-    Checks,
-    Mcp,
-    Errors,
+    Failures,
+    Requests,
 }
 
 impl WorkLogFilter {
-    const ORDER: [Self; 6] = [
+    pub const ORDER: [Self; 5] = [
         Self::All,
-        Self::Files,
+        Self::Changes,
         Self::Commands,
-        Self::Checks,
-        Self::Mcp,
-        Self::Errors,
+        Self::Failures,
+        Self::Requests,
     ];
 
     pub fn next(self) -> Self {
@@ -196,33 +185,131 @@ impl WorkLogFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Files => "Files",
+            Self::Changes => "Changes",
             Self::Commands => "Commands",
-            Self::Checks => "Checks",
-            Self::Mcp => "MCP",
-            Self::Errors => "Errors",
+            Self::Failures => "Failures",
+            Self::Requests => "Requests",
         }
     }
 
     pub fn matches(self, entry: &WorkLogEntry) -> bool {
         match self {
             Self::All => true,
-            Self::Files => entry.action.filter() == WorkLogFilterKind::Files,
-            Self::Commands => entry.action.filter() == WorkLogFilterKind::Commands,
-            Self::Checks => entry.action.filter() == WorkLogFilterKind::Checks,
-            Self::Mcp => entry.action.filter() == WorkLogFilterKind::Mcp,
-            Self::Errors => entry.result.is_error(),
+            Self::Changes => entry.action.is_change(),
+            Self::Commands => entry.action == WorkLogAction::Command,
+            Self::Failures => entry.result.is_error(),
+            Self::Requests => matches!(
+                entry.action,
+                WorkLogAction::UserRequest | WorkLogAction::Permission
+            ),
+        }
+    }
+
+    /// Indices of the loaded rows this filter keeps, without touching history.
+    pub fn visible_indices(self, entries: &[WorkLogEntry]) -> Vec<usize> {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| self.matches(entry).then_some(index))
+            .collect()
+    }
+
+    /// Specific empty state for a filter that hides every loaded row: it
+    /// names the remedy (clear) instead of suggesting row selection.
+    pub fn empty_message(self) -> String {
+        if self == Self::All {
+            "No recorded work on this page.".into()
+        } else {
+            format!(
+                "No {} on this page · f clear filter",
+                self.label().to_lowercase()
+            )
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WorkLogFilterKind {
-    Files,
-    Commands,
-    Checks,
-    Mcp,
-    Other,
+/// Pure cursor and filter state over one already-loaded work-log page. Selection is
+/// tracked by [`WorkLogEntryId`], never by a raw row index, so a result
+/// arriving, a filter narrowing the list or clearing it again keeps the
+/// cursor on the same action. No method reloads history.
+#[derive(Clone, Debug, Default)]
+pub struct WorkLogFilterState {
+    filter: WorkLogFilter,
+    selected: Option<WorkLogEntryId>,
+    anchor: usize,
+}
+
+impl WorkLogFilterState {
+    pub fn filter(&self) -> WorkLogFilter {
+        self.filter
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        self.filter != WorkLogFilter::All
+    }
+
+    pub fn select(&mut self, entries: &[WorkLogEntry], row: usize) {
+        self.anchor = row;
+        self.selected = entries.get(row).map(|entry| entry.id.clone());
+    }
+
+    pub fn cycle(&mut self, entries: &[WorkLogEntry]) -> WorkLogFilter {
+        self.set_filter(entries, self.filter.next())
+    }
+
+    pub fn clear(&mut self, entries: &[WorkLogEntry]) -> WorkLogFilter {
+        self.set_filter(entries, WorkLogFilter::All)
+    }
+
+    pub fn set_filter(&mut self, entries: &[WorkLogEntry], filter: WorkLogFilter) -> WorkLogFilter {
+        self.filter = filter;
+        let visible = filter.visible_indices(entries);
+        if let Some(position) = self.selected_visible_position(entries, &visible) {
+            self.anchor = position;
+        } else {
+            self.anchor = self.anchor.min(visible.len().saturating_sub(1));
+        }
+        filter
+    }
+
+    pub fn visible(&self, entries: &[WorkLogEntry]) -> Vec<usize> {
+        self.filter.visible_indices(entries)
+    }
+
+    /// Position of the identity-selected row inside the visible list, if the
+    /// active filter still shows it.
+    pub fn selected_visible_position(
+        &self,
+        entries: &[WorkLogEntry],
+        visible: &[usize],
+    ) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        let actual = entries.iter().position(|entry| &entry.id == id)?;
+        visible.iter().position(|index| *index == actual)
+    }
+
+    /// Cursor position for draw/keys: the selected identity when visible,
+    /// otherwise the clamped previous position.
+    pub fn cursor(&self, entries: &[WorkLogEntry]) -> Option<usize> {
+        let visible = self.visible(entries);
+        if visible.is_empty() {
+            return None;
+        }
+        Some(
+            self.selected_visible_position(entries, &visible)
+                .unwrap_or_else(|| self.anchor.min(visible.len() - 1)),
+        )
+    }
+
+    pub fn selected_entry<'a>(&self, entries: &'a [WorkLogEntry]) -> Option<&'a WorkLogEntry> {
+        let visible = self.visible(entries);
+        let position = self.cursor(entries)?;
+        entries.get(*visible.get(position)?)
+    }
+
+    pub fn selected_id(&self) -> Option<&WorkLogEntryId> {
+        self.selected.as_ref()
+    }
 }
 
 /// File-edit counts reported by the harness (evidence, not disk proof).
@@ -303,6 +390,8 @@ pub struct WorkLogEntry {
     pub command: Option<String>,
     pub directory: Option<String>,
     pub exit_code: Option<i64>,
+    /// Derived only from recorded start/finish evidence or a typed duration.
+    pub duration_ns: Option<u64>,
     pub mcp_server: Option<String>,
     pub mcp_tool: Option<String>,
     pub check_category: Option<String>,
@@ -322,11 +411,11 @@ impl WorkLogEntry {
             self.actor.label().to_owned(),
             self.result.label().to_owned(),
         ];
+        // Private command text and directory are deliberately excluded:
+        // a local filter must never become an oracle for hidden arguments.
         parts.extend(
             [
                 self.target.as_deref(),
-                self.command.as_deref(),
-                self.directory.as_deref(),
                 self.mcp_server.as_deref(),
                 self.mcp_tool.as_deref(),
                 self.check_category.as_deref(),
@@ -337,6 +426,35 @@ impl WorkLogEntry {
             .map(str::to_owned),
         );
         parts.join(" ")
+    }
+
+    /// Permitted command label shown on a Command row and in its detail. The
+    /// label is a closed category or an authorized permitted name; raw
+    /// arguments are never stored here.
+    pub fn permitted_command_label(&self) -> &str {
+        &self.label
+    }
+
+    /// Recorded duration rendered only when a duration is actually retained.
+    pub fn duration_label(&self) -> Option<String> {
+        self.duration_ns.map(format_duration)
+    }
+
+    /// Relevant exit code when the evidence retained one. Absence stays
+    /// absent instead of printing "Unreported" or zero.
+    pub fn exit_code_label(&self) -> Option<String> {
+        self.exit_code.map(|code| format!("exit {code}"))
+    }
+
+    /// Whether Enter can read a recorded result for this action. Command and
+    /// MCP detail stay behind the existing grant/reveal path.
+    pub fn detail_hint(&self) -> Option<&'static str> {
+        let detail = self.detail.as_ref()?;
+        Some(match detail.kind {
+            OperationDetailKind::Command => "Enter reads permitted output",
+            OperationDetailKind::Edit => "Enter reads permitted edit detail",
+            OperationDetailKind::Mcp => "Enter reads permitted MCP detail",
+        })
     }
 
     /// Copyable developer-facing text for `c`. Private fields are never
@@ -352,8 +470,14 @@ impl WorkLogEntry {
         if let Some(reason) = &self.result_reason {
             lines.push(format!("Result detail  {reason}"));
         }
-        if self.detail.is_some() {
-            lines.push("Private detail  Grant required · C/e/M reveal".into());
+        if let Some(duration) = self.duration_label() {
+            lines.push(format!("Duration  {duration}"));
+        }
+        if let Some(exit) = self.exit_code_label() {
+            lines.push(format!("Exit code  {exit}"));
+        }
+        if let Some(hint) = self.detail_hint() {
+            lines.push(format!("Private detail  {hint} · grant required"));
         }
         if show_references {
             lines.extend(self.reference_lines());
@@ -445,6 +569,25 @@ pub fn detail_available(entry: &WorkLogEntry) -> bool {
     entry.detail.is_some()
 }
 
+/// Compact human duration for retained timing evidence.
+pub fn format_duration(duration_ns: u64) -> String {
+    let millis = duration_ns / 1_000_000;
+    let nanos = duration_ns % 1_000_000;
+    if millis >= 60_000 {
+        let minutes = millis / 60_000;
+        let seconds = (millis % 60_000) / 1000;
+        return format!("{minutes}m {seconds}s");
+    }
+    if millis >= 1000 {
+        return format!("{}.{} s", millis / 1000, (millis % 1000) / 100);
+    }
+    if nanos == 0 {
+        return format!("{millis} ms");
+    }
+    let fraction = format!("{nanos:06}");
+    format!("{millis}.{} ms", fraction.trim_end_matches('0'))
+}
+
 pub fn detail_kind_label(kind: OperationDetailKind) -> &'static str {
     match kind {
         OperationDetailKind::Mcp => "MCP detail",
@@ -484,6 +627,7 @@ mod tests {
             command: None,
             directory: None,
             exit_code: None,
+            duration_ns: None,
             mcp_server: None,
             mcp_tool: None,
             check_category: None,
@@ -499,35 +643,45 @@ mod tests {
     }
 
     #[test]
-    fn filter_cycles_all_kinds_without_changing_agent_scope() {
+    fn filter_cycles_all_planned_kinds_without_changing_agent_scope() {
         let mut filter = WorkLogFilter::All;
-        let seen = (0..6)
+        let seen = (0..5)
             .map(|_| {
                 let label = filter.label();
                 filter = filter.next();
                 label
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            seen,
-            ["All", "Files", "Commands", "Checks", "MCP", "Errors"]
-        );
+        assert_eq!(seen, ["All", "Changes", "Commands", "Failures", "Requests"]);
         assert_eq!(filter, WorkLogFilter::All);
     }
 
     #[test]
-    fn kind_filters_match_typed_actions_and_errors() {
+    fn filter_matches_changes_commands_failures_and_requests() {
         let edit = entry(WorkLogAction::FileEdit, WorkLogResult::Recorded);
-        assert!(WorkLogFilter::Files.matches(&edit));
+        assert!(WorkLogFilter::Changes.matches(&edit));
         assert!(!WorkLogFilter::Commands.matches(&edit));
+        assert!(!WorkLogFilter::Failures.matches(&edit));
 
         let failed = entry(WorkLogAction::Command, WorkLogResult::Failed);
         assert!(WorkLogFilter::Commands.matches(&failed));
-        assert!(WorkLogFilter::Errors.matches(&failed));
+        assert!(WorkLogFilter::Failures.matches(&failed));
 
         let passed = entry(WorkLogAction::Check, WorkLogResult::Passed);
-        assert!(WorkLogFilter::Checks.matches(&passed));
-        assert!(!WorkLogFilter::Errors.matches(&passed));
+        assert!(!WorkLogFilter::Changes.matches(&passed));
+        assert!(!WorkLogFilter::Failures.matches(&passed));
+
+        let file_op = entry(WorkLogAction::FileOperation, WorkLogResult::Succeeded);
+        assert!(!WorkLogFilter::Changes.matches(&file_op));
+
+        let request = entry(WorkLogAction::UserRequest, WorkLogResult::Recorded);
+        assert!(WorkLogFilter::Requests.matches(&request));
+        let approval = entry(WorkLogAction::Permission, WorkLogResult::Started);
+        assert!(WorkLogFilter::Requests.matches(&approval));
+
+        let mcp = entry(WorkLogAction::Mcp, WorkLogResult::Failed);
+        assert!(WorkLogFilter::Failures.matches(&mcp));
+        assert!(!WorkLogFilter::Changes.matches(&mcp));
     }
 
     #[test]
@@ -660,16 +814,16 @@ mod tests {
         assert!(model.work_log_available());
         assert_eq!(model.evidence_visible().map(<[usize]>::len), None);
 
-        // `f` cycles to Files: only the worker edit remains loaded-visible.
-        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Files));
+        // `f` cycles to Changes: only the worker edit remains loaded-visible.
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Changes));
         assert_eq!(model.evidence_visible(), Some(&[2][..]));
         assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Commands));
         assert_eq!(model.evidence_visible(), Some(&[1][..]));
-        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Checks));
-        assert_eq!(model.evidence_visible(), Some(&[][..]));
-        for _ in 0..3 {
-            model.cycle_work_log_filter();
-        }
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Failures));
+        assert_eq!(model.evidence_visible(), Some(&[1][..]));
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Requests));
+        assert_eq!(model.evidence_visible(), Some(&[0][..]));
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::All));
         assert_eq!(model.evidence_visible(), None);
 
         // `#` toggles references on the table itself.
@@ -864,5 +1018,175 @@ mod tests {
                 .map(|result| result.event_id.as_str()),
             Some("event-finish")
         );
+    }
+
+    #[test]
+    fn filter_empty_state_offers_clear_and_clearing_restores_original_row() {
+        let mut entries = log_entries();
+        entries.remove(1); // user request + reported edit only
+        let mut state = WorkLogFilterState::default();
+        state.select(&entries, 0);
+        assert_eq!(state.filter(), WorkLogFilter::All);
+        assert_eq!(state.cursor(&entries), Some(0));
+
+        let mut filter = WorkLogFilter::All;
+        for _ in 0..2 {
+            filter = state.cycle(&entries);
+        }
+        assert_eq!(filter, WorkLogFilter::Commands);
+        assert!(state.is_filtered());
+        assert!(state.visible(&entries).is_empty());
+        assert_eq!(state.cursor(&entries), None);
+        assert_eq!(
+            filter.empty_message(),
+            "No commands on this page · f clear filter"
+        );
+        assert_eq!(
+            WorkLogFilter::All.empty_message(),
+            "No recorded work on this page."
+        );
+
+        state.clear(&entries);
+        assert_eq!(state.filter(), WorkLogFilter::All);
+        assert_eq!(state.visible(&entries), vec![0, 1]);
+        let restored = state.selected_entry(&entries).expect("identity restored");
+        assert_eq!(restored.id, entries[0].id);
+        assert_eq!(state.cursor(&entries), Some(0));
+    }
+
+    #[test]
+    fn filter_keeps_cursor_on_identity_not_raw_row_index() {
+        let mut entries = log_entries();
+        // Two rows share time, label and result but have distinct identities.
+        let mut twin = entries[1].clone();
+        twin.id.invocation.event_id = "event-twin".into();
+        twin.id.operation_id = Some("call-twin".into());
+        twin.observed_at_unix_ns = entries[1].observed_at_unix_ns;
+        entries.push(twin);
+        let mut state = WorkLogFilterState::default();
+        state.select(&entries, 3);
+        let selected_id = entries[3].id.clone();
+        // Narrowing hides other rows but keeps the exact identity selected.
+        state.set_filter(&entries, WorkLogFilter::Commands);
+        let visible = state.visible(&entries);
+        assert_eq!(visible, vec![1, 3]);
+        let position = state
+            .selected_visible_position(&entries, &visible)
+            .expect("selected identity stays visible");
+        assert_eq!(visible[position], 3);
+        assert_eq!(state.selected_entry(&entries).unwrap().id, selected_id);
+        // Widening restores the same identity rather than index 1.
+        state.clear(&entries);
+        assert_eq!(state.selected_entry(&entries).unwrap().id, selected_id);
+        assert_eq!(state.cursor(&entries), Some(3));
+    }
+
+    #[test]
+    fn actions_command_detail_shows_permitted_fields_and_hides_private_arguments() {
+        let mut command = entry(WorkLogAction::Command, WorkLogResult::Failed);
+        command.label = "Shell command".into();
+        command.command = Some("cargo test --token SECRET_ARGUMENT".into());
+        command.directory = Some("/private/worktree".into());
+        command.exit_code = Some(1);
+        command.duration_ns = Some(1_250_000_000);
+        assert_eq!(command.permitted_command_label(), "Shell command");
+        assert_eq!(command.duration_label().as_deref(), Some("1.2 s"));
+        assert_eq!(command.exit_code_label().as_deref(), Some("exit 1"));
+        let copy = command.copy_text(false);
+        assert!(copy.contains("Shell command"));
+        assert!(copy.contains("Failed"));
+        assert!(copy.contains("Duration  1.2 s"));
+        assert!(copy.contains("Exit code  exit 1"));
+        for hidden in ["SECRET_ARGUMENT", "/private/worktree"] {
+            assert!(!copy.contains(hidden));
+            assert!(!command.filter_text().contains(hidden));
+        }
+        // Absent fields stay absent instead of printing filler.
+        let mut plain = command.clone();
+        plain.exit_code = None;
+        plain.duration_ns = None;
+        assert_eq!(plain.exit_code_label(), None);
+        assert_eq!(plain.duration_label(), None);
+    }
+
+    #[test]
+    fn detail_failed_command_and_retry_open_distinct_results() {
+        let detail = |event: &str, revision: u32| OperationDetailEntry {
+            kind: OperationDetailKind::Command,
+            source_id: "harness.codex".into(),
+            session_id: "session-a".into(),
+            worker_id: None,
+            turn_id: "turn-1".into(),
+            event_id: event.into(),
+            revision,
+            operation_id: "call-1".into(),
+            label: "Shell command".into(),
+        };
+        let mut failed = entry(WorkLogAction::Command, WorkLogResult::Failed);
+        failed.label = "Shell command".into();
+        failed.id.invocation.event_id = "codex:gen:1:tool".into();
+        failed.detail = Some(detail("codex:gen:1:tool", 0));
+        let mut retry = entry(WorkLogAction::Command, WorkLogResult::Succeeded);
+        retry.label = "Shell command".into();
+        retry.id.invocation.event_id = "codex:gen:2:tool".into();
+        retry.detail = Some(detail("codex:gen:2:tool", 1));
+        assert_ne!(failed.id, retry.id);
+        assert_ne!(failed.detail, retry.detail);
+        assert!(detail_available(&failed) && detail_available(&retry));
+        assert_eq!(failed.detail_hint(), Some("Enter reads permitted output"));
+        assert!(
+            failed
+                .copy_text(false)
+                .contains("Enter reads permitted output")
+        );
+        assert!(!failed.copy_text(false).contains("codex:gen:1:tool"));
+        assert!(failed.copy_text(true).contains("codex:gen:1:tool"));
+        assert!(retry.copy_text(true).contains("codex:gen:2:tool"));
+    }
+
+    #[test]
+    fn actions_rows_have_no_role_suffix_and_keep_duration_conditional() {
+        let mut command = entry(WorkLogAction::Command, WorkLogResult::Succeeded);
+        command.label = "Shell command".into();
+        command.duration_ns = Some(42_000_000);
+        command.actor = WorkActor::Worker {
+            display_name: "worker-a".into(),
+        };
+        assert!(command.copy_text(false).contains("Shell command"));
+        assert!(command.copy_text(false).contains("Duration  42 ms"));
+        // Role labels never get appended into the action label or result.
+        assert!(!command.label.contains("Worker"));
+        assert!(!command.label.contains("Main"));
+        let mut quick = command.clone();
+        quick.duration_ns = Some(0);
+        assert_eq!(quick.duration_label().as_deref(), Some("0 ms"));
+    }
+
+    #[test]
+    fn links_keep_identical_time_rows_separate_and_references_exact() {
+        let mut first = entry(WorkLogAction::Command, WorkLogResult::Failed);
+        first.label = "Shell command".into();
+        first.observed_at_unix_ns = 5_000_000_000;
+        first.id.invocation.event_id = "codex:gen:1:tool".into();
+        let mut second = first.clone();
+        second.id.invocation.event_id = "codex:gen:2:tool".into();
+        second.id.operation_id = Some("call-2".into());
+        assert_ne!(first.id, second.id);
+        let entries = vec![first.clone(), second.clone()];
+        let state = WorkLogFilterState::default();
+        assert_eq!(state.visible(&entries), vec![0, 1]);
+        let first_refs = first.reference_lines();
+        let second_refs = second.reference_lines();
+        assert!(
+            first_refs
+                .iter()
+                .any(|line| line.contains("codex:gen:1:tool"))
+        );
+        assert!(
+            second_refs
+                .iter()
+                .any(|line| line.contains("codex:gen:2:tool"))
+        );
+        assert!(!first.copy_text(false).contains("codex:gen:1:tool"));
     }
 }

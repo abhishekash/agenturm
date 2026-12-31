@@ -219,6 +219,26 @@ fn is_turn_end(state: &str) -> bool {
     matches!(state, "completed" | "interrupted" | "failed")
 }
 
+/// Exact observation kinds that represent developer or agent actions in a
+/// turn. Bookkeeping (session start/end, turn lifecycle, activity discovery,
+/// relationships, internal review), telemetry, usage and diagnostics are not
+/// actions here and never repeat as turn-activity rows.
+fn turn_activity_action(kind: &ObservationKind) -> bool {
+    matches!(
+        kind,
+        ObservationKind::Tool { .. }
+            | ObservationKind::McpCall { .. }
+            | ObservationKind::FileEdit(_)
+            | ObservationKind::FileChange(_)
+            | ObservationKind::Check { .. }
+            | ObservationKind::PullRequestRaised { .. }
+            | ObservationKind::PermissionDecision(_)
+            | ObservationKind::NativeRequest(_)
+            | ObservationKind::WorkerSpawn(_)
+            | ObservationKind::WorkerLaunch(_)
+    ) || matches!(kind, ObservationKind::Message { role } if role == "user")
+}
+
 #[cfg(test)]
 pub(super) fn turn_page(snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
     let runtime = crate::session_evidence::provider_label(&turn.harness_id, None);
@@ -274,31 +294,37 @@ pub(super) fn turn_page_with_owner(
             label: "Turn observed".into(),
             value: agenturm_ui::time_format::timestamp(latest),
         },
-        MetricRow {
-            label: "Turn owner".into(),
-            value: if turn.worker_id.is_some() {
-                "Worker"
-            } else {
-                "Main agent"
-            }
-            .into(),
-        },
     ]);
-    rows.extend(snapshot.observations.iter().rev().map(|row| {
-        let (label, value) = crate::session_evidence::describe_observation(row);
-        let value = if row.observed_at_unix_ns == 0 {
-            value
-        } else {
-            format!(
-                "{} · {value}",
-                agenturm_ui::time_format::timestamp(row.observed_at_unix_ns)
-            )
-        };
-        MetricRow {
-            label: label.into(),
-            value,
-        }
-    }));
+    // Turn activity lists chronological actions only. Session/turn lifecycle,
+    // discovery activity, role markers and non-work telemetry are not actions
+    // and are omitted here (they keep their dedicated views or references).
+    rows.extend(
+        snapshot
+            .observations
+            .iter()
+            .rev()
+            .filter(|row| turn_activity_action(&row.kind))
+            .map(|row| {
+                let (label, value) = match &row.kind {
+                    ObservationKind::Message { role } if role == "user" => {
+                        ("User request", "Recorded".to_owned())
+                    }
+                    _ => crate::session_evidence::describe_observation(row),
+                };
+                let value = if row.observed_at_unix_ns == 0 {
+                    value
+                } else {
+                    format!(
+                        "{} · {value}",
+                        agenturm_ui::time_format::timestamp(row.observed_at_unix_ns)
+                    )
+                };
+                MetricRow {
+                    label: label.into(),
+                    value,
+                }
+            }),
+    );
     let pane_id = crate::session_evidence::insert_pane(
         &mut snapshot,
         "app.turn-activity",
@@ -416,7 +442,6 @@ mod tests {
         };
         assert_eq!(row("Owner").value, "Codex worker");
         assert_eq!(row("Runtime").value, "Codex");
-        assert_eq!(row("Turn owner").value, "Worker");
         assert_eq!(
             row("Turn observed").value,
             agenturm_ui::time_format::timestamp(1_000_000_000)
@@ -493,7 +518,7 @@ mod tests {
         assert!(index("Task") < index("Owner"));
         assert!(index("Owner") < index("Runtime"));
         assert!(index("Runtime") < index("Turn observed"));
-        assert!(index("Turn observed") < index("Turn owner"));
+        assert!(rows.iter().all(|row| row.label != "Turn owner"));
         assert_eq!(rows[index("Task")].value, "Checkout review");
         assert_eq!(rows[index("Owner")].value, "Checkout review · Pi");
         assert_eq!(rows[index("Runtime")].value, "Pi");
@@ -501,7 +526,6 @@ mod tests {
             rows[index("Turn observed")].value,
             agenturm_ui::time_format::timestamp(5_000_000_000)
         );
-        assert_eq!(rows[index("Turn owner")].value, "Worker");
     }
 
     #[test]
@@ -881,10 +905,9 @@ mod tests {
         assert!(
             detail.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()]
                 .rows
-                .last()
-                .unwrap()
-                .value
-                .ends_with(" · interrupted")
+                .iter()
+                .all(|row| !row.value.contains("interrupted") && row.label != "Turn owner"),
+            "turn activity omits lifecycle filler and role markers"
         );
         query.limit = 2;
         let older = app
@@ -913,6 +936,7 @@ mod tests {
                 .iter()
                 .all(|row| !row.value.contains("create-call"))
         );
+        assert!(pane.rows.iter().all(|row| row.label != "Session"));
         drop(writer);
         drop(store);
         fs::remove_dir_all(directory).unwrap();

@@ -12,26 +12,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenturm_kernel::operation_lifecycle::{OperationKey, reduce_operations};
-use agenturm_kernel::turn_lifecycle::{
-    TurnKey, TurnTransition, TurnTransitionKind, reduce_turn_lifecycles,
-};
 use agenturm_kernel::work_summary::{ChangeEvidence, FactRef};
-use agenturm_kernel::{
-    MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot, is_lifecycle_state,
-};
+use agenturm_kernel::{MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot};
 use agenturm_ui::work_log::provider_label;
 use agenturm_ui::{
     EvidenceRow, EvidenceSpec, EvidenceTable, WorkActor, WorkAgent, WorkEditCounts, WorkLogAction,
     WorkLogCoverage, WorkLogEntry, WorkLogEntryId, WorkLogPage, WorkLogResult,
 };
 
-use super::{metric, observation_order, timestamp_at};
+use super::{metric, observation_order};
 use crate::inspector_activity::operation_detail;
 
+/// Mixed-scope rows carry an actor column; a single actor scope does not
+/// repeat a role marker on every row.
 pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
     columns: &[("Time", 2), ("Actor", 2), ("Action", 5), ("Result", 2)],
+    empty: "No recorded work on this page.",
+};
+
+pub(super) const WORK_LOG_SINGLE: EvidenceSpec = EvidenceSpec {
+    title: "Work log",
+    inspector: "Selected operation",
+    columns: &[("Time", 2), ("Action", 6), ("Result", 2)],
     empty: "No recorded work on this page.",
 };
 
@@ -109,47 +113,13 @@ fn project(
     let mut consumed: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut entries: Vec<WorkLogEntry> = Vec::new();
 
-    // E02 shared turn lifecycle reducer: repeated running evidence collapses
-    // only inside one exact confirmed turn; pause/resume/failure/interruption
-    // and completion transitions stay distinct, and a truncated page never
-    // invents the initial start.
-    let lifecycles = reduce_turn_lifecycles(&evidence_refs, Some(snapshot_id), truncated);
-    let mut lifecycle_rows: BTreeMap<TurnKey, Vec<&Observation>> = BTreeMap::new();
-    for &row in &rows {
-        if matches!(&row.kind, ObservationKind::Lifecycle { state, .. } if is_lifecycle_state(state))
-            && let Some(key) = TurnKey::from_observation(row)
-        {
-            lifecycle_rows.entry(key).or_default().push(row);
-        }
-    }
-    for turn in &lifecycles {
-        let turn_rows = lifecycle_rows.get(&turn.key);
-        for transition in &turn.transitions {
-            let Some(row) = lookup_fact(&rows, &transition.fact) else {
-                continue;
-            };
-            if let Some(entry) = entry_from_transition(transition, row, snapshot_id) {
-                entries.push(entry);
-            }
-        }
-        if turn.started().is_none()
-            && let Some(first) = turn_rows.and_then(|rows| rows.first().copied())
-            && matches!(&first.kind, ObservationKind::Lifecycle { state, .. } if state == "running")
-        {
-            entries.push(entry_from_progress(first, snapshot_id));
-        }
-        if let Some(turn_rows) = turn_rows {
-            for &row in turn_rows {
-                consumed.insert(row_key(row));
-            }
-        }
-    }
-
     // E03 shared operation reducer: confirmed start/result cycles display once,
     // unbound results stay standalone, and reported changes are never promoted
     // to verified mutations. Typed enriched facts (Check, PullRequestRaised,
     // FileEdit/FileChange) co-occurring with a generic Tool row for one exact
     // native occurrence enrich that action instead of adding a duplicate row.
+    // Turn lifecycle, session bookkeeping and discovery activity are not
+    // developer actions: they never produce work-log rows.
     let operations = reduce_operations(&evidence_refs, Some(snapshot_id));
     let mut candidates: Vec<ActionCandidate<'_>> = Vec::new();
     for invocation in &operations.invocations {
@@ -161,12 +131,14 @@ fn project(
         if invocation_rows.is_empty() {
             continue;
         }
-        candidates.push(ActionCandidate {
-            rows: invocation_rows,
-            operation_key: Some(invocation.key.clone()),
-            from_invocation: true,
-            merged: false,
-        });
+        for group in split_ambiguous_invocation(&invocation_rows) {
+            candidates.push(ActionCandidate {
+                rows: group,
+                operation_key: Some(invocation.key.clone()),
+                from_invocation: true,
+                merged: false,
+            });
+        }
     }
     let mut unbound_groups: BTreeMap<(OperationKey, String), Vec<&Observation>> = BTreeMap::new();
     let mut unbound_standalone: Vec<&Observation> = Vec::new();
@@ -308,13 +280,7 @@ fn project(
             continue;
         }
         match &row.kind {
-            // An unconfirmed turnless running row is progress, never a
-            // confirmed start — on complete and truncated pages alike.
-            ObservationKind::Lifecycle { state, .. } if state == "running" => {
-                entries.push(entry_from_progress(row, snapshot_id));
-            }
-            ObservationKind::Lifecycle { .. }
-            | ObservationKind::Tool { .. }
+            ObservationKind::Tool { .. }
             | ObservationKind::McpCall { .. }
             | ObservationKind::FileEdit(_)
             | ObservationKind::FileChange(_) => {
@@ -403,8 +369,9 @@ fn position(row: &Observation, snapshot_id: ReadSnapshot) -> ObservationPosition
     }
 }
 
-/// Metrics, usage, cost, host samples and trace-internal records are not
-/// developer work and never appear in the log (they keep their own views).
+/// Metrics, usage, cost, host samples, trace-internal records, session/turn
+/// bookkeeping and discovery activity are not developer work and never appear
+/// in the log (they keep their own views or are bookkeeping only).
 fn excluded(kind: &ObservationKind) -> bool {
     matches!(
         kind,
@@ -420,6 +387,10 @@ fn excluded(kind: &ObservationKind) -> bool {
             | ObservationKind::TraceSpanSummary(_)
             | ObservationKind::InternalReview(_)
             | ObservationKind::Relationship { .. }
+            | ObservationKind::Lifecycle { .. }
+            | ObservationKind::SessionStarted
+            | ObservationKind::SessionEnded
+            | ObservationKind::Activity { .. }
     )
 }
 
@@ -544,6 +515,60 @@ fn has_terminal_result(rows: &[&Observation]) -> bool {
         .any(|&row| result_of(row).is_some_and(|raw| raw != "started"))
 }
 
+/// One invocation produced by the shared reducer contains exactly one proven
+/// start cycle. When two concurrent starts share one operation identity the
+/// reducer cannot tell which completion belongs to which start, so any facts
+/// carrying two distinct completion occurrences are split instead of pairing
+/// or dropping one. Sequential start/result cycles arrive here already split
+/// by the reducer; duplicate rows for one occurrence stay together and are
+/// removed later by `dedup_occurrence`.
+fn split_ambiguous_invocation<'a>(rows: &[&'a Observation]) -> Vec<Vec<&'a Observation>> {
+    let mut occurrences: Vec<(u64, WorkLogResult)> = Vec::new();
+    for &row in rows {
+        let Some(raw) = result_of(row) else {
+            continue;
+        };
+        if raw == "started" {
+            continue;
+        }
+        let occurrence = (row.observed_at_unix_ns, map_result(&raw, false));
+        if !occurrences.contains(&occurrence) {
+            occurrences.push(occurrence);
+        }
+    }
+    if occurrences.len() <= 1 {
+        return vec![rows.to_vec()];
+    }
+    let mut groups: Vec<Vec<&'a Observation>> = Vec::new();
+    for &row in rows {
+        let Some(raw) = result_of(row) else {
+            continue;
+        };
+        if raw == "started" {
+            groups.push(vec![row]);
+            continue;
+        }
+        let occurrence = (row.observed_at_unix_ns, map_result(&raw, false));
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group.iter().all(|existing| {
+                result_of(existing)
+                    .filter(|raw| *raw != "started")
+                    .is_some_and(|existing_raw| {
+                        existing.observed_at_unix_ns == row.observed_at_unix_ns
+                            && map_result(&existing_raw, false) == occurrence.1
+                    })
+            }) && group
+                .iter()
+                .any(|existing| result_of(existing).is_some_and(|raw| raw != "started"))
+        }) {
+            group.push(row);
+        } else {
+            groups.push(vec![row]);
+        }
+    }
+    groups
+}
+
 /// Semantic identity for grouping repeated identical declarations that share
 /// one exact operation occurrence. Distinct states/results remain separate.
 fn standalone_fingerprint(row: &Observation) -> Option<String> {
@@ -571,81 +596,6 @@ fn standalone_fingerprint(row: &Observation) -> Option<String> {
         }
         ObservationKind::Check { category, result } => Some(format!("check:{category}:{result}")),
         _ => None,
-    }
-}
-
-fn entry_from_transition(
-    transition: &TurnTransition,
-    row: &Observation,
-    snapshot_id: ReadSnapshot,
-) -> Option<WorkLogEntry> {
-    let (text, result) = match transition.kind {
-        TurnTransitionKind::Started => ("Turn started", WorkLogResult::Started),
-        TurnTransitionKind::Resumed => ("Turn resumed", WorkLogResult::Started),
-        TurnTransitionKind::Paused => ("Turn paused", WorkLogResult::Recorded),
-        TurnTransitionKind::Completed => ("Turn completed", WorkLogResult::Completed),
-        TurnTransitionKind::Failed => ("Turn failed", WorkLogResult::Failed),
-        TurnTransitionKind::Interrupted => ("Turn interrupted", WorkLogResult::Interrupted),
-    };
-    let label = match transition.reason_code.as_deref() {
-        Some(reason) => format!("{text} · {reason}"),
-        None => text.into(),
-    };
-    Some(lifecycle_entry(
-        row,
-        snapshot_id,
-        label,
-        result,
-        transition.reason_code.clone(),
-    ))
-}
-
-/// A truncated page can show a leading running stretch without its initial
-/// start. Preserve that progress as a recorded non-start row.
-fn entry_from_progress(row: &Observation, snapshot_id: ReadSnapshot) -> WorkLogEntry {
-    let reason = match &row.kind {
-        ObservationKind::Lifecycle { reason_code, .. } => reason_code.clone(),
-        _ => None,
-    };
-    let label = match reason.as_deref() {
-        Some(reason) => format!("Turn running · {reason}"),
-        None => "Turn running".into(),
-    };
-    lifecycle_entry(row, snapshot_id, label, WorkLogResult::Recorded, reason)
-}
-
-fn lifecycle_entry(
-    row: &Observation,
-    snapshot_id: ReadSnapshot,
-    label: String,
-    result: WorkLogResult,
-    result_reason: Option<String>,
-) -> WorkLogEntry {
-    WorkLogEntry {
-        id: WorkLogEntryId {
-            source_id: row.harness_id.as_str().to_owned(),
-            session_id: row.identity.session_id.clone().unwrap_or_default(),
-            worker_id: row.identity.worker_id.clone(),
-            turn_id: row.identity.turn_id.clone(),
-            operation_id: row.identity.operation_id.clone(),
-            invocation: position(row, snapshot_id),
-            result: None,
-        },
-        observed_at_unix_ns: row.observed_at_unix_ns,
-        actor: WorkActor::from_worker(row.identity.worker_id.as_deref()),
-        action: WorkLogAction::Lifecycle,
-        result,
-        label,
-        target: None,
-        command: None,
-        directory: None,
-        exit_code: None,
-        mcp_server: None,
-        mcp_tool: None,
-        check_category: None,
-        edit_counts: None,
-        result_reason,
-        detail: None,
     }
 }
 
@@ -746,7 +696,8 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
     let mut mcp_tool = None;
     let mut check_category = None;
     let mut edit_counts = None;
-    let mut result_reason = None;
+    let result_reason: Option<String> = None;
+    let mut live_mcp_duration = None;
 
     // A typed Check owns the check result vocabulary. Otherwise the terminal
     // result row decides; a merged edit/PR without a result keeps Started when
@@ -777,16 +728,18 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             server,
             tool,
             method,
+            duration_ns,
             ..
         } = &row.kind
         {
             mcp_server.clone_from(server);
             mcp_tool.clone_from(tool);
+            live_mcp_duration = *duration_ns;
             label = match (server, tool) {
                 (Some(server), Some(tool)) => format!("{server} / {tool}"),
-                (Some(server), None) => format!("{server} · tool not captured"),
-                (None, Some(tool)) => format!("{tool} · server not captured"),
-                (None, None) => format!("MCP {} · arguments not captured", method.as_str()),
+                (Some(server), None) => format!("{server} / call"),
+                (None, Some(tool)) => tool.clone(),
+                (None, None) => format!("MCP {}", method.as_str()),
             };
         }
     } else if let Some(row) = check {
@@ -811,13 +764,13 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                     moved: u32::from(edit.moved),
                 });
                 label = format!(
-                    "Edit · target not captured · {}",
+                    "Edit · {}",
                     edit_counts.expect("counts set above").summary()
                 );
             }
             ObservationKind::FileChange(change) => {
                 label = format!(
-                    "Edit · {} reported target{} · target not captured",
+                    "Edit · {} reported target{}",
                     change.files,
                     if change.files == 1 { "" } else { "s" }
                 );
@@ -834,59 +787,31 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             match category.as_str() {
                 "shell" => {
                     action = WorkLogAction::Command;
-                    label = "Command not captured".into();
+                    label = "Shell command".into();
                 }
                 "file" => {
                     action = WorkLogAction::FileOperation;
-                    label = "File operation · target not captured".into();
+                    label = "File operation".into();
                 }
                 "mcp" => {
                     action = WorkLogAction::Mcp;
-                    label = "MCP call · arguments not captured".into();
+                    label = "MCP call".into();
                 }
                 other => {
                     action = WorkLogAction::Diagnostic;
-                    label = format!("Tool · {other} · target not captured");
+                    label = format!("Tool · {other}");
                 }
             }
         }
     } else {
-        // Standalone lifecycle / message / permission / delegation / PR /
-        // diagnostic / session facts.
+        // Standalone approved request, delegation, PR or diagnostic facts.
         match &first.kind {
             ObservationKind::Message { role } if role == "user" => {
                 action = WorkLogAction::UserRequest;
-                label = "User request · text not captured here".into();
+                label = "User request".into();
                 result = WorkLogResult::Recorded;
             }
             ObservationKind::Message { .. } => return None,
-            ObservationKind::Lifecycle { state, reason_code } => {
-                action = WorkLogAction::Lifecycle;
-                result_reason.clone_from(reason_code);
-                let (text, mapped) = match state.as_str() {
-                    "running" => ("Turn started", WorkLogResult::Started),
-                    "completed" => ("Turn completed", WorkLogResult::Completed),
-                    "failed" => ("Turn failed", WorkLogResult::Failed),
-                    "interrupted" => ("Turn interrupted", WorkLogResult::Interrupted),
-                    "paused" => ("Turn paused", WorkLogResult::Recorded),
-                    _ => ("Lifecycle", WorkLogResult::Unknown),
-                };
-                result = mapped;
-                label = match reason_code {
-                    Some(reason) => format!("{text} · {reason}"),
-                    None => text.into(),
-                };
-            }
-            ObservationKind::SessionStarted => {
-                action = WorkLogAction::Lifecycle;
-                label = "Session started".into();
-                result = WorkLogResult::Recorded;
-            }
-            ObservationKind::SessionEnded => {
-                action = WorkLogAction::Lifecycle;
-                label = "Session ended".into();
-                result = WorkLogResult::Recorded;
-            }
             ObservationKind::PermissionDecision(decision) => {
                 use agenturm_kernel::permission::PermissionDecisionKind;
                 action = WorkLogAction::Permission;
@@ -900,21 +825,14 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             }
             ObservationKind::NativeRequest(request) => {
                 use agenturm_kernel::native_review::NativeRequestState;
+                // Only an open approval request is an action; the later
+                // closed state is lifecycle bookkeeping for the same request.
+                if request.state != NativeRequestState::Requested {
+                    return None;
+                }
                 action = WorkLogAction::Permission;
-                result = if request.state == NativeRequestState::Requested {
-                    WorkLogResult::Started
-                } else {
-                    WorkLogResult::Recorded
-                };
-                label = if request.state == NativeRequestState::Requested {
-                    format!("Approval requested · {}", request.request_kind.as_str())
-                } else {
-                    format!(
-                        "{} · {}",
-                        request.request_kind.as_str(),
-                        request.state.as_str()
-                    )
-                };
+                result = WorkLogResult::Started;
+                label = format!("Approval requested · {}", request.request_kind.as_str());
             }
             ObservationKind::WorkerSpawn(_) => {
                 action = WorkLogAction::Delegation;
@@ -940,14 +858,6 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 };
                 label = format!("{code} · {severity}");
             }
-            ObservationKind::Activity { category } => {
-                action = WorkLogAction::Diagnostic;
-                label = category.replace('_', " ");
-                if let Some(first) = label.get_mut(..1) {
-                    first.make_ascii_uppercase();
-                }
-                result = WorkLogResult::Recorded;
-            }
             _ => return None,
         }
     }
@@ -960,6 +870,13 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
     let result_position = terminal
         .filter(|row| !std::ptr::eq(*row, first))
         .map(|row| position(row, snapshot_id));
+    let started_row = rows.iter().copied().find(|row| is_started(row));
+    let duration_ns = live_mcp_duration.or_else(|| {
+        let start = started_row?;
+        let finish = terminal?;
+        (start.observed_at_unix_ns != 0 && finish.observed_at_unix_ns >= start.observed_at_unix_ns)
+            .then_some(finish.observed_at_unix_ns - start.observed_at_unix_ns)
+    });
 
     Some(WorkLogEntry {
         id: WorkLogEntryId {
@@ -980,6 +897,7 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
         command: None,
         directory: None,
         exit_code: None,
+        duration_ns,
         mcp_server,
         mcp_tool,
         check_category,
@@ -994,13 +912,27 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
 /// through the existing grant reveal for the selected operation, never
 /// while listing rows.
 pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceTable {
-    let mut table = WORK_LOG.table(
+    // Actor appears only when the loaded rows belong to more than one
+    // source/worker scope; a single-scope log never repeats a role marker.
+    let mut actors: Vec<(&str, Option<&str>)> = Vec::new();
+    for entry in &page.entries {
+        let key = (entry.id.source_id.as_str(), entry.id.worker_id.as_deref());
+        if !actors.contains(&key) {
+            actors.push(key);
+        }
+    }
+    let mixed = actors.len() > 1;
+    let spec = if mixed { WORK_LOG } else { WORK_LOG_SINGLE };
+    let mut table = spec.table(
         page.entries
             .iter()
-            .map(|entry| EvidenceRow {
-                cells: vec![
-                    agenturm_ui::work_log::clock_label(entry.observed_at_unix_ns),
-                    if exact_agent {
+            .map(|entry| {
+                let action = action_label(entry);
+                let mut cells = vec![agenturm_ui::work_log::clock_label(
+                    entry.observed_at_unix_ns,
+                )];
+                if mixed {
+                    cells.push(if exact_agent {
                         entry.actor.label().to_owned()
                     } else {
                         format!(
@@ -1008,11 +940,14 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
                             provider_label(&entry.id.source_id),
                             entry.actor.label()
                         )
-                    },
-                    action_label(entry),
-                    entry.result.label().to_owned(),
-                ],
-                details: entry_details(entry),
+                    });
+                }
+                cells.push(action);
+                cells.push(entry.result.label().to_owned());
+                EvidenceRow {
+                    cells,
+                    details: entry_details(entry),
+                }
             })
             .collect(),
     );
@@ -1041,12 +976,7 @@ fn action_label(entry: &WorkLogEntry) -> String {
         WorkLogAction::Command => "Shell command".into(),
         WorkLogAction::FileOperation => "File operation".into(),
         WorkLogAction::FileEdit => entry.edit_counts.map_or_else(
-            || {
-                entry
-                    .label
-                    .trim_end_matches(" · target not captured")
-                    .into()
-            },
+            || entry.label.trim_start_matches("Edit · ").into(),
             |counts| format!("Edit · {}", counts.summary()),
         ),
         WorkLogAction::Check => entry
@@ -1058,75 +988,71 @@ fn action_label(entry: &WorkLogEntry) -> String {
 }
 
 fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
-    let mut details = vec![
-        metric("Action", action_label(entry)),
-        metric("Result", entry.result.label()),
-    ];
+    // Row cells already carry time, actor (when mixed), action and result.
+    // Details only add conditional facts and material uncertainty; repeated
+    // cells, discovery placeholders and per-row missing-target notices are
+    // omitted.
+    let mut details = Vec::new();
     if let Some(reason) = &entry.result_reason {
         details.push(metric("Reason", reason.clone()));
     }
+    if let Some(duration) = entry.duration_label() {
+        details.push(metric("Duration", duration));
+    }
+    if let Some(exit) = entry.exit_code_label() {
+        details.push(metric("Exit code", exit.replace("exit ", "")));
+    }
     match entry.action {
         WorkLogAction::UserRequest => details.push(metric("Prompt", "P opens prompt history")),
-        WorkLogAction::FileOperation => {
-            details.push(metric("Target", "Path not recorded"));
-        }
+        WorkLogAction::FileOperation => {}
         WorkLogAction::FileEdit => {
-            details.push(metric("Target", "Not captured in retained metadata"));
-            details.push(metric("Verification", "Disk contents not checked"));
+            details.push(metric(
+                "Verification",
+                "Harness-reported counts · disk contents not checked",
+            ));
         }
         WorkLogAction::Command => {
-            details.push(metric("Missing", "Command text, directory and exit code"));
+            if entry.detail.is_some() {
+                details.push(metric("Output", "Private · Enter reads permitted output"));
+            } else {
+                details.push(metric(
+                    "Command",
+                    "Arguments and output not available from this source",
+                ));
+            }
         }
         WorkLogAction::Check => {}
         WorkLogAction::Mcp => {
-            details.push(metric(
-                "Server",
-                entry
-                    .mcp_server
-                    .clone()
-                    .unwrap_or_else(|| "Not captured".into()),
-            ));
-            details.push(metric(
-                "Tool",
-                entry
-                    .mcp_tool
-                    .clone()
-                    .unwrap_or_else(|| "Not captured".into()),
-            ));
-            details.push(metric("Arguments", "Not captured"));
+            if let Some(server) = &entry.mcp_server {
+                details.push(metric("Server", server.clone()));
+            }
+            if let Some(tool) = &entry.mcp_tool {
+                details.push(metric("Operation", tool.clone()));
+            }
         }
         WorkLogAction::Permission => details.push(metric(
             "Note",
             "A recorded decision does not prove a grant is still active",
         )),
-        WorkLogAction::Delegation => details.push(metric(
-            "Worker",
-            "Declared by the harness · exact ids are references (#)",
-        )),
+        WorkLogAction::Delegation => {
+            details.push(metric("Worker", "Exact ids are technical references (#)"));
+        }
         WorkLogAction::PullRequest => {
             details.push(metric("State", "Recorded from typed evidence"));
         }
-        WorkLogAction::Lifecycle => {
-            details.push(metric(
-                "Recorded at",
-                timestamp_at(entry.observed_at_unix_ns),
-            ));
-        }
+        WorkLogAction::Lifecycle => {}
         WorkLogAction::Diagnostic => {}
     }
-    if let Some(detail) = &entry.detail {
+    if let Some(detail) = &entry.detail
+        && entry.action != WorkLogAction::Command
+    {
         details.push(metric(
             "Private detail",
             match detail.kind {
-                agenturm_ui::OperationDetailKind::Command => "C command · grant required",
+                agenturm_ui::OperationDetailKind::Command => "Enter reads permitted output",
                 agenturm_ui::OperationDetailKind::Edit => "e edit · grant required",
-                agenturm_ui::OperationDetailKind::Mcp => "M MCP · grant required",
+                agenturm_ui::OperationDetailKind::Mcp => "M enters · grant required",
             },
-        ));
-    } else if matches!(entry.action, WorkLogAction::Command) {
-        details.push(metric(
-            "Private detail",
-            "Command detail unavailable for this source",
         ));
     }
     details
@@ -1304,7 +1230,8 @@ mod tests {
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].action, WorkLogAction::Command);
         assert_eq!(page.entries[0].result, WorkLogResult::Succeeded);
-        assert_eq!(page.entries[0].label, "Command not captured");
+        assert_eq!(page.entries[0].label, "Shell command");
+        assert_eq!(page.entries[0].duration_ns, Some(2_000_000_000));
         assert!(page.entries[0].id.result.is_some());
     }
 
@@ -1396,12 +1323,15 @@ mod tests {
         assert_eq!(failed.entries.len(), 1);
         assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
         assert_eq!(failed.entries[0].exit_code, None);
+        assert_eq!(failed.entries[0].duration_ns, Some(1_000_000_000));
         let details = super::entry_details(&failed.entries[0]);
         assert!(
             details
                 .iter()
-                .any(|d| d.label == "Missing" && d.value.contains("exit code"))
+                .any(|d| d.label == "Command" && d.value.contains("not available"))
         );
+        assert!(details.iter().all(|d| d.label != "Missing"));
+        assert!(details.iter().all(|d| !d.value.contains("Unreported")));
     }
 
     #[test]
@@ -1567,10 +1497,7 @@ mod tests {
         )];
         let page = page(&rows);
         assert_eq!(page.entries[0].action, WorkLogAction::FileOperation);
-        assert_eq!(
-            page.entries[0].label,
-            "File operation · target not captured"
-        );
+        assert_eq!(page.entries[0].label, "File operation");
         assert_eq!(page.entries[0].target, None);
     }
 
@@ -1615,13 +1542,12 @@ mod tests {
             .find(|e| e.action == WorkLogAction::Check)
             .expect("check entry");
         assert_eq!(check.result, WorkLogResult::Passed);
-        let lifecycle = page
-            .entries
-            .iter()
-            .find(|e| e.action == WorkLogAction::Lifecycle)
-            .expect("lifecycle entry");
-        assert_eq!(lifecycle.result, WorkLogResult::Completed);
-        assert_eq!(lifecycle.label, "Turn completed");
+        assert!(
+            page.entries
+                .iter()
+                .all(|entry| entry.action != WorkLogAction::Lifecycle),
+            "turn lifecycle is bookkeeping and yields no row"
+        );
     }
 
     #[test]
@@ -1649,17 +1575,19 @@ mod tests {
         assert_eq!(detail.kind, agenturm_ui::OperationDetailKind::Command);
         assert_eq!(detail.event_id, "codex:generation:12:tool");
         assert_eq!(page.entries[0].id.invocation.event_id, detail.event_id);
-        // Metadata still honestly names what retained rows did not capture.
+        // The private detail is offered through the permitted reader, never
+        // as a per-row filler notice or raw command text.
         let details = super::entry_details(&page.entries[0]);
         assert!(
             details
                 .iter()
-                .any(|d| d.label == "Missing" && d.value.contains("directory"))
+                .any(|d| d.label == "Output" && d.value.contains("Enter reads permitted output"))
         );
+        assert!(details.iter().all(|d| d.label != "Missing"));
         assert!(
-            details
-                .iter()
-                .any(|d| d.label == "Private detail" && d.value.contains("C command"))
+            page.entries[0]
+                .copy_text(false)
+                .contains("Enter reads permitted output")
         );
     }
 
@@ -1687,10 +1615,10 @@ mod tests {
             ),
         ];
         let page = page(&rows);
-        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].action, WorkLogAction::UserRequest);
+        assert_eq!(page.entries[0].label, "User request");
         assert!(page.entries[0].turn_boundary());
-        assert_eq!(page.entries[1].label, "Turn completed");
     }
 
     #[test]
@@ -1711,67 +1639,53 @@ mod tests {
             lifecycle_row(6, "completed", None, None, Some("turn-1")),
         ];
         let projected = page(&rows);
-        let starts: Vec<_> = projected
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.action == WorkLogAction::Lifecycle && entry.result == WorkLogResult::Started
-            })
-            .collect();
-        assert_eq!(
-            starts.len(),
-            1,
-            "three progress signals in one confirmed turn yield at most one start: {:?}",
+        assert!(
+            projected
+                .entries
+                .iter()
+                .all(|entry| entry.action != WorkLogAction::Lifecycle),
+            "turn lifecycle is bookkeeping, not a work-log action: {:?}",
             projected
                 .entries
                 .iter()
                 .map(|entry| (&entry.label, entry.result))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(starts[0].label, "Turn started");
         assert_eq!(
             projected
                 .entries
                 .iter()
-                .map(|entry| entry.label.as_str())
+                .map(|entry| (entry.label.as_str(), entry.result))
                 .collect::<Vec<_>>(),
-            ["Turn started", "Command not captured", "Turn completed"]
+            [("Shell command", WorkLogResult::Succeeded)]
         );
 
-        // The workspace timeline uses the same reducer and collapse rule.
+        // The workspace timeline drops the same bookkeeping rows.
         let refs: Vec<&Observation> = rows.iter().collect();
         let workspace = project_workspace(&refs, ReadSnapshot::default(), false);
-        assert_eq!(
-            workspace
-                .entries
-                .iter()
-                .filter(|entry| entry.label == "Turn started")
-                .count(),
-            1
-        );
-        assert_eq!(
-            workspace
-                .entries
-                .iter()
-                .filter(|entry| entry.label == "Command not captured")
-                .count(),
-            1
-        );
+        assert_eq!(workspace.entries.len(), 1);
+        assert_eq!(workspace.entries[0].label, "Shell command");
 
-        // Negative control: turnless running rows are never grouped into a
-        // confirmed turn, never claim a start, and are not silently dropped.
+        // Bookkeeping alone yields the concise empty state.
         let turnless = vec![
             lifecycle_row(10, "running", None, None, None),
             lifecycle_row(11, "running", None, None, None),
+            row(12, ObservationKind::SessionStarted, None, None, None),
+            row(
+                13,
+                ObservationKind::Activity {
+                    category: "session_discovered".into(),
+                },
+                None,
+                None,
+                None,
+            ),
         ];
         let turnless_page = page(&turnless);
-        assert_eq!(turnless_page.entries.len(), 2);
-        for entry in &turnless_page.entries {
-            assert_eq!(entry.label, "Turn running");
-            assert_eq!(entry.result, WorkLogResult::Recorded);
-            assert_ne!(entry.result, WorkLogResult::Started);
-            assert!(!entry.copy_text(false).contains("Turn started"));
-        }
+        assert!(turnless_page.entries.is_empty());
+        let table = evidence_table(&turnless_page, true);
+        assert!(table.rows.is_empty());
+        assert_eq!(table.spec.empty, "No recorded work on this page.");
     }
 
     #[test]
@@ -1799,7 +1713,8 @@ mod tests {
         let entry = &projected.entries[0];
         assert_eq!(entry.action, WorkLogAction::Command);
         assert_eq!(entry.result, WorkLogResult::Succeeded);
-        assert_eq!(entry.label, "Command not captured");
+        assert_eq!(entry.label, "Shell command");
+        assert_eq!(entry.duration_ns, Some(1_000_000_000));
         assert_eq!(entry.id.worker_id.as_deref(), Some("worker-a"));
         assert_eq!(entry.id.turn_id.as_deref(), Some("turn-1"));
         assert_eq!(entry.id.operation_id.as_deref(), Some("call-1"));
@@ -1814,8 +1729,10 @@ mod tests {
         );
         let table = evidence_table(&projected, true);
         assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].cells[2], "Shell command");
-        assert_eq!(table.rows[0].cells[3], "Succeeded");
+        // One worker scope: no repeated Actor role column.
+        assert_eq!(table.spec.columns.len(), 3);
+        assert_eq!(table.rows[0].cells[1], "Shell command");
+        assert_eq!(table.rows[0].cells[2], "Succeeded");
 
         // Negative control: a proven start without a finish stays Started.
         let start_only = page(&rows[..1]);
@@ -1855,7 +1772,7 @@ mod tests {
             ),
         ];
         let projected = page(&rows);
-        assert_eq!(projected.entries.len(), 4);
+        assert_eq!(projected.entries.len(), 3);
         let orphan = projected
             .entries
             .iter()
@@ -1931,7 +1848,7 @@ mod tests {
         }));
         assert!(mixed_page.entries.iter().any(|entry| {
             entry.action == WorkLogAction::FileOperation
-                && entry.label == "File operation · target not captured"
+                && entry.label == "File operation"
                 && entry.result == WorkLogResult::Succeeded
         }));
     }
@@ -2103,26 +2020,17 @@ mod tests {
             true,
         );
         assert!(
-            !partial.entries.iter().any(|entry| {
-                entry.label == "Turn started"
-                    || (entry.action == WorkLogAction::Lifecycle
-                        && entry.result == WorkLogResult::Started)
-            }),
-            "truncated page must not invent a start: {:?}",
+            partial
+                .entries
+                .iter()
+                .all(|entry| entry.action != WorkLogAction::Lifecycle),
+            "truncated page keeps no lifecycle filler: {:?}",
             partial
                 .entries
                 .iter()
                 .map(|entry| (&entry.label, entry.result))
                 .collect::<Vec<_>>()
         );
-        let progress: Vec<_> = partial
-            .entries
-            .iter()
-            .filter(|entry| entry.action == WorkLogAction::Lifecycle)
-            .collect();
-        assert_eq!(progress.len(), 1);
-        assert_eq!(progress[0].label, "Turn running");
-        assert_eq!(progress[0].result, WorkLogResult::Recorded);
         let results: Vec<_> = partial
             .entries
             .iter()
@@ -2131,7 +2039,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].result, WorkLogResult::Failed);
         assert_eq!(results[0].id.turn_id.as_deref(), Some("turn-1"));
-        assert_eq!(partial.entries.len(), 2);
+        assert_eq!(partial.entries.len(), 1);
         assert!(partial.coverage.partial);
         let older = partial
             .older
@@ -2141,29 +2049,19 @@ mod tests {
         assert_eq!(older.revision, 0);
         assert!(partial.newer.is_none());
 
-        // Positive control: the complete page proves the initial start while
-        // still keeping the result-only operation evidence.
+        // Positive control: the complete page still keeps the result-only
+        // operation evidence and never adds bookkeeping rows.
         let complete = project_session(
             &refs,
             WorkAgent::new("harness.codex", "session-a"),
             ReadSnapshot::default(),
             false,
         );
-        assert_eq!(
+        assert!(
             complete
                 .entries
                 .iter()
-                .filter(|entry| entry.label == "Turn started")
-                .count(),
-            1
-        );
-        assert_eq!(
-            complete
-                .entries
-                .iter()
-                .filter(|entry| entry.label == "Turn running")
-                .count(),
-            0
+                .all(|entry| entry.action != WorkLogAction::Lifecycle)
         );
         assert!(complete.older.is_none());
         assert_eq!(
@@ -2175,8 +2073,7 @@ mod tests {
             1
         );
 
-        // Negative control: turnless running rows on a truncated page also
-        // remain non-start progress; no label/result/literal invented start.
+        // Turnless running rows are bookkeeping only, on partial pages too.
         let turnless_rows = [
             lifecycle_row(10, "running", None, None, None),
             lifecycle_row(11, "running", None, None, None),
@@ -2188,20 +2085,9 @@ mod tests {
             ReadSnapshot::default(),
             true,
         );
-        assert_eq!(turnless_partial.entries.len(), 2);
-        for entry in &turnless_partial.entries {
-            assert_eq!(entry.label, "Turn running");
-            assert_eq!(entry.result, WorkLogResult::Recorded);
-            assert_ne!(entry.result, WorkLogResult::Started);
-            assert!(!entry.label.to_ascii_lowercase().contains("started"));
-            assert!(!entry.copy_text(false).contains("Turn started"));
-        }
+        assert!(turnless_partial.entries.is_empty());
         let turnless_table = evidence_table(&turnless_partial, true);
-        assert!(turnless_table.rows.iter().all(|row| {
-            row.cells
-                .iter()
-                .all(|cell| !cell.contains("Turn started") && !cell.contains("Started"))
-        }));
+        assert!(turnless_table.rows.is_empty());
 
         // Selection identity stays stable when a result arrives for the
         // selected start and when the read snapshot advances.
@@ -2296,10 +2182,10 @@ mod tests {
                 .iter()
                 .map(|entry| entry.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Turn started", "Command not captured", "Turn completed"]
+            ["Shell command"]
         );
         let table = evidence_table(&projected, true);
-        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows.len(), 1);
         let exact = [
             "worker-a",
             "turn-1",
@@ -2366,29 +2252,7 @@ mod tests {
         let detailed = command.copy_text(true);
         assert!(detailed.contains("Operation  call-secret"));
         assert!(detailed.contains("Result event  event-4 · revision 0"));
-
-        let started = projected
-            .entries
-            .iter()
-            .find(|entry| entry.label == "Turn started")
-            .expect("turn start");
-        assert!(
-            started
-                .reference_lines()
-                .iter()
-                .any(|line| line == "Invocation  event-1 · revision 0")
-        );
-        let completed = projected
-            .entries
-            .iter()
-            .find(|entry| entry.label == "Turn completed")
-            .expect("turn completion");
-        assert!(
-            completed
-                .reference_lines()
-                .iter()
-                .any(|line| line == "Invocation  event-5 · revision 0")
-        );
+        assert_eq!(command.duration_ns, Some(1_000_000_000));
     }
 
     #[test]
@@ -2404,27 +2268,23 @@ mod tests {
             lifecycle_row(8, "completed", None, None, Some("turn-1")),
         ];
         let projected = page(&rows);
-        assert_eq!(
+        assert!(
+            projected.entries.is_empty(),
+            "turn lifecycle transitions are bookkeeping, not actions: {:?}",
             projected
                 .entries
                 .iter()
-                .map(|entry| (entry.label.as_str(), entry.result))
-                .collect::<Vec<_>>(),
-            [
-                ("Turn started", WorkLogResult::Started),
-                ("Turn paused · waiting", WorkLogResult::Recorded),
-                ("Turn resumed", WorkLogResult::Started),
-                ("Turn interrupted · user_abort", WorkLogResult::Interrupted),
-                ("Turn failed · late_failure", WorkLogResult::Failed),
-                ("Turn completed", WorkLogResult::Completed),
-            ]
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
         );
         assert!(
             projected
                 .entries
                 .iter()
-                .all(|entry| entry.action == WorkLogAction::Lifecycle)
+                .all(|entry| { entry.action != WorkLogAction::Lifecycle })
         );
+        let table = evidence_table(&projected, true);
+        assert!(table.rows.is_empty());
     }
 
     #[test]
@@ -2619,10 +2479,7 @@ mod tests {
         );
         let entry = &projected.entries[0];
         assert_eq!(entry.action, WorkLogAction::FileEdit);
-        assert_eq!(
-            entry.label,
-            "Edit · target not captured · 2 added · 1 updated"
-        );
+        assert_eq!(entry.label, "Edit · 2 added · 1 updated");
         assert_eq!(
             entry.edit_counts,
             Some(WorkEditCounts {
@@ -2648,10 +2505,7 @@ mod tests {
         let completed = page(&[tool, edit, result]);
         assert_eq!(completed.entries.len(), 1);
         assert_eq!(completed.entries[0].action, WorkLogAction::FileEdit);
-        assert_eq!(
-            completed.entries[0].label,
-            "Edit · target not captured · 2 added · 1 updated"
-        );
+        assert_eq!(completed.entries[0].label, "Edit · 2 added · 1 updated");
         assert_eq!(completed.entries[0].result, WorkLogResult::Succeeded);
         assert_eq!(
             completed.entries[0]
@@ -2694,10 +2548,7 @@ mod tests {
         );
         let entry = &projected.entries[0];
         assert_eq!(entry.action, WorkLogAction::FileEdit);
-        assert_eq!(
-            entry.label,
-            "Edit · 2 reported targets · target not captured"
-        );
+        assert_eq!(entry.label, "Edit · 2 reported targets");
         assert_eq!(entry.edit_counts, None);
         assert_eq!(entry.target, None);
         assert_eq!(entry.result, WorkLogResult::Started);
@@ -2715,10 +2566,7 @@ mod tests {
         let completed = page(&[tool, change, result]);
         assert_eq!(completed.entries.len(), 1);
         assert_eq!(completed.entries[0].action, WorkLogAction::FileEdit);
-        assert_eq!(
-            completed.entries[0].label,
-            "Edit · 2 reported targets · target not captured"
-        );
+        assert_eq!(completed.entries[0].label, "Edit · 2 reported targets");
         assert_eq!(completed.entries[0].result, WorkLogResult::Succeeded);
 
         // Codex FileChange shape: generic file Tool succeeded + typed FileEdit
@@ -2742,10 +2590,7 @@ mod tests {
         let codex_page = page(&[codex_tool, codex_edit]);
         assert_eq!(codex_page.entries.len(), 1);
         assert_eq!(codex_page.entries[0].action, WorkLogAction::FileEdit);
-        assert_eq!(
-            codex_page.entries[0].label,
-            "Edit · target not captured · 1 added · 2 updated"
-        );
+        assert_eq!(codex_page.entries[0].label, "Edit · 1 added · 2 updated");
         assert_eq!(codex_page.entries[0].result, WorkLogResult::Succeeded);
         assert_eq!(
             codex_page.entries[0]
@@ -2788,5 +2633,505 @@ mod tests {
         )]);
         assert_eq!(result_only.entries.len(), 1);
         assert_eq!(result_only.entries[0].result, WorkLogResult::Completed);
+    }
+
+    #[test]
+    fn actions_project_requests_edits_checks_commands_delegation_and_approvals_in_order() {
+        use agenturm_kernel::native_review::{
+            NativeRequest, NativeRequestKind, NativeRequestState,
+        };
+        let mut approval = row(
+            2,
+            ObservationKind::NativeRequest(NativeRequest {
+                request_id: "a".repeat(64),
+                request_kind: NativeRequestKind::Approval,
+                state: NativeRequestState::Requested,
+            }),
+            None,
+            Some("turn-1"),
+            None,
+        );
+        approval.event_id = "event-approval".into();
+        let mut closed = approval.clone();
+        closed.event_id = "event-approval-closed".into();
+        closed.observed_at_unix_ns = 8_000_000_000;
+        closed.kind = ObservationKind::NativeRequest(NativeRequest {
+            request_id: "a".repeat(64),
+            request_kind: NativeRequestKind::Approval,
+            state: NativeRequestState::Closed,
+        });
+        let mut delegation = row(
+            3,
+            ObservationKind::WorkerSpawn(agenturm_kernel::WorkerSpawn {
+                child_worker_id: "worker-b".into(),
+            }),
+            None,
+            Some("turn-1"),
+            None,
+        );
+        delegation.event_id = "event-delegation".into();
+        let mut edit = tool_row(
+            4,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-edit"),
+        );
+        edit.kind = ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+            added: 3,
+            updated: 0,
+            deleted: 1,
+            moved: 0,
+        });
+        edit.event_id = "event-edit".into();
+        let mut check = tool_row(
+            5,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-check"),
+        );
+        check.kind = ObservationKind::Check {
+            category: "cargo test".into(),
+            result: "failed".into(),
+        };
+        check.event_id = "event-check".into();
+        let rows = vec![
+            row(
+                1,
+                ObservationKind::Message {
+                    role: "user".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            approval,
+            closed,
+            delegation,
+            tool_row(
+                4,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-cmd"),
+            ),
+            tool_row(
+                5,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-cmd"),
+            ),
+            edit,
+            check,
+            lifecycle_row(6, "running", None, None, Some("turn-1")),
+            lifecycle_row(7, "completed", None, None, Some("turn-1")),
+            row(8, ObservationKind::SessionStarted, None, None, None),
+            row(
+                9,
+                ObservationKind::Activity {
+                    category: "session_discovered".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+        ];
+        let projected = page(&rows);
+        let labels: Vec<_> = projected
+            .entries
+            .iter()
+            .map(|entry| (entry.action, entry.label.as_str(), entry.result))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (
+                    WorkLogAction::UserRequest,
+                    "User request",
+                    WorkLogResult::Recorded
+                ),
+                (
+                    WorkLogAction::Permission,
+                    "Approval requested · approval",
+                    WorkLogResult::Started
+                ),
+                (
+                    WorkLogAction::Delegation,
+                    "Child worker declared",
+                    WorkLogResult::Recorded
+                ),
+                (
+                    WorkLogAction::Command,
+                    "Shell command",
+                    WorkLogResult::Succeeded
+                ),
+                (
+                    WorkLogAction::FileEdit,
+                    "Edit · 3 added · 1 deleted",
+                    WorkLogResult::Recorded
+                ),
+                (
+                    WorkLogAction::Check,
+                    "cargo test · failed",
+                    WorkLogResult::Failed
+                ),
+            ]
+        );
+        // No discovery, role or lifecycle filler appears.
+        for entry in &projected.entries {
+            assert_ne!(entry.action, WorkLogAction::Lifecycle);
+            let lower = entry.label.to_ascii_lowercase();
+            assert!(!lower.contains("discover"));
+            assert!(!lower.contains("started") || entry.action == WorkLogAction::Permission);
+            assert!(!entry.label.contains(" · Worker"));
+        }
+        // Only the open approval is an action; its closed bookkeeping row is not.
+        assert_eq!(
+            projected
+                .entries
+                .iter()
+                .filter(|entry| entry.action == WorkLogAction::Permission)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn actions_bookkeeping_only_page_is_empty_while_failed_operations_remain() {
+        let bookkeeping = vec![
+            row(1, ObservationKind::SessionStarted, None, None, None),
+            lifecycle_row(2, "running", None, None, Some("turn-1")),
+            lifecycle_row(3, "completed", None, None, Some("turn-1")),
+            row(
+                4,
+                ObservationKind::Activity {
+                    category: "session_metadata".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                5,
+                ObservationKind::Message {
+                    role: "assistant".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(6, ObservationKind::SessionEnded, None, None, None),
+        ];
+        let empty = page(&bookkeeping);
+        assert!(empty.entries.is_empty());
+        let table = evidence_table(&empty, true);
+        assert!(table.rows.is_empty());
+        assert_eq!(table.spec.empty, "No recorded work on this page.");
+        assert_eq!(
+            crate::session_evidence::work_log_rows(&empty, true)[0].value,
+            "No recorded work for this session on this page"
+        );
+
+        let with_failure = vec![tool_row(
+            7,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-failed"),
+        )];
+        let failed = page(&with_failure);
+        assert_eq!(failed.entries.len(), 1);
+        assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(failed.entries[0].label, "Shell command");
+    }
+
+    #[test]
+    fn links_join_start_result_and_check_by_exact_identity_and_preserve_references() {
+        let start = tool_row(
+            1,
+            "shell",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-1"),
+        );
+        let mut result = tool_row(
+            2,
+            "shell",
+            "succeeded",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-1"),
+        );
+        result.event_id = "codex:gen:1:tool-result".into();
+        let mut start_codex = start.clone();
+        start_codex.event_id = "codex:gen:1:tool".into();
+        let mut check = result.clone();
+        check.event_id = "codex:gen:1:check".into();
+        check.observed_at_unix_ns = result.observed_at_unix_ns;
+        check.kind = ObservationKind::Check {
+            category: "test".into(),
+            result: "passed".into(),
+        };
+        let projected = page(&[start_codex.clone(), result.clone(), check.clone()]);
+        assert_eq!(
+            projected.entries.len(),
+            1,
+            "one exact start, result and linked check form one action: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::Check);
+        assert_eq!(entry.result, WorkLogResult::Passed);
+        assert_eq!(entry.id.invocation.event_id, "codex:gen:1:tool");
+        assert_eq!(
+            entry.id.result.as_ref().map(|r| r.event_id.as_str()),
+            Some("codex:gen:1:check")
+        );
+        assert_eq!(
+            entry.detail.as_ref().map(|d| d.event_id.as_str()),
+            Some("codex:gen:1:tool")
+        );
+        assert_eq!(entry.id.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(entry.id.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-1"));
+        assert!(
+            entry
+                .reference_lines()
+                .iter()
+                .any(|line| line == "Result event  codex:gen:1:check · revision 0")
+        );
+
+        // A result in another worker/turn with the same operation id never joins.
+        let other_turn = tool_row(
+            3,
+            "shell",
+            "failed",
+            Some("worker-a"),
+            Some("turn-2"),
+            Some("call-1"),
+        );
+        let split = page(&[start_codex, result, other_turn]);
+        assert_eq!(split.entries.len(), 2);
+        assert_eq!(split.entries[0].action, WorkLogAction::Command);
+        assert_eq!(split.entries[0].result, WorkLogResult::Succeeded);
+        assert!(split.entries[0].id.result.is_some());
+        assert_eq!(split.entries[1].result, WorkLogResult::Failed);
+        assert_eq!(split.entries[1].id.turn_id.as_deref(), Some("turn-2"));
+        assert!(split.entries[1].id.result.is_none());
+    }
+
+    #[test]
+    fn links_keep_concurrent_identical_commands_separate_without_duplicate_completions() {
+        // Two simultaneous identical commands with distinct proven operation
+        // identities remain two rows with their own results.
+        let first_start = row(
+            5,
+            ObservationKind::Tool {
+                category: "shell".into(),
+                result: "started".into(),
+            },
+            None,
+            Some("turn-1"),
+            Some("call-a"),
+        );
+        let mut second_start = first_start.clone();
+        second_start.identity.operation_id = Some("call-b".into());
+        second_start.event_id = "event-2-start".into();
+        let mut first_result = first_start.clone();
+        first_result.event_id = "event-1-result".into();
+        first_result.observed_at_unix_ns = 6_000_000_000;
+        first_result.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "failed".into(),
+        };
+        let mut second_result = second_start.clone();
+        second_result.event_id = "event-2-result".into();
+        second_result.observed_at_unix_ns = 6_000_000_000;
+        second_result.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+        };
+        let projected = page(&[first_start, second_start, first_result, second_result]);
+        assert_eq!(projected.entries.len(), 2);
+        let results: Vec<_> = projected
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.operation_id.as_deref(),
+                    entry.result,
+                    entry.observed_at_unix_ns,
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (Some("call-a"), WorkLogResult::Failed, 5_000_000_000),
+                (Some("call-b"), WorkLogResult::Succeeded, 5_000_000_000),
+            ]
+        );
+        for entry in &projected.entries {
+            assert!(entry.id.result.is_some());
+            assert_eq!(entry.duration_ns, Some(1_000_000_000));
+        }
+
+        // Two identical completion rows for one exact occurrence do not add a
+        // second completion entry (generic + typed MCP duplicate).
+        let start = tool_row(1, "mcp", "started", None, Some("turn-1"), Some("call-mcp"));
+        let mut generic = start.clone();
+        generic.event_id = "event-result".into();
+        generic.observed_at_unix_ns = 2_000_000_000;
+        generic.kind = ObservationKind::Tool {
+            category: "mcp".into(),
+            result: "failed".into(),
+        };
+        let mut typed = generic.clone();
+        typed.event_id = "event-result-typed".into();
+        typed.kind = ObservationKind::McpCall {
+            server: Some("github".into()),
+            tool: Some("search_code".into()),
+            method: agenturm_kernel::McpMethod::ToolsCall,
+            duration_ns: Some(500_000_000),
+            result: "failed".into(),
+        };
+        let one = page(&[start, generic, typed]);
+        assert_eq!(one.entries.len(), 1);
+        assert_eq!(one.entries[0].action, WorkLogAction::Mcp);
+        assert_eq!(one.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(one.entries[0].label, "github / search_code");
+        assert_eq!(one.entries[0].duration_ns, Some(500_000_000));
+    }
+
+    #[test]
+    fn links_leave_ambiguous_concurrent_same_operation_id_unpaired() {
+        let start_a = tool_row(
+            1,
+            "shell",
+            "started",
+            None,
+            Some("turn-1"),
+            Some("call-same"),
+        );
+        let mut start_b = start_a.clone();
+        start_b.event_id = "event-2".into();
+        start_b.observed_at_unix_ns = 2_000_000_000;
+        let mut result_a = tool_row(
+            2,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-same"),
+        );
+        result_a.event_id = "event-3".into();
+        result_a.observed_at_unix_ns = 3_000_000_000;
+        let mut result_b = tool_row(
+            2,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-same"),
+        );
+        result_b.event_id = "event-4".into();
+        result_b.observed_at_unix_ns = 4_000_000_000;
+        let projected = page(&[start_a, start_b, result_a, result_b]);
+        // Identity alone cannot prove which completion belongs to which
+        // concurrent start, so nothing is merged or silently dropped.
+        assert_eq!(projected.entries.len(), 4);
+        let started = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.result == WorkLogResult::Started)
+            .count();
+        let failures = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.result == WorkLogResult::Failed)
+            .count();
+        let successes = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.result == WorkLogResult::Succeeded)
+            .count();
+        assert_eq!((started, failures, successes), (2, 1, 1));
+        for entry in &projected.entries {
+            assert_eq!(entry.id.operation_id.as_deref(), Some("call-same"));
+            if entry.result == WorkLogResult::Started {
+                assert!(entry.id.result.is_none());
+            } else {
+                assert!(entry.id.result.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn actions_show_actor_only_in_mixed_scope_and_retry_details_stay_distinct() {
+        let mut main_failed = tool_row(1, "shell", "failed", None, Some("turn-1"), Some("call-1"));
+        main_failed.event_id = "codex:gen:1:tool-result".into();
+        let mut retry = tool_row(
+            2,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-2"),
+        );
+        retry.event_id = "codex:gen:2:tool-result".into();
+        let mut invocation_failed = main_failed.clone();
+        invocation_failed.event_id = "codex:gen:1:tool".into();
+        invocation_failed.observed_at_unix_ns = 1;
+        invocation_failed.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "started".into(),
+        };
+        let mut invocation_retry = retry.clone();
+        invocation_retry.event_id = "codex:gen:2:tool".into();
+        invocation_retry.observed_at_unix_ns = 2;
+        invocation_retry.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "started".into(),
+        };
+        let projected = page(&[invocation_failed, main_failed, invocation_retry, retry]);
+        assert_eq!(projected.entries.len(), 2);
+        assert_eq!(projected.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(projected.entries[1].result, WorkLogResult::Succeeded);
+        let first = projected.entries[0]
+            .detail
+            .as_ref()
+            .expect("failed command detail");
+        let second = projected.entries[1]
+            .detail
+            .as_ref()
+            .expect("retry command detail");
+        assert_eq!(first.event_id, "codex:gen:1:tool");
+        assert_eq!(second.event_id, "codex:gen:2:tool");
+        assert_ne!(projected.entries[0].id, projected.entries[1].id);
+        // Single-actor page omits the Actor column; mixed scope includes it.
+        let single = evidence_table(&projected, true);
+        assert_eq!(single.spec.columns.len(), 3);
+        let mut worker_entry = projected.entries[0].clone();
+        worker_entry.actor = WorkActor::Worker {
+            display_name: "worker-b".into(),
+        };
+        worker_entry.id.worker_id = Some("worker-b".into());
+        let mut mixed_page = projected.clone();
+        mixed_page.entries.push(worker_entry);
+        let mixed = evidence_table(&mixed_page, true);
+        assert_eq!(mixed.spec.columns[1].0, "Actor");
+        assert_eq!(mixed.rows[2].cells[1], "Worker");
     }
 }

@@ -29,6 +29,7 @@ pub(super) mod command_center;
 #[path = "workspace/command_center_visual_tests.rs"]
 mod command_center_visual_tests;
 mod inspector;
+mod mcp;
 pub(super) mod navigation;
 mod permissions;
 pub(crate) mod prompt;
