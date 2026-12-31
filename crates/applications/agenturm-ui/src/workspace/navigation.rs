@@ -75,11 +75,7 @@ const SESSION_INSPECT: [(SessionView, &str, &str); 7] = [
         "Metrics",
         "Metric instruments for this run",
     ),
-    (
-        SessionView::Traces,
-        "Traces",
-        "Traces linked to this run",
-    ),
+    (SessionView::Traces, "Traces", "Traces linked to this run"),
 ];
 
 fn session_inspect_copy(view: SessionView) -> (&'static str, &'static str) {
@@ -218,7 +214,10 @@ impl InspectPicker {
         };
         self.focus = controls[next];
         if let Some(item) = Self::item_for(self.focus)
-            && let Some(position) = self.visible().iter().position(|candidate| *candidate == item)
+            && let Some(position) = self
+                .visible()
+                .iter()
+                .position(|candidate| *candidate == item)
         {
             self.selected = position;
         } else if self.focus == PickerControl::Search {
@@ -449,7 +448,9 @@ impl InspectPicker {
                 .and_then(|item| visible.iter().position(|candidate| *candidate == item))
                 .unwrap_or(0);
             let offset = selected_index.saturating_sub(rows.saturating_sub(1));
-            let starting_y = list.y.saturating_sub(u16::try_from(offset).unwrap_or(u16::MAX));
+            let starting_y = list
+                .y
+                .saturating_sub(u16::try_from(offset).unwrap_or(u16::MAX));
             let _ = starting_y;
             for (slot, item) in visible.iter().skip(offset).enumerate() {
                 let y = list.y + u16::try_from(slot).unwrap_or(0);

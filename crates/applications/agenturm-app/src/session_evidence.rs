@@ -3862,11 +3862,7 @@ mod tests {
         );
         let ambiguous_operations = &pane(&snapshot, "operations").rows;
         assert_eq!(ambiguous_operations.len(), 3);
-        assert!(
-            ambiguous_operations
-                .iter()
-                .all(|row| row.label == "Tool")
-        );
+        assert!(ambiguous_operations.iter().all(|row| row.label == "Tool"));
 
         let mut empty = Snapshot::default();
         add_session_panes(&mut empty, &recorded_session("harness.codex", "session-a"));

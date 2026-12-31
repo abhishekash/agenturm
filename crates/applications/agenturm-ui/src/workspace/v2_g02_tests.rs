@@ -110,7 +110,11 @@ fn v2_g02_primary() {
         workspace.finish(Ok(WorkspaceResponse::History(empty_page())));
         let history = workspace_text(&mut workspace, width, height);
         assert!(
-            !history.lines().next().unwrap_or_default().contains("1 Agents"),
+            !history
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .contains("1 Agents"),
             "secondary history view omits the global masthead: {history}"
         );
     }
@@ -241,7 +245,11 @@ fn v2_g02_picker() {
     // and cancelling the picker restores the exact secondary view.
     let mcp_origin = workspace_text(&mut workspace, 80, 24);
     assert!(
-        !mcp_origin.lines().next().unwrap_or_default().contains("1 Agents"),
+        !mcp_origin
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("1 Agents"),
         "secondary MCP view omits the global masthead: {mcp_origin}"
     );
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
@@ -612,7 +620,10 @@ fn v2_g02_prompts_isolation() {
     // prompt navigation and reader interception.
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
+    assert!(
+        picker.contains("Operations") && picker.contains("Usage"),
+        "{picker}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Tab));
     let tabbed = workspace_text(&mut workspace, 120, 32);
     assert!(tabbed.contains("› Details"), "{tabbed}");
@@ -656,14 +667,16 @@ fn v2_g02_prompts_isolation() {
     assert!(!press(&mut workspace, &sender, KeyCode::Enter));
     assert!(!workspace.palette.is_open());
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
+    assert!(
+        picker.contains("Operations") && picker.contains("Usage"),
+        "{picker}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Char('4')));
     assert!(!press(&mut workspace, &sender, KeyCode::Char('?')));
     assert!(requests.try_recv().is_err());
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
     assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
     assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
-
 }
 
 #[test]

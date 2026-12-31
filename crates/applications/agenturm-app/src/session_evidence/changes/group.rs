@@ -395,14 +395,26 @@ mod tests {
     fn concurrent_user_edit_and_colliding_source_ids_isolate_selected_run() {
         // Two sources reuse the exact same session/worker/turn IDs while a user
         // edit occurs concurrently. Scopes stay exact by source and actor.
-        let mut first = legacy_fact(Some("shared-worker"), "source-a-edit", 10, "edit", "src/shared.rs");
+        let mut first = legacy_fact(
+            Some("shared-worker"),
+            "source-a-edit",
+            10,
+            "edit",
+            "src/shared.rs",
+        );
         if let FileFactIdentity::LegacyArchive(reference) = &mut first.identity {
             reference.source_id = Some("legacy.source-a".into());
             reference.session_id = Some("shared-session".into());
             reference.turn_id = Some("shared-turn".into());
             reference.agent_id = Some("shared-worker".into());
         }
-        let mut second = legacy_fact(Some("shared-worker"), "source-b-edit", 11, "edit", "src/shared.rs");
+        let mut second = legacy_fact(
+            Some("shared-worker"),
+            "source-b-edit",
+            11,
+            "edit",
+            "src/shared.rs",
+        );
         if let FileFactIdentity::LegacyArchive(reference) = &mut second.identity {
             reference.source_id = Some("legacy.source-b".into());
             reference.session_id = Some("shared-session".into());
@@ -436,7 +448,10 @@ mod tests {
         assert_ne!(attempts[0].identity.event_id(), Some("user-edit"));
         let user_scope = scopes
             .iter()
-            .find(|scope| scope.scope.worker_id.is_none() && scope.scope.source_id.as_deref() == Some("legacy.source-b"))
+            .find(|scope| {
+                scope.scope.worker_id.is_none()
+                    && scope.scope.source_id.as_deref() == Some("legacy.source-b")
+            })
             .expect("user edit scope");
         assert_eq!(user_scope.path("src/shared.rs").unwrap().attempts.len(), 1);
         assert_eq!(

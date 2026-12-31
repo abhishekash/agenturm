@@ -80,11 +80,7 @@ pub(super) fn header(
 ) {
     let [brand, tabs] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-    let coverage = if model.truncated {
-        " partial page"
-    } else {
-        ""
-    };
+    let coverage = if model.truncated { " partial page" } else { "" };
     // Secondary evidence screens use their exact tab and pane titles; the
     // global masthead and observation counters are not repeated here.
     let heading = coverage.to_owned();

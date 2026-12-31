@@ -572,7 +572,11 @@ mod tests {
                 .any(|entry| entry.key == disabled_id && !entry.enabled)
         );
         search(&mut palette, "add decision");
-        assert!(palette.selected().is_none_or(|entry| entry.enabled && entry.key != disabled_id));
+        assert!(
+            palette
+                .selected()
+                .is_none_or(|entry| entry.enabled && entry.key != disabled_id)
+        );
         match palette.key(key(KeyCode::Enter)) {
             Outcome::Run(chosen) => assert_ne!(chosen, disabled_id),
             Outcome::Open => {}

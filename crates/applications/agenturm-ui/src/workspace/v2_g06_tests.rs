@@ -404,7 +404,9 @@ fn v2_g06_status() {
         "{text}"
     );
     assert!(
-        text.contains("Down/Up choose  Enter stage preference  # details  Esc back  P preview  R refresh"),
+        text.contains(
+            "Down/Up choose  Enter stage preference  # details  Esc back  P preview  R refresh"
+        ),
         "{text}"
     );
 
@@ -661,7 +663,10 @@ fn v2_g06_profile() {
         reopened.contains("Save profile preference: observatory · current"),
         "{reopened}"
     );
-    assert!(reopened.contains("observatory profile · unlimited"), "{reopened}");
+    assert!(
+        reopened.contains("observatory profile · unlimited"),
+        "{reopened}"
+    );
 }
 
 #[test]

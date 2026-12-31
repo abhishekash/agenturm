@@ -4048,11 +4048,7 @@ fn load_workspace_history_with_sources(
                 }
                 let attributions = usage_history::attributions_from_sessions(&catalog.sessions);
                 page.features.usage_history = Some(Box::new(
-                    usage_history::load_workspace_with_projects(
-                        store,
-                        snapshot_id,
-                        &attributions,
-                    )?,
+                    usage_history::load_workspace_with_projects(store, snapshot_id, &attributions)?,
                 ));
             }
             let history_identity = store.workspace_history_identity();
@@ -7322,10 +7318,7 @@ mod tests {
             .iter()
             .map(|entry| entry.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            labels,
-            ["User request", "Shell command"]
-        );
+        assert_eq!(labels, ["User request", "Shell command"]);
         assert!(page.features.continuation.is_none());
     }
 

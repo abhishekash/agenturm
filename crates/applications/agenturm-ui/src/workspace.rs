@@ -3719,11 +3719,7 @@ impl Workspace {
         self.open_inspector_view(sender, SessionView::Changes);
     }
 
-    fn open_inspector_view(
-        &mut self,
-        sender: &mpsc::Sender<WorkspaceRequest>,
-        view: SessionView,
-    ) {
+    fn open_inspector_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, view: SessionView) {
         let Some(session) = self.selected_session().cloned() else {
             return;
         };
@@ -5246,7 +5242,10 @@ impl Workspace {
             });
         let change_diff_enter = code == KeyCode::Enter
             && !view.page.ui.help
-            && matches!(view.selection, HistorySelection::Session(_, SessionView::Changes))
+            && matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Changes)
+            )
             && view.page.ui.selected_title() == Some("Changes");
         if view.page.ui.evidence_key(code) && !work_log_command_enter && !change_diff_enter {
             return false;
@@ -5258,12 +5257,11 @@ impl Workspace {
                 return false;
             };
             let Some(history_identity) = view.page.history_identity.clone() else {
-                self.message =
-                    Some("File change detail needs a pinned history identity".into());
+                self.message = Some("File change detail needs a pinned history identity".into());
                 return false;
             };
-            let selected_path = (!operation.label.trim().is_empty())
-                .then(|| operation.label.trim().to_owned());
+            let selected_path =
+                (!operation.label.trim().is_empty()).then(|| operation.label.trim().to_owned());
             let original_source_label = match &view.selection {
                 HistorySelection::Session(session, _) => session.provider_label().to_owned(),
                 _ => String::new(),
@@ -6286,9 +6284,22 @@ impl Workspace {
         if let Some(message) = transient {
             let lower = message.to_ascii_lowercase();
             let collection_like = [
-                "unavailable", "error", "failed", "failure", "denied", "permission",
-                "collection", "source", "saved history", "partial", "stale", "discovery",
-                "otlp", "disabled", "incomplete", "limit",
+                "unavailable",
+                "error",
+                "failed",
+                "failure",
+                "denied",
+                "permission",
+                "collection",
+                "source",
+                "saved history",
+                "partial",
+                "stale",
+                "discovery",
+                "otlp",
+                "disabled",
+                "incomplete",
+                "limit",
             ]
             .iter()
             .any(|needle| lower.contains(needle));
@@ -6299,7 +6310,10 @@ impl Workspace {
                 }
                 details.extend(sanitized);
             } else {
-                collection.push(format!("Current notice · {}", sanitize_collection_diagnostic(&message)));
+                collection.push(format!(
+                    "Current notice · {}",
+                    sanitize_collection_diagnostic(&message)
+                ));
             }
         }
         let backfill = match self.backfill {
@@ -8357,7 +8371,7 @@ fn merge_status_line(base: &str, overlay: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in base.split(" · ").chain(overlay.split(" · ")) {
         let part = part.trim();
-        if !part.is_empty() && !parts.iter().any(|existing| *existing == part) {
+        if !part.is_empty() && !parts.contains(&part) {
             parts.push(part);
         }
     }
@@ -8461,13 +8475,32 @@ struct ClassifiedCollectionNotice {
 fn sanitize_collection_diagnostic(raw: &str) -> String {
     let mut words = Vec::new();
     for word in raw.split_whitespace() {
-        let trimmed = word.trim_matches(|character: char| matches!(character, '"' | '\'' | '(' | ')' | ',' | ';'));
+        let trimmed = word.trim_matches(|character: char| {
+            matches!(character, '"' | '\'' | '(' | ')' | ',' | ';')
+        });
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ws://") || lower.starts_with("wss://") {
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
             words.push("<url>");
-        } else if lower.starts_with("bearer") || (trimmed.contains('=') && ["token", "key", "secret", "password", "authorization", "auth"].iter().any(|needle| lower.contains(needle))) {
+        } else if lower.starts_with("bearer")
+            || (trimmed.contains('=')
+                && [
+                    "token",
+                    "key",
+                    "secret",
+                    "password",
+                    "authorization",
+                    "auth",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle)))
+        {
             words.push("<redacted>");
-        } else if trimmed.starts_with('/') || trimmed.starts_with("~/") || trimmed.starts_with("./") {
+        } else if trimmed.starts_with('/') || trimmed.starts_with("~/") || trimmed.starts_with("./")
+        {
             words.push("<path>");
         } else {
             words.push(trimmed);
@@ -8488,13 +8521,28 @@ fn classify_collection_notice(raw: &str) -> ClassifiedCollectionNotice {
     let lower = raw.to_ascii_lowercase();
     let state = if lower.contains("permission denied") || lower.contains("denied") {
         CollectionNoticeState::Denied
-    } else if lower.contains("disabled") || lower.contains("explicit database") || lower.contains("live collection is off") {
+    } else if lower.contains("disabled")
+        || lower.contains("explicit database")
+        || lower.contains("live collection is off")
+    {
         CollectionNoticeState::Disabled
-    } else if lower.contains("partial") || lower.contains("incomplete") || lower.contains("coverage") || lower.contains("limit") || lower.contains("omitted") || lower.contains("outside") {
+    } else if lower.contains("partial")
+        || lower.contains("incomplete")
+        || lower.contains("coverage")
+        || lower.contains("limit")
+        || lower.contains("omitted")
+        || lower.contains("outside")
+    {
         CollectionNoticeState::Partial
-    } else if lower.contains("stale") || lower.contains("older than live") || lower.contains("lag") {
+    } else if lower.contains("stale") || lower.contains("older than live") || lower.contains("lag")
+    {
         CollectionNoticeState::Stale
-    } else if lower.contains("unavailable") || lower.contains("disconnected") || lower.contains("failed") || lower.contains("failure") || lower.contains("error") {
+    } else if lower.contains("unavailable")
+        || lower.contains("disconnected")
+        || lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("error")
+    {
         CollectionNoticeState::Disconnected
     } else if lower.contains("showing saved history") || lower.contains("saved history") {
         CollectionNoticeState::SavedHistory
@@ -8505,11 +8553,16 @@ fn classify_collection_notice(raw: &str) -> ClassifiedCollectionNotice {
         .split_whitespace()
         .next()
         .unwrap_or("Collection")
-        .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '.' && character != '_' && character != '-');
+        .trim_matches(|character: char| {
+            !character.is_ascii_alphanumeric()
+                && character != '.'
+                && character != '_'
+                && character != '-'
+        });
     let parsed = first_word.trim_end_matches(':');
-    let source = if agenturm_kernel::ExtensionId::parse(parsed).is_ok() {
-        parsed.to_owned()
-    } else if matches!(parsed, "OTLP" | "Discovery" | "Collection" | "Embedded") {
+    let source = if agenturm_kernel::ExtensionId::parse(parsed).is_ok()
+        || matches!(parsed, "OTLP" | "Discovery" | "Collection" | "Embedded")
+    {
         parsed.to_owned()
     } else {
         "Collection".to_owned()
@@ -11900,7 +11953,11 @@ mod tests {
         assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
-        for mode in [SessionView::Activity, SessionView::Usage, SessionView::Overview] {
+        for mode in [
+            SessionView::Activity,
+            SessionView::Usage,
+            SessionView::Overview,
+        ] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
             assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, selected), ..
@@ -11921,11 +11978,7 @@ mod tests {
                 "app.session-overview",
                 "Session overview",
             ),
-            (
-                SessionView::Changes,
-                "app.session-changes",
-                "Changes",
-            ),
+            (SessionView::Changes, "app.session-changes", "Changes"),
             (SessionView::Activity, "app.session-activity", "Activity"),
         ] {
             let id = agenturm_kernel::ExtensionId::parse(id).unwrap();
@@ -13646,8 +13699,7 @@ mod tests {
         assert!(fresh.contains("Agenturm / Traces"), "{fresh}");
         assert!(!fresh.contains("Loading history"), "{fresh}");
         workspace.pending_since = Some(
-            Instant::now() - crate::components::state::LOADING_DELAY
-                - Duration::from_millis(10),
+            Instant::now() - crate::components::state::LOADING_DELAY - Duration::from_millis(10),
         );
         let pending = workspace_text(&mut workspace, 120, 32);
         assert!(pending.contains("Loading history"), "{pending}");
@@ -14702,13 +14754,27 @@ mod tests {
         }
         let early: String = screen.lines().take(8).collect::<Vec<_>>().join("\n");
         for specialist in ["Details", "MCP", "Tools", "Permissions"] {
-            assert!(!early.contains(specialist), "{specialist} in primary strip:\n{early}");
+            assert!(
+                !early.contains(specialist),
+                "{specialist} in primary strip:\n{early}"
+            );
         }
         // Inspect picker keeps specialists reachable with exact session scope.
         assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
         let picker = workspace_text(&mut workspace, 120, 36);
-        for expected in ["Details", "MCP", "Operations", "Permissions", "Review", "Metrics", "Traces"] {
-            assert!(picker.contains(expected), "picker missing {expected}: {picker}");
+        for expected in [
+            "Details",
+            "MCP",
+            "Operations",
+            "Permissions",
+            "Review",
+            "Metrics",
+            "Traces",
+        ] {
+            assert!(
+                picker.contains(expected),
+                "picker missing {expected}: {picker}"
+            );
         }
         for ch in "details".chars() {
             assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
@@ -16851,9 +16917,10 @@ mod decision_route_tests {
             worker_id: Some("worker-pi".into()),
             turn_id: None,
         };
-        workspace.decision_review = Some(
-            evidence_inbox::decision_review::test_work_log_state(scope, 7.into()),
-        );
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_work_log_state(
+            scope,
+            7.into(),
+        ));
         let reduction =
             agenturm_kernel::exception_candidates::reduce_exception_candidates(&[], &[], false);
         let queue = evidence_inbox::InboxQueue::build(
@@ -16865,8 +16932,9 @@ mod decision_route_tests {
             queue,
             evidence_inbox::InboxAvailability::Ready,
         );
-        workspace.decision_home =
-            Some(evidence_inbox::decision_home::DecisionHomePresenter::new(input));
+        workspace.decision_home = Some(evidence_inbox::decision_home::DecisionHomePresenter::new(
+            input,
+        ));
         assert!(!workspace.dispatch_key(
             &sender,
             event::KeyEvent::new(event::KeyCode::Char('2'), event::KeyModifiers::NONE),
@@ -16882,9 +16950,8 @@ mod decision_route_tests {
                 && row.snapshot_id == 7.into()
         ));
         let mut page = tests::session_history_page(&["Activity"]);
-        page.initial_pane = Some(
-            agenturm_kernel::ExtensionId::parse("app.session-activity").unwrap(),
-        );
+        page.initial_pane =
+            Some(agenturm_kernel::ExtensionId::parse("app.session-activity").unwrap());
         workspace.finish(Ok(WorkspaceResponse::History(page)));
         let screen = tests::workspace_text(&mut workspace, 120, 36);
         assert!(screen.contains("Activity"), "{screen}");

@@ -867,9 +867,7 @@ fn next_action(row: &FindingOccurrence, source: Option<&FindingSource>) -> &'sta
             FindingAvailability::PermissionRequired => {
                 "Request access through the existing content grant controls; capture stays unchanged"
             }
-            FindingAvailability::Available => {
-                "No direct route recorded for this occurrence"
-            }
+            FindingAvailability::Available => "No direct route recorded for this occurrence",
         },
     }
 }

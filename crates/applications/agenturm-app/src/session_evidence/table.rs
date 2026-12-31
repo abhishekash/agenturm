@@ -28,12 +28,7 @@ pub(super) const USAGE: EvidenceSpec = EvidenceSpec {
 pub(super) const TRACES: EvidenceSpec = EvidenceSpec {
     title: "Traces",
     inspector: "Execution tree",
-    columns: &[
-        ("Result", 3),
-        ("Started", 5),
-        ("Duration", 3),
-        ("Spans", 2),
-    ],
+    columns: &[("Result", 3), ("Started", 5), ("Duration", 3), ("Spans", 2)],
     empty: "No trace evidence on this page.",
 };
 
@@ -314,12 +309,7 @@ pub(super) fn trace(
     }
     (
         EvidenceRow {
-            cells: vec![
-                status.into(),
-                clock_at(started_ns),
-                duration,
-                count,
-            ],
+            cells: vec![status.into(), clock_at(started_ns), duration, count],
             details,
         },
         targets,
@@ -337,7 +327,6 @@ pub(super) fn trace_wall_duration_ns(spans: &[(&Observation, &TraceSpan)]) -> Op
     }
     Some(end.saturating_sub(start))
 }
-
 
 fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
     let mut by_id = HashMap::with_capacity(spans.len());

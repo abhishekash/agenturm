@@ -324,10 +324,7 @@ impl CockpitStartup {
             Some(live) => {
                 let status = live.status.lock().ok()?;
                 Some(match &status.receiver_error {
-                    Some(_) => format!(
-                        "OTLP unavailable · history is open\n{}",
-                        status.notice
-                    ),
+                    Some(_) => format!("OTLP unavailable · history is open\n{}", status.notice),
                     None => status.notice.clone(),
                 })
             }
@@ -391,8 +388,7 @@ fn prepare_live_store(
             if let Err(error) = start(&directory, &db, &worker_live)
                 && let Ok(mut status) = worker_live.status.lock()
             {
-                status.notice =
-                    "Showing saved history · collection unavailable".into();
+                status.notice = "Showing saved history · collection unavailable".into();
                 status.startup_error = Some(error);
                 worker_live.config_ready.notify_all();
             }
@@ -618,7 +614,10 @@ fn collection_notice(report: &CollectionReport) -> Option<String> {
             failures.push(if report.global_failures.len() == 1 {
                 "1 collection check unavailable".to_owned()
             } else {
-                format!("{} collection checks unavailable", report.global_failures.len())
+                format!(
+                    "{} collection checks unavailable",
+                    report.global_failures.len()
+                )
             });
         }
         return Some(format!(

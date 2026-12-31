@@ -74,13 +74,11 @@ impl RecordHeader<'_> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(clean)
-        {
-            if !title_lower
+            && !title_lower
                 .split(" · ")
                 .any(|part| part.eq_ignore_ascii_case(&runtime))
-            {
-                parts.push(runtime);
-            }
+        {
+            parts.push(runtime);
         }
         if self.collision {
             if self.worker {
@@ -120,7 +118,7 @@ pub(crate) fn record_header_lines(header: &RecordHeader<'_>, width: u16) -> Vec<
                 let title_budget = budget - suffix_width;
                 title_line = format!(" {}{}", theme::clip_cells(&title, title_budget), suffix);
             } else if suffix_width <= budget {
-                title_line = format!(" {}", theme::clip_cells(&suffix.trim_start(), budget));
+                title_line = format!(" {}", theme::clip_cells(suffix.trim_start(), budget));
             }
         }
     }
