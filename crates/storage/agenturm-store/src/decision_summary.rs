@@ -13,10 +13,10 @@
 //!   already uses, together with exact page counts and continuation position.
 //!   Unrelated telemetry/payload rows are filtered before decoding.
 //!
-//! Both queries are snapshot-pinned, validate every identity, use one SQL
-//! statement for the whole bounded key list (no per-session fan-out), and
-//! return `None` for storage formats that do not provide these indexes so
-//! callers can use their existing bounded read path.
+//! Both queries are snapshot-pinned, validate every identity, bind the whole
+//! bounded key list through fixed prepared statements (no observation
+//! fan-out), and return `None` for storage formats that do not provide these
+//! indexes so callers can use their existing bounded read path.
 
 use std::collections::BTreeMap;
 
@@ -29,8 +29,8 @@ use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, Result, SessionKey, Store, StoreError, StoreFormat,
-    retention, validate_identifier,
+    MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, OBSERVATION_CORRECTIONS_KEY, Result, SessionKey,
+    Store, StoreError, StoreFormat, retention, validate_identifier,
 };
 
 /// Maximum number of sessions accepted by one decision Home query.
@@ -139,11 +139,29 @@ impl Store {
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        let sql = match (current, retired_empty) {
-            (true, true) => CURRENT_SUMMARY_SQL_NO_RETIRED,
-            (true, false) => CURRENT_SUMMARY_SQL,
-            (false, true) => PINNED_SUMMARY_SQL_NO_RETIRED,
-            (false, false) => PINNED_SUMMARY_SQL,
+        // New stores record monotonic "0" until any observation with a
+        // positive revision is admitted. Older stores omit the key and keep
+        // the per-candidate correction probe; once a correction is admitted
+        // the key is "1" forever, so only stores created before corrections
+        // were recorded pay the probe without needing one.
+        let corrections_absent = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agenturm_store_meta WHERE key = ?1 AND value = '0')",
+            [OBSERVATION_CORRECTIONS_KEY],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let sql = if retired_empty && corrections_absent {
+            if current {
+                CURRENT_SUMMARY_SQL_NO_CORRECTIONS
+            } else {
+                PINNED_SUMMARY_SQL_NO_CORRECTIONS
+            }
+        } else {
+            match (current, retired_empty) {
+                (true, true) => CURRENT_SUMMARY_SQL_NO_RETIRED,
+                (true, false) => CURRENT_SUMMARY_SQL,
+                (false, true) => PINNED_SUMMARY_SQL_NO_RETIRED,
+                (false, false) => PINNED_SUMMARY_SQL,
+            }
         };
         // One fixed statement is prepared once and seeks each explicit
         // session through the sparse lifecycle index. On a current snapshot
@@ -768,6 +786,28 @@ fn validate_keys(keys: &[SessionKey]) -> Result<Vec<SessionKey>> {
     }
     Ok(validated)
 }
+
+const CURRENT_SUMMARY_SQL_NO_CORRECTIONS: &str =
+    "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?3";
+
+const PINNED_SUMMARY_SQL_NO_CORRECTIONS: &str =
+    "SELECT o.event_id, o.revision, o.scope, o.worker_id,
+            o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
+     FROM agenturm_observations AS o INDEXED BY agenturm_session_facts_by_kind
+     JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+     WHERE o.source_id = ?1 AND o.session_id = ?2 AND o.scope = 'session'
+       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+       AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+       AND h.sequence <= ?3
+     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+     LIMIT ?4";
 
 const CURRENT_SUMMARY_SQL: &str = "SELECT o.event_id, o.revision, o.scope, o.worker_id,
             o.turn_id, o.operation_id, o.observed_at_unix_ns, o.kind_json
