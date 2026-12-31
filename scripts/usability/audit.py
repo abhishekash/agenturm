@@ -261,7 +261,7 @@ def replay(f, width, height, save_cells, check_fixed):
         key("\r")
         key("\x1b")
         wait("Checkout review")
-        sample("Inspector overview", "\r", "Recorded state", tab="Overview")
+        sample("Inspector overview", "\r", "Reported edits", tab="Overview")
         sample("Inspector prompts", "\t", "Enter to read", tab="Prompts",
                absent=("Inspect the checkout", "Triage the checkout"))
         key("\r")

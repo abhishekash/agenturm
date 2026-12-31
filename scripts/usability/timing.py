@@ -220,14 +220,21 @@ PROMPT_LATEST = lambda text: "Synthetic request 256" in text
 PROMPT_ADJACENT = lambda text: "Synthetic request 255" in text
 PROMPT_LATEST_AGAIN = lambda text: "Synthetic request 256" in text
 CHANGES = lambda text: "src/checkout.rs" in text
-FAILURES = lambda text: "cargo test -p checkout" in text or "Shell command" in text
+FAILURES = lambda text: (
+    "Investigate retained history" in text
+    or "Tool failed" in text
+    or "Check failed" in text
+    or ("Recorded failures" in text and "Timing checkout review" in text and "saved history" not in text.lower())
+)
 FILTER_EMPTY = lambda text: (
     "No matching row selected" in text
     or "No loaded row matches" in text
     or "No matching" in text
 )
 ACTION_TAB_PROMPTS = lambda text: (
-    "Prompt" in text and ("Request " in text or "Synthetic request" in text or "Prompt 2 of 2" in text)
+    "Prompt 100 of 100" in text
+    or "Requests · oldest first" in text
+    or "Enter to read" in text
 )
 ACTION_FILTER = lambda text: "Filter page:" in text and ("No matching" in text or "No loaded row matches" in text)
 
@@ -346,7 +353,8 @@ def run_timings(binary: Path, archive: Path, home: Path) -> dict:
         return term.press("[", PROMPT_ADJACENT, timeout)
 
     def reset_adjacent(term):
-        term.press("]", PROMPT_LATEST_AGAIN, 8)
+        if not PROMPT_LATEST_AGAIN(term.visible()):
+            term.press("]", PROMPT_LATEST_AGAIN, 8)
         term.settle()
         term.decode_samples_ms.clear()
 
@@ -377,22 +385,23 @@ def run_timings(binary: Path, archive: Path, home: Path) -> dict:
         term.decode_samples_ms.clear()
 
     def action_filter(term, timeout=8):
-        # Open the page filter with '/', type the query, commit with Enter.
+        # Measure from opening the page filter ('/') through typing and Enter.
         term.settle()
-        term.press("/", lambda text: "Filter page:" in text, timeout)
+        if FILTER_EMPTY(term.visible()):
+            raise RuntimeError("filter result already visible before timed key")
         start = time.monotonic_ns()
-        pending = b"no-match-fixture\r"
+        pending = b"/no-match-fixture\r"
         while pending:
             pending = pending[os.write(term.fd, pending):]
-        while True:
+        deadline = start + int(timeout * 1_000_000_000)
+        while time.monotonic_ns() < deadline:
             if term.pump(0.5) and FILTER_EMPTY(term.visible()):
-                elapsed = (time.monotonic_ns() - start) / 1_000_000
-                return elapsed
-            if time.monotonic_ns() - start > int(timeout * 1_000_000_000):
-                raise TimeoutError("filter result did not arrive")
+                return (time.monotonic_ns() - start) / 1_000_000
+        raise TimeoutError("filter result did not arrive")
 
     def reset_filter(term):
-        term.press("\x1b", lambda text: "Filter page:" not in text, 5)
+        if "Filter page:" in term.visible():
+            term.press("\x1b", lambda text: "Filter page:" not in text, 5)
         term.settle()
         term.decode_samples_ms.clear()
 
@@ -444,7 +453,7 @@ def run_timings(binary: Path, archive: Path, home: Path) -> dict:
     try:
         overhead.wait(ROSTER, 10)
         overhead.settle()
-        overhead.press("\r", lambda text: SESSION(text) and "Loading" not in text, 8)
+        overhead.press("\r", lambda text: AT_OVERVIEW(text) and "Loading" not in text, 8)
         overhead.settle()
     finally:
         overhead.close()
