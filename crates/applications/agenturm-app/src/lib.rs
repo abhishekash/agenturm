@@ -4011,12 +4011,49 @@ fn load_workspace_history_with_sources(
                 )?));
             }
             if view == WorkspaceView::Usage {
-                page.features.usage_history = Some(Box::new(usage_history::load(
-                    store,
-                    None,
-                    None,
-                    page.snapshot.history_snapshot_id,
-                )?));
+                let snapshot_id = page.snapshot.history_snapshot_id;
+                let roster_page = store.query_roster_sessions(&SessionQuery {
+                    snapshot_id: Some(snapshot_id),
+                    ..SessionQuery::latest(512)
+                })?;
+                let mut catalog = basic_session_catalog(store, &roster_page);
+                let mut projects =
+                    session_projects::load(store.session_title_store(), db, &roster_page);
+                let metadata = native_session_context::load(
+                    store.session_title_store(),
+                    db,
+                    &roster_page,
+                    native_sources,
+                );
+                for session in &roster_page.sessions {
+                    let key = native_session_context::SessionKey::for_page_session(session);
+                    let Some(row) = catalog.sessions.iter_mut().find(|row| {
+                        row.harness_id == session.harness_id.as_str()
+                            && row.session_id == session.session_id
+                    }) else {
+                        continue;
+                    };
+                    if let Some(project) = projects.remove(&key) {
+                        row.project_path = Some(project.into_boxed_str());
+                        row.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+                    } else if let Some(workspace) = metadata
+                        .get(&key)
+                        .and_then(|meta| meta.workspace.as_deref())
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                    {
+                        row.project_path = Some(workspace.to_owned().into_boxed_str());
+                        row.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+                    }
+                }
+                let attributions = usage_history::attributions_from_sessions(&catalog.sessions);
+                page.features.usage_history = Some(Box::new(
+                    usage_history::load_workspace_with_projects(
+                        store,
+                        snapshot_id,
+                        &attributions,
+                    )?,
+                ));
             }
             let history_identity = store.workspace_history_identity();
             let capture_access = store.finding_capture_access();

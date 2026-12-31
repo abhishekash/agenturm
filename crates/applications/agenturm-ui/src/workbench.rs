@@ -1584,7 +1584,6 @@ impl Workbench {
             | WorkResult::PromptHistory(_)
             | WorkResult::RequestActions { .. }
             | WorkResult::RequestStatus { .. }
-            | WorkResult::ChangeDiff { .. }
             | WorkResult::Status(_) => 0,
         }
     }

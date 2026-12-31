@@ -7,7 +7,7 @@ use super::{
 };
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::metric::{
-    ExponentialBuckets, MetricData, MetricKind, MetricPoint, MetricSeries, MetricTemporality,
+    ExponentialBuckets, MetricData, MetricKind, MetricPoint, MetricSeries,
 };
 use agenturm_kernel::retained_history::{
     MAX_METRIC_SEARCH_BYTES, MetricExemplarTrace, MetricHistoryPage, MetricHistoryQuery,
