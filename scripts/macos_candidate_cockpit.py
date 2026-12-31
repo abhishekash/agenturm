@@ -577,7 +577,7 @@ def run_prompts101(cockpit, manifest):
     cockpit.key("\x1b[H")
     cockpit.wait([manifest["oldest"]], absent=private)
     cockpit.key("\x1b")
-    cockpit.wait(["Select a prompt to display it."], absent=[manifest["oldest"]])
+    cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
     cockpit.key("\x1b")
     cockpit.wait(["Session overview"], absent=[manifest["oldest"]])
     cockpit.key("\x1b")

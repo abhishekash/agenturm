@@ -97,6 +97,11 @@ FIXED = {
     "Handoff draft": [],
     "Handoff after resize": [],
     "Inspector overview": [],
+    "Inspector details": ["Selected session", "Review"],
+    "Inspector prompts": ["Enter to read"],
+    "Inspector work log": ["Turn completed", "Passed", "Failed"],
+    "Session usage": ["Checkout review", "whole session"],
+    "Workspace overview": ["Latest state"],
     "MCP calls": ["search_code"],
     "MCP inventory": ["Records", "Error records"],
     "MCP detail": ["search_code", "github"],
@@ -151,7 +156,7 @@ def replay(f, width, height, save_cells, check_fixed):
                     require(fact in cells, f"{label}: missing human evidence {fact!r}")
                 if label == "Inspector overview" and width >= 120:
                     require(
-                        "1 reported target" in cells and "not verified writes" in cells, "incorrect overview"
+                        "1 reported target" in cells and "write unverified" in cells, "incorrect overview"
                     )
             sample = {"panel": label, "mode": mode, "flags": flags}
             if save_cells:
@@ -193,9 +198,9 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Home", [], "No open requests", "For review", "Working")
         sample("Exact-turn review", ["j", "\r"], "Review · exact turn", "Tool")
         roster()
-        sample("Workspace work log", "2", "Work log", "Activity · session_", "Action")
+        sample("Workspace work log", "2", "Work log", "Session discovered", "Action")
         sample(
-            "Work log entry", "\r", "Selected operation", "session_discovered", "Retained evidence only"
+            "Work log entry", "\r", "Selected operation", "Session discovered", "Recorded"
         )
         key("\x1b")
         sample("MCP calls", "3", "Tool / method", "search_code", "failed")
@@ -257,13 +262,22 @@ def replay(f, width, height, save_cells, check_fixed):
         key("\x1b")
         wait("Checkout review")
         sample("Inspector overview", "\r", "Recorded state", tab="Overview")
-        sample("Inspector prompts", "\t", "User prompt", tab="Prompts")
-        sample("Inspector details", "\t", "Session details", tab="Details")
-        sample("Inspector work log", "\t", "Activity · session_", tab="Work log")
+        sample("Inspector prompts", "\t", "Enter to read", tab="Prompts",
+               absent=("Inspect the checkout", "Triage the checkout"))
+        key("\r")
+        wait("Inspect the checkout screenshot", absent=("Triage the checkout",), underlined="Prompts")
+        sample("Inspector details", "\t", "Session details", "Selected session", tab="Details",
+               absent=("Unreported", "Snapshot", "History identity"))
+        key("#")
+        wait("Source", SESSION, underlined="Details")
+        key("#")
+        wait("Selected session", absent=(SESSION,), underlined="Details")
+        sample("Inspector work log", "\t", "Turn completed", tab="Work log",
+               absent=("session_discovered", "Retained evidence only"))
         sample(
             "Inspector MCP (no foreign calls)",
             "\t",
-            "No recorded operations",
+            "No MCP calls recorded",
             tab="MCP",
             absent=("search_code",),
         )
@@ -293,6 +307,8 @@ def replay(f, width, height, save_cells, check_fixed):
         )
         key("\r")
         wait("Permission history", absent=("Permission event",))
+        key("\t")
+        wait("Session overview", underlined="Overview")
         key("\x1b")
         roster()
         sample("Prompt reader", "P", "Inspect the checkout screenshot", mode="source-reader")
@@ -365,7 +381,7 @@ def empty_screens(f, width, height):
     paths = [
         ("", "No sessions collected yet"),
         ("2", "No recorded work on this page"),
-        ("3", "No recorded operations"),
+        ("3", "No MCP calls recorded"),
         ("4", "No trace evidence on this page"),
         ("5", "No recorded host samples"),
         ("6", "No retained OTLP metric series"),

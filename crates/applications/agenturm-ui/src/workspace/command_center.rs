@@ -363,7 +363,13 @@ impl CatalogLabels {
         );
         self.names.get(&key).map_or_else(
             || fallback_name(&provider, owner.worker.is_some()),
-            |name| format!("{provider} · {name}"),
+            |name| {
+                if name.split(" · ").any(|part| part == provider) {
+                    name.clone()
+                } else {
+                    format!("{provider} · {name}")
+                }
+            },
         )
     }
 

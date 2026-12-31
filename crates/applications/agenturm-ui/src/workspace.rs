@@ -1214,6 +1214,12 @@ impl HistoryView {
 
     fn make_page(selection: &HistorySelection, page: HistoryPage) -> PageView {
         let mut page = PageView::new(page, matches!(selection, HistorySelection::Turn(_)));
+        if matches!(
+            selection,
+            HistorySelection::Session(_, SessionView::Activity)
+        ) {
+            page.ui.select_latest_action();
+        }
         if matches!(selection, HistorySelection::ReviewEdits(_)) {
             let selected = (!page.operation_details.is_empty()).then_some(0);
             page.operation_picker = Some((
@@ -3387,6 +3393,9 @@ impl Workspace {
                         .position(|pane| pane.id.as_ref() == Some(id))
                 {
                     history.page.ui.select_pane(index);
+                    if view == SessionView::Activity {
+                        history.page.ui.select_latest_action();
+                    }
                     history.selection = HistorySelection::Session(session, view);
                     return;
                 }
@@ -3446,6 +3455,23 @@ impl Workspace {
             return false;
         }
         match code {
+            KeyCode::Char('#') if self.inspector_tab() == inspector::Tab::Details => {
+                if self.pending.is_some() {
+                    return true;
+                }
+                let page = &mut self.history.last_mut().expect("active inspector").page;
+                let Some(alternate) = &mut page.session_references else {
+                    return false;
+                };
+                let ui = &mut page.ui;
+                let Some(pane) = ui.panes.get_mut(ui.selected) else {
+                    return false;
+                };
+                std::mem::swap(&mut pane.rows, alternate);
+                page.showing_session_references = !page.showing_session_references;
+                ui.wrapped_pane = None;
+                ui.select_pane(ui.selected);
+            }
             KeyCode::Tab | KeyCode::Right => self.move_inspector_tab(sender, true),
             KeyCode::BackTab | KeyCode::Left => self.move_inspector_tab(sender, false),
             KeyCode::Char('m') => {
@@ -14975,7 +15001,13 @@ mod tests {
         ));
         assert!(workspace.prompt_nav.as_ref().unwrap().chooser_open());
         let screen = workspace_text(&mut workspace, 80, 24);
-        assert!(mouse_at(&mut workspace, &sender, &screen, "01 ", click));
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "01 Time unavailable",
+            click
+        ));
         assert!(!workspace.prompt_nav.as_ref().unwrap().chooser_open());
         assert!(matches!(requests.try_recv(),
             Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _))) if entry.event_id == "older-prompt"));

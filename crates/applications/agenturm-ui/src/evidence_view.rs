@@ -330,7 +330,7 @@ impl EvidenceTable {
         self.draw_list_filtered(frame, area, None, selected);
     }
 
-    fn draw_list_filtered(
+    pub(super) fn draw_list_filtered(
         &self,
         frame: &mut Frame,
         area: Rect,

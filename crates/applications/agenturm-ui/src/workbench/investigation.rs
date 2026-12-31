@@ -647,7 +647,7 @@ impl Investigation {
             .map(|row| {
                 let (task, runtime) = row.owner(labels);
                 ListItem::new(vec![
-                    Line::from(visible_text(task)),
+                    Line::from(format!("{} · {}", row.label, row.action_text())),
                     Line::styled(
                         format!(
                             "{} · {}",
@@ -656,7 +656,7 @@ impl Investigation {
                         ),
                         label_style(),
                     ),
-                    Line::from(format!("{} · {}", row.label, row.action_text())),
+                    Line::from(visible_text(task)),
                 ])
             });
         let block = panel(" Evidence metadata ");

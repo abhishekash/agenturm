@@ -3825,7 +3825,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         ],
     );
     pty.key("\x1b");
-    pty.wait(&["Select a prompt to display it."], &[oldest]);
+    pty.wait(&["Enter to read this prompt."], &[oldest]);
     pty.key("\x1b");
     pty.wait(&["Session overview"], &[oldest]);
     pty.key("\x1b");

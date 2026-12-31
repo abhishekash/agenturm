@@ -150,19 +150,21 @@ pub(super) fn draw(
         table.draw(frame, body, ui.selected_title().unwrap_or("Tools"));
         Some(table.key_hint().to_owned())
     } else if let Some(table) = ui.selected_evidence() {
-        // The session inspector uses the page-filter empty state even when
-        // its evidence table has no rows before filtering.
-        let visible = ui
-            .evidence_visible()
-            .or_else(|| table.rows.is_empty().then_some(&[]));
+        let visible = ui.evidence_visible();
         if let Some(inspection) = &ui.evidence_inspection {
             table.draw_expanded_filtered(frame, body, visible, ui.scroll, inspection);
+        } else if table.is_work_log()
+            && body.width < 96
+            && body.height < 18
+            && !table.show_references
+        {
+            table.draw_list_filtered(frame, body, visible, ui.scroll);
         } else {
             table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
-        if table.is_work_log() {
+        if table.is_work_log() && ui.evidence_inspection.is_none() {
             Some(
-                "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · Esc back"
+                "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · Esc back"
                     .to_owned(),
             )
         } else if ui.evidence_inspection.is_some() {
@@ -184,7 +186,20 @@ pub(super) fn draw(
         }
     } else {
         crate::render_selected_pane(frame, ui, body);
-        None
+        match tab {
+            Tab::Details if page.session_references.is_some() => Some(
+                if page.showing_session_references {
+                    "# summary · ↑↓ scroll · Esc back"
+                } else {
+                    "# technical references · ↑↓ scroll · Esc back"
+                }
+                .into(),
+            ),
+            Tab::Overview => Some(
+                "P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".into(),
+            ),
+            _ => None,
+        }
     };
 
     let content = content_hint
@@ -283,15 +298,16 @@ fn draw_header(
     let provider = visible_text(session.provider_label());
     let state = visible_text(session.state.as_deref().unwrap_or("unknown"));
     let updated = age(session.updated_at_unix_ns);
-    let context = if head.width < 100 {
-        format!(" {state} · updated {updated} · {provider} · {project}")
-    } else {
-        let mut context = format!(" {provider} · {project} · recorded {state} · {updated}");
-        if let Some(worker) = session.worker_id.as_deref() {
-            context.push_str(&format!(" · worker {}", visible_text(worker)));
-        }
-        context
-    };
+    let mut context = format!(" Recorded state: {state} · {updated}");
+    if session.worker_id.is_some() {
+        context.push_str(" · Worker");
+    }
+    if !name.split(" · ").any(|part| part == provider) {
+        context.push_str(&format!(" · {provider}"));
+    }
+    if session.project_origin.is_some() {
+        context.push_str(&format!(" · {}", visible_text(&project)));
+    }
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(
@@ -309,7 +325,12 @@ fn draw_header(
     );
 }
 
-fn draw_tabs(frame: &mut Frame, area: Rect, current: Tab, mut pointer: Option<&mut Pointer>) {
+pub(super) fn draw_tabs(
+    frame: &mut Frame,
+    area: Rect,
+    current: Tab,
+    mut pointer: Option<&mut Pointer>,
+) {
     let full = area.width >= 58;
     let mut x = area.x;
     let mut line = Vec::new();
@@ -420,7 +441,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(context.starts_with(" waiting · updated "));
+        assert!(context.starts_with(" Recorded state: waiting · "));
         assert!(context.contains("Codex"));
         assert!(context.contains("agenturm"));
     }

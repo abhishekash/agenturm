@@ -923,17 +923,30 @@ impl Store {
         let generic = scope.kind == ContentKind::GenericUserText;
         let (snapshot_id, watermark) =
             crate::retention::resolve_read_snapshot(&self.connection, None)?;
-        let mut statement = self.connection.prepare(
+        // Nullable OR guards hide both indexed lookups from SQLite. Keep
+        // native worker sessions eligible without widening the worker fence.
+        let (index, selection) = match (event_id, session_id, worker_id) {
+            (Some(_), None, _) => ("", "o.event_id = ?2 AND o.revision = ?3"),
+            (None, Some(_), worker) => (
+                "INDEXED BY agenturm_observations_by_session",
+                if worker.is_some() {
+                    "o.session_id IN (?4, ?5)"
+                } else {
+                    "o.session_id = ?4"
+                },
+            ),
+            _ => return Err(StoreError::StaleContentGrant),
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT o.event_id, state.cursor, o.session_id, o.worker_id,
                     CASE WHEN ?9 THEN COALESCE(o.turn_id, '') ELSE o.turn_id END,
                     o.observed_at_unix_ns, o.revision, proof.cursor
-             FROM agenturm_observations AS o
+             FROM agenturm_observations AS o {index}
              JOIN agenturm_source_state AS state ON state.source_id = o.source_id
              JOIN agenturm_history_batches AS admission ON admission.request_id = o.request_id
              LEFT JOIN agenturm_content_cursor_proofs AS proof ON proof.request_id = o.request_id
                 AND ((?7 AND proof.cursor GLOB 'oc4:*') OR (NOT ?7 AND proof.cursor GLOB 'v2:*'))
-             WHERE o.source_id = ?1 AND (?2 IS NULL OR o.event_id = ?2) AND (?3 IS NULL OR o.revision = ?3)
-               AND (?4 IS NULL OR o.session_id = ?4 OR (?5 IS NOT NULL AND o.session_id = ?5))
+             WHERE o.source_id = ?1 AND {selection}
                AND ((?5 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?5)
                AND o.scope = 'session' AND (?9 OR o.turn_id IS NOT NULL) AND o.operation_id IS NULL
                AND json_extract(o.kind_json, '$.kind') = 'message'
@@ -956,7 +969,7 @@ impl Store {
                )
              ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC
              LIMIT ?6",
-        )?;
+        ))?;
         let rows = statement.query_map(
             params![
                 scope.source_id.as_str(),

@@ -208,6 +208,16 @@ impl Workspace {
                     HistorySelection::Session(_, SessionView::Permissions)
                 ) && view.permissions.is_some())
         {
+            if matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Permissions)
+            ) && matches!(
+                code,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
+            ) {
+                self.move_inspector_tab(sender, matches!(code, KeyCode::Tab | KeyCode::Right));
+                return Some(false);
+            }
             match code {
                 KeyCode::Esc => {
                     self.cancel_foreground_read();
@@ -279,15 +289,28 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
         theme::resize_notice(frame, "60×18 or larger");
         return true;
     }
-    let [title, context, coverage, list, status, keys] = Layout::vertical([
+    let session_tab = matches!(
+        view.selection,
+        HistorySelection::Session(_, SessionView::Permissions)
+    );
+    let [title, context, tabs, coverage, list, status, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(u16::from(session_tab)),
         Constraint::Length(2),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(full);
+    if session_tab {
+        inspector::draw_tabs(
+            frame,
+            tabs,
+            inspector::Tab::Permissions,
+            Some(&mut workspace.pointer),
+        );
+    }
     let heading = if is_event {
         "Permission event · pinned"
     } else {
@@ -315,7 +338,10 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
             .events
             .iter()
             .any(|event| event.kind == PermissionEventKind::Decision);
-        let coverage_note = match (!is_event && !has_decision, browser.data.partial) {
+        let coverage_note = match (
+            !is_event && !has_decision && !browser.data.events.is_empty(),
+            browser.data.partial,
+        ) {
             (true, true) => Some(" No decision in this read · older history incomplete"),
             (true, false) => Some(" No allow or deny decision in the recorded events"),
             (false, true) => Some(" History incomplete · older evidence may be missing"),
@@ -328,7 +354,7 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
             draw_event(frame, list, browser);
         } else if browser.data.events.is_empty() {
             frame.render_widget(
-                Paragraph::new(" No permission requests or decisions recorded in this read"),
+                Paragraph::new(" No permission requests or decisions on this page."),
                 list,
             );
         } else {
@@ -372,6 +398,16 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
     }
     let hint = if is_event {
         " ↑↓ read · Esc permission history"
+    } else if view
+        .permissions
+        .as_ref()
+        .is_none_or(|b| b.data.events.is_empty())
+    {
+        if session_tab {
+            " Tab sections · Esc back"
+        } else {
+            " Esc back"
+        }
     } else {
         " ↑↓ select · Enter event · Esc back"
     };

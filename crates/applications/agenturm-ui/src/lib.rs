@@ -313,6 +313,16 @@ impl UiModel {
         self.update_scroll_limit();
     }
 
+    fn select_latest_action(&mut self) {
+        if self
+            .selected_evidence()
+            .is_some_and(EvidenceTable::is_work_log)
+        {
+            self.update_scroll_limit();
+            self.scroll = self.scroll_limit;
+        }
+    }
+
     pub fn set_viewport(&mut self, width: u16, height: u16) {
         let resized = (width, height) != (self.viewport_width, self.viewport_height);
         self.viewport_width = width;
@@ -980,6 +990,8 @@ pub struct TurnReviewTargets {
 
 #[derive(Default)]
 pub struct HistoryFeatures {
+    /// Full provenance for the Details tab, disclosed with `#`.
+    pub session_references: Option<Vec<MetricRow>>,
     /// Exact inspector panes built from the same unprojected session page.
     pub inspector_panes: Box<[(SessionView, ExtensionId)]>,
     /// Ordered continuation of the unfiltered history page.
@@ -1007,6 +1019,8 @@ pub struct HistoryPage {
 }
 
 struct PageView {
+    session_references: Option<Vec<MetricRow>>,
+    showing_session_references: bool,
     inspector_panes: Box<[(SessionView, ExtensionId)]>,
     snapshot_id: ReadSnapshot,
     review_before: Option<ObservationPosition>,
@@ -1099,6 +1113,8 @@ impl PageView {
         }
         Self {
             snapshot_id,
+            session_references: page.features.session_references,
+            showing_session_references: false,
             inspector_panes: page.features.inspector_panes,
             review_before: None,
             review_events,

@@ -1,4 +1,4 @@
-//! Human display context accompanies, without replacing, exact inspector identity.
+//! Session presentation. The shared header already identifies the task and runtime.
 use agenturm_kernel::{ExtensionId, MetricRow, Snapshot};
 use agenturm_ui::{ProjectOrigin, RecordedSession};
 
@@ -6,73 +6,116 @@ pub(super) fn add_context(snapshot: &mut Snapshot, pane: &ExtensionId, session: 
     let Some(pane) = snapshot.panes.get_mut(pane) else {
         return;
     };
-    let mut rows = vec![MetricRow {
-        label: if session
-            .task_title
-            .as_deref()
-            .is_some_and(|title| !title.trim().is_empty())
-        {
-            "Task name"
-        } else {
-            "Session name"
+    // The inspector owns the action legend. Lead with requests and failures.
+    pane.rows.retain(|row| row.label != "Open");
+    if let Some(activity) = session
+        .native_context
+        .as_ref()
+        .and_then(|c| c.last_activity.as_deref())
+        && !activity.is_empty()
+        && !pane
+            .rows
+            .iter()
+            .any(|r| r.value == activity || r.label == "Reported edits")
+    {
+        pane.rows.push(MetricRow {
+            label: "Last recorded activity".into(),
+            value: activity.into(),
+        });
+    }
+}
+
+pub(super) fn summarize_details(
+    snapshot: &mut Snapshot,
+    pane: &ExtensionId,
+    session: &RecordedSession,
+) -> Option<Vec<MetricRow>> {
+    let pane = snapshot.panes.get_mut(pane)?;
+    let references = std::mem::take(&mut pane.rows);
+    let mut add = |label: &str, value: &str| {
+        if !value.trim().is_empty() {
+            pane.rows.push(MetricRow {
+                label: label.into(),
+                value: value.into(),
+            });
         }
-        .into(),
-        value: session.display_name().into_owned(),
-    }];
-    rows.push(MetricRow {
-        label: "Provider".into(),
-        value: session.provider_label().into(),
-    });
+    };
+    add(
+        "Scope",
+        if session.worker_id.is_some() {
+            "Selected worker"
+        } else {
+            "Selected session"
+        },
+    );
+    if let Some(path) = session.project_path.as_deref() {
+        add("Project", path);
+        if let Some(origin) = session.project_origin {
+            add(
+                "Workspace source",
+                match origin {
+                    ProjectOrigin::OperatorTaskWorkspace => "Operator task",
+                    ProjectOrigin::NativeRecordedWorkspace => "Native session",
+                },
+            );
+        }
+    }
     if let Some(context) = &session.native_context {
         for (label, value) in [
-            ("Agent name", context.agent_name.as_deref()),
-            ("Agent role", context.agent_role.as_deref()),
+            ("Agent", context.agent_name.as_deref()),
+            ("Role", context.agent_role.as_deref()),
             ("Model provider", context.model_provider.as_deref()),
-            ("Last recorded activity", context.last_activity.as_deref()),
         ] {
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
-                rows.push(MetricRow {
-                    label: label.into(),
-                    value: value.into(),
-                });
+            if let Some(value) = value {
+                add(label, value);
             }
         }
     }
-    if let (Some(path), Some(origin)) = (&session.project_path, session.project_origin) {
-        rows.push(MetricRow {
-            label: "Project".into(),
-            value: path.to_string(),
-        });
-        rows.push(MetricRow {
-            label: "Project source".into(),
-            value: match origin {
-                ProjectOrigin::OperatorTaskWorkspace => "Operator task workspace",
-                ProjectOrigin::NativeRecordedWorkspace => "Native session workspace",
-            }
-            .into(),
-        });
-    } else {
-        rows.push(MetricRow {
-            label: "Project".into(),
-            value: "No recorded project".into(),
-        });
-    }
-    rows.push(MetricRow {
-        label: "Recorded state".into(),
-        value: session.state.as_deref().unwrap_or("Unknown").into(),
+    add(
+        "Updated",
+        &agenturm_ui::time_format::timestamp(session.updated_at_unix_ns),
+    );
+    let scoped = snapshot.observations.iter().filter(|row| {
+        row.harness_id.as_str() == session.harness_id
+            && row.identity.session_id.as_deref() == Some(session.session_id.as_str())
+            && session
+                .worker_id
+                .as_ref()
+                .is_none_or(|_| row.identity.worker_id == session.worker_id)
     });
-    if let Some(reason) = session
-        .reason
-        .as_deref()
-        .filter(|reason| !reason.is_empty())
-    {
-        rows.push(MetricRow {
-            label: "Recorded reason".into(),
-            value: reason.into(),
-        });
+    add(
+        "History",
+        &format!(
+            "{} observations loaded{}",
+            scoped.clone().count(),
+            if snapshot.observations_truncated {
+                " · earlier activity available"
+            } else {
+                ""
+            }
+        ),
+    );
+    let turns = scoped
+        .filter_map(|row| Some((&row.identity.worker_id, row.identity.turn_id.as_ref()?)))
+        .collect::<std::collections::BTreeSet<_>>();
+    if !turns.is_empty() {
+        add("Turns on page", &turns.len().to_string());
     }
-    // Human context leads the Overview; exact source, session and worker
-    // identity stays in Details.
-    rows.append(&mut pane.rows);
-    pane.rows = rows;
+    add(
+        "Review",
+        if !session.review_status_known {
+            "Unknown"
+        } else if session.reviewed {
+            "Reviewed"
+        } else {
+            "Not reviewed"
+        },
+    );
+    if !session.pending_requests.is_empty() {
+        add(
+            "Pending requests",
+            &session.pending_requests.len().to_string(),
+        );
+    }
+    Some(references)
 }
