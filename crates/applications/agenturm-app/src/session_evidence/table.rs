@@ -113,28 +113,30 @@ fn clock(row: &Observation) -> String {
 }
 
 fn identity(row: &Observation) -> impl Iterator<Item = MetricRow> + '_ {
-    let worker = row.identity.worker_id.as_deref();
-    let worker = if matches!(
-        row.kind,
-        ObservationKind::WorkerSpawn(_) | ObservationKind::WorkerLaunch(_)
-    ) {
-        ("Parent worker", Some(worker.unwrap_or("Unreported")))
-    } else {
-        ("Worker", Some(worker.unwrap_or("Unreported")))
-    };
-    [
-        ("Source", Some(row.harness_id.as_str())),
-        ("Session", row.identity.session_id.as_deref()),
-        ("Turn", row.identity.turn_id.as_deref()),
-        worker,
-        ("Operation", row.identity.operation_id.as_deref()),
-        ("Event", Some(row.event_id.as_str())),
-    ]
-    .into_iter()
-    .filter_map(|(label, value)| value.map(|value| metric(label, value)))
-    .chain(std::iter::once_with(|| {
-        metric("Revision", row.revision.to_string())
-    }))
+    let mut rows = vec![metric("Source", row.harness_id.as_str())];
+    if let Some(session) = row.identity.session_id.as_deref() {
+        rows.push(metric("Session", session));
+    }
+    if let Some(turn) = row.identity.turn_id.as_deref() {
+        rows.push(metric("Turn", turn));
+    }
+    if let Some(worker) = row.identity.worker_id.as_deref() {
+        let label = if matches!(
+            row.kind,
+            ObservationKind::WorkerSpawn(_) | ObservationKind::WorkerLaunch(_)
+        ) {
+            "Parent worker"
+        } else {
+            "Worker"
+        };
+        rows.push(metric(label, worker));
+    }
+    if let Some(operation) = row.identity.operation_id.as_deref() {
+        rows.push(metric("Operation", operation));
+    }
+    rows.push(metric("Event", row.event_id.as_str()));
+    rows.push(metric("Revision", row.revision.to_string()));
+    rows.into_iter()
 }
 
 pub(super) fn trace(

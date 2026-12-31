@@ -887,6 +887,49 @@ mod tests {
     }
 
     #[test]
+    fn session_titles_revoked_title_never_falls_back_to_activity_or_cache() {
+        let source = ExtensionId::parse("harness.synthetic-title").unwrap();
+        let key = SessionKey::new(source.clone(), "same-session", None);
+        let keys = BTreeSet::from([key.clone()]);
+        assert_eq!(
+            task_titles(
+                &keys,
+                vec![(source.clone(), "same-session".into(), "Saved title".into())]
+            )
+            .get(&key)
+            .map(String::as_str),
+            Some("Saved title")
+        );
+        // A cleared or revoked title is not retained in a cache, and it never
+        // becomes the recorded activity caption.
+        assert!(task_titles(&keys, vec![]).is_empty());
+        assert!(
+            task_titles(
+                &keys,
+                vec![(source.clone(), "same-session".into(), "   ".into())]
+            )
+            .is_empty()
+        );
+        let owners = keys.clone();
+        let observed = activity_captions(
+            &owners,
+            &[Observation {
+                harness_id: source,
+                identity: ObservationIdentity::session("same-session"),
+                event_id: "check".into(),
+                revision: 0,
+                observed_at_unix_ns: 5,
+                kind: check(),
+            }],
+        );
+        assert_eq!(observed.get(&key).map(String::as_str), Some("Tests passed"));
+        assert!(
+            task_titles(&keys, vec![]).is_empty(),
+            "activity caption is never promoted to a task title"
+        );
+    }
+
+    #[test]
     fn saved_titles_and_activity_captions_use_exact_source_and_session_keys() {
         let codex = ExtensionId::parse("harness.codex").unwrap();
         let pi = ExtensionId::parse("harness.pi").unwrap();
