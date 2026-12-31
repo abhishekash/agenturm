@@ -570,8 +570,15 @@ assert_no_private_file "$full_state/private-op-revoked.out"
 assert_no_private_file "$full_state/private-op-revoked.err"
 passed
 
-# --- Packaged explicit cockpit: names/project, prompt evidence, mutation refusal ---
+# --- Packaged default decision Home on saved history ---
 write_cockpit_manifest "$full_state/cockpit.json" "$full_home" explicit
+python3 "$cockpit_helper" home \
+    --manifest "$full_state/cockpit.json" --binary "$app" --home "$full_home" \
+    --empty-path "$empty_path" --tmpdir "$full_tmp" --db "$full_db" \
+    --width 160 --height 44
+passed
+
+# --- Packaged explicit classic cockpit: names/project, prompt evidence, mutation refusal ---
 python3 "$cockpit_helper" full \
     --manifest "$full_state/cockpit.json" --binary "$app" --home "$full_home" \
     --empty-path "$empty_path" --tmpdir "$full_tmp" --db "$full_db" \
@@ -771,6 +778,7 @@ platform=$(uname -s)
 architecture=$(uname -m)
 tested_sha=${AGENTURM_TESTED_SHA:-}
 runner_url=${AGENTURM_RUNNER_URL:-}
+decision_home_smoke=passed
 explicit_entry_path=passed
 live_entry_path=passed
 doctor_capabilities=prompt_history,native_names

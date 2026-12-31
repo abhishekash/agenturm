@@ -6,7 +6,9 @@ Silicon Mac. It uses only the Python standard library and only the isolated
 synthetic HOME and database prepared by that verifier. The cockpit process is
 started with an explicit minimal environment (HOME, empty PATH directory,
 TMPDIR, LANG, TERM and an optional TZ) so no developer toolchain or inherited
-configuration is available to the packaged executable.
+configuration is available to the packaged executable. The default decision
+Home gets a smoke check; the classic Agents workflow tests explicitly set the
+preserved AGENTURM_CLASSIC_HOME=1 fallback.
 """
 
 import argparse
@@ -457,6 +459,22 @@ def inspect_project_context(cockpit, manifest, private):
     return screen
 
 
+def run_decision_home(cockpit, manifest):
+    private = manifest["private_sentinels"]
+    screen = cockpit.wait(
+        ["Agenturm Home", "Saved history"],
+        absent=private,
+        timeout=60,
+    )
+    if not any(
+        section in screen
+        for section in ("Needs a response", "Working", "Ready for review", "Recently finished")
+    ):
+        raise RuntimeError(f"decision Home has no recorded-state section\n{screen}")
+    assert_private_absent(cockpit, private, "decision Home")
+    cockpit.quit()
+
+
 def run_full(cockpit, manifest, live):
     private = manifest["private_sentinels"]
     titles = manifest["roster_titles"]
@@ -685,6 +703,12 @@ def main():
     time_parser.add_argument("--home", type=Path, required=True)
     time_parser.add_argument("--tz", default="America/Los_Angeles")
 
+    home_parser = subparsers.add_parser("home")
+    add_common(home_parser)
+    home_parser.add_argument("--db", type=Path, required=True)
+    home_parser.add_argument("--width", type=int, default=160)
+    home_parser.add_argument("--height", type=int, default=44)
+
     full_parser = subparsers.add_parser("full")
     add_common(full_parser)
     full_parser.add_argument("--db", type=Path, required=True)
@@ -715,13 +739,29 @@ def main():
         time_fixture(args.home, args.tz)
         return 0
     manifest = load_manifest(args.manifest)
-    if args.command == "full":
+    if args.command == "home":
         cockpit = Cockpit(
             args.binary,
             args.home,
             args.empty_path,
             args.tmpdir,
             ["cockpit", "--db", str(args.db.resolve())],
+            width=args.width,
+            height=args.height,
+        )
+        try:
+            run_decision_home(cockpit, manifest)
+        finally:
+            cockpit.close()
+        print("Verified packaged default decision Home on saved history")
+    elif args.command == "full":
+        cockpit = Cockpit(
+            args.binary,
+            args.home,
+            args.empty_path,
+            args.tmpdir,
+            ["cockpit", "--db", str(args.db.resolve())],
+            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -740,6 +780,7 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit"],
+            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -758,6 +799,7 @@ def main():
             args.empty_path,
             args.tmpdir,
             ["cockpit", "--db", str(args.db.resolve())],
+            extra_env={"AGENTURM_CLASSIC_HOME": "1"},
             width=args.width,
             height=args.height,
         )
@@ -777,7 +819,7 @@ def main():
                 args.empty_path,
                 args.tmpdir,
                 ["cockpit", "--db", str(args.db.resolve())],
-                extra_env={"TZ": timezone},
+                extra_env={"AGENTURM_CLASSIC_HOME": "1", "TZ": timezone},
                 width=args.width,
                 height=args.height,
             )
