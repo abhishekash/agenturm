@@ -2427,6 +2427,15 @@ impl Workspace {
                 Ok(WorkspaceResponse::Work(WorkResult::Status(status))),
             ) => {
                 self.prompt_receiver = None;
+                if status.starts_with("Saved loaded metadata view to ") {
+                    self.view_io.form = None;
+                    self.view_io.review_form = None;
+                }
+                if status.starts_with("Saved Markdown and HTML to ")
+                    && let Some(work) = &mut self.work
+                {
+                    work.finish_export();
+                }
                 self.message = (!status.is_empty()).then_some(status);
             }
             (
@@ -13360,9 +13369,15 @@ mod tests {
         ));
         // The click must visibly select Traces and show its loading panes
         // instead of leaving the roster in place for the whole read.
+        let fresh = workspace_text(&mut workspace, 120, 32);
+        assert!(!fresh.contains("command center"), "{fresh}");
+        assert!(fresh.contains("Agenturm / Traces"), "{fresh}");
+        assert!(!fresh.contains("Loading history"), "{fresh}");
+        workspace.pending_since = Some(
+            Instant::now() - crate::components::state::LOADING_DELAY
+                - Duration::from_millis(10),
+        );
         let pending = workspace_text(&mut workspace, 120, 32);
-        assert!(!pending.contains("command center"), "{pending}");
-        assert!(pending.contains("Agenturm / Traces"), "{pending}");
         assert!(pending.contains("Loading history"), "{pending}");
         assert!(
             !pending.contains("Waiting for recorded evidence"),
@@ -14962,7 +14977,7 @@ mod tests {
             },
         ))));
         let navigator = workspace.prompt_nav.as_ref().unwrap();
-        assert_eq!(navigator.status_line(), "1 loaded · oldest first");
+        assert_eq!(navigator.status_line(), "");
         assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
         workspace.start_deferred_prompt_read(&sender);
         assert!(matches!(
@@ -15288,9 +15303,10 @@ mod tests {
             turn: None,
         };
         let mut page = prompt_page(anchor.clone());
+        page.entries[0].timestamp = 1_700_000_060_000_000_000;
         let mut older = page.entries[0].clone();
         older.event_id = "older-prompt".into();
-        older.timestamp = 0;
+        older.timestamp = 1_700_000_000_000_000_000;
         page.entries.push(older);
         let mut nav = prompt::PromptNavigator::new(prompt::PromptScope::session(
             &anchor,
@@ -15479,7 +15495,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "Request 2 of 2",
+            "Request · 2023-11-14 22:14:20Z",
             click
         ));
         assert!(workspace.prompt_nav.as_ref().unwrap().chooser_open());
@@ -15488,7 +15504,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "01 Time unavailable",
+            "2023-11-14 22:13:20Z",
             click
         ));
         assert!(!workspace.prompt_nav.as_ref().unwrap().chooser_open());
@@ -15498,7 +15514,13 @@ mod tests {
         let (mut workspace, _, _) = inline_private_fixture();
         let screen = workspace_text(&mut workspace, 120, 32);
         workspace.open_help();
-        assert!(!mouse_at(&mut workspace, &sender, &screen, "02 ", click));
+        assert!(!mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "2023-11-14 22:14:20Z",
+            click
+        ));
         assert!(requests.try_recv().is_err());
     }
 
@@ -15518,7 +15540,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "02 ",
+            "2023-11-14 22:14:20Z",
             event::MouseEventKind::Down(event::MouseButton::Left)
         ));
         assert!(matches!(requests.try_recv(),
@@ -15680,8 +15702,8 @@ mod tests {
             history_identity: "history".into(),
         });
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))));
-        // Close the selected prompt to access the request-list actions.
-        press(&mut workspace, &sender, KeyCode::Esc);
+        // Prompt pages load without auto-reading; request-list paging works
+        // from the navigator focus.
         workspace.run_action(&sender, keymap::id::PROMPT_EARLIER_PAGE);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)

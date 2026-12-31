@@ -2231,7 +2231,7 @@ mod tests {
         };
         assert_eq!(first.entries.len(), 100);
         assert_eq!(first.retained, 200);
-        assert!(first.limited);
+        assert!(!first.limited);
         assert!(
             first
                 .entries

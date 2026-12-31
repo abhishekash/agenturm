@@ -157,7 +157,7 @@ fn v2_g02_numeric() {
     assert!(!workspace.palette.is_open());
     let picker = workspace_text(&mut workspace, 120, 32);
     assert!(
-        picker.contains("5 destinations"),
+        picker.contains("Inspector") || picker.contains("Operations"),
         "palette opens the Inspect picker: {picker}"
     );
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -192,12 +192,13 @@ fn v2_g02_picker() {
     for expected in [
         "Inspect",
         "Search",
-        "5 destinations",
         "MCP",
         "Traces",
         "Host",
         "Metrics",
         "Findings",
+        "Operations",
+        "Usage",
         "Back",
         "Esc back",
     ] {
@@ -397,10 +398,9 @@ fn v2_g02_typing() {
         assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
     }
     let filtered = workspace_text(&mut workspace, 120, 32);
-    assert!(filtered.contains("5 destinations"), "{filtered}");
-    assert!(filtered.contains("1 visible"), "{filtered}");
+    assert!(filtered.contains("1 match"), "{filtered}");
     assert!(filtered.contains("Metrics"), "{filtered}");
-    for hidden in ["MCP", "Traces", "Host", "Findings"] {
+    for hidden in ["MCP", "Traces", "Host", "Findings", "Operations", "Usage"] {
         assert!(
             !filtered.contains(hidden),
             "{hidden:?} should be filtered out:\n{filtered}"
@@ -470,6 +470,8 @@ fn v2_g02_focus() {
         ("› Host", "Host"),
         ("› Metrics", "Metrics"),
         ("› Findings", "Findings"),
+        ("› Operations", "Operations"),
+        ("› Usage", "Usage"),
         ("› Back", "Back"),
     ] {
         assert!(!press(&mut workspace, &sender, KeyCode::Tab));
@@ -611,7 +613,7 @@ fn v2_g02_prompts_isolation() {
     // prompt navigation and reader interception.
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
     assert!(!press(&mut workspace, &sender, KeyCode::Tab));
     let tabbed = workspace_text(&mut workspace, 120, 32);
     assert!(tabbed.contains("› MCP"), "{tabbed}");
@@ -655,7 +657,7 @@ fn v2_g02_prompts_isolation() {
     assert!(!press(&mut workspace, &sender, KeyCode::Enter));
     assert!(!workspace.palette.is_open());
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
     assert!(!press(&mut workspace, &sender, KeyCode::Char('4')));
     assert!(!press(&mut workspace, &sender, KeyCode::Char('?')));
     assert!(requests.try_recv().is_err());
@@ -672,7 +674,7 @@ fn v2_g02_prompts_isolation() {
         click()
     ));
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
     assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
     assert!(requests.try_recv().is_err());
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));

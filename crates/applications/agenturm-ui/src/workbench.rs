@@ -1,6 +1,7 @@
 //! Keyboard-first lists and editors for actions owned by the application.
 
 use super::*;
+use crate::workspace::review_visibility::{ReviewComposer, ReviewExcerptChoice};
 use crate::workspace::{RecordedSession, ReviewVersion, command_center};
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::workflow_alerts::WorkflowAlertPage;
@@ -949,6 +950,7 @@ pub(super) struct Workbench {
     show_workflow_alerts: bool,
     review_document: Option<(String, String, String)>,
     review_excerpts: Option<(WorkAnchor, Vec<ReviewExcerpt>, ListState)>,
+    review_composer: Option<ReviewComposer>,
     handoff_preview: Option<HandoffPreviewState>,
     task_search: crate::pane_filter::Filter,
     task_brief: Option<TaskBriefDraft>,
@@ -1003,6 +1005,7 @@ impl Workbench {
             show_workflow_alerts: false,
             review_document: None,
             review_excerpts: None,
+            review_composer: None,
             handoff_preview: None,
             task_search: crate::pane_filter::Filter::default(),
             task_brief: None,
@@ -1049,6 +1052,31 @@ impl Workbench {
                 return;
             }
             WorkResult::ReviewExcerpts { anchor, items } => {
+                let scope = format!(
+                    "Source {} · Session {} · Worker {} · Turn {}",
+                    anchor.source,
+                    anchor.session,
+                    anchor.worker.as_deref().unwrap_or("all recorded workers"),
+                    anchor.turn.as_deref().unwrap_or("all recorded turns"),
+                );
+                let choices = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| ReviewExcerptChoice {
+                        id: format!("{index}:{}", item.source),
+                        kind: item.kind.clone(),
+                        label: item.label.clone(),
+                        source: item.source.clone(),
+                        protected: false,
+                        authorized: true,
+                    })
+                    .collect();
+                self.review_composer = Some(ReviewComposer::new(
+                    scope,
+                    String::new(),
+                    Vec::new(),
+                    choices,
+                ));
                 self.review_excerpts =
                     Some((anchor, items, ListState::default().with_selected(Some(0))));
                 return;
@@ -1061,6 +1089,7 @@ impl Workbench {
                 note,
             } => {
                 self.review_excerpts = None;
+                self.review_composer = None;
                 self.draft_initial = None;
                 self.draft_discard = false;
                 self.target = anchor.clone();
@@ -1875,7 +1904,22 @@ impl Workbench {
                     self.review_document = None;
                     Some(WorkInput::None)
                 }
-                KeyCode::Char('c') => Some(WorkInput::Copy(text.clone())),
+                KeyCode::Char('c') => {
+                    let text = if let Some(composer) = &self.review_composer {
+                        let (_, included) = composer.exportable();
+                        let mut copy = text.clone();
+                        for excerpt in included {
+                            copy.push_str(&format!(
+                                "\n{} · {} · {}",
+                                excerpt.kind, excerpt.label, excerpt.source
+                            ));
+                        }
+                        copy
+                    } else {
+                        text.clone()
+                    };
+                    Some(WorkInput::Copy(text))
+                }
                 KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                     self.review_note_scroll = self.review_note_scroll.saturating_add(4);
                     Some(WorkInput::None)
@@ -1887,10 +1931,15 @@ impl Workbench {
                 _ => Some(WorkInput::None),
             };
         }
-        if let Some((anchor, items, selection)) = &mut self.review_excerpts {
+        if let Some((anchor, items, mut selection)) = self.review_excerpts.take() {
+            let mut close = false;
+            let mut input = WorkInput::None;
             match key.code {
                 KeyCode::Esc => {
-                    self.review_excerpts = None;
+                    if let Some(composer) = &mut self.review_composer {
+                        composer.cancel();
+                    }
+                    close = true;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     let next = (selection.selected().unwrap_or_default() + 1)
@@ -1901,23 +1950,48 @@ impl Workbench {
                     let next = selection.selected().unwrap_or_default().saturating_sub(1);
                     selection.select((!items.is_empty()).then_some(next));
                 }
+                KeyCode::Char(' ') => {
+                    if let Some(index) = selection.selected()
+                        && let Some(item) = items.get(index)
+                    {
+                        let id = format!("{index}:{}", item.source);
+                        if let Some(composer) = &mut self.review_composer {
+                            composer.toggle_excerpt(&id);
+                        }
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(composer) = &mut self.review_composer {
+                        let acknowledged = composer.redaction_acknowledged();
+                        composer.acknowledge_redaction(!acknowledged);
+                    }
+                }
                 KeyCode::Enter => {
-                    let Some(excerpt) = selection
-                        .selected()
-                        .and_then(|index| items.get(index))
-                        .cloned()
-                    else {
-                        return Some(WorkInput::None);
-                    };
-                    return Some(WorkInput::Command(WorkCommand::DraftReviewTask {
-                        anchor: anchor.clone(),
-                        title: format!("Excerpt · {}", excerpt.label),
-                        note: format!("{} · {}", excerpt.kind, excerpt.source),
-                    }));
+                    let included = self
+                        .review_composer
+                        .as_ref()
+                        .map(|composer| composer.included_excerpts().into_iter().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if let Some(first) = included.first() {
+                        let note = included
+                            .iter()
+                            .map(|excerpt| format!("{} · {} · {}", excerpt.kind, excerpt.label, excerpt.source))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        input = WorkInput::Command(WorkCommand::DraftReviewTask {
+                            anchor: anchor.clone(),
+                            title: format!("Excerpt · {}", first.label),
+                            note,
+                        });
+                        close = true;
+                    }
                 }
                 _ => {}
             }
-            return Some(WorkInput::None);
+            if !close {
+                self.review_excerpts = Some((anchor, items, selection));
+            }
+            return Some(input);
         }
         if let Some(form) = &mut self.handoff_export {
             match key.code {
@@ -2553,6 +2627,11 @@ impl Workbench {
             )
     }
 
+    pub(super) fn finish_export(&mut self) {
+        self.handoff_export = None;
+        self.handoff_preview = None;
+    }
+
     pub(super) fn is_host_view(&self) -> bool {
         matches!(
             self.data,
@@ -2603,12 +2682,24 @@ impl Workbench {
                     .style(heading_style()),
                 header,
             );
+            let mut lines = vec![
+                Line::from(visible_text(scope)),
+                Line::from(""),
+                Line::from(visible_text(text)),
+            ];
+            if let Some(composer) = &self.review_composer {
+                let included = composer.included_excerpts().len();
+                let total = composer.excerpts().len();
+                lines.push(Line::from(""));
+                lines.push(Line::from(format!(
+                    "Selection  {included}/{total} excerpts explicitly included · scope above"
+                )));
+                for line in composer.preview_lines() {
+                    lines.push(Line::from(visible_text(&line)));
+                }
+            }
             frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(visible_text(scope)),
-                    Line::from(""),
-                    Line::from(visible_text(text)),
-                ])
+                Paragraph::new(lines)
                 .scroll((self.review_note_scroll, 0))
                 .block(panel(" Bounded review receipt "))
                 .wrap(Wrap { trim: false }),
@@ -2634,9 +2725,25 @@ impl Workbench {
                 Paragraph::new(" Agenturm / Review excerpts").style(heading_style()),
                 header,
             );
-            let list = items.iter().map(|item| {
+            let preview = self
+                .review_composer
+                .as_ref()
+                .map(ReviewComposer::preview_lines)
+                .unwrap_or_default();
+            let preview_height = u16::try_from(preview.len().min(6)).unwrap_or(6);
+            let [list_area, preview_area] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(preview_height)])
+                    .areas(body);
+            let list = items.iter().enumerate().map(|(index, item)| {
+                let marker = if self.review_composer.as_ref().is_some_and(|composer| {
+                    composer.is_selected(&format!("{index}:{}", item.source))
+                }) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
                 ListItem::new(visible_text(&format!(
-                    "{} · {} · {}",
+                    "{marker}{} · {} · {}",
                     item.kind, item.label, item.source
                 )))
             });
@@ -2645,13 +2752,23 @@ impl Workbench {
                     .block(panel(" Excerpts from this loaded page "))
                     .highlight_symbol("› ")
                     .highlight_style(selection_style()),
-                body,
+                list_area,
                 selection,
             );
+            if !preview.is_empty() {
+                let lines: Vec<Line<'static>> = preview
+                    .into_iter()
+                    .map(|line| Line::from(visible_text(&line)))
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(lines).block(panel(" Inclusion preview ")),
+                    preview_area,
+                );
+            }
             draw_footer(
                 frame,
                 footer,
-                "↑↓ select · Enter draft task · Esc review",
+                "↑↓ select · Space include · a acknowledge · Enter draft task · Esc cancel",
                 pending,
                 status,
             );
@@ -4249,6 +4366,10 @@ mod tests {
             },
             None,
         );
+        // Explicit selection is required: Enter alone must not draft private
+        // excerpts, Space includes the focused excerpt first.
+        assert!(matches!(work.key(key(KeyCode::Enter)), WorkInput::None));
+        assert!(matches!(work.key(key(KeyCode::Char(' '))), WorkInput::None));
         assert!(matches!(
             work.key(key(KeyCode::Enter)),
             WorkInput::Command(WorkCommand::DraftReviewTask { .. })
@@ -4258,7 +4379,7 @@ mod tests {
             revision: None,
             anchor: Some(anchor),
             title: "Excerpt · Check retries".into(),
-            note: "check · event revision 0".into(),
+            note: "check · Check retries · event revision 0".into(),
         });
         assert!(work.review_excerpts.is_none());
         assert!(matches!(work.draft, Some(Draft::Task { id: None, .. })));
