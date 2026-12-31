@@ -1,4 +1,6 @@
 //! Explicit exports of already loaded, public view metadata.
+#[path = "workspace/workspace_summary.rs"]
+pub(crate) mod workspace_summary;
 use super::{MetricRow, visible_text};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};

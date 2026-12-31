@@ -934,15 +934,15 @@ fn session_entry_resolved(
         ) {
             return false;
         }
-        let same_fact =
-            wait.fact.event_id == entry.event_id && wait.fact.revision == entry.revision;
-        let same_time =
-            entry.timestamp != 0 && wait.fact.observed_at_unix_ns == Some(entry.timestamp);
+        // A resolution clears only the exact request event it answered. Two
+        // requests recorded at the same timestamp are distinct requests, so
+        // time alone is never sufficient to clear a sibling wait.
+        let same_fact = wait.fact.event_id == entry.event_id;
         let resolution_after_entry = resolution
             .fact
             .observed_at_unix_ns
             .is_none_or(|at| entry.timestamp == 0 || at >= entry.timestamp);
-        (same_fact || same_time) && resolution_after_entry
+        same_fact && resolution_after_entry
     })
 }
 
@@ -1314,6 +1314,8 @@ fn safe_reason_code(value: &str) -> Option<String> {
         }))
     .then(|| value.to_owned())
 }
+
+pub(crate) mod priority;
 
 #[cfg(test)]
 mod tests;
