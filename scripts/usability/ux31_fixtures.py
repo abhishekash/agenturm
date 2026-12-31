@@ -319,6 +319,41 @@ def build_large_archive(
                 content=f"Synthetic request {i + 1:03d}",
             )
         )
+    # Failure and edit evidence live in the measured session after the prompts,
+    # so failures and changes screens have real adapter-backed rows to open.
+    timing_rows.append(
+        _pi_message(
+            base,
+            20 + prompts,
+            "timing-check-failed",
+            "bashExecution",
+            command="cargo test -p checkout",
+            exitCode=1,
+            cancelled=False,
+            output=CANARY,
+        )
+    )
+    timing_rows.append(
+        _pi_message(
+            base,
+            30 + prompts,
+            "timing-edit-later",
+            "assistant",
+            stopReason="toolUse",
+            content=[
+                {
+                    "type": "toolCall",
+                    "id": "timing-session-edit-call",
+                    "name": "edit",
+                    "arguments": {
+                        "path": "src/checkout.rs",
+                        "oldText": "old",
+                        "newText": "new",
+                    },
+                }
+            ],
+        )
+    )
     # An operations session keeps failure and edit evidence available in the
     # same archive without adding prompt rows to the measured session.
     ops_rows = [
@@ -355,6 +390,10 @@ def build_large_archive(
         ),
     ]
 
+    # The unrelated scale events are written directly as observation rows
+    # after the adapter-backed seed; the configured volume source and its
+    # transcript remain real, and the measured prompt source is collected
+    # through its configured adapter with source verification intact.
     volume_rows = [
         {
             "type": "session",
@@ -363,19 +402,6 @@ def build_large_archive(
             "cwd": str(project),
         }
     ]
-    for i in range(unrelated):
-        volume_rows.append(
-            {
-                "type": "message",
-                "id": f"volume-event-{i:06d}",
-                "timestamp": _stamp(base, -7000),
-                "message": {
-                    "role": "assistant",
-                    "stopReason": "stop",
-                    "content": [{"type": "text", "text": "unrelated fixture event"}],
-                },
-            }
-        )
     config = configured_harnesses(
         f,
         [
@@ -384,7 +410,60 @@ def build_large_archive(
             ("pi", "timing-volume", volume_source, volume_rows),
         ],
     )
-    f.cli("collect", "--config", config)
+    import sqlite3
+
+    previous = -1
+    for _ in range(5):
+        f.cli("collect", "--config", config)
+        with sqlite3.connect(f.db) as db:
+            total = db.execute(
+                "SELECT COUNT(*) FROM agenturm_observations WHERE source_id = ?",
+                (timing_source,),
+            ).fetchone()[0]
+        if total == previous:
+            break
+        previous = total
+    if unrelated:
+        import hashlib
+
+        with sqlite3.connect(f.db) as db:
+            row = db.execute(
+                "SELECT request_id FROM agenturm_ingest_receipts WHERE source_id = ? LIMIT 1",
+                (volume_source,),
+            ).fetchone()
+            if row is None:
+                request_id = hashlib.sha256(b"ux31-unrelated-volume").hexdigest()
+                db.execute(
+                    "INSERT OR IGNORE INTO agenturm_ingest_receipts(request_id, source_id, batch_digest, event_count) VALUES(?, ?, ?, ?)",
+                    (request_id, volume_source, hashlib.sha256(b"ux31-volume-batch").hexdigest(), unrelated),
+                )
+            else:
+                request_id = row[0]
+            first_ns = int((base - timedelta(hours=2)).timestamp() * 1_000_000_000)
+            rows = (
+                (
+                    volume_source,
+                    f"volume-event-{i:06d}",
+                    0,
+                    request_id,
+                    hashlib.sha256(f"volume-event-{i:06d}".encode()).hexdigest(),
+                    "session",
+                    volume_session,
+                    None,
+                    None,
+                    None,
+                    first_ns + i,
+                    '{"kind":"message","role":"assistant"}',
+                )
+                for i in range(unrelated)
+            )
+            db.executemany(
+                "INSERT OR IGNORE INTO agenturm_observations "
+                "(source_id, event_id, revision, request_id, event_digest, scope, session_id, worker_id, turn_id, operation_id, observed_at_unix_ns, kind_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            db.commit()
     _add_task(f, "Timing checkout review", timing_source, session, project)
     return f, {
         "base": base,

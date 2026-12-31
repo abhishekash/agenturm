@@ -168,7 +168,7 @@ def replay(f, width, height, save_cells, check_fixed):
             key(":")
             wait("Command palette")
             key(name)
-            wait(name, "visible")
+            wait(name, "match")
             key("\r")
 
         def roster():

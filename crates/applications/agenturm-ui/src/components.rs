@@ -2,6 +2,7 @@
 use crate::{surface, theme};
 
 mod header;
+#[allow(dead_code)] // Shared state vocabulary for current and upcoming views.
 pub(crate) mod state;
 pub(crate) use header::{RecordHeader, record_header_lines};
 use ratatui::{
