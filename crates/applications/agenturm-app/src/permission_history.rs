@@ -297,7 +297,7 @@ fn metadata_page(mut timeline: PermissionTimeline, is_event: bool) -> HistoryPag
     };
     let mut rows = vec![MetricRow {
         label: "Current authority".into(),
-        value: "Unknown · recorded events do not establish current authority".into(),
+        value: "Not established by recorded events · historical decisions are dated history".into(),
     }];
     if is_event && let Some(event) = timeline.events.first() {
         rows.push(MetricRow {

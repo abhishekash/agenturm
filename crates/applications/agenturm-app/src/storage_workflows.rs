@@ -829,4 +829,93 @@ mod tests {
             StorageProfileKind::Observatory
         );
     }
+
+    #[test]
+    fn storage_workflows_preview_and_refused_saves_never_perform_writes() {
+        let root = TempRoot::new();
+        let db = root.0.join("history.sqlite");
+        drop(Store::open(&db).expect("synthetic store"));
+        let WorkResult::StorageSettings { view, .. } = storage_status(
+            &db,
+            StorageSettingsQuery {
+                scope: None,
+                expected_policy: None,
+                expected_saved_preferences: None,
+            },
+        ) else {
+            panic!("status handler returned another result");
+        };
+        let before = fs::read(&db).expect("read synthetic db");
+        let mut stale_policy = view.policy.stamp();
+        stale_policy.version = Some(99);
+
+        let WorkResult::StorageCleanupPreview {
+            scope,
+            expected_policy,
+            result,
+        } = cleanup_preview(
+            &db,
+            StorageCleanupQuery {
+                scope: view.scope.clone(),
+                expected_policy: Some(view.policy.stamp()),
+            },
+        )
+        else {
+            panic!("preview handler returned another result");
+        };
+        assert_eq!(scope, view.scope);
+        assert_eq!(expected_policy, Some(view.policy.stamp()));
+        let preview = result.expect("dry-run preview");
+        assert!(preview.dry_run && preview.read_only);
+        assert_eq!(
+            fs::read(&db).expect("db remains readable"),
+            before,
+            "cleanup preview must not write the database"
+        );
+
+        let WorkResult::StorageProfileChanged { result, .. } = execute(
+            &db,
+            &WorkCommand::ChangeStorageProfile {
+                scope: view.scope.clone(),
+                expected_policy: stale_policy.clone(),
+                expected_saved_preferences: view.saved_preferences.clone(),
+                profile: UiProfile::Lightweight,
+            },
+        )
+        .expect("profile handler") else {
+            panic!("profile handler returned another result");
+        };
+        assert!(
+            result.unwrap_err().contains("policy changed"),
+            "stale policy must refuse instead of writing"
+        );
+        assert_eq!(
+            fs::read(&db).expect("db unchanged after refused save"),
+            before
+        );
+        let report = agenturm_store::storage_status::inspect_storage_status(&db);
+        assert_eq!(
+            report.saved_preferences_state,
+            agenturm_store::storage_status::SavedPreferencesState::Absent,
+            "refused save writes no preference"
+        );
+
+        // The preview itself never deletes or alters saved preferences even
+        // when the policy snapshot used for it is stale.
+        let stale = cleanup_preview(
+            &db,
+            StorageCleanupQuery {
+                scope: view.scope.clone(),
+                expected_policy: Some(stale_policy),
+            },
+        );
+        let WorkResult::StorageCleanupPreview { result, .. } = stale else {
+            panic!("preview handler returned another result");
+        };
+        assert!(result.unwrap_err().contains("policy changed"));
+        assert_eq!(
+            fs::read(&db).expect("db unchanged after stale preview"),
+            before
+        );
+    }
 }

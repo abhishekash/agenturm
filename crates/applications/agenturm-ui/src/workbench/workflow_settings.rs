@@ -49,13 +49,33 @@ impl Settings {
         authority: WorkflowNotificationAuthority,
     ) {
         let same_history = authority.includes(&self.authority);
+        let thresholds_saved = same_history && self.saved_thresholds_pending;
+        let desktop_changed = same_history && self.policy.desktop_enabled != policy.desktop_enabled;
+        let snooze_changed =
+            same_history && self.policy.snoozed_until_unix_ns != policy.snoozed_until_unix_ns;
         if !same_history
             || self.saved_thresholds_pending
             || self.policy.thresholds != policy.thresholds
         {
             self.thresholds = drafts(&policy.thresholds);
         }
-        self.notice = (same_history && self.saved_thresholds_pending).then_some("Thresholds saved");
+        self.notice = if thresholds_saved {
+            Some("Thresholds saved")
+        } else if desktop_changed {
+            Some(match policy.desktop_enabled {
+                Some(true) => "Desktop notifications saved · on",
+                Some(false) => "Desktop notifications saved · off",
+                None => "Desktop notifications saved · inherited",
+            })
+        } else if snooze_changed {
+            Some(if policy.snoozed_until_unix_ns.is_some() {
+                "Snooze saved"
+            } else {
+                "Snooze ended"
+            })
+        } else {
+            None
+        };
         self.saved_thresholds_pending = false;
         self.discard_armed = false;
         self.policy = policy;
@@ -113,7 +133,9 @@ impl Settings {
                     self.notice = None;
                     return self.save(WorkflowPolicyChange::SetThresholds(thresholds));
                 }
-                self.notice = Some("Enter nonnegative thresholds with supported precision");
+                self.notice = Some(
+                    "Threshold not saved · enter a nonnegative number with supported precision",
+                );
                 return WorkInput::None;
             }
             _ if (1..=3).contains(&self.cursor) => {
@@ -172,23 +194,23 @@ impl Settings {
             header,
         );
         let desktop = match self.policy.desktop_enabled {
-            Some(false) => "Off",
-            Some(true) => "On",
-            None => "Use watch configuration",
+            Some(false) => "Off (disabled)",
+            Some(true) => "On (explicit)",
+            None => "Inherited · watch config",
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
-        let snooze = self
-            .policy
-            .snoozed_until_unix_ns
-            .zip(now)
-            .filter(|(until, now)| until > now)
-            .map_or_else(
-                || "Snooze 10 minutes".into(),
-                |(until, now)| format!("End snooze · {}m left", (until - now).div_ceil(MINUTE_NS)),
-            );
+        let snooze = match (self.policy.snoozed_until_unix_ns, now) {
+            (Some(until), Some(now)) if until > now => format!(
+                "Until {} UTC · {}m left",
+                utc_hhmm(until),
+                (until - now).div_ceil(MINUTE_NS)
+            ),
+            (Some(until), _) => format!("Ended {} UTC · z snoozes 10m", utc_hhmm(until)),
+            (None, _) => "Off · z snoozes 10m".into(),
+        };
         let duration = &self.thresholds[2];
         let elapsed = if !duration.edited
             && scaled_decimal(&duration.text, MINUTE_NS) != Some(self.policy.thresholds.duration_ns)
@@ -198,13 +220,13 @@ impl Settings {
             duration.text.clone()
         };
         let fields = [
-            ("Desktop notifications", desktop),
-            ("Task tokens", self.thresholds[0].text.as_str()),
-            ("Task USD", self.thresholds[1].text.as_str()),
-            ("Task minutes", elapsed.as_str()),
-            ("Snooze notifications", snooze.as_str()),
+            ("Desktop alerts", desktop.to_owned()),
+            ("Task tokens (0 off)", self.thresholds[0].text.clone()),
+            ("Task cost USD (0 off)", self.thresholds[1].text.clone()),
+            ("Task minutes (0 off)", elapsed),
+            ("Snooze", snooze),
         ];
-        let lines = fields
+        let mut lines = fields
             .into_iter()
             .enumerate()
             .map(|(index, (label, value))| {
@@ -213,7 +235,7 @@ impl Settings {
                 let label = format!("{} {label:<21}", if selected { "›" } else { " " });
                 let line = crate::components::field(
                     &label,
-                    value,
+                    &value,
                     "",
                     selected && text_field,
                     body.width.saturating_sub(2),
@@ -225,10 +247,19 @@ impl Settings {
                 }
             })
             .collect::<Vec<_>>();
+        if self.dirty() {
+            lines.push(Line::styled(
+                " unsaved changes · Ctrl+S save or Esc discard",
+                label_style(),
+            ));
+        }
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(panel(" 0 disables a threshold ")),
+                .block(panel(format!(
+                    " Workflow notification policy · revision {} · snapshot {} ",
+                    self.policy.revision, self.authority.snapshot_id
+                ))),
             body,
         );
         frame.render_widget(
@@ -241,7 +272,10 @@ impl Settings {
                     },
                     footer,
                 ),
-                crate::components::legend("Del clear field · z snooze/end · Esc inbox", footer),
+                crate::components::legend(
+                    "Del clear field (not zero) · z snooze/end · Esc workflow",
+                    footer,
+                ),
                 Line::from(self.notice.or(status).map(visible_text).unwrap_or_else(|| {
                     if pending {
                         "Reading Workflow policy…".into()
@@ -254,6 +288,13 @@ impl Settings {
             footer,
         );
     }
+}
+
+fn utc_hhmm(unix_ns: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(unix_ns)).map_or_else(
+        |_| "unknown".into(),
+        |time| format!("{:02}:{:02}", time.hour(), time.minute()),
+    )
 }
 
 fn drafts(values: &WorkflowThresholds) -> [ThresholdDraft; 3] {
@@ -424,16 +465,21 @@ mod tests {
             let screen = terminal.backend().to_string();
             for marker in [
                 "Workflow settings",
-                "Desktop notifications",
-                "Task tokens",
-                "Task USD",
-                "Task minutes",
-                "Snooze 10 minutes",
+                "Desktop alerts",
+                "Inherited · watch config",
+                "Task tokens (0 off)",
+                "Task cost USD (0 off)",
+                "Task minutes (0 off)",
+                "Snooze",
+                "Off · z snoozes 10m",
                 "Ctrl+S save thresholds",
-                "0 disables a threshold",
+                "Workflow notification policy",
+                "revision 4",
+                "snapshot 30",
             ] {
                 assert!(screen.contains(marker), "{width}×{height} missing {marker}");
             }
+            assert!(!screen.contains("0 disables a threshold"));
             let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
             assert!(matches!(settings.key(key(KeyCode::Enter)),
                 WorkInput::Command(WorkCommand::ChangeWorkflowSettings {
@@ -451,6 +497,14 @@ mod tests {
             settings.key(key(KeyCode::Delete));
             let save = event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
             assert!(matches!(settings.key(save), WorkInput::None));
+            assert_eq!(
+                settings.notice,
+                Some("Threshold not saved · enter a nonnegative number with supported precision")
+            );
+            assert_eq!(
+                settings.thresholds[0].text, "",
+                "clearing a field stays empty for editing instead of becoming zero"
+            );
             settings.key(key(KeyCode::Char('4')));
             settings.key(key(KeyCode::Char('2')));
             assert!(matches!(settings.key(save),
@@ -467,5 +521,125 @@ mod tests {
             assert!(matches!(settings.key(key(KeyCode::Esc)), WorkInput::None));
             assert!(matches!(settings.key(key(KeyCode::Esc)), WorkInput::Back));
         }
+    }
+
+    #[test]
+    fn settings_report_save_results_and_show_snooze_expiry_without_persisting_cancel() {
+        let authority = WorkflowNotificationAuthority {
+            history_identity: "visible-history".into(),
+            snapshot_id: 30.into(),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let snoozed = now + 9 * MINUTE_NS;
+        let base = WorkflowNotificationPolicy {
+            revision: 4,
+            desktop_enabled: Some(false),
+            snoozed_until_unix_ns: Some(snoozed),
+            thresholds: WorkflowThresholds {
+                tokens: 10,
+                usd_nanos: 2_500_000_000,
+                duration_ns: 5 * MINUTE_NS,
+            },
+            ..Default::default()
+        };
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        let mut settings = Settings::new(Box::new(base), authority.clone());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Off (disabled)"), "{screen}");
+        assert!(screen.contains("Until"), "{screen}");
+        assert!(screen.contains("UTC"), "{screen}");
+        assert!(screen.contains("m left"), "{screen}");
+        assert!(screen.contains("Task tokens (0 off)"), "{screen}");
+        assert!(screen.contains("Task cost USD (0 off)"), "{screen}");
+        assert!(screen.contains("Task minutes (0 off)"), "{screen}");
+
+        // Desktop toggle is an explicit command, and its result is confirmed.
+        assert!(matches!(
+            settings.key(key(KeyCode::Enter)),
+            WorkInput::Command(WorkCommand::ChangeWorkflowSettings {
+                change: WorkflowPolicyChange::SetDesktop(true),
+                ..
+            })
+        ));
+        settings.apply(
+            Box::new(WorkflowNotificationPolicy {
+                desktop_enabled: Some(true),
+                revision: 5,
+                ..base
+            }),
+            authority.clone(),
+        );
+        assert_eq!(
+            settings.notice,
+            Some("Desktop notifications saved · on"),
+            "a successful policy change reports its saved state"
+        );
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(
+            screen.contains("Desktop notifications saved · on"),
+            "{screen}"
+        );
+        assert!(screen.contains("On (explicit)"), "{screen}");
+
+        // End snooze reports its own result and expiry disappears.
+        assert!(matches!(
+            settings.key(key(KeyCode::Char('z'))),
+            WorkInput::Command(WorkCommand::ChangeWorkflowSettings {
+                change: WorkflowPolicyChange::ToggleSnooze,
+                ..
+            })
+        ));
+        settings.apply(
+            Box::new(WorkflowNotificationPolicy {
+                snoozed_until_unix_ns: None,
+                revision: 6,
+                desktop_enabled: Some(true),
+                thresholds: base.thresholds,
+            }),
+            authority.clone(),
+        );
+        assert_eq!(settings.notice, Some("Snooze ended"));
+        terminal
+            .draw(|frame| settings.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Off · z snoozes 10m"), "{screen}");
+
+        // Cancel after dirty threshold edits emits no write and discards.
+        settings.key(key(KeyCode::Tab));
+        settings.key(key(KeyCode::Char('9')));
+        assert!(settings.dirty());
+        assert!(matches!(settings.key(key(KeyCode::Esc)), WorkInput::None));
+        assert!(matches!(settings.key(key(KeyCode::Esc)), WorkInput::Back));
+
+        // A threshold save reports "Thresholds saved" when applied.
+        let mut saved = Settings::new(Box::new(base), authority.clone());
+        let save = event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        saved.key(key(KeyCode::Tab));
+        saved.key(key(KeyCode::Char('7')));
+        assert!(matches!(saved.key(save), WorkInput::Command(_)));
+        saved.apply(
+            Box::new(WorkflowNotificationPolicy {
+                thresholds: WorkflowThresholds {
+                    tokens: 7,
+                    ..base.thresholds
+                },
+                revision: 5,
+                ..base
+            }),
+            authority,
+        );
+        assert_eq!(saved.notice, Some("Thresholds saved"));
+        assert!(!saved.dirty());
     }
 }

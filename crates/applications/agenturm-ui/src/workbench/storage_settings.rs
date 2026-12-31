@@ -747,11 +747,16 @@ impl Settings {
             return;
         }
         let policy_changed = view.policy.stamp() != self.view.policy.stamp();
+        let access_changed = view.access != self.view.access;
         self.view = view;
         if policy_changed {
             self.staged_profile = None;
             self.view.cleanup_preview = None;
             self.notice = Some("Storage policy changed · review the refreshed status".into());
+        } else if access_changed {
+            self.staged_profile = None;
+            self.view.cleanup_preview = None;
+            self.notice = Some("Storage access changed · staged preference cleared".into());
         } else {
             self.notice = Some("Storage status refreshed".into());
         }
@@ -784,6 +789,7 @@ impl Settings {
             self.notice = Some("Discarded a stale cleanup preview result".into());
             return;
         }
+        self.view.cleanup_preview = None;
         self.notice = Some(format!("Cleanup preview not loaded: {reason}"));
     }
 
@@ -802,9 +808,9 @@ impl Settings {
             self.notice = Some("Discarded a stale preference save result".into());
             return;
         }
-        self.staged_profile = None;
         match result {
             Ok(view) if view.scope == self.view.scope => {
+                self.staged_profile = None;
                 let selected = view
                     .saved_preferences
                     .profile
@@ -822,6 +828,8 @@ impl Settings {
                 self.notice = Some("Discarded a preference response for another scope".into());
             }
             Err(reason) => {
+                // Keep the staged choice so a failed save can be retried with
+                // the same explicit confirmation instead of losing input.
                 self.notice = Some(format!("Preference not saved: {reason}"));
             }
         }
@@ -1414,5 +1422,437 @@ impl Settings {
                 .style(theme::footer()),
             chunks[2],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn no_limit() -> StorageByteLimit {
+        StorageByteLimit {
+            bytes: Some(1024),
+            mib: Some("0.001 MiB".into()),
+            unlimited: Some(false),
+            origin: Some(StorageLimitOrigin::Profile),
+            reason: None,
+        }
+    }
+
+    fn no_age() -> StorageAgeLimit {
+        StorageAgeLimit {
+            age_ns: Some(60_000_000_000),
+            human: Some("1m".into()),
+            unlimited: Some(false),
+            origin: Some(StorageLimitOrigin::Profile),
+            reason: None,
+        }
+    }
+
+    fn fixture_view(profile: Option<StorageProfileKind>) -> StorageSettingsView {
+        let empty_file = StorageFileView {
+            present: Some(true),
+            bytes: Some(1024),
+            allocated_bytes: Some(4096),
+            reason: None,
+        };
+        let component = StorageProtectedComponent {
+            bytes: Some(0),
+            mib: Some("0 MiB".into()),
+            present: Some(true),
+            reason: None,
+        };
+        StorageSettingsView {
+            scope: "/tmp/synthetic-history.sqlite".into(),
+            status: StorageStatusKind::Ok,
+            status_reason: None,
+            user_version: Some(3),
+            journal_mode: Some("wal".into()),
+            sqlite_page_bytes: Some(4096),
+            page_size: Some(4096),
+            page_count: Some(1),
+            free_pages: Some(0),
+            used_pages: Some(1),
+            database_read_only: Some(false),
+            access: StorageAccess::Ready,
+            access_reason: None,
+            maintenance: StorageMaintenance {
+                active: false,
+                state: None,
+                cutoff_unix_ns: None,
+                batches_committed: None,
+                removed_observations: None,
+                reason: None,
+            },
+            policy: StoragePolicy {
+                state: StorageProfileState::ProfileSelected,
+                managed: Some(true),
+                profile: Some(StorageProfileKind::Balanced),
+                version: Some(1),
+                reason: None,
+                limits: StorageLimits {
+                    max_bytes: no_limit(),
+                    operations: no_age(),
+                    telemetry: no_age(),
+                    host_detail: no_age(),
+                    summaries: no_age(),
+                    daily_totals: no_age(),
+                },
+                protected_categories: vec!["saved_tasks".into()],
+            },
+            saved_preferences: StorageSavedPreferences {
+                state: if profile.is_some() {
+                    StorageSavedPreferencesState::Valid
+                } else {
+                    StorageSavedPreferencesState::Absent
+                },
+                profile,
+                max_bytes: no_limit(),
+                pressure: StorageBudgetPressure {
+                    level: StoragePressure::WithinBudget,
+                    measured_bytes: Some(1024),
+                    budget_bytes: Some(2048),
+                    overage_bytes: Some(0),
+                    reason: None,
+                },
+            },
+            files: StorageFiles {
+                main: empty_file.clone(),
+                wal: empty_file.clone(),
+                shm: empty_file.clone(),
+                sidecars: BTreeMap::new(),
+            },
+            usage: StorageUsage {
+                raw_allocation_bytes: Some(1024),
+                raw_allocation_reason: None,
+                disk_allocated_bytes: Some(4096),
+                disk_allocated_reason: None,
+                main_file_bytes: Some(1024),
+                wal_file_bytes: None,
+                shm_file_bytes: None,
+                sidecar_bytes: None,
+                sqlite_page_bytes: Some(4096),
+                used_page_bytes: Some(4096),
+                free_page_bytes: Some(0),
+                page_reason: None,
+                physical_savings_bytes: None,
+                physical_savings_reason: None,
+                active_sqlite_page_bytes: Some(4096),
+                active_used_page_bytes: Some(4096),
+                reusable_pages: Some(0),
+                reusable_page_bytes: Some(0),
+                includes_wal_frames: Some(true),
+                active_reason: None,
+                active_note: "synthetic".into(),
+                human: StorageHumanBytes {
+                    raw_allocation: Some("1.0 KiB".into()),
+                    disk_allocated: Some("4.0 KiB".into()),
+                    main_file: Some("1.0 KiB".into()),
+                    wal_file: None,
+                    shm_file: None,
+                    known_sidecars: Some("0 B".into()),
+                    sqlite_pages: Some("1.0 KiB".into()),
+                    used_pages: Some("1.0 KiB".into()),
+                    reusable_pages: Some("0 B".into()),
+                    known_protected: Some("0 B".into()),
+                },
+            },
+            protected: StorageProtected {
+                known_protected_bytes: Some(0),
+                reason: None,
+                complete: true,
+                coverage_reason: None,
+                subset_of_physical_total: true,
+                saved_tasks: component.clone(),
+                review_state: component.clone(),
+                desktop_attention_state: component.clone(),
+                pinned_evidence: component,
+                physical_complete: true,
+                physical_reason: None,
+                logical_complete: true,
+                logical_reason: None,
+                protected_complete: true,
+                protected_reason: None,
+            },
+            cleanup_preview: None,
+        }
+    }
+
+    fn fixture_preview(scope: &str, view: &StorageSettingsView) -> StorageCleanupPreview {
+        StorageCleanupPreview {
+            scope: scope.into(),
+            status: StorageStatusKind::Ok,
+            reason: None,
+            dry_run: true,
+            read_only: true,
+            evaluated_at_unix_ns: Some(1),
+            snapshot_present: Some(true),
+            snapshot_read_only: Some(true),
+            snapshot_user_version: Some(3),
+            snapshot_journal_mode: Some("wal".into()),
+            history_snapshot_id: None,
+            receipt_watermark: None,
+            existing_retention_cutoff_unix_ns: None,
+            minimum_snapshot_id: None,
+            snapshot_reason: None,
+            profile_state: StorageProfileState::ProfileSelected,
+            managed: Some(true),
+            profile: Some(StorageProfileKind::Balanced),
+            version: Some(1),
+            policy_reason: None,
+            max_bytes: view.policy.limits.max_bytes.bytes,
+            max_bytes_origin: Some(StorageLimitOrigin::Profile),
+            limits: BTreeMap::new(),
+            protection: StorageCleanupProtection {
+                saved_tasks: StorageProtectionDimension {
+                    state: StorageProtectionState::VerifiedPresent,
+                    verified: true,
+                    eligible: true,
+                    matched_records: 0,
+                    observed_objects: Some(0),
+                    reason: None,
+                },
+                pinned_evidence: StorageProtectionDimension {
+                    state: StorageProtectionState::VerifiedPresent,
+                    verified: true,
+                    eligible: true,
+                    matched_records: 0,
+                    observed_objects: Some(0),
+                    reason: None,
+                },
+                unresolved: StorageProtectionDimension {
+                    state: StorageProtectionState::VerifiedPresent,
+                    verified: true,
+                    eligible: true,
+                    matched_records: 0,
+                    observed_objects: Some(0),
+                    reason: None,
+                },
+                complete: true,
+                record_protection_verified: true,
+                coverage_reason: None,
+            },
+            coverage: StorageCleanupCoverage {
+                complete: true,
+                scan_complete: true,
+                counts_partial: false,
+                protection_complete: true,
+                reason: None,
+                pages_scanned: 1,
+                records_scanned: 0,
+                page_size: 4096,
+                max_pages: 1,
+                max_records: 1,
+                truncated: false,
+            },
+            categories: BTreeMap::new(),
+            logical_estimate: StorageLogicalEstimate {
+                scanned_records: 0,
+                eligible_records: 0,
+                protected_records: 0,
+                unknown_protection_records: 0,
+                retained_records: 0,
+                unknown_category_records: 0,
+                eligible_row_bytes_estimate: 0,
+                partial: false,
+                note: "synthetic".into(),
+            },
+            physical_savings_bytes: Some(0),
+            physical_savings_reason: None,
+            replay_overhead: StorageReplayOverhead {
+                receipts_retained: true,
+                request_receipts_note: "synthetic".into(),
+                retired_identity_rows_per_eligible_record: 0,
+                estimated_retired_identity_rows_added: 0,
+                partial: false,
+                telemetry_payload_note: "synthetic".into(),
+                note: "synthetic".into(),
+            },
+        }
+    }
+
+    fn key(code: event::KeyCode) -> event::KeyEvent {
+        event::KeyEvent::new(code, event::KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn storage_settings_profile_stages_then_saves_explicitly_and_cancel_clears_without_write() {
+        let view = fixture_view(None);
+        let mut settings = Settings::new(view.clone(), false);
+        assert!(matches!(
+            settings.key(key(event::KeyCode::Enter)),
+            WorkInput::None
+        ));
+        assert_eq!(
+            settings.staged_profile,
+            Some(StorageProfileKind::Lightweight)
+        );
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Staged")
+        );
+
+        // Proxy for cancel: Escape clears the staged profile with no command.
+        assert!(matches!(
+            settings.key(key(event::KeyCode::Esc)),
+            WorkInput::None
+        ));
+        assert!(settings.staged_profile.is_none());
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cancelled")
+        );
+
+        // An explicit second Enter on the staged profile saves it with exact authority.
+        settings.key(key(event::KeyCode::Enter));
+        let input = settings.key(key(event::KeyCode::Enter));
+        match input {
+            WorkInput::Command(WorkCommand::ChangeStorageProfile {
+                scope,
+                expected_policy,
+                expected_saved_preferences,
+                profile,
+            }) => {
+                assert_eq!(scope, view.scope);
+                assert_eq!(expected_policy, view.policy.stamp());
+                assert_eq!(expected_saved_preferences, view.saved_preferences);
+                assert_eq!(profile, StorageProfileKind::Lightweight);
+            }
+            _ => panic!("expected explicit profile change command"),
+        }
+
+        // A failed save keeps the staged input and clears no existing data.
+        settings.apply_profile_changed(
+            &view.scope,
+            Some(&view.policy.stamp()),
+            Some(&view.saved_preferences),
+            Err("Storage is read-only".into()),
+        );
+        assert_eq!(
+            settings.staged_profile,
+            Some(StorageProfileKind::Lightweight)
+        );
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Preference not saved")
+        );
+
+        let mut updated = view.clone();
+        updated.saved_preferences.profile = Some(StorageProfileKind::Lightweight);
+        updated.cleanup_preview = Some(fixture_preview(&view.scope, &view));
+        settings.apply_profile_changed(
+            &view.scope,
+            Some(&view.policy.stamp()),
+            Some(&view.saved_preferences),
+            Ok(updated),
+        );
+        assert!(settings.staged_profile.is_none());
+        assert!(settings.view.cleanup_preview.is_none());
+        assert_eq!(
+            settings.notice.as_deref(),
+            Some("Saved storage preference: lightweight")
+        );
+    }
+
+    #[test]
+    fn storage_settings_preview_is_dry_run_only_and_refusals_and_stale_results_clear_stale_state() {
+        let mut view = fixture_view(None);
+        let scope = view.scope.clone();
+        let mut settings = Settings::new(view.clone(), false);
+        let input = settings.key(key(event::KeyCode::Char('p')));
+        match input {
+            WorkInput::Command(WorkCommand::PreviewStorageCleanup(query)) => {
+                assert_eq!(query.scope, scope);
+                assert_eq!(query.expected_policy, Some(view.policy.stamp()));
+            }
+            _ => panic!("expected cleanup preview request"),
+        }
+
+        // A loaded dry-run preview is explicitly labelled; a failed refresh
+        // never leaves an old preview visible.
+        settings.apply_preview(
+            &scope,
+            Some(&view.policy.stamp()),
+            fixture_preview(&scope, &view),
+        );
+        assert!(settings.view.cleanup_preview.is_some());
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no deletion")
+        );
+        settings.apply_preview_failed(
+            &scope,
+            Some(&view.policy.stamp()),
+            "snapshot expired".into(),
+        );
+        assert!(settings.view.cleanup_preview.is_none());
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not loaded")
+        );
+
+        // Stale responses cannot replace state from another scope or policy.
+        let mut other_scope = view.clone();
+        other_scope.scope = "/tmp/other.sqlite".into();
+        settings.apply_status(other_scope, None, None);
+        assert_eq!(settings.view.scope, scope);
+        assert!(
+            settings
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Discarded")
+        );
+
+        // Access refusal disables preview and profile selection without commands.
+        view.access = StorageAccess::Unavailable;
+        let mut refused = Settings::new(view, false);
+        assert!(matches!(
+            refused.key(key(event::KeyCode::Char('p'))),
+            WorkInput::None
+        ));
+        assert!(
+            refused
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cleanup preview is disabled")
+        );
+        assert!(matches!(
+            refused.key(key(event::KeyCode::Enter)),
+            WorkInput::None
+        ));
+        assert!(refused.staged_profile.is_none());
+        assert!(
+            refused
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("preference saves are disabled")
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| refused.draw(frame, false, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Storage settings"));
+        assert!(screen.contains("preference saves are disabled"));
     }
 }

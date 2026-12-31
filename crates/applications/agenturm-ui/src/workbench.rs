@@ -686,6 +686,13 @@ pub enum WorkResult {
         items: Vec<TaskEntry>,
         older: Option<u64>,
     },
+    /// App page with the selected next step from each task brief. The
+    /// workbench folds this into `Tasks` plus a local next-step map.
+    TaskPage {
+        items: Vec<TaskEntry>,
+        older: Option<u64>,
+        next_actions: Vec<(u64, String)>,
+    },
     TaskLinks {
         id: u64,
         items: Vec<WorkAnchor>,
@@ -708,6 +715,10 @@ pub enum WorkResult {
         id: u64,
         format: String,
         text: String,
+        from: WorkAnchor,
+        from_project: Option<String>,
+        to: WorkAnchor,
+        to_project: Option<String>,
     },
     TaskWorkspace {
         root: String,
@@ -783,6 +794,7 @@ enum Draft {
     Delete {
         id: u64,
         handoff: bool,
+        label: String,
     },
     Handoff {
         id: Option<u64>,
@@ -937,12 +949,35 @@ pub(super) struct Workbench {
     show_workflow_alerts: bool,
     review_document: Option<(String, String, String)>,
     review_excerpts: Option<(WorkAnchor, Vec<ReviewExcerpt>, ListState)>,
-    handoff_preview: Option<(u64, String, String)>,
+    handoff_preview: Option<HandoffPreviewState>,
     task_search: crate::pane_filter::Filter,
     task_brief: Option<TaskBriefDraft>,
     task_decisions: Option<TaskDecisionView>,
     decision_draft: Option<DecisionDraft>,
-    handoff_export: Option<(u64, String, String)>,
+    handoff_export: Option<HandoffExportForm>,
+    task_next_actions: std::collections::BTreeMap<u64, String>,
+    notice: Option<&'static str>,
+}
+
+struct HandoffPreviewState {
+    id: u64,
+    format: String,
+    text: String,
+    from: WorkAnchor,
+    from_project: Option<String>,
+    to: WorkAnchor,
+    to_project: Option<String>,
+}
+
+struct HandoffExportForm {
+    id: u64,
+    format: String,
+    directory: String,
+    from: WorkAnchor,
+    from_project: Option<String>,
+    to: WorkAnchor,
+    to_project: Option<String>,
+    message: Option<&'static str>,
 }
 
 impl Workbench {
@@ -974,6 +1009,8 @@ impl Workbench {
             task_decisions: None,
             decision_draft: None,
             handoff_export: None,
+            task_next_actions: std::collections::BTreeMap::new(),
+            notice: None,
         };
         work.reset_cursor();
         if let WorkResult::StorageSettings { view, .. } = work.data {
@@ -984,6 +1021,7 @@ impl Workbench {
             WorkResult::TaskDraft { .. }
                 | WorkResult::TaskBrief { .. }
                 | WorkResult::TaskDecisions { .. }
+                | WorkResult::TaskPage { .. }
                 | WorkResult::HandoffPreview { .. }
                 | WorkResult::ReviewDocument { .. }
                 | WorkResult::ReviewExcerpts { .. }
@@ -995,7 +1033,17 @@ impl Workbench {
     }
 
     pub(super) fn apply(&mut self, data: WorkResult) {
+        let plain_tasks = matches!(data, WorkResult::Tasks { .. });
+        let mut next_actions_update = None;
         let data = match data {
+            WorkResult::TaskPage {
+                items,
+                older,
+                next_actions,
+            } => {
+                next_actions_update = Some(next_actions);
+                WorkResult::Tasks { items, older }
+            }
             WorkResult::ReviewDocument { title, text, scope } => {
                 self.review_document = Some((title, text, scope));
                 return;
@@ -1069,8 +1117,24 @@ impl Workbench {
                 });
                 return;
             }
-            WorkResult::HandoffPreview { id, format, text } => {
-                self.handoff_preview = Some((id, format, text));
+            WorkResult::HandoffPreview {
+                id,
+                format,
+                text,
+                from,
+                from_project,
+                to,
+                to_project,
+            } => {
+                self.handoff_preview = Some(HandoffPreviewState {
+                    id,
+                    format,
+                    text,
+                    from,
+                    from_project,
+                    to,
+                    to_project,
+                });
                 return;
             }
             WorkResult::WorkflowSettings { policy, authority } => {
@@ -1142,6 +1206,11 @@ impl Workbench {
             }
             data => data,
         };
+        if let Some(next_actions) = next_actions_update {
+            self.task_next_actions = next_actions.into_iter().collect();
+        } else if plain_tasks {
+            self.task_next_actions.clear();
+        }
         let previous = self.selected_task().map(|item| item.id);
         let selected_process = self.current_process_identity();
         let selected_host_stream = match &self.data {
@@ -1297,7 +1366,10 @@ impl Workbench {
     }
 
     pub(super) fn tasks_visible(&self) -> bool {
-        matches!(self.data, WorkResult::Tasks { .. })
+        matches!(
+            self.data,
+            WorkResult::Tasks { .. } | WorkResult::TaskPage { .. }
+        )
     }
 
     pub(super) fn handoffs_visible(&self) -> bool {
@@ -1456,6 +1528,7 @@ impl Workbench {
             | WorkResult::TaskDraft { .. }
             | WorkResult::TaskBrief { .. }
             | WorkResult::TaskDecisions { .. }
+            | WorkResult::TaskPage { .. }
             | WorkResult::HandoffPreview { .. }
             | WorkResult::WorkflowAlerts(_)
             | WorkResult::WorkflowSettings { .. }
@@ -1623,15 +1696,23 @@ impl Workbench {
     }
 
     pub(super) fn key(&mut self, key: event::KeyEvent) -> WorkInput {
+        self.notice = None;
         if let Some(input) = self.overlay_key(key) {
             return input;
         }
         if self.resume_preview.is_some() {
-            return if key.code == KeyCode::Esc {
-                self.resume_preview = None;
-                WorkInput::Back
-            } else {
-                WorkInput::None
+            return match key.code {
+                KeyCode::Esc => {
+                    self.resume_preview = None;
+                    WorkInput::Back
+                }
+                KeyCode::Char('c') => self
+                    .resume_preview
+                    .as_ref()
+                    .map_or(WorkInput::None, |(_, command)| {
+                        WorkInput::Copy(command.clone())
+                    }),
+                _ => WorkInput::None,
             };
         }
         if let Some(settings) = &mut self.storage_settings {
@@ -1795,11 +1876,11 @@ impl Workbench {
                     Some(WorkInput::None)
                 }
                 KeyCode::Char('c') => Some(WorkInput::Copy(text.clone())),
-                KeyCode::PageDown => {
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                     self.review_note_scroll = self.review_note_scroll.saturating_add(4);
                     Some(WorkInput::None)
                 }
-                KeyCode::PageUp => {
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
                     self.review_note_scroll = self.review_note_scroll.saturating_sub(4);
                     Some(WorkInput::None)
                 }
@@ -1838,54 +1919,75 @@ impl Workbench {
             }
             return Some(WorkInput::None);
         }
-        if self.handoff_export.is_some() {
-            let (id, format, directory) = self
-                .handoff_export
-                .as_mut()
-                .expect("handoff export checked");
+        if let Some(form) = &mut self.handoff_export {
             match key.code {
                 KeyCode::Esc => {
                     self.handoff_export = None;
                     return Some(WorkInput::None);
                 }
-                KeyCode::Enter if directory.trim().is_empty() => {}
                 KeyCode::Enter => {
+                    if let Err(message) = validate_export_directory(&form.directory) {
+                        form.message = Some(message);
+                        return Some(WorkInput::None);
+                    }
+                    form.message = None;
                     return Some(WorkInput::Command(WorkCommand::ExportHandoffAs {
-                        id: *id,
-                        directory: directory.trim().to_owned(),
+                        id: form.id,
+                        directory: form.directory.trim().to_owned(),
                     }));
                 }
                 KeyCode::Backspace => {
-                    directory.pop();
+                    form.directory.pop();
+                    form.message = None;
                 }
                 KeyCode::Char(c)
                     if !c.is_control()
                         && !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && directory.len() + c.len_utf8() <= 4096 =>
+                        && form.directory.len() + c.len_utf8() <= 4096 =>
                 {
-                    directory.push(c);
+                    form.directory.push(c);
+                    form.message = None;
                 }
                 _ => {}
             }
-            let _ = format;
             return Some(WorkInput::None);
         }
-        if let Some((id, format, text)) = &self.handoff_preview {
+        if let Some(preview) = &self.handoff_preview {
             return match key.code {
                 KeyCode::Esc => {
                     self.handoff_preview = None;
                     Some(WorkInput::None)
                 }
-                KeyCode::Char('c') => Some(WorkInput::Copy(text.clone())),
+                KeyCode::Char('c') => Some(WorkInput::Copy(preview.text.clone())),
                 KeyCode::Char('x') => {
-                    self.handoff_export = Some((*id, format.clone(), String::new()));
+                    self.handoff_export = Some(HandoffExportForm {
+                        id: preview.id,
+                        format: preview.format.clone(),
+                        directory: String::new(),
+                        from: preview.from.clone(),
+                        from_project: preview.from_project.clone(),
+                        to: preview.to.clone(),
+                        to_project: preview.to_project.clone(),
+                        message: None,
+                    });
                     Some(WorkInput::None)
                 }
-                KeyCode::PageDown => {
+                KeyCode::Char('f') | KeyCode::Tab => {
+                    let next = if preview.format == "html" {
+                        "markdown"
+                    } else {
+                        "html"
+                    };
+                    Some(WorkInput::Command(WorkCommand::PreviewHandoff {
+                        id: preview.id,
+                        format: next.into(),
+                    }))
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                     self.review_note_scroll = self.review_note_scroll.saturating_add(4);
                     Some(WorkInput::None)
                 }
-                KeyCode::PageUp => {
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
                     self.review_note_scroll = self.review_note_scroll.saturating_sub(4);
                     Some(WorkInput::None)
                 }
@@ -1981,6 +2083,7 @@ impl Workbench {
                 }
                 KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if draft.text.trim().is_empty() {
+                        self.notice = Some("Decision text required");
                         return Some(WorkInput::None);
                     }
                     return Some(WorkInput::Command(WorkCommand::AddTaskDecision {
@@ -2198,6 +2301,7 @@ impl Workbench {
                 self.draft = Some(Draft::Delete {
                     id: item.id,
                     handoff: false,
+                    label: crate::human_task_title(&item.title).to_owned(),
                 });
             }
             (WorkResult::Handoffs { items, .. }, KeyCode::Delete)
@@ -2206,6 +2310,11 @@ impl Workbench {
                 self.draft = Some(Draft::Delete {
                     id: item.id,
                     handoff: true,
+                    label: format!(
+                        "{} → {}",
+                        item.from_project.as_deref().unwrap_or("source session"),
+                        item.to_project.as_deref().unwrap_or("destination session")
+                    ),
                 });
             }
             (WorkResult::Handoffs { items, .. }, KeyCode::Char('e'))
@@ -2301,7 +2410,7 @@ impl Workbench {
             return WorkInput::None;
         }
         let draft = self.draft.as_mut().expect("draft is active");
-        if let Draft::Delete { id, handoff } = draft {
+        if let Draft::Delete { id, handoff, .. } = draft {
             return if key.code == KeyCode::Char('y') {
                 WorkInput::Command(if *handoff {
                     WorkCommand::DeleteHandoff(*id)
@@ -2313,12 +2422,19 @@ impl Workbench {
             };
         }
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return match draft {
-                Draft::ReviewNote { session, note } if !note.trim().is_empty() => {
-                    WorkInput::Command(WorkCommand::SaveReviewNote {
-                        session: session.clone(),
-                        note: note.clone(),
-                    })
+            let (input, notice) = match draft {
+                Draft::ReviewNote { session, note } => {
+                    if note.trim().is_empty() {
+                        (WorkInput::None, Some("Review note required"))
+                    } else {
+                        (
+                            WorkInput::Command(WorkCommand::SaveReviewNote {
+                                session: session.clone(),
+                                note: note.clone(),
+                            }),
+                            None,
+                        )
+                    }
                 }
                 Draft::Task {
                     id,
@@ -2327,29 +2443,58 @@ impl Workbench {
                     title,
                     note,
                     ..
-                } if !title.trim().is_empty() => WorkInput::Command(WorkCommand::SaveTask {
-                    id: *id,
-                    revision: *revision,
-                    anchor: anchor.clone(),
-                    title: title.trim().to_owned(),
-                    note: note.clone(),
-                }),
+                } => {
+                    if title.trim().is_empty() {
+                        (WorkInput::None, Some("Task title required"))
+                    } else {
+                        (
+                            WorkInput::Command(WorkCommand::SaveTask {
+                                id: *id,
+                                revision: *revision,
+                                anchor: anchor.clone(),
+                                title: title.trim().to_owned(),
+                                note: note.clone(),
+                            }),
+                            None,
+                        )
+                    }
+                }
                 Draft::Handoff {
                     id, from, to, note, ..
-                } if !note.trim().is_empty() => WorkInput::Command(WorkCommand::SaveHandoff {
-                    id: *id,
-                    from: from.clone(),
-                    to: to.clone(),
-                    note: note.clone(),
-                }),
-                Draft::Capture { id, directory } if !directory.trim().is_empty() => {
-                    WorkInput::Command(WorkCommand::CaptureWorkspace {
-                        id: *id,
-                        directory: directory.trim().into(),
-                    })
+                } => {
+                    if note.trim().is_empty() {
+                        (WorkInput::None, Some("Handoff note required"))
+                    } else {
+                        (
+                            WorkInput::Command(WorkCommand::SaveHandoff {
+                                id: *id,
+                                from: from.clone(),
+                                to: to.clone(),
+                                note: note.clone(),
+                            }),
+                            None,
+                        )
+                    }
                 }
-                _ => WorkInput::None,
+                Draft::Capture { id, directory } => {
+                    if directory.trim().is_empty() {
+                        (WorkInput::None, Some("Directory required"))
+                    } else {
+                        (
+                            WorkInput::Command(WorkCommand::CaptureWorkspace {
+                                id: *id,
+                                directory: directory.trim().into(),
+                            }),
+                            None,
+                        )
+                    }
+                }
+                Draft::Delete { .. } => (WorkInput::None, None),
             };
+            if let Some(message) = notice {
+                self.notice = Some(message);
+            }
+            return input;
         }
         let (value, limit) = match draft {
             Draft::ReviewNote { note, .. } => (note, 4096),
@@ -2430,6 +2575,7 @@ impl Workbench {
             );
             return;
         }
+        let status = status.or(self.notice);
         if let Some(settings) = &mut self.storage_settings {
             settings.draw(frame, pending, status);
             return;
@@ -2511,7 +2657,7 @@ impl Workbench {
             );
             return;
         }
-        if let Some((_, format, text)) = &self.handoff_preview
+        if let Some(preview) = &self.handoff_preview
             && self.handoff_export.is_none()
         {
             let [header, body, footer] = Layout::vertical([
@@ -2524,23 +2670,44 @@ impl Workbench {
                 Paragraph::new(" Agenturm / Handoff preview").style(heading_style()),
                 header,
             );
+            let mut lines = vec![
+                Line::from(format!(
+                    "From  {}",
+                    owner_label_with_project(
+                        &preview.from,
+                        labels,
+                        preview.from_project.as_deref()
+                    )
+                )),
+                Line::from(format!(
+                    "To    {}",
+                    owner_label_with_project(&preview.to, labels, preview.to_project.as_deref())
+                )),
+                Line::from(""),
+            ];
+            lines.extend(
+                preview
+                    .text
+                    .lines()
+                    .map(|line| Line::from(visible_text(line))),
+            );
             frame.render_widget(
-                Paragraph::new(visible_text(text))
+                Paragraph::new(lines)
                     .scroll((self.review_note_scroll, 0))
                     .wrap(Wrap { trim: false })
-                    .block(panel(format!(" {format} · preview "))),
+                    .block(panel(format!(" {} handoff preview ", preview.format))),
                 body,
             );
             draw_footer(
                 frame,
                 footer,
-                "↑↓/PgUp/PgDn read · c copy · x export · Esc handoffs",
+                "↑↓/PgUp/PgDn read · Tab format · c copy · x export · Esc handoffs",
                 pending,
                 status,
             );
             return;
         }
-        if let Some((_, format, directory)) = &self.handoff_export {
+        if let Some(form) = &self.handoff_export {
             let [header, body, footer] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Min(1),
@@ -2553,20 +2720,35 @@ impl Workbench {
             );
             frame.render_widget(
                 Paragraph::new(vec![
-                    Line::from(format!("Format {format}")),
+                    Line::from(format!(
+                        "Saved handoff #{} · {} preview",
+                        form.id, form.format
+                    )),
+                    Line::from(format!(
+                        "From  {}",
+                        owner_label_with_project(
+                            &form.from,
+                            labels,
+                            form.from_project.as_deref()
+                        )
+                    )),
+                    Line::from(format!(
+                        "To    {}",
+                        owner_label_with_project(&form.to, labels, form.to_project.as_deref())
+                    )),
                     Line::from(""),
                     crate::components::field(
                         "New directory:",
-                        directory,
+                        &form.directory,
                         "destination path",
                         true,
                         body.width.saturating_sub(2),
                     ),
                     Line::from(""),
+                    Line::from("Writes handoff.md and handoff.html to a new directory."),
                     Line::from(
-                        "Writes handoff.md and handoff.html; an existing destination is refused.",
+                        "Existing destination is refused; private prompts and transcripts are not included.",
                     ),
-                    Line::from(status.map(visible_text).unwrap_or_default()),
                 ])
                 .block(panel(" Export "))
                 .wrap(Wrap { trim: false }),
@@ -2575,9 +2757,9 @@ impl Workbench {
             draw_footer(
                 frame,
                 footer,
-                "Type a new directory · Enter export · Esc cancel",
+                "Type a new directory · Enter export · Esc back",
                 pending,
-                status,
+                form.message.or(status),
             );
             return;
         }
@@ -2608,9 +2790,14 @@ impl Workbench {
                 }
                 lines.push(Line::from(""));
             }
+            let dirty = brief.fields != brief.initial;
             frame.render_widget(
                 Paragraph::new(lines)
-                    .block(panel(" Operator-authored brief fields "))
+                    .block(panel(if dirty {
+                        " Operator-authored brief fields · unsaved "
+                    } else {
+                        " Operator-authored brief fields "
+                    }))
                     .wrap(Wrap { trim: false }),
                 body,
             );
@@ -2661,9 +2848,17 @@ impl Workbench {
             lines.extend(field(0, "Decision text", &draft.text));
             lines.extend(field(1, "Rationale", &draft.rationale));
             lines.extend(field(2, "Scope", &draft.scope));
+            let dirty = draft.text != draft.initial[0]
+                || draft.rationale != draft.initial[1]
+                || draft.scope != draft.initial[2]
+                || draft.kind != draft.initial_kind;
             frame.render_widget(
                 Paragraph::new(lines)
-                    .block(panel(" Accepted or rejected · versioned "))
+                    .block(panel(if dirty {
+                        " Accepted or rejected · versioned · unsaved "
+                    } else {
+                        " Accepted or rejected · versioned "
+                    }))
                     .wrap(Wrap { trim: false }),
                 body,
             );
@@ -2734,7 +2929,10 @@ impl Workbench {
             return;
         }
 
-        let footer_height = if matches!(self.data, WorkResult::Workflow { .. }) {
+        let footer_height = if matches!(
+            self.data,
+            WorkResult::Workflow { .. } | WorkResult::Tasks { .. } | WorkResult::Handoffs { .. }
+        ) {
             3
         } else {
             2
@@ -2759,13 +2957,20 @@ impl Workbench {
                     Line::from(""),
                     Line::styled(command.clone(), label_style()),
                     Line::from(""),
+                    Line::from("Copy with c · Agenturm never executes this command or approves the request."),
                     Line::from("Check for an active session before running the command."),
                 ])
                 .wrap(Wrap { trim: false })
                 .block(panel(" Selected request ")),
                 body,
             );
-            draw_footer(frame, footer, "Esc Workflow", pending, status);
+            draw_footer(
+                frame,
+                footer,
+                "c copy command · Esc Workflow",
+                pending,
+                status,
+            );
             return;
         }
         if self.help {
@@ -2780,6 +2985,15 @@ impl Workbench {
         }
         if let Some(draft) = &self.draft {
             let (title, lines) = draft_text(draft, labels, body.width.saturating_sub(2));
+            let dirty = self
+                .draft_initial
+                .as_ref()
+                .is_some_and(|initial| initial != &draft.authored());
+            let title = if dirty && !matches!(draft, Draft::Delete { .. }) {
+                format!("{title} · unsaved")
+            } else {
+                title.to_owned()
+            };
             let style = if matches!(draft, Draft::Delete { .. }) {
                 theme::foreground(theme::palette().error).add_modifier(Modifier::BOLD)
             } else {
@@ -2794,21 +3008,18 @@ impl Workbench {
                 Paragraph::new(lines).wrap(Wrap { trim: false })
             };
             frame.render_widget(paragraph.block(panel("")), body);
-            draw_footer(
-                frame,
-                footer,
-                if self.draft_discard {
-                    "Esc again to discard · Ctrl+S save"
-                } else if matches!(draft, Draft::Delete { .. }) {
-                    "y delete · Esc cancel"
-                } else if matches!(draft, Draft::ReviewNote { .. }) {
-                    "Enter new line · Ctrl+S save · Esc cancel"
-                } else {
-                    "Tab fields · Ctrl+S save · Esc cancel"
-                },
-                pending,
-                status,
-            );
+            let keys = if self.draft_discard {
+                "Esc again to discard · Ctrl+S save"
+            } else if matches!(draft, Draft::Delete { .. }) {
+                "y delete · Esc cancel"
+            } else if matches!(draft, Draft::ReviewNote { .. }) {
+                "Enter new line · Ctrl+S save · Esc cancel"
+            } else if matches!(draft, Draft::Task { .. }) {
+                "Tab title/notes · Ctrl+S save · Esc cancel"
+            } else {
+                "Ctrl+S save · Esc cancel"
+            };
+            draw_footer(frame, footer, keys, pending, status);
             return;
         }
         if let WorkResult::TaskWorkspace {
@@ -2889,17 +3100,23 @@ impl Workbench {
             draw_footer(frame, footer, view.keys, pending, status);
             return;
         }
-        let (title, keys, options, details, empty) = match &self.data {
+        let (title, keys, options, details, empty): (
+            &str,
+            String,
+            Vec<String>,
+            Vec<Line<'static>>,
+            &str,
+        ) = match &self.data {
             WorkResult::Evaluations(page) => (
                 page.title(),
-                page.keys(selected),
+                page.keys(selected).to_owned(),
                 page.row_labels(),
                 page.details(selected),
                 page.empty(),
             ),
             WorkResult::ReviewNotes { session, items } => (
                 "Review decisions",
-                "e new · ↑↓ select · PgUp/PgDn read · Esc review",
+                "e new · ↑↓ select · PgUp/PgDn read · Esc review".to_owned(),
                 items
                     .iter()
                     .map(|item| {
@@ -2927,40 +3144,84 @@ impl Workbench {
                     .unwrap_or_default(),
                 "No decision notes for this session",
             ),
-            WorkResult::Tasks { .. } => (
-                if self.task_search.active() {
-                    "Saved tasks · filtered page"
-                } else {
-                    "Saved tasks"
-                },
-                "n new · N blank · e edit · l link · r runs · / search · ? help",
-                self.task_indices()
+            WorkResult::Tasks { items, older } => {
+                let indices = self.task_indices();
+                let mut duplicate_counts =
+                    std::collections::BTreeMap::<(String, String), usize>::new();
+                for index in &indices {
+                    if let Some(item) = items.get(*index) {
+                        *duplicate_counts
+                            .entry((item.title.clone(), task_owner_summary(item, labels)))
+                            .or_default() += 1;
+                    }
+                }
+                let options = indices
                     .iter()
-                    .filter_map(|index| match &self.data {
-                        WorkResult::Tasks { items, .. } => items.get(*index),
-                        _ => None,
-                    })
+                    .filter_map(|index| items.get(*index))
                     .map(|item| {
+                        let owner = task_owner_summary(item, labels);
+                        let duplicate = duplicate_counts
+                            .get(&(item.title.clone(), owner.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
                         format!(
-                            "{} · {} · {}",
+                            "{} · {} · {}{}",
                             if item.completed { "Done" } else { "Open" },
-                            task_owner_summary(item, labels),
-                            crate::human_task_title(&item.title)
+                            owner,
+                            crate::human_task_title(&item.title),
+                            if duplicate {
+                                format!(" · #{}", item.id)
+                            } else {
+                                String::new()
+                            },
                         )
                     })
-                    .collect(),
-                self.task_at(selected)
-                    .map(|task| task_details(task, labels))
-                    .unwrap_or_default(),
-                if self.task_search.active() {
-                    "No task on this page matches the search · Ctrl+A clears the draft, Esc clears the filter"
+                    .collect();
+                let keys = if indices.is_empty() {
+                    "n new · N blank · / search\no handoffs · ? help".to_owned()
+                } else if older.is_some() {
+                    "e edit · c done · p brief · v decisions · r runs\nl link · h handoff · / search · ] older · ? help"
+                        .to_owned()
                 } else {
-                    "No saved tasks"
-                },
-            ),
-            WorkResult::Handoffs { items, .. } => (
+                    "e edit · c done · p brief · v decisions · r runs\nl link · h handoff · / search · ? help"
+                        .to_owned()
+                };
+                let details = self
+                    .task_at(selected)
+                    .map(|task| {
+                        task_details(
+                            task,
+                            labels,
+                            self.task_next_actions.get(&task.id).map(String::as_str),
+                        )
+                    })
+                    .unwrap_or_default();
+                (
+                    if self.task_search.active() {
+                        "Saved tasks · filtered page"
+                    } else {
+                        "Saved tasks"
+                    },
+                    keys,
+                    options,
+                    details,
+                    if self.task_search.active() {
+                        "No task on this page matches the search · Ctrl+A clears the draft, Esc clears the filter"
+                    } else {
+                        "No saved tasks"
+                    },
+                )
+            }
+            WorkResult::Handoffs { items, older } => (
                 "Handoffs",
-                "b tasks · e edit · x export · Del delete · [ ] pages",
+                if items.is_empty() {
+                    "b tasks · ? help".to_owned()
+                } else if older.is_some() {
+                    "e edit · x preview · Del delete · ] older\nb tasks · ? help".to_owned()
+                } else {
+                    "e edit · x preview · Del delete\nb tasks · ? help".to_owned()
+                },
                 items
                     .iter()
                     .map(|item| {
@@ -2984,7 +3245,11 @@ impl Workbench {
             ),
             WorkResult::TaskLinks { items, .. } => (
                 "Linked sessions and runs",
-                "b tasks · Del unlink · ↑↓ select · Esc back",
+                if items.is_empty() {
+                    "b tasks · Esc back".to_owned()
+                } else {
+                    "b tasks · Del unlink · ↑↓ select · Esc back".to_owned()
+                },
                 items
                     .iter()
                     .map(|item| {
@@ -3008,7 +3273,11 @@ impl Workbench {
             WorkResult::TaskWorkspace { .. } => return,
             WorkResult::AttentionRequests(items) => (
                 "Pending requests",
-                "Enter inspect · r mark seen · ↑↓ select · Esc back",
+                if items.is_empty() {
+                    "Esc back".to_owned()
+                } else {
+                    "Enter inspect · r mark seen · ↑↓ select · Esc back".to_owned()
+                },
                 items
                     .iter()
                     .map(|item| request_summary(item, labels))
@@ -3019,33 +3288,54 @@ impl Workbench {
                     .unwrap_or_default(),
                 "No eligible pending requests",
             ),
-            WorkResult::Workflow { items, partial, .. } => (
-                if *partial {
-                    "Workflow · recent history"
+            WorkResult::Workflow { items, partial, .. } => {
+                let keys = if let Some(item) = items.get(selected) {
+                    let mut line_one = vec!["Enter inspect", "r seen", "R refresh"];
+                    if item.owner.worker.is_none() {
+                        line_one.push("l locate");
+                        line_one.push("c copy resume");
+                    }
+                    let mut line_two = vec!["Tab incidents", "S settings"];
+                    if self
+                        .workflow_delivery(selected)
+                        .is_some_and(|delivery| delivery.state.retryable())
+                    {
+                        line_two.push("T retry delivery");
+                    }
+                    line_two.push("Esc back");
+                    format!("{}\n{}", line_one.join(" · "), line_two.join(" · "))
                 } else {
-                    "Workflow"
-                },
-                if self
-                    .workflow_delivery(selected)
-                    .is_some_and(|delivery| delivery.state.retryable())
-                {
-                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings · T retry delivery"
-                } else {
-                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings"
-                },
-                items
-                    .iter()
-                    .map(|item| request_summary(item, labels))
-                    .collect(),
-                items
-                    .get(selected)
-                    .map(|item| request_details(item, labels))
-                    .unwrap_or_default(),
-                "No pending requests in loaded history",
-            ),
+                    "R refresh · Tab incidents · S settings · Esc back".to_owned()
+                };
+                (
+                    if *partial {
+                        "Workflow requests · recent history"
+                    } else {
+                        "Workflow requests"
+                    },
+                    keys,
+                    items
+                        .iter()
+                        .map(|item| request_summary(item, labels))
+                        .collect(),
+                    items
+                        .get(selected)
+                        .map(|item| request_details(item, labels))
+                        .unwrap_or_default(),
+                    if *partial {
+                        "No pending requests on this partial page"
+                    } else {
+                        "No pending requests in loaded history"
+                    },
+                )
+            }
             WorkResult::Prompts(items) => (
                 "Prompts",
-                "Enter reveal · ↑↓ select · Esc back",
+                if items.is_empty() {
+                    "Esc back".to_owned()
+                } else {
+                    "Enter reveal · ↑↓ select · Esc back".to_owned()
+                },
                 items
                     .iter()
                     .map(|item| {
@@ -3064,7 +3354,11 @@ impl Workbench {
             ),
             WorkResult::TelemetrySpans(spans) => (
                 "Captured span text",
-                "Enter reveal · ↑↓ select · Esc traces",
+                if spans.is_empty() {
+                    "Esc traces".to_owned()
+                } else {
+                    "Enter reveal · ↑↓ select · Esc traces".to_owned()
+                },
                 spans
                     .iter()
                     .map(|span| format!("{} · span {}", span.source_id.as_str(), span.span_id))
@@ -3100,6 +3394,7 @@ impl Workbench {
             | WorkResult::TaskDraft { .. }
             | WorkResult::TaskBrief { .. }
             | WorkResult::TaskDecisions { .. }
+            | WorkResult::TaskPage { .. }
             | WorkResult::HandoffPreview { .. }
             | WorkResult::WorkflowAlerts(_)
             | WorkResult::WorkflowSettings { .. }
@@ -3179,7 +3474,42 @@ impl Workbench {
                 detail,
             );
         }
-        draw_footer(frame, footer, keys, pending, status);
+        draw_footer(frame, footer, &keys, pending, status);
+    }
+}
+
+/// Local validation for a new export directory, shared by the export forms.
+/// Existing entries (including symlinks) are refused so an unconfirmed or
+/// repeated submission never overwrites or writes into an existing path.
+pub(crate) fn validate_export_directory(directory: &str) -> Result<(), &'static str> {
+    let directory = directory.trim();
+    if directory.is_empty() {
+        return Err("Enter a new export directory");
+    }
+    let path = std::path::Path::new(directory);
+    if path.file_name().is_none()
+        || path.components().next_back().is_none_or(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir
+                    | std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err("Enter a new directory ending with a folder name");
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err("Destination already exists · choose a new directory");
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    match std::fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err("Parent path is not a directory"),
+        Err(_) => Err("Parent directory does not exist"),
     }
 }
 
@@ -3255,9 +3585,17 @@ fn owner_label_with_project(
     }
 }
 
-fn task_details(task: &TaskEntry, labels: &command_center::CatalogLabels) -> Vec<Line<'static>> {
+fn task_details(
+    task: &TaskEntry,
+    labels: &command_center::CatalogLabels,
+    next_action: Option<&str>,
+) -> Vec<Line<'static>> {
     let mut details = match &task.anchor {
         Some(anchor) => vec![
+            Line::from(format!(
+                "Status · {}",
+                if task.completed { "Done" } else { "Open" }
+            )),
             Line::from("Owner"),
             Line::from(visible_text(&labels.owner_context(anchor))),
             Line::from(format!(
@@ -3265,9 +3603,20 @@ fn task_details(task: &TaskEntry, labels: &command_center::CatalogLabels) -> Vec
                 visible_text(&task_owner_summary(task, labels))
             )),
         ],
-        None => vec![Line::from("Unlinked task")],
+        None => vec![Line::from(if task.completed {
+            "Done · Unlinked task"
+        } else {
+            "Open · Unlinked task"
+        })],
     };
-    details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
+    if !task.note.trim().is_empty() {
+        details.push(Line::from("Notes"));
+        details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
+    }
+    if let Some(next) = next_action.filter(|next| !next.trim().is_empty()) {
+        details.push(Line::from("Next step"));
+        details.extend(next.lines().map(|line| Line::from(visible_text(line))));
+    }
     details
 }
 
@@ -3298,7 +3647,10 @@ fn request_summary(request: &RequestEntry, labels: &command_center::CatalogLabel
     let action = command_center::request_label(request);
     let owner = labels.request_context(&request.owner);
     let seen = if request.seen { " · seen" } else { "" };
-    format!("{action} · {owner}{seen}")
+    format!(
+        "{action} · {owner}{seen} · {}",
+        workspace::age(request.timestamp)
+    )
 }
 
 fn request_details(
@@ -3312,10 +3664,15 @@ fn request_details(
         command_center::request_label(request),
         workspace::age(request.timestamp)
     )));
-    lines.push(Line::from(format!(
-        "Approval state · {} · Seen acknowledges locally only",
-        if request.seen { "seen" } else { "pending" }
-    )));
+    lines.push(Line::from(if request.seen {
+        "Seen locally · seen does not resolve or approve this request"
+    } else {
+        "Pending · awaiting a response in the native agent terminal"
+    }));
+    if let Some(command) = request.command.as_deref() {
+        lines.push(Line::from("Recorded command"));
+        lines.extend(command.lines().map(|line| Line::from(visible_text(line))));
+    }
     lines.push(Line::from("Respond in the native agent terminal."));
     lines
 }
@@ -3369,20 +3726,26 @@ fn draft_text(
                 Line::from("Capture reads the selected Git repository."),
             ],
         ),
-        Draft::Delete { id, handoff } => {
+        Draft::Delete { id, handoff, label } => {
             let kind = if *handoff { "handoff" } else { "task" };
             (
                 " Confirm deletion",
-                vec![Line::from(format!("Delete saved {kind} #{id}?"))],
+                vec![
+                    Line::from(format!(
+                        "Delete saved {kind} #{id} · {}?",
+                        visible_text(label)
+                    )),
+                    Line::from("This removes the saved entry and cannot be undone."),
+                ],
             )
         }
         Draft::Handoff {
+            id,
             from,
             to,
             from_project,
             to_project,
             note,
-            ..
         } => {
             let mut lines = vec![
                 Line::from(format!(
@@ -3393,10 +3756,17 @@ fn draft_text(
                     "To    {}",
                     owner_label_with_project(to, labels, to_project.as_deref())
                 )),
-                Line::from("› Handoff notes"),
+                Line::from("› Handoff note · remaining work"),
             ];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
-            (" New handoff", lines)
+            (
+                if id.is_some() {
+                    " Edit handoff"
+                } else {
+                    " New handoff"
+                },
+                lines,
+            )
         }
     }
 }
@@ -3554,11 +3924,21 @@ mod tests {
 
     #[test]
     fn handoff_preview_owns_copy_and_export_and_keeps_the_form_on_failure() {
+        let anchor = |session: &str| WorkAnchor {
+            source: "harness.codex".into(),
+            session: session.into(),
+            worker: None,
+            turn: None,
+        };
         let mut work = Workbench::new(
             WorkResult::HandoffPreview {
                 id: 3,
                 format: "markdown".into(),
                 text: "# Task 3 handoff".into(),
+                from: anchor("source-session"),
+                from_project: Some("payments-web".into()),
+                to: anchor("target-session"),
+                to_project: Some("payments-api".into()),
             },
             None,
         );
@@ -3741,26 +4121,61 @@ mod tests {
 
     #[test]
     fn handoff_destination_and_collision_are_visible_instead_of_the_preview() {
+        let anchor = |session: &str| WorkAnchor {
+            source: "harness.codex".into(),
+            session: session.into(),
+            worker: None,
+            turn: None,
+        };
+        let destination =
+            std::env::temp_dir().join(format!("ux31g-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&destination);
+        let destination_text = destination.to_string_lossy().into_owned();
         let mut work = Workbench::new(
             WorkResult::HandoffPreview {
                 id: 3,
                 format: "markdown".into(),
                 text: "PREVIEW_BODY".into(),
+                from: anchor("source-session"),
+                from_project: Some("payments-web".into()),
+                to: anchor("target-session"),
+                to_project: Some("payments-api".into()),
             },
             None,
         );
         work.key(key(KeyCode::Char('x')));
-        for ch in "/new/destination".chars() {
+        for ch in destination_text.chars() {
             work.key(key(KeyCode::Char(ch)));
         }
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let text = render(&mut work, width, height, Some("AlreadyExists"));
-            assert!(text.contains("/new/destination"));
+            assert!(text.contains(&destination_text), "{text}");
             assert!(text.contains("AlreadyExists"));
+            assert!(text.contains("payments-api"), "recipient named: {text}");
             assert!(!text.contains("PREVIEW_BODY"));
         }
         assert!(
-            matches!(work.key(key(KeyCode::Enter)), WorkInput::Command(WorkCommand::ExportHandoffAs { id: 3, directory }) if directory == "/new/destination")
+            matches!(work.key(key(KeyCode::Enter)), WorkInput::Command(WorkCommand::ExportHandoffAs { id: 3, directory }) if directory == destination_text)
+        );
+        // Invalid or colliding destinations keep the typed draft in place.
+        work.handoff_export.as_mut().unwrap().directory = "/".into();
+        assert!(matches!(work.key(key(KeyCode::Enter)), WorkInput::None));
+        assert_eq!(work.handoff_export.as_ref().unwrap().directory, "/");
+        assert!(work.handoff_export.as_ref().unwrap().message.is_some());
+        let existing = std::env::temp_dir();
+        work.handoff_export.as_mut().unwrap().directory = existing.to_string_lossy().into_owned();
+        assert!(matches!(work.key(key(KeyCode::Enter)), WorkInput::None));
+        assert_eq!(
+            work.handoff_export.as_ref().unwrap().directory,
+            existing.to_string_lossy()
+        );
+        assert!(
+            work.handoff_export
+                .as_ref()
+                .unwrap()
+                .message
+                .unwrap_or_default()
+                .contains("already exists")
         );
     }
 
@@ -3851,5 +4266,395 @@ mod tests {
             assert!(render(&mut work, width, height, None).contains("Check retries"));
         }
         assert!(matches!(work.key(key(KeyCode::Enter)), WorkInput::None));
+    }
+
+    fn test_anchor(session: &str) -> WorkAnchor {
+        WorkAnchor {
+            source: "harness.codex.fixture".into(),
+            session: session.into(),
+            worker: None,
+            turn: None,
+        }
+    }
+
+    #[test]
+    fn handoffs_empty_list_hides_edit_delete_preview_and_paging_keys() {
+        let mut empty = Workbench::new(
+            WorkResult::Handoffs {
+                items: Vec::new(),
+                older: Some(9),
+            },
+            None,
+        );
+        for (width, height) in [(60, 18), (80, 24), (120, 32)] {
+            let frame = render(&mut empty, width, height, None);
+            assert!(frame.contains("No saved handoffs"), "{frame}");
+            assert!(frame.contains("b tasks"), "{frame}");
+            for forbidden in ["e edit", "x preview", "Del delete", "] older"] {
+                assert!(!frame.contains(forbidden), "{forbidden} in {frame}");
+            }
+        }
+        for code in [KeyCode::Char('e'), KeyCode::Char('x'), KeyCode::Delete] {
+            assert!(matches!(empty.key(key(code)), WorkInput::None));
+            assert!(empty.draft.is_none() && empty.handoff_preview.is_none());
+        }
+        let mut listed = Workbench::new(
+            WorkResult::Handoffs {
+                items: vec![HandoffEntry {
+                    id: 4,
+                    from: test_anchor("from"),
+                    to: test_anchor("to"),
+                    from_project: Some("web".into()),
+                    to_project: Some("api".into()),
+                    note: "finish tests".into(),
+                }],
+                older: Some(2),
+            },
+            None,
+        );
+        let frame = render(&mut listed, 80, 24, None);
+        assert!(
+            frame.contains("e edit") && frame.contains("x preview"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Del delete") && frame.contains("] older"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn handoffs_draft_resize_preserves_note_and_confirmation_names_recipient() {
+        let task = WorkResult::Tasks {
+            items: vec![TaskEntry {
+                id: 1,
+                revision: 1,
+                anchor: Some(test_anchor("from-session")),
+                title: "Finish handoff".into(),
+                note: String::new(),
+                completed: false,
+                workspace_directory: Some("/work/payments-web".into()),
+            }],
+            older: None,
+        };
+        let mut work = Workbench::new(task, Some(test_anchor("target-session")));
+        assert!(matches!(work.key(key(KeyCode::Char('h'))), WorkInput::None));
+        assert!(matches!(work.draft, Some(Draft::Handoff { .. })));
+        for ch in "Remaining work: run tests".chars() {
+            work.key(key(KeyCode::Char(ch)));
+        }
+        for (width, height) in [(60, 18), (120, 32), (60, 18), (80, 24)] {
+            let frame = render(&mut work, width, height, None);
+            assert!(
+                frame.contains("Remaining work: run tests"),
+                "{width}x{height}: {frame}"
+            );
+            assert!(frame.contains("From "), "{frame}");
+            assert!(frame.contains("To "), "{frame}");
+        }
+        // A literal 'q' edits the note and never quits the editor.
+        work.key(key(KeyCode::Char('q')));
+        assert!(matches!(work.key(key(KeyCode::Char('q'))), WorkInput::None));
+        assert!(matches!(work.draft, Some(Draft::Handoff { .. })));
+        work.key(key(KeyCode::Backspace));
+        work.key(key(KeyCode::Backspace));
+        assert!(matches!(
+            work.key(event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            WorkInput::Command(WorkCommand::SaveHandoff { id: None, note, .. })
+                if note == "Remaining work: run tests"
+        ));
+        // Empty note save reports the error and stays editable.
+        work.draft = Some(Draft::Handoff {
+            id: None,
+            from: test_anchor("from-session"),
+            to: test_anchor("target-session"),
+            from_project: Some("payments-web".into()),
+            to_project: None,
+            note: String::new(),
+        });
+        assert!(matches!(
+            work.key(event::KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL
+            )),
+            WorkInput::None
+        ));
+        assert_eq!(work.notice, Some("Handoff note required"));
+        assert!(matches!(work.draft, Some(Draft::Handoff { .. })));
+        let frame = render(&mut work, 80, 24, None);
+        assert!(frame.contains("Handoff note required"), "{frame}");
+    }
+
+    #[test]
+    fn forms_delete_confirmation_names_target_and_requires_explicit_y() {
+        let mut work = Workbench::new(tasks(), None);
+        assert!(matches!(work.key(key(KeyCode::Delete)), WorkInput::None));
+        assert!(matches!(work.draft, Some(Draft::Delete { id: 1, .. })));
+        let frame = render(&mut work, 80, 24, None);
+        assert!(frame.contains("Delete saved task #1"), "{frame}");
+        assert!(frame.contains("Payments API follow-up"), "{frame}");
+        assert!(frame.contains("cannot be undone"), "{frame}");
+        assert!(
+            frame.contains("y delete") && frame.contains("Esc cancel"),
+            "{frame}"
+        );
+        assert!(!frame.contains("Yes"), "no generic confirmation: {frame}");
+        for code in [KeyCode::Enter, KeyCode::Char('n'), KeyCode::Char('q')] {
+            assert!(matches!(work.key(key(code)), WorkInput::None));
+            assert!(matches!(work.draft, Some(Draft::Delete { id: 1, .. })));
+        }
+        assert!(matches!(
+            work.key(key(KeyCode::Char('y'))),
+            WorkInput::Command(WorkCommand::DeleteTask(1))
+        ));
+        // The confirmation stays until the app confirms the result.
+        assert!(matches!(work.draft, Some(Draft::Delete { .. })));
+        work.apply(tasks());
+        assert!(work.draft.is_none());
+        work.key(key(KeyCode::Delete));
+        assert!(matches!(work.key(key(KeyCode::Esc)), WorkInput::None));
+        assert!(work.draft.is_none());
+    }
+
+    #[test]
+    fn forms_invalid_task_and_decision_inputs_stay_editable_and_report_errors() {
+        let mut work = Workbench::new(tasks(), None);
+        assert!(matches!(work.key(key(KeyCode::Char('n'))), WorkInput::None));
+        let ctrl_s = event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(matches!(work.key(ctrl_s), WorkInput::None));
+        assert_eq!(work.notice, Some("Task title required"));
+        assert!(matches!(work.draft, Some(Draft::Task { .. })));
+        for ch in "New follow-up".chars() {
+            work.key(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            work.key(ctrl_s),
+            WorkInput::Command(WorkCommand::SaveTask { title, .. }) if title == "New follow-up"
+        ));
+
+        let mut work = Workbench::new(tasks(), None);
+        work.apply(WorkResult::TaskDecisions {
+            id: 1,
+            revision: Some(4),
+            items: Vec::new(),
+        });
+        work.key(key(KeyCode::Char('n')));
+        assert!(matches!(work.key(ctrl_s), WorkInput::None));
+        assert_eq!(work.notice, Some("Decision text required"));
+        assert!(matches!(work.decision_draft, Some(DecisionDraft { .. })));
+        let frame = render(&mut work, 80, 24, None);
+        assert!(frame.contains("Task decision"), "{frame}");
+        assert!(frame.contains("Decision text required"), "{frame}");
+        for ch in "Ship with tests".chars() {
+            work.key(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            work.key(ctrl_s),
+            WorkInput::Command(WorkCommand::AddTaskDecision { text, .. }) if text == "Ship with tests"
+        ));
+    }
+
+    #[test]
+    fn tasks_list_disambiguates_duplicate_names_and_shows_next_step_without_empty_sections() {
+        let items = vec![
+            TaskEntry {
+                id: 1,
+                revision: 1,
+                anchor: Some(test_anchor("one")),
+                title: "Checkout review".into(),
+                note: String::new(),
+                completed: false,
+                workspace_directory: Some("/work/payments-web".into()),
+            },
+            TaskEntry {
+                id: 2,
+                revision: 1,
+                anchor: Some(test_anchor("two")),
+                title: "Checkout review".into(),
+                note: String::new(),
+                completed: false,
+                workspace_directory: Some("/work/payments-web".into()),
+            },
+        ];
+        let mut work = Workbench::new(
+            WorkResult::TaskPage {
+                items,
+                older: None,
+                next_actions: vec![(1, "Finish checklist".into()), (2, "Review diff".into())],
+            },
+            None,
+        );
+        let frame = render(&mut work, 120, 32, None);
+        assert!(frame.contains("#1") && frame.contains("#2"), "{frame}");
+        assert!(frame.contains("Next step"), "{frame}");
+        assert!(frame.contains("Finish checklist"), "{frame}");
+        assert!(
+            !frame.contains("Notes"),
+            "empty notes section stays hidden: {frame}"
+        );
+        work.key(key(KeyCode::Down));
+        let frame = render(&mut work, 120, 32, None);
+        assert!(frame.contains("Review diff"), "{frame}");
+        assert!(!frame.contains("Finish checklist"), "{frame}");
+    }
+
+    #[test]
+    fn forms_resume_preview_copies_exact_destination_and_never_executes() {
+        let request = RequestEntry {
+            owner: test_anchor("fixture-session"),
+            event_id: "approval-1".into(),
+            revision: 2,
+            timestamp: 1,
+            reason: "approval".into(),
+            kind: None,
+            command: None,
+            seen: false,
+            proof: RequestProof {
+                snapshot_id: 9.into(),
+                history_identity: Some("fixture-history".into()),
+            },
+        };
+        let mut work = Workbench::new(
+            WorkResult::Workflow {
+                items: vec![request.clone()],
+                partial: false,
+                deliveries: Vec::new(),
+            },
+            None,
+        );
+        let command = work
+            .accept_resume(Box::new(crate::WorkflowResume {
+                request,
+                runtime: crate::ResumeRuntime::Codex,
+            }))
+            .unwrap();
+        assert_eq!(command, "codex resume fixture-session");
+        let frame = render(&mut work, 80, 24, None);
+        assert!(frame.contains("Native resume command"), "{frame}");
+        assert!(frame.contains("codex resume fixture-session"), "{frame}");
+        assert!(frame.contains("never executes"), "{frame}");
+        assert!(frame.contains("c copy command"), "{frame}");
+        assert!(
+            matches!(work.key(key(KeyCode::Char('c'))), WorkInput::Copy(text) if text == command)
+        );
+        assert!(matches!(work.key(key(KeyCode::Char('q'))), WorkInput::None));
+        assert!(work.resume_preview.is_some());
+        assert!(matches!(work.key(key(KeyCode::Esc)), WorkInput::Back));
+        assert!(work.resume_preview.is_none());
+    }
+
+    #[test]
+    fn workflow_requests_show_age_seen_state_command_and_hide_unsupported_worker_routes() {
+        let mut main = RequestEntry {
+            owner: test_anchor("main-session"),
+            event_id: "approval-main".into(),
+            revision: 1,
+            timestamp: 1,
+            reason: "approval".into(),
+            kind: None,
+            command: Some("cargo test -p billing".into()),
+            seen: false,
+            proof: RequestProof {
+                snapshot_id: 9.into(),
+                history_identity: Some("fixture-history".into()),
+            },
+        };
+        let mut worker = main.clone();
+        worker.owner.worker = Some("worker-a".into());
+        worker.event_id = "approval-worker".into();
+        worker.seen = true;
+        main.timestamp = 1;
+        let mut work = Workbench::new(
+            WorkResult::Workflow {
+                items: vec![main, worker],
+                partial: false,
+                deliveries: Vec::new(),
+            },
+            None,
+        );
+        let frame = render(&mut work, 90, 24, None);
+        assert!(frame.contains("Workflow requests"), "{frame}");
+        assert!(frame.contains("Approval requested"), "{frame}");
+        assert!(frame.contains("l locate"), "{frame}");
+        assert!(frame.contains("c copy resume"), "{frame}");
+        assert!(frame.contains("Recorded command"), "{frame}");
+        assert!(frame.contains("cargo test -p billing"), "{frame}");
+        assert!(frame.contains("Pending · awaiting a response"), "{frame}");
+        work.key(key(KeyCode::Down));
+        let frame = render(&mut work, 90, 24, None);
+        assert!(frame.contains("Seen locally"), "{frame}");
+        assert!(frame.contains("does not resolve"), "{frame}");
+        assert!(!frame.contains("l locate"), "{frame}");
+        assert!(!frame.contains("c copy resume"), "{frame}");
+
+        let mut empty = Workbench::new(
+            WorkResult::Workflow {
+                items: Vec::new(),
+                partial: false,
+                deliveries: Vec::new(),
+            },
+            None,
+        );
+        let frame = render(&mut empty, 60, 18, None);
+        for kept in ["R refresh", "Tab incidents", "S settings", "Esc back"] {
+            assert!(frame.contains(kept), "{kept} missing: {frame}");
+        }
+        for hidden in [
+            "Enter inspect",
+            "r seen",
+            "l locate",
+            "c copy resume",
+            "T retry",
+        ] {
+            assert!(
+                !frame.contains(hidden),
+                "{hidden} shown without target: {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn reader_prompt_kinds_are_distinct_and_never_reveal_on_selection() {
+        use crate::workbench::PromptKind;
+        let kinds = [
+            PromptKind::User,
+            PromptKind::Mcp,
+            PromptKind::Edit,
+            PromptKind::Command,
+            PromptKind::Telemetry,
+            PromptKind::TelemetryLog,
+            PromptKind::Evaluation,
+            PromptKind::Investigation,
+            PromptKind::LegacyReview,
+            PromptKind::LegacyFinding,
+        ];
+        let titles = kinds.iter().map(|kind| kind.title()).collect::<Vec<_>>();
+        for (index, title) in titles.iter().enumerate() {
+            assert!(!title.is_empty());
+            assert!(
+                titles.iter().skip(index + 1).all(|other| other != title),
+                "duplicate prompt reader title: {title}"
+            );
+        }
+        let owner = test_anchor("fixture-session");
+        let entry = |id: &str| PromptEntry {
+            anchor: owner.clone(),
+            event_id: id.into(),
+            revision: 1,
+            timestamp: 1,
+            snapshot_id: Some(9.into()),
+            history_identity: Some("fixture-history".into()),
+        };
+        let mut work = Workbench::new(
+            WorkResult::Prompts(vec![entry("prompt-1"), entry("prompt-2")]),
+            None,
+        );
+        assert!(matches!(work.key(key(KeyCode::Down)), WorkInput::None));
+        assert!(matches!(work.key(key(KeyCode::Up)), WorkInput::None));
+        assert!(matches!(
+            work.key(key(KeyCode::Enter)),
+            WorkInput::Reveal(_)
+        ));
+        assert!(matches!(work.key(key(KeyCode::Char('c'))), WorkInput::None));
     }
 }

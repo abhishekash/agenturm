@@ -301,7 +301,28 @@ pub(super) fn execute(
             let handoff = saved_handoff(&ledger, id)?;
             let html = format == "html";
             let text = super::handoff_export::render_saved(&handoff, html);
-            Ok(WorkResult::HandoffPreview { id, format, text })
+            let from = from_store(handoff.from.clone());
+            let to = from_store(handoff.to.clone());
+            let projects = handoff_project_fallbacks(&ledger);
+            let from_project = projects
+                .get(&(
+                    from.source.clone(),
+                    from.session.clone(),
+                    from.worker.clone(),
+                ))
+                .cloned();
+            let to_project = projects
+                .get(&(to.source.clone(), to.session.clone(), to.worker.clone()))
+                .cloned();
+            Ok(WorkResult::HandoffPreview {
+                id,
+                format,
+                text,
+                from,
+                from_project,
+                to,
+                to_project,
+            })
         }
         WorkCommand::ExportHandoffAs { id, directory } => {
             let ledger = store.workspace_ledger(db)?;
@@ -834,21 +855,31 @@ fn string(error: impl std::fmt::Display) -> String {
 
 fn tasks(ledger: &WorkspaceLedger, before: Option<u64>) -> Result<WorkResult, String> {
     let page = ledger.list_tasks(WORK_PAGE_SIZE, before).map_err(string)?;
-    Ok(WorkResult::Tasks {
-        items: page
-            .items
-            .into_iter()
-            .map(|task| TaskEntry {
-                id: task.id,
-                revision: task.revision,
-                anchor: task.anchor.map(from_store),
-                title: task.title,
-                note: task.note,
-                completed: task.completed,
-                workspace_directory: task.workspace_directory,
-            })
-            .collect(),
+    let items = page
+        .items
+        .into_iter()
+        .map(|task| TaskEntry {
+            id: task.id,
+            revision: task.revision,
+            anchor: task.anchor.map(from_store),
+            title: task.title,
+            note: task.note,
+            completed: task.completed,
+            workspace_directory: task.workspace_directory,
+        })
+        .collect::<Vec<_>>();
+    let next_actions = items
+        .iter()
+        .filter_map(|task| {
+            let (_, brief) = ledger.task_brief(task.id).ok().flatten()?;
+            let next = brief.next_action.trim();
+            (!next.is_empty()).then(|| (task.id, brief.next_action.clone()))
+        })
+        .collect();
+    Ok(WorkResult::TaskPage {
+        items,
         older: page.next_before,
+        next_actions,
     })
 }
 
@@ -2828,5 +2859,200 @@ mod tests {
             finding_source_error(agenturm_store::StoreError::SnapshotReplaced),
             agenturm_ui::FINDING_PERMISSION_REQUIRED
         );
+    }
+
+    #[test]
+    fn cockpit_workflows_tasks_include_next_step_and_unlink_affects_only_one_run() {
+        use agenturm_kernel::ObservationStore;
+        let directory = scratch("task-unlink");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = "harness.fixture";
+        let observation = |id: &str| Observation {
+            harness_id: ExtensionId::parse(source).unwrap(),
+            event_id: id.into(),
+            revision: 0,
+            identity: ObservationIdentity::session(id),
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Message {
+                role: "user".into(),
+            },
+        };
+        store
+            .commit(
+                source,
+                None,
+                "seed",
+                &[observation("run-a"), observation("run-b")],
+            )
+            .unwrap();
+        let ledger = store.workspace_ledger(&db).unwrap();
+        let anchor = |session: &str| WorkspaceAnchor {
+            harness_id: ExtensionId::parse(source).unwrap(),
+            session_id: session.into(),
+            worker_id: None,
+            turn_id: None,
+        };
+        let first = ledger
+            .create_task(Some(&anchor("run-a")), "Checkout review", "first task")
+            .unwrap();
+        let second = ledger
+            .create_task(Some(&anchor("run-b")), "Checkout review", "second task")
+            .unwrap();
+        ledger.link_task(first.id, &anchor("run-b")).unwrap();
+        ledger
+            .update_task_brief(
+                first.id,
+                &TaskBriefUpdate {
+                    next_action: Some("Finish the regression checks".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let WorkResult::TaskPage {
+            items,
+            next_actions,
+            ..
+        } = execute(&store, &db, WorkCommand::Tasks(None)).unwrap()
+        else {
+            panic!("expected task page");
+        };
+        assert_eq!(items.len(), 2, "duplicate names stay distinct by id");
+        assert_ne!(items[0].id, items[1].id);
+        assert_eq!(items[0].title, items[1].title);
+        assert!(
+            next_actions
+                .iter()
+                .any(|(id, next)| { *id == first.id && next == "Finish the regression checks" })
+        );
+        assert!(
+            !next_actions.iter().any(|(id, _)| *id == second.id),
+            "an empty brief next_action is omitted rather than fabricated"
+        );
+
+        let WorkResult::TaskLinks { items: links, .. } = execute(
+            &store,
+            &db,
+            WorkCommand::UnlinkTask {
+                id: first.id,
+                anchor: from_store(anchor("run-a")),
+            },
+        )
+        .unwrap() else {
+            panic!("expected links");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .map(|item| (item.source.as_str(), item.session.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(source, "run-b")],
+            "unlink removes exactly one selected run and leaves the other link"
+        );
+        let other = ledger.task(second.id).unwrap().unwrap();
+        assert_eq!(other.title, "Checkout review");
+        assert_eq!(
+            ledger.task(first.id).unwrap().unwrap().title,
+            "Checkout review"
+        );
+        drop(ledger);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cockpit_workflows_closed_request_refuses_locate_resume_and_actions() {
+        use agenturm_kernel::ObservationStore;
+        let directory = scratch("closed-request");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let event = |id: &str, at: u64, state: &str, reason: Option<&str>| Observation {
+            harness_id: source.clone(),
+            identity: ObservationIdentity::session("session-a"),
+            event_id: id.into(),
+            revision: 0,
+            observed_at_unix_ns: at,
+            kind: ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: reason.map(str::to_owned),
+            },
+        };
+        store
+            .commit(
+                source.as_str(),
+                None,
+                "a",
+                &[event(
+                    "paused",
+                    10,
+                    "paused",
+                    Some("codex_approval_request"),
+                )],
+            )
+            .unwrap();
+        let request = pending_requests(&store, None, None).unwrap().0.remove(0);
+        assert_eq!(request.owner.session, "session-a");
+        let actions = execute(
+            &store,
+            &db,
+            WorkCommand::RequestActions(Box::new(request.clone())),
+        )
+        .unwrap();
+        let WorkResult::RequestActions { actions, .. } = actions else {
+            panic!("expected actions");
+        };
+        assert!(!actions.locate && !actions.copy_resume);
+        // While recorded as pending the route still needs verified source
+        // authority, so an unconfigured host never fabricates a target.
+        assert!(execute(&store, &db, WorkCommand::Locate(request.clone())).is_err());
+        assert!(execute(&store, &db, WorkCommand::WorkflowResume(request.clone())).is_err());
+
+        // Recording resolution closes the request; stale bound actions are
+        // re-verified against current history before locate or resume.
+        store
+            .commit(
+                source.as_str(),
+                Some("a"),
+                "b",
+                &[
+                    event("running", 11, "running", None),
+                    Observation {
+                        harness_id: source.clone(),
+                        identity: ObservationIdentity::session("session-a"),
+                        event_id: "paused".into(),
+                        revision: 1,
+                        observed_at_unix_ns: 12,
+                        kind: ObservationKind::Lifecycle {
+                            state: "completed".into(),
+                            reason_code: None,
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        let error = verify_current_request(&store, &request).unwrap_err();
+        assert!(
+            error.contains("no longer pending") || error.contains("changed"),
+            "closed request must be rejected before any route action, got: {error}"
+        );
+        for command in [
+            WorkCommand::Locate(request.clone()),
+            WorkCommand::WorkflowResume(request.clone()),
+        ] {
+            assert!(
+                execute(&store, &db, command).is_err(),
+                "closed or unconfigured request must not produce a route action"
+            );
+        }
+        let WorkResult::RequestActions { actions, .. } =
+            execute(&store, &db, WorkCommand::RequestActions(Box::new(request))).unwrap()
+        else {
+            panic!("expected actions");
+        };
+        assert!(!actions.locate && !actions.copy_resume);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
