@@ -16,3 +16,9 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 publish = false
+
+# Keep the release executable's resident code footprint bounded for terminal startup RSS.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"

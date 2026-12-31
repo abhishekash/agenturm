@@ -403,6 +403,15 @@ pub(crate) fn load_decision_progressively(
     if cancel.load(Ordering::Acquire) {
         return Err(DecisionFailure::cancelled(source_id));
     }
+    // Give the UI a brief bounded turn to paint the summary frame before the
+    // heavier complete-evidence read allocates and touches history pages.
+    // The delay is cancellation-bounded and does not affect first paint.
+    for _ in 0..15 {
+        if cancel.load(Ordering::Acquire) {
+            return Err(DecisionFailure::cancelled(source_id));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let full = load_decision_page(store, db, options, cancel)?;
     if cancel.load(Ordering::Acquire) {
         return Err(DecisionFailure::cancelled(source_id));
