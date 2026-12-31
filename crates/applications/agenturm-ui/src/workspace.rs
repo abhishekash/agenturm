@@ -5244,7 +5244,44 @@ impl Workspace {
                             entry.action == WorkLogAction::Command && entry.detail.is_some()
                         })
             });
-        if view.page.ui.evidence_key(code) && !work_log_command_enter {
+        let change_diff_enter = code == KeyCode::Enter
+            && !view.page.ui.help
+            && matches!(view.selection, HistorySelection::Session(_, SessionView::Changes))
+            && view.page.ui.selected_title() == Some("Changes");
+        if view.page.ui.evidence_key(code) && !work_log_command_enter && !change_diff_enter {
+            return false;
+        }
+        if change_diff_enter {
+            let index = view.page.ui.evidence_actual_row().unwrap_or(0);
+            let Some(operation) = view.page.operation_details.get(index).cloned() else {
+                self.message = Some("No recorded file edit is available for this row".into());
+                return false;
+            };
+            let Some(history_identity) = view.page.history_identity.clone() else {
+                self.message =
+                    Some("File change detail needs a pinned history identity".into());
+                return false;
+            };
+            let selected_path = (!operation.label.trim().is_empty())
+                .then(|| operation.label.trim().to_owned());
+            let original_source_label = match &view.selection {
+                HistorySelection::Session(session, _) => session.provider_label().to_owned(),
+                _ => String::new(),
+            };
+            let selection = crate::workbench::ReviewEditSelection {
+                operation,
+                snapshot_id: view.page.snapshot_id,
+                history_identity,
+            };
+            self.request(
+                sender,
+                WorkspaceRequest::Work(WorkCommand::RevealChangeDiff {
+                    selection: Box::new(selection),
+                    selected_path,
+                    original_source_label,
+                }),
+                Change::Work(None),
+            );
             return false;
         }
         if code == KeyCode::Char('o') && view.page.ui.selected_title() == Some("Traces") {

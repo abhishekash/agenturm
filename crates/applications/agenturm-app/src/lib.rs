@@ -3869,6 +3869,9 @@ fn load_workspace_history_with_sources(
             }
             page.operation_tables = std::mem::take(&mut panes.tables);
             page.evidence_tables = std::mem::take(&mut panes.evidence);
+            if view == SessionView::Changes {
+                page.operation_details = std::mem::take(&mut panes.change_targets);
+            }
             if view == SessionView::Activity
                 && let Some(work_query) = &work_query
                 && let Ok(retained) = store.query_projected_history(

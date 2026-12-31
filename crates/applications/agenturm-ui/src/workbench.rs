@@ -586,6 +586,11 @@ pub enum WorkCommand {
     RevealPrompt(Box<PromptEntry>, PromptDelivery),
     RevealOperation(OperationDetailEntry, PromptDelivery),
     RevealReviewEdit(Box<ReviewEditSelection>, PromptDelivery),
+    RevealChangeDiff {
+        selection: Box<ReviewEditSelection>,
+        selected_path: Option<String>,
+        original_source_label: String,
+    },
     RevealTelemetry(Box<TelemetrySpanEntry>, PromptDelivery),
     RevealTelemetryLog(Box<TelemetryLogEntry>, PromptDelivery),
     RevealEvalDetail(Box<evaluation::EvaluationDetailEntry>, PromptDelivery),
@@ -671,6 +676,10 @@ pub enum WorkResult {
         title: String,
         text: String,
         scope: String,
+    },
+    ChangeDiff {
+        title: String,
+        lines: Vec<String>,
     },
     ReviewExcerpts {
         anchor: WorkAnchor,
@@ -1557,6 +1566,7 @@ impl Workbench {
             WorkResult::Investigation(_)
             | WorkResult::InvestigationTurns { .. }
             | WorkResult::ReviewDocument { .. }
+            | WorkResult::ChangeDiff { .. }
             | WorkResult::ReviewExcerpts { .. }
             | WorkResult::TaskDraft { .. }
             | WorkResult::TaskBrief { .. }
@@ -1574,6 +1584,7 @@ impl Workbench {
             | WorkResult::PromptHistory(_)
             | WorkResult::RequestActions { .. }
             | WorkResult::RequestStatus { .. }
+            | WorkResult::ChangeDiff { .. }
             | WorkResult::Status(_) => 0,
         }
     }
@@ -2724,6 +2735,37 @@ impl Workbench {
             );
             return;
         }
+        if let WorkResult::ChangeDiff { title, lines } = &self.data {
+            let [header, body, footer] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(2),
+            ])
+            .areas(area);
+            frame.render_widget(
+                Paragraph::new(" Change diff").style(heading_style()),
+                header,
+            );
+            frame.render_widget(
+                Paragraph::new(
+                    lines
+                        .iter()
+                        .map(|line| Line::from(visible_text(line)))
+                        .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false })
+                .block(panel(format!(" {} ", visible_text(title)))),
+                body,
+            );
+            draw_footer(
+                frame,
+                footer,
+                "↑↓/PgUp/PgDn read · Esc back",
+                pending,
+                status,
+            );
+            return;
+        }
         if let Some((_, items, selection)) = &mut self.review_excerpts {
             let [header, body, footer] = Layout::vertical([
                 Constraint::Length(1),
@@ -3534,6 +3576,7 @@ impl Workbench {
             | WorkResult::PromptHistory(_)
             | WorkResult::RequestActions { .. }
             | WorkResult::RequestStatus { .. }
+            | WorkResult::ChangeDiff { .. }
             | WorkResult::Status(_) => return,
         };
         frame.render_widget(

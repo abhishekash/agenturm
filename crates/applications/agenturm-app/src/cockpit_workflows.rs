@@ -515,6 +515,7 @@ pub(super) fn is_prompt_command(command: &WorkCommand) -> bool {
             | WorkCommand::RevealPrompt(_, _)
             | WorkCommand::RevealOperation(_, _)
             | WorkCommand::RevealReviewEdit(_, _)
+            | WorkCommand::RevealChangeDiff { .. }
             | WorkCommand::RevealTelemetry(_, _)
             | WorkCommand::RevealTelemetryLog(_, _)
             | WorkCommand::RevealEvalDetail(_, _)
@@ -746,6 +747,36 @@ pub(super) fn execute_prompt_with_config(
                 writer,
             )?;
             Ok(WorkResult::Status(String::new()))
+        }
+        WorkCommand::RevealChangeDiff {
+            selection,
+            selected_path,
+            original_source_label,
+        } => {
+            let view = match crate::session_evidence::changes::diff::load_authorized_review_diff(
+                db,
+                config()?,
+                &selection,
+                writer,
+            ) {
+                Ok(payload) => agenturm_ui::changes::diff::DiffView::from_authorized_text(
+                    payload.source_label,
+                    selected_path.as_deref(),
+                    &payload.text,
+                ),
+                Err(fallback) => crate::session_evidence::changes::diff::fallback_diff_view(
+                    original_source_label,
+                    selected_path.as_deref(),
+                    fallback,
+                ),
+            };
+            Ok(WorkResult::ChangeDiff {
+                title: format!(
+                    "Change diff · {}",
+                    selected_path.as_deref().unwrap_or("recorded edit")
+                ),
+                lines: view.render_lines(),
+            })
         }
         WorkCommand::RevealTelemetry(span, mut delivery) => {
             let selection = super::telemetry_payload_cli::modal_selection(*span)?;

@@ -37,6 +37,7 @@ pub(super) struct SessionPaneIds {
     pub(super) usage: Option<ExtensionId>,
     pub(super) permissions: Option<ExtensionId>,
     pub(super) changes: Option<ExtensionId>,
+    pub(super) change_targets: Vec<agenturm_ui::OperationDetailEntry>,
 }
 
 pub(super) struct WorkspacePaneIds {
@@ -434,11 +435,14 @@ pub(super) fn add_session_panes_for_view(
         evidence_tables.insert(id.clone(), table);
         id
     });
-    let changes = changes.map(|(rows, table)| {
-        let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
-        evidence_tables.insert(id.clone(), table);
-        id
-    });
+    let (changes, change_targets) = match changes {
+        Some((rows, table, targets)) => {
+            let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
+            evidence_tables.insert(id.clone(), table);
+            (Some(id), targets)
+        }
+        None => (None, Vec::new()),
+    };
     let review = review.map(|rows| insert_pane(snapshot, "app.session-review", "Review", rows));
     if let Some((traces, trace_table)) = traces
         && !traces.is_empty()
@@ -466,18 +470,53 @@ pub(super) fn add_session_panes_for_view(
         permissions: permissions
             .map(|rows| insert_pane(snapshot, "app.session-permissions", "Permissions", rows)),
         changes,
+        change_targets,
     }
 }
 
 fn changes_presentation(
     evidence: &[&Observation],
     snapshot_id: agenturm_kernel::ReadSnapshot,
-) -> (Vec<MetricRow>, EvidenceTable) {
-    crate::session_evidence::changes::projection::ChangeProjection::from_observations(
-        evidence,
-        Some(snapshot_id),
-    )
-    .presentation()
+) -> (
+    Vec<MetricRow>,
+    EvidenceTable,
+    Vec<agenturm_ui::OperationDetailEntry>,
+) {
+    use crate::session_evidence::changes::diff::selection_for_change_row;
+    use crate::session_evidence::changes::projection::ChangeProjection;
+    use agenturm_ui::{OperationDetailEntry, OperationDetailKind};
+    let projection = ChangeProjection::from_observations(evidence, Some(snapshot_id));
+    let (rows, table) = projection.presentation();
+    let targets = projection
+        .rows
+        .iter()
+        .map(|row| {
+            let path = row.path.clone();
+            if let Some(selection) = selection_for_change_row(
+                row,
+                path.as_deref(),
+                snapshot_id,
+                "",
+                path.as_deref().unwrap_or("Recorded file edit"),
+            ) {
+                return selection.operation;
+            }
+            // Legacy/recorded rows have no native content grant target; the
+            // diff loader returns a safe Missing fallback for this exact entry.
+            OperationDetailEntry {
+                kind: OperationDetailKind::Edit,
+                source_id: row.scope.source_id.clone().unwrap_or_default(),
+                session_id: row.scope.session_id.clone().unwrap_or_default(),
+                worker_id: row.scope.worker_id.clone(),
+                turn_id: String::new(),
+                event_id: String::new(),
+                revision: 0,
+                operation_id: String::new(),
+                label: path.unwrap_or_default(),
+            }
+        })
+        .collect();
+    (rows, table, targets)
 }
 
 fn permission_rows(evidence: &[&Observation], session: &RecordedSession) -> Vec<MetricRow> {
