@@ -63,7 +63,7 @@ use crate::{heading_style, label_style, surface, theme};
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 18;
-const SUBJECT_FALLBACK: &str = "Untitled task";
+const SUBJECT_FALLBACK: &str = "Recorded run";
 const OWNER_FALLBACK: &str = "Unknown runtime";
 const HEADLINE_FALLBACK: &str = "No recorded summary.";
 const CHECK_FALLBACK: &str = "check";
@@ -1952,7 +1952,10 @@ fn safe_target(raw: &str, redactions: &[String]) -> Option<String> {
         collapsed
     };
     let label = safe_text(&label_source, redactions, 64)?;
-    if matches!(label.as_str(), "…" | "Untitled task" | "Unknown runtime") {
+    if matches!(
+        label.as_str(),
+        "…" | "Untitled task" | "Recorded run" | "Unknown runtime"
+    ) {
         return None;
     }
     Some(label)
@@ -2231,6 +2234,16 @@ mod tests {
             evidence,
             technical_references: Vec::new(),
             native_return: super::super::model::InboxNativeReturn::Unknown,
+        }
+    }
+
+    #[test]
+    fn missing_or_redacted_subject_uses_recorded_run_fallback() {
+        for raw in ["", SOURCE] {
+            let item = review_item(scope("session-fallback", None, None), "event", raw);
+            let prepared = prepare_review(&DecisionReviewInput::from_item(item));
+            assert_eq!(prepared.review.subject.task, "Recorded run", "{raw:?}");
+            assert!(!prepared.review.subject.task.contains("Untitled task"));
         }
     }
 

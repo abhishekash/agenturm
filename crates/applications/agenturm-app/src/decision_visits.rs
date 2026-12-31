@@ -102,6 +102,22 @@ pub(crate) struct VisitCatalog {
     sources: BTreeMap<String, String>,
 }
 
+/// Project/runtime-derived fallback so a run without an admitted title keeps
+/// a stable non-"Untitled task" label; the exact owner key still links it.
+fn derived_visit_task(project: Option<&str>, runtime: &str) -> String {
+    if let Some(project) = project
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains(['/', '\\']))
+    {
+        return format!("{project} run");
+    }
+    let runtime = runtime.trim();
+    if !runtime.is_empty() && !runtime.eq_ignore_ascii_case("Unknown runtime") {
+        return format!("{runtime} run");
+    }
+    "Recorded run".to_owned()
+}
+
 impl VisitCatalog {
     pub(crate) fn insert_source(
         &mut self,
@@ -169,19 +185,18 @@ impl VisitCatalog {
             }
         });
         let (task, project, runtime, worker_name) = match owner {
-            Some(owner) => (
-                owner
-                    .task
-                    .filter(|task| !task.trim().is_empty())
-                    .unwrap_or_else(|| "Untitled task".into()),
-                owner.project,
-                if owner.runtime.trim().is_empty() {
+            Some(owner) => {
+                let runtime = if owner.runtime.trim().is_empty() {
                     source_runtime
                 } else {
                     owner.runtime
-                },
-                owner.worker_name,
-            ),
+                };
+                let task = owner
+                    .task
+                    .filter(|task| !task.trim().is_empty())
+                    .unwrap_or_else(|| derived_visit_task(owner.project.as_deref(), &runtime));
+                (task, owner.project, runtime, owner.worker_name)
+            }
             None => {
                 let task = match (session_id.is_some(), worker_scope) {
                     (true, true) => "Worker outside catalog",
@@ -3252,5 +3267,22 @@ mod tests {
         let after = visits.state(&invalidated, &catalog());
         assert_eq!(after.coverage.status, DecisionDeltaStatus::Continuing);
         assert_eq!(after.counts.total(), 0);
+    }
+
+    #[test]
+    fn visit_catalog_anonymous_owner_derives_task_not_untitled() {
+        let mut catalog = VisitCatalog::default();
+        catalog.insert_source("harness.synthetic-visits", "Pi");
+        catalog.insert_owner(
+            "harness.synthetic-visits",
+            "session-anonymous",
+            None,
+            VisitOwnerLabel::new(None, Some("storefront".into()), "Pi", None),
+        );
+        let (task, owner) = catalog.resolve_owner(&source(), Some("session-anonymous"), None);
+        assert_eq!(task, "storefront run");
+        assert!(owner.contains("storefront"));
+        assert!(!task.contains("Untitled"));
+        assert!(!owner.contains("Untitled"));
     }
 }

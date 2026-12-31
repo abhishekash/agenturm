@@ -710,6 +710,149 @@ mod tests {
     }
 
     #[test]
+    fn priority_stale_check_after_later_edit_beats_green_completion() {
+        let session = session();
+        let rows = vec![
+            observation(
+                "test-fail",
+                10,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+            ),
+            observation(
+                "edit-1",
+                20,
+                ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                    updated: 1,
+                    ..Default::default()
+                }),
+            ),
+            observation(
+                "test-pass",
+                30,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            ),
+            observation(
+                "edit-2",
+                40,
+                ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                    updated: 1,
+                    ..Default::default()
+                }),
+            ),
+            observation(
+                "turn-completed",
+                50,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        let summary = summarize(&session, &rows, false);
+        let SummaryValue::Known(verification) = &summary.verification else {
+            panic!("stale verification summarized");
+        };
+        assert_eq!(verification.status, VerificationStatus::Stale);
+        let leads = rank(&summary);
+        assert_eq!(leads[0].kind, PriorityKind::StaleCheck, "{leads:?}");
+        assert!(leads[0].headline.contains("Checks stale"), "{leads:?}");
+        assert!(
+            leads.iter().all(|lead| lead.headline != "Agent completed"),
+            "a green completion must not echo beside a stale check: {leads:?}"
+        );
+        assert!(needs_attention(&summary));
+
+        // A fresh pass after the latest edit restores a current result.
+        let mut fresh = rows;
+        fresh.push(observation(
+            "test-fresh",
+            45,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "passed".into(),
+            },
+        ));
+        let fresh = summarize(&session, &fresh, false);
+        let SummaryValue::Known(verification) = &fresh.verification else {
+            panic!("fresh verification summarized");
+        };
+        assert_eq!(verification.status, VerificationStatus::Passed);
+        let lead = highest(&fresh).expect("outcome lead");
+        assert_eq!(lead.kind, PriorityKind::Outcome);
+        assert_eq!(lead.headline, "Agent completed");
+        assert!(
+            lead.impact
+                .as_deref()
+                .is_some_and(|impact| impact.contains("recorded checks passed")),
+            "{lead:?}"
+        );
+    }
+
+    #[test]
+    fn priority_unknown_order_never_asserts_a_pass() {
+        let session = session();
+        for (check_at, edit_at, label) in [(50, 50, "equal timestamp"), (0, 60, "missing time")] {
+            let rows = vec![
+                observation(
+                    "pass",
+                    check_at,
+                    ObservationKind::Check {
+                        category: "test".into(),
+                        result: "passed".into(),
+                    },
+                ),
+                observation(
+                    "edit",
+                    edit_at,
+                    ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                        updated: 1,
+                        ..Default::default()
+                    }),
+                ),
+                observation(
+                    "turn-completed",
+                    edit_at.saturating_add(10),
+                    ObservationKind::Lifecycle {
+                        state: "completed".into(),
+                        reason_code: None,
+                    },
+                ),
+            ];
+            let summary = summarize(&session, &rows, false);
+            let SummaryValue::Known(verification) = &summary.verification else {
+                panic!("{label}: verification summarized");
+            };
+            assert_eq!(verification.status, VerificationStatus::Unknown, "{label}");
+            let leads = rank(&summary);
+            assert!(
+                leads
+                    .iter()
+                    .all(|lead| lead.kind != PriorityKind::StaleCheck),
+                "{label}: unknown ordering is not a proven stale pass: {leads:?}"
+            );
+            let lead = highest(&summary).expect("outcome lead");
+            assert_eq!(lead.kind, PriorityKind::Outcome, "{label}");
+            assert_eq!(lead.headline, "Agent completed", "{label}");
+            assert!(
+                lead.impact
+                    .as_deref()
+                    .is_some_and(|impact| impact.contains("not established")),
+                "{label}: {lead:?}"
+            );
+            assert!(
+                !lead.row_value().contains("recorded checks passed"),
+                "{label}: unordered pass claimed as current"
+            );
+        }
+    }
+
+    #[test]
     fn priority_failed_turn_does_not_echo_an_outcome_row() {
         let session = session();
         let rows = vec![observation(
