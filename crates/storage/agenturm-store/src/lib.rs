@@ -5215,6 +5215,8 @@ mod tests {
                 load_15m_milli: None,
                 memory_total_bytes: Some(1024),
                 memory_available_bytes: None,
+                disk_free_bytes: None,
+                disk_total_bytes: None,
                 processes: vec![agenturm_kernel::HostProcess {
                     pid: 42,
                     parent_pid: Some(1),

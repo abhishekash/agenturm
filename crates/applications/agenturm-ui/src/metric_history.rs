@@ -11,7 +11,7 @@ use agenturm_kernel::metric::{
 };
 use agenturm_kernel::retained_history::{
     MAX_METRIC_SEARCH_BYTES, MetricExemplarTrace, MetricHistoryPage, MetricHistoryQuery,
-    MetricPointEntry, MetricPointPosition, MetricSeriesEntry, MetricSeriesKey,
+    MetricLatestValue, MetricPointEntry, MetricPointPosition, MetricSeriesEntry, MetricSeriesKey,
     MetricSeriesPosition,
 };
 use ratatui::layout::Constraint;
@@ -994,10 +994,29 @@ fn short_timestamp(nanos: u64) -> String {
     format!("{} {:02}:{:02} UTC", at.date(), at.hour(), at.minute())
 }
 
+fn latest_value_text(series: &MetricSeries, latest: &MetricLatestValue) -> String {
+    if latest.no_recorded_value {
+        return "No recorded value".into();
+    }
+    let unit = &series.unit;
+    match series.kind {
+        MetricKind::Gauge | MetricKind::Sum => measured(latest.number, unit),
+        MetricKind::Histogram | MetricKind::ExponentialHistogram | MetricKind::Summary => {
+            let count = latest
+                .count
+                .map_or_else(|| "—".into(), |count| count.to_string());
+            let sum = measured(latest.sum, unit);
+            format!("count {count} · sum {sum}")
+        }
+    }
+}
+
 fn catalog_row_value(row: &MetricSeriesEntry, multiple_sources: bool) -> String {
     let mut parts = Vec::new();
-    if !row.series.unit.is_empty() {
-        parts.push(visible_text(&row.series.unit));
+    match row.latest_value.as_ref() {
+        Some(latest) => parts.push(latest_value_text(&row.series, latest)),
+        None if !row.series.unit.is_empty() => parts.push(visible_text(&row.series.unit)),
+        None => {}
     }
     if multiple_sources {
         parts.push(row.key.source_id.as_str().to_owned());
@@ -1046,6 +1065,12 @@ fn series_lines(row: &MetricSeriesEntry) -> Vec<String> {
     let mut lines = series_descriptor(&row.series, &row.key.source_id);
     if let Some(description) = row.description.as_deref() {
         lines.insert(1, format!("Description {}", visible_text(description)));
+    }
+    if let Some(latest) = row.latest_value.as_ref() {
+        lines.push(format!(
+            "Latest value {}",
+            latest_value_text(&row.series, latest)
+        ));
     }
     lines.push(format!("Latest {}", timestamp(row.latest_unix_ns)));
     lines
@@ -1323,6 +1348,7 @@ mod tests {
                 series: series.clone(),
                 latest_unix_ns: 16,
                 description: None,
+                latest_value: None,
             };
             let mut browser = MetricBrowser::scoped(
                 MetricHistoryPage::Series {
@@ -1398,6 +1424,7 @@ mod tests {
             },
             latest_unix_ns: 1,
             description: None,
+            latest_value: None,
         };
         let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
             snapshot_id: 4.into(),
@@ -1457,6 +1484,12 @@ mod tests {
             series: series.clone(),
             latest_unix_ns: 1_000_000_000,
             description: Some("Previously retained request duration".into()),
+            latest_value: Some(MetricLatestValue {
+                number: Some(MetricNumber::Int(17)),
+                count: None,
+                sum: None,
+                no_recorded_value: false,
+            }),
         };
         let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
             snapshot_id: 4.into(),
@@ -1466,11 +1499,17 @@ mod tests {
         .unwrap();
         let catalog = browser.loaded_view();
         assert!(catalog.rows[0].label.contains("agent.latency"));
-        assert!(catalog.rows[0].value.contains("ms"));
-        assert!(catalog.rows[0].value.contains("latest"));
+        assert!(
+            catalog.rows[0].value.starts_with("17 ms · ")
+                && catalog.rows[0].value.contains("latest "),
+            "{}",
+            catalog.rows[0].value
+        );
+        assert_eq!(catalog.rows[0].value.matches("ms").count(), 1);
         assert!(!catalog.rows[0].value.contains("series "));
         assert!(!catalog.rows[0].value.contains(&series.id));
         assert!(!catalog.rows[0].value.contains("Gauge"));
+        assert!(!catalog.rows[0].value.to_lowercase().contains("rate"));
 
         let MetricInput::Read(query) = browser.key(KeyCode::Enter, false) else {
             panic!("open series");
@@ -1571,6 +1610,7 @@ mod tests {
             series: series.clone(),
             latest_unix_ns: 1,
             description: None,
+            latest_value: None,
         };
         let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
             snapshot_id: 4.into(),
@@ -1639,12 +1679,14 @@ mod tests {
                 series: other,
                 latest_unix_ns: 15,
                 description: None,
+                latest_value: None,
             };
             let selected = MetricSeriesEntry {
                 key: key.clone(),
                 series: series.clone(),
                 latest_unix_ns: 16,
                 description: Some("Previously retained request duration".into()),
+                latest_value: None,
             };
             let series_page = |rows, next| MetricHistoryPage::Series {
                 snapshot_id: snapshot,

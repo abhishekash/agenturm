@@ -648,6 +648,25 @@ fn memory_summary(sample: &HostSample) -> String {
     )
 }
 
+fn disk_summary(sample: &HostSample) -> String {
+    match (sample.disk_free_bytes, sample.disk_total_bytes) {
+        (Some(free), Some(total)) if total > 0 && free <= total => {
+            let used = total - free;
+            let percent_tenths = u128::from(used)
+                .saturating_mul(1000)
+                .checked_div(u128::from(total))
+                .unwrap_or(0);
+            format!(
+                "{} free / {} total · {} used",
+                memory(Some(free)),
+                memory(Some(total)),
+                format_tenths_percent(percent_tenths)
+            )
+        }
+        _ => "Not reported by this host sample (no free-disk measurement retained)".into(),
+    }
+}
+
 fn load_text(amount: Option<u64>) -> String {
     amount.map_or_else(
         || "—".into(),
@@ -665,10 +684,7 @@ fn sample_summary(sample: &HostSample) -> Vec<MetricRow> {
     }
     rows.push(detail("CPU", cpu_summary(sample)));
     rows.push(detail("Memory", memory_summary(sample)));
-    rows.push(detail(
-        "Disk",
-        "Not reported by this host sample (no free-disk measurement retained)",
-    ));
+    rows.push(detail("Disk", disk_summary(sample)));
     if sample.load_1m_milli.is_some()
         || sample.load_5m_milli.is_some()
         || sample.load_15m_milli.is_some()
@@ -808,6 +824,8 @@ mod tests {
                 load_15m_milli: None,
                 memory_available_bytes: None,
                 memory_total_bytes: None,
+                disk_free_bytes: None,
+                disk_total_bytes: None,
                 processes_partial: false,
                 processes,
             }),
@@ -909,6 +927,8 @@ mod tests {
                 memory_available_bytes: Some(0),
                 memory_total_bytes: None,
                 processes_partial: false,
+                disk_free_bytes: None,
+                disk_total_bytes: None,
                 processes: vec![HostProcess {
                     pid: 12,
                     parent_pid: match id {
@@ -1217,6 +1237,8 @@ mod tests {
             load_15m_milli: Some(700),
             memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
             memory_available_bytes: Some(2 * 1024 * 1024 * 1024),
+            disk_free_bytes: Some(300 * 1024 * 1024 * 1024),
+            disk_total_bytes: Some(500 * 1024 * 1024 * 1024),
             processes_partial: false,
             processes: vec![HostProcess {
                 pid: 12,
@@ -1287,10 +1309,9 @@ mod tests {
             context_value(&view, "Memory").unwrap(),
             "6.0 GiB used / 8.0 GiB total (75.0%)"
         );
-        assert!(
-            context_value(&view, "Disk")
-                .unwrap()
-                .contains("Not reported")
+        assert_eq!(
+            context_value(&view, "Disk").unwrap(),
+            "300.0 GiB free / 500.0 GiB total · 40.0% used"
         );
         assert!(
             context_value(&view, "Collector state")
@@ -1351,6 +1372,9 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Collector state" && row.value.contains("not live"))
         );
+        assert!(archive.table.rows[0].details.iter().any(
+            |row| row.label == "Disk" && row.value.contains("300.0 GiB free / 500.0 GiB total")
+        ));
         assert!(archive.keys.contains("Enter choose"));
     }
 
@@ -1373,5 +1397,19 @@ mod tests {
         assert!(filtered.table.rows.is_empty());
         assert!(!filtered.keys.contains("Enter"));
         assert!(filtered.keys.contains("Esc"));
+        // Without disk fields the sample keeps the honest absent fallback.
+        let mut absent_disk = sample_with_resources();
+        absent_disk.disk_free_bytes = None;
+        absent_disk.disk_total_bytes = None;
+        let fallback = CurrentHostSample {
+            captured_at_unix_ns: 10_000_000_000,
+            recorded_source: None,
+            sample: absent_disk,
+        };
+        let view = current_present(Some(&fallback), &Filter::default());
+        assert_eq!(
+            context_value(&view, "Disk").unwrap(),
+            "Not reported by this host sample (no free-disk measurement retained)"
+        );
     }
 }

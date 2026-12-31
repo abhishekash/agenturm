@@ -2718,8 +2718,16 @@ fn v2_c09_metric_parity() {
     assert_eq!(series_pages.len(), 2);
     assert_eq!(series_pages[0].key.series_id, first);
     assert_eq!(series_pages[0].latest_unix_ns, 3);
+    assert_eq!(
+        series_pages[0]
+            .latest_value
+            .as_ref()
+            .and_then(|latest| latest.number),
+        Some(agenturm_kernel::metric::MetricNumber::Int(43))
+    );
     assert_eq!(series_pages[1].key.series_id, second);
     assert_eq!(series_pages[1].latest_unix_ns, 2);
+    assert!(series_pages[1].latest_value.is_some());
     assert_eq!(
         series_pages[1].description.as_deref(),
         Some("Queue latency 95%")

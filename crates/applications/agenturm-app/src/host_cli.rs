@@ -405,6 +405,8 @@ mod tests {
             load_15m_milli: Some(0),
             memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
             memory_available_bytes: Some(4 * 1024 * 1024 * 1024),
+            disk_free_bytes: Some(200 * 1024 * 1024 * 1024),
+            disk_total_bytes: Some(500 * 1024 * 1024 * 1024),
             processes: Vec::new(),
             processes_partial: true,
         }

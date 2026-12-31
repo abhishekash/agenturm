@@ -9503,6 +9503,7 @@ mod tests {
                 series,
                 latest_unix_ns: 20,
                 description: None,
+                latest_value: None,
             }],
             next: None,
         }));
