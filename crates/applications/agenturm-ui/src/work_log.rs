@@ -435,6 +435,35 @@ impl WorkLogEntry {
         &self.label
     }
 
+    /// Typed action label shared by the table cell, state summary and detail
+    /// model so every surface names the same action.
+    pub fn action_label(&self) -> String {
+        match self.action {
+            WorkLogAction::UserRequest => "User request".into(),
+            WorkLogAction::Command => "Shell command".into(),
+            WorkLogAction::FileOperation => "File operation".into(),
+            WorkLogAction::FileEdit => self.edit_counts.map_or_else(
+                || self.label.clone(),
+                |counts| format!("Edit · {}", counts.summary()),
+            ),
+            WorkLogAction::Check => self
+                .check_category
+                .as_ref()
+                .map_or_else(|| "Check".into(), |category| format!("Check · {category}")),
+            _ => self.label.clone(),
+        }
+    }
+
+    /// Whether this row records an action outcome (not a user prompt boundary
+    /// or lifecycle bookkeeping). Used to pick the latest meaningful action
+    /// for "what happened last?".
+    pub fn is_action_outcome(&self) -> bool {
+        !matches!(
+            self.action,
+            WorkLogAction::UserRequest | WorkLogAction::Lifecycle
+        )
+    }
+
     /// Recorded duration rendered only when a duration is actually retained.
     pub fn duration_label(&self) -> Option<String> {
         self.duration_ns.map(format_duration)
@@ -455,6 +484,120 @@ impl WorkLogEntry {
             OperationDetailKind::Edit => "Enter reads permitted edit detail",
             OperationDetailKind::Mcp => "Enter reads permitted MCP detail",
         })
+    }
+
+    /// Exact retained command selector for the permitted output reader. Only
+    /// a Command entry with a Command detail offers this path; the selector
+    /// keeps failed and retry occurrences distinct.
+    pub fn command_reveal(&self) -> Option<&OperationDetailEntry> {
+        if self.action != WorkLogAction::Command {
+            return None;
+        }
+        self.detail
+            .as_ref()
+            .filter(|detail| detail.kind == OperationDetailKind::Command)
+    }
+
+    /// Authorized target path when retained. File operations/edits without a
+    /// retained target keep an explicit honest absence; no path is invented.
+    pub fn target_field(&self) -> Option<WorkLogDetailField> {
+        match self.action {
+            WorkLogAction::FileEdit | WorkLogAction::FileOperation => Some(WorkLogDetailField {
+                label: "Target",
+                value: self.target.clone().unwrap_or_else(|| "Not recorded".into()),
+            }),
+            WorkLogAction::Check => None,
+            _ => self.target.as_ref().map(|target| WorkLogDetailField {
+                label: "Target",
+                value: target.clone(),
+            }),
+        }
+    }
+
+    /// Conditional fields that prove a Command action beyond the table row:
+    /// permitted label/outcome are already in the row; duration, exit code and
+    /// permitted output availability are added only when retained. Private
+    /// arguments/directories never appear here.
+    pub fn command_detail_fields(&self) -> Vec<WorkLogDetailField> {
+        if self.action != WorkLogAction::Command {
+            return Vec::new();
+        }
+        let mut fields = vec![WorkLogDetailField {
+            label: "Command",
+            value: self.permitted_command_label().to_owned(),
+        }];
+        if let Some(duration) = self.duration_label() {
+            fields.push(WorkLogDetailField {
+                label: "Duration",
+                value: duration,
+            });
+        }
+        if let Some(code) = self.exit_code {
+            fields.push(WorkLogDetailField {
+                label: "Exit code",
+                value: code.to_string(),
+            });
+        }
+        fields.push(self.output_field());
+        fields
+    }
+
+    /// Output state for a Command entry. A retained detail offers the
+    /// permitted reader; absence is stated without advertising a dead key.
+    pub fn output_field(&self) -> WorkLogDetailField {
+        match self.command_reveal() {
+            Some(_) => WorkLogDetailField {
+                label: "Output",
+                value: "Enter reads permitted output · grant required".into(),
+            },
+            None => WorkLogDetailField {
+                label: "Output",
+                value: "Not retained for this source".into(),
+            },
+        }
+    }
+
+    /// Focused evidence fields for the expanded detail view (705): target,
+    /// conditional command proof, and material verification uncertainty.
+    /// Table cells (time/action/result) are not repeated.
+    pub fn detail_fields(&self) -> Vec<WorkLogDetailField> {
+        let mut fields = Vec::new();
+        if let Some(target) = self.target_field() {
+            fields.push(target);
+        }
+        if self.action == WorkLogAction::Command {
+            fields.extend(self.command_detail_fields());
+        } else {
+            if let Some(duration) = self.duration_label() {
+                fields.push(WorkLogDetailField {
+                    label: "Duration",
+                    value: duration,
+                });
+            }
+            if let Some(code) = self.exit_code {
+                fields.push(WorkLogDetailField {
+                    label: "Exit code",
+                    value: code.to_string(),
+                });
+            }
+        }
+        if let WorkLogAction::FileEdit = self.action {
+            fields.push(WorkLogDetailField {
+                label: "Verification",
+                value: "Harness-reported counts · disk contents not checked".into(),
+            });
+        }
+        fields
+    }
+
+    /// Exact proof lines for operation/event/revision references. Only shown
+    /// when technical references are toggled on.
+    pub fn proof_lines(&self, show_references: bool) -> Vec<String> {
+        if show_references {
+            self.reference_lines()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Copyable developer-facing text for `c`. Private fields are never
@@ -521,6 +664,39 @@ impl WorkLogEntry {
     }
 }
 
+/// One conditional expanded-detail field (705). Values are display-safe
+/// metadata; private payload text never enters this model.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkLogDetailField {
+    pub label: &'static str,
+    pub value: String,
+}
+
+/// Concise answer to "what happened last?" for one loaded work-log page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkLogStateSummary {
+    pub entry_id: WorkLogEntryId,
+    pub time: String,
+    pub actor: Option<String>,
+    pub action: String,
+    pub result: WorkLogResult,
+}
+
+impl WorkLogStateSummary {
+    /// One compact line: time, actor only in mixed scopes, action and outcome.
+    pub fn line(&self) -> String {
+        match &self.actor {
+            Some(actor) => format!(
+                "{} · {actor} · {} · {}",
+                self.time,
+                self.action,
+                self.result.label()
+            ),
+            None => format!("{} · {} · {}", self.time, self.action, self.result.label()),
+        }
+    }
+}
+
 /// Coverage honesty for one loaded page.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkLogCoverage {
@@ -555,6 +731,49 @@ impl WorkLogPage {
     pub fn workers(&self) -> &[Option<String>] {
         &self.coverage.known_workers
     }
+
+    /// Mixing sources or workers is the only condition that adds an actor to
+    /// a summary line; single-scope pages never repeat a role marker.
+    pub fn has_mixed_scopes(&self) -> bool {
+        let mut actors: Vec<(&str, Option<&str>)> = Vec::new();
+        for entry in &self.entries {
+            let key = (entry.id.source_id.as_str(), entry.id.worker_id.as_deref());
+            if !actors.contains(&key) {
+                actors.push(key);
+            }
+        }
+        actors.len() > 1
+    }
+
+    /// The latest loaded meaningful action/outcome, ignoring prompt boundaries
+    /// and (already excluded) lifecycle/discovery bookkeeping. Falls back to
+    /// the latest row when the page only contains requests.
+    pub fn latest_action(&self) -> Option<&WorkLogEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.is_action_outcome())
+            .or_else(|| self.entries.last())
+    }
+
+    /// Latest loaded row, used as the default selection when opening Work log.
+    pub fn latest_entry(&self) -> Option<&WorkLogEntry> {
+        self.entries.last()
+    }
+
+    /// Concise state summary for the latest meaningful action/outcome; `None`
+    /// when the page has no recorded actions (bookkeeping-only page).
+    pub fn state_summary(&self) -> Option<WorkLogStateSummary> {
+        let entry = self.latest_action()?;
+        let mixed = self.has_mixed_scopes();
+        Some(WorkLogStateSummary {
+            entry_id: entry.id.clone(),
+            time: clock_label(entry.observed_at_unix_ns),
+            actor: mixed.then(|| entry.actor.label().to_owned()),
+            action: entry.action_label(),
+            result: entry.result,
+        })
+    }
 }
 
 /// Event-local HH:MM:SS for the row clock; mirrors the evidence table clock.
@@ -579,6 +798,9 @@ pub fn format_duration(duration_ns: u64) -> String {
         return format!("{minutes}m {seconds}s");
     }
     if millis >= 1000 {
+        if millis.is_multiple_of(1000) {
+            return format!("{} s", millis / 1000);
+        }
         return format!("{}.{} s", millis / 1000, (millis % 1000) / 100);
     }
     if nanos == 0 {
@@ -1188,5 +1410,223 @@ mod tests {
                 .any(|line| line.contains("codex:gen:2:tool"))
         );
         assert!(!first.copy_text(false).contains("codex:gen:1:tool"));
+    }
+
+    fn detail_table(entries: Vec<WorkLogEntry>) -> crate::EvidenceTable {
+        let spec = crate::EvidenceSpec {
+            title: "Work log",
+            inspector: "Selected operation",
+            columns: &[("Time", 2), ("Action", 6), ("Result", 2)],
+            empty: "No recorded work on this page.",
+        };
+        let mut table = spec.table(
+            entries
+                .iter()
+                .map(|entry| crate::EvidenceRow {
+                    cells: vec![
+                        clock_label(entry.observed_at_unix_ns),
+                        entry.action_label(),
+                        entry.result.label().to_owned(),
+                    ],
+                    details: entry
+                        .detail_fields()
+                        .into_iter()
+                        .map(|field| agenturm_kernel::MetricRow {
+                            label: field.label.into(),
+                            value: field.value,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        );
+        table.work_log = entries;
+        table
+    }
+
+    #[test]
+    fn list_latest_meaningful_action_summary_and_compact_failed_edit_pass_viewport() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut failed = entry(WorkLogAction::Check, WorkLogResult::Failed);
+        failed.label = "cargo test · failed".into();
+        failed.check_category = Some("cargo test".into());
+        failed.observed_at_unix_ns = 1_000_000_000;
+        let mut edit = entry(WorkLogAction::FileEdit, WorkLogResult::Recorded);
+        edit.label = "Edit · 1 reported target".into();
+        edit.edit_counts = None;
+        edit.observed_at_unix_ns = 2_000_000_000;
+        let mut pass = failed.clone();
+        pass.result = WorkLogResult::Passed;
+        pass.label = "cargo test · passed".into();
+        pass.observed_at_unix_ns = 3_000_000_000;
+        pass.id.invocation.event_id = "event-pass".into();
+        let entries = vec![failed.clone(), edit.clone(), pass.clone()];
+        let page = WorkLogPage {
+            agent: WorkAgent::new("harness.codex", "session-a"),
+            entries: entries.clone(),
+            older: None,
+            newer: None,
+            coverage: WorkLogCoverage::default(),
+        };
+        assert_eq!(
+            page.latest_entry().map(|e| e.id.clone()),
+            Some(pass.id.clone())
+        );
+        let summary = page.state_summary().expect("latest state summary");
+        assert_eq!(summary.action, "Check · cargo test");
+        assert_eq!(summary.result, WorkLogResult::Passed);
+        assert_eq!(summary.line(), "00:00:03 · Check · cargo test · Passed");
+        // Single-scope pages have no actor; mixed scope adds it.
+        assert!(summary.actor.is_none());
+        let mut mixed = page.clone();
+        mixed.entries[1].actor = WorkActor::Worker {
+            display_name: "worker-a".into(),
+        };
+        mixed.entries[1].id.worker_id = Some("worker-a".into());
+        assert_eq!(
+            mixed.state_summary().unwrap().line(),
+            "00:00:03 · Main · Check · cargo test · Passed"
+        );
+        mixed.entries[2].actor = WorkActor::Worker {
+            display_name: "worker-a".into(),
+        };
+        mixed.entries[2].id.worker_id = Some("worker-a".into());
+        assert_eq!(
+            mixed.state_summary().unwrap().line(),
+            "00:00:03 · Worker · Check · cargo test · Passed"
+        );
+        // Empty/bookkeeping page offers no fabricated summary.
+        let empty = WorkLogPage {
+            agent: WorkAgent::new("harness.codex", "session-a"),
+            entries: Vec::new(),
+            older: None,
+            newer: None,
+            coverage: WorkLogCoverage::default(),
+        };
+        assert!(empty.state_summary().is_none());
+        assert_eq!(
+            WorkLogFilter::All.empty_message(),
+            "No recorded work on this page."
+        );
+
+        // Failed test -> edit -> pass is legible in one 60x18 viewport, in
+        // chronological order, selected at the latest outcome.
+        let table = detail_table(entries);
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|frame| table.draw_with_inspector(frame, frame.area(), 2, true))
+            .unwrap();
+        let text = terminal.backend().to_string();
+        let failed_at = text.find("Failed").expect("failed row");
+        let edit_at = text.find("Edit · 1 reported target").expect("edit row");
+        let passed_at = text.find("Passed").expect("passed row");
+        assert!(failed_at < edit_at && edit_at < passed_at, "{text}");
+        for filler in [
+            "Session discovered",
+            "Turn started",
+            "Turn completed",
+            "Lifecycle",
+        ] {
+            assert!(!text.contains(filler), "{text}");
+        }
+    }
+
+    #[test]
+    fn detail_expansion_shows_target_output_and_proof_and_back_restores_filter_position() {
+        use agenturm_kernel::{ExtensionId, PaneModel, ReadSnapshot, Snapshot};
+        use std::collections::BTreeMap;
+        let mut command = entry(WorkLogAction::Command, WorkLogResult::Failed);
+        command.label = "Shell command".into();
+        command.observed_at_unix_ns = 1_000_000_000;
+        command.duration_ns = Some(2_000_000_000);
+        command.exit_code = Some(101);
+        command.id.invocation.event_id = "codex:gen:1:tool".into();
+        command.id.invocation.revision = 2;
+        command.detail = Some(OperationDetailEntry {
+            kind: OperationDetailKind::Command,
+            source_id: "harness.codex".into(),
+            session_id: "session-a".into(),
+            worker_id: None,
+            turn_id: "turn-1".into(),
+            event_id: "codex:gen:1:tool".into(),
+            revision: 2,
+            operation_id: "call-1".into(),
+            label: "Shell command".into(),
+        });
+        let fields = command.detail_fields();
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.label == "Command" && f.value == "Shell command")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.label == "Duration" && f.value == "2 s")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.label == "Exit code" && f.value == "101")
+        );
+        let output = command.output_field();
+        assert_eq!(output.label, "Output");
+        assert!(output.value.contains("Enter reads permitted output"));
+        assert!(command.proof_lines(false).is_empty());
+        let proof = command.proof_lines(true);
+        for expected in [
+            "Operation  call-1",
+            "Invocation  codex:gen:1:tool · revision 2",
+        ] {
+            assert!(proof.iter().any(|line| line == expected), "{proof:?}");
+        }
+        // An edit without retained target never invents a path.
+        let mut edit = entry(WorkLogAction::FileEdit, WorkLogResult::Recorded);
+        edit.label = "Edit · 1 reported target".into();
+        edit.edit_counts = None;
+        edit.target = None;
+        let target = edit.target_field().expect("target absence is stated");
+        assert_eq!(target.value, "Not recorded");
+        assert!(!target.value.contains('/'));
+        // A command without retained detail has no dead Enter reveal.
+        let mut plain = command.clone();
+        plain.detail = None;
+        plain.exit_code = None;
+        assert!(plain.command_reveal().is_none());
+        assert!(plain.detail_hint().is_none());
+        let plain_fields = plain.detail_fields();
+        assert!(plain_fields.iter().all(|f| !f.value.contains("Enter")));
+        assert!(plain_fields.iter().all(|f| f.label != "Exit code"));
+
+        // Open detail under a filter, then Back restores the same filter and
+        // selected row position.
+        let id = ExtensionId::parse("app.session-activity").unwrap();
+        let snapshot = Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                PaneModel {
+                    title: "Work log".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            ..Snapshot::default()
+        };
+        let mut model = crate::UiModel::from_snapshot(snapshot);
+        let edit_row = entry(WorkLogAction::FileEdit, WorkLogResult::Recorded);
+        let table = detail_table(vec![command, edit_row]);
+        model.evidence.insert(id, table);
+        model.set_viewport(80, 24);
+        // Cycle All -> Changes (only the edit row remains visible).
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Changes));
+        assert_eq!(model.evidence_visible(), Some(&[1][..]));
+        model.scroll = 0;
+        assert!(model.evidence_key(crossterm::event::KeyCode::Enter));
+        assert!(model.evidence_inspection.is_some());
+        assert!(model.evidence_key(crossterm::event::KeyCode::Esc));
+        assert!(model.evidence_inspection.is_none());
+        assert_eq!(model.evidence_visible(), Some(&[1][..]));
+        assert_eq!(model.scroll, 0);
+        let selected = model.selected_evidence().unwrap();
+        assert_eq!(selected.work_log[1].id.invocation.event_id, "event-1");
+        let _ = ReadSnapshot::default();
     }
 }

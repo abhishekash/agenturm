@@ -971,20 +971,7 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
 }
 
 fn action_label(entry: &WorkLogEntry) -> String {
-    match entry.action {
-        WorkLogAction::UserRequest => "User request".into(),
-        WorkLogAction::Command => "Shell command".into(),
-        WorkLogAction::FileOperation => "File operation".into(),
-        WorkLogAction::FileEdit => entry.edit_counts.map_or_else(
-            || entry.label.clone(),
-            |counts| format!("Edit · {}", counts.summary()),
-        ),
-        WorkLogAction::Check => entry
-            .check_category
-            .as_ref()
-            .map_or_else(|| "Check".into(), |category| format!("Check · {category}")),
-        _ => entry.label.clone(),
-    }
+    entry.action_label()
 }
 
 fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
@@ -1004,15 +991,14 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
     }
     match entry.action {
         WorkLogAction::UserRequest => details.push(metric("Prompt", "P opens prompt history")),
-        WorkLogAction::FileOperation => {}
+        WorkLogAction::FileOperation => {
+            details.push(metric("Target", "Not recorded"));
+        }
         WorkLogAction::FileEdit => {
             if let Some(counts) = entry.edit_counts {
                 details.push(metric("Reported change", counts.summary()));
             } else {
-                details.push(metric(
-                    "Paths",
-                    "Not captured · reported file count only",
-                ));
+                details.push(metric("Paths", "Not captured · reported file count only"));
             }
             details.push(metric(
                 "Verification",
@@ -1020,14 +1006,9 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             ));
         }
         WorkLogAction::Command => {
-            if entry.detail.is_some() {
-                details.push(metric("Output", "Private · Enter reads permitted output"));
-            } else {
-                details.push(metric(
-                    "Command",
-                    "Arguments and output not available from this source",
-                ));
-            }
+            details.push(metric("Command", entry.permitted_command_label()));
+            let output = entry.output_field();
+            details.push(metric(output.label, output.value));
         }
         WorkLogAction::Check => {}
         WorkLogAction::Mcp => {
@@ -1338,7 +1319,7 @@ mod tests {
         assert!(
             details
                 .iter()
-                .any(|d| d.label == "Command" && d.value.contains("not available"))
+                .any(|d| d.label == "Output" && d.value.contains("Not retained"))
         );
         assert!(details.iter().all(|d| d.label != "Missing"));
         assert!(details.iter().all(|d| !d.value.contains("Unreported")));
@@ -3143,5 +3124,134 @@ mod tests {
         let mixed = evidence_table(&mixed_page, true);
         assert_eq!(mixed.spec.columns[1].0, "Actor");
         assert_eq!(mixed.rows[2].cells[1], "Worker");
+    }
+
+    #[test]
+    fn list_latest_failed_edit_pass_summary_and_compact_history() {
+        let failed = row(
+            1,
+            ObservationKind::Check {
+                category: "cargo test".into(),
+                result: "failed".into(),
+            },
+            None,
+            Some("turn-1"),
+            Some("check-1"),
+        );
+        let mut edit = tool_row(
+            2,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-edit"),
+        );
+        edit.kind = ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+            added: 4,
+            updated: 1,
+            deleted: 0,
+            moved: 0,
+        });
+        edit.event_id = "event-edit".into();
+        let passed = row(
+            3,
+            ObservationKind::Check {
+                category: "cargo test".into(),
+                result: "passed".into(),
+            },
+            None,
+            Some("turn-1"),
+            Some("check-2"),
+        );
+        let page = page(&[failed, edit, passed]);
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(page.entries[1].action, WorkLogAction::FileEdit);
+        assert_eq!(page.entries[1].label, "Edit · 4 added · 1 updated");
+        assert_eq!(page.entries[2].result, WorkLogResult::Passed);
+        let latest = page.latest_entry().expect("latest row");
+        assert_eq!(latest.result, WorkLogResult::Passed);
+        let summary = page.state_summary().expect("state summary");
+        assert_eq!(summary.action, "Check · cargo test");
+        assert_eq!(summary.result, WorkLogResult::Passed);
+        assert!(summary.actor.is_none());
+        let line = summary.line();
+        assert!(line.contains("Check · cargo test") && line.ends_with("Passed"));
+        assert!(!line.contains("Worker") && !line.contains("Main"));
+        // The three-step fail -> edit -> pass sequence is chronological in
+        // one compact table (no discovery/lifecycle filler rows).
+        let table = evidence_table(&page, true);
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[0].cells[2], "Failed");
+        assert_eq!(table.rows[1].cells[1], "Edit · 4 added · 1 updated");
+        assert_eq!(table.rows[2].cells[2], "Passed");
+        // Bookkeeping-only page has no state summary.
+        let empty = self::tests::page(&[lifecycle_row(9, "completed", None, None, Some("turn-1"))]);
+        assert!(empty.state_summary().is_none());
+    }
+
+    #[test]
+    fn detail_fields_for_command_are_conditional_and_keep_target_honest() {
+        let mut edit = page(&[tool_row(
+            1,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-file"),
+        )])
+        .entries[0]
+            .clone();
+        edit.action = WorkLogAction::FileEdit;
+        edit.label = "Edit · 1 reported target".into();
+        let target = edit.target_field().expect("file edit target state");
+        assert_eq!(target.label, "Target");
+        assert_eq!(target.value, "Not recorded");
+        assert!(!target.value.contains('/'));
+        let detail = edit.detail_fields();
+        assert!(
+            detail
+                .iter()
+                .all(|field| field.value != "Action" && field.label != "Result")
+        );
+        assert!(detail.iter().any(|field| field.label == "Verification"));
+
+        let mut command = edit.clone();
+        command.action = WorkLogAction::Command;
+        command.label = "Shell command".into();
+        command.duration_ns = Some(1_250_000_000);
+        command.exit_code = Some(101);
+        command.detail = None;
+        let fields = command.command_detail_fields();
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.label == "Command" && field.value == "Shell command")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.label == "Duration" && field.value == "1.2 s")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.label == "Exit code" && field.value == "101")
+        );
+        let output = fields.iter().find(|field| field.label == "Output").unwrap();
+        assert!(output.value.contains("Not retained"));
+        assert!(!output.value.contains("Enter"));
+        assert!(command.command_reveal().is_none());
+        assert!(command.detail_hint().is_none());
+
+        // Absent exit code never appears as zero or Unreported.
+        command.exit_code = None;
+        let fields = command.command_detail_fields();
+        assert!(fields.iter().all(|field| field.label != "Exit code"));
+        assert!(
+            fields
+                .iter()
+                .all(|field| !field.value.contains("Unreported"))
+        );
     }
 }
