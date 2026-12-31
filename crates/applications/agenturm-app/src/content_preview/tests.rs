@@ -753,6 +753,133 @@ fn prompt_history_pages_101_prompts_with_a_timestamp_tie_and_exact_turns() {
 }
 
 #[test]
+fn prompt_page_cursor_window_mismatch_is_stale_and_foreign_pages_never_return_rows() {
+    let mut fixture = PromptFixture::new(FixtureRoot::build().prompts_101());
+    let _ = seed_101_prompts(&mut fixture);
+    let anchor = agenturm_ui::WorkAnchor {
+        source: "harness.pi".into(),
+        session: PI_SESSION.into(),
+        worker: None,
+        turn: None,
+    };
+    let first = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::Prompts(anchor.clone()),
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(first) = first else {
+        panic!("prompt history page");
+    };
+    assert_eq!(
+        first.availability,
+        agenturm_ui::PromptAvailability::Available
+    );
+    assert_eq!(first.entries.len(), 100);
+    let cursor = first.older.clone().expect("101st request cursor");
+    let mut wrong_snapshot = cursor.clone();
+    wrong_snapshot.snapshot_id = 999.into();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(wrong_snapshot),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(stale) = result else {
+        panic!("stale prompt page");
+    };
+    assert!(matches!(
+        &stale.availability,
+        agenturm_ui::PromptAvailability::Stale(reason) if reason.contains("window changed")
+    ));
+    assert!(stale.entries.is_empty());
+
+    let mut wrong_history = cursor.clone();
+    wrong_history.history_identity = "different-history".into();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(wrong_history),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(stale) = result else {
+        panic!("stale prompt page");
+    };
+    assert!(matches!(
+        stale.availability,
+        agenturm_ui::PromptAvailability::Stale(_)
+    ));
+    assert!(stale.entries.is_empty());
+
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(cursor.clone()),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(second) = result else {
+        panic!("second prompt page");
+    };
+    assert_eq!(
+        second.availability,
+        agenturm_ui::PromptAvailability::Available
+    );
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.entries[0].anchor.turn.as_deref(), Some("prompt-000"));
+    assert!(
+        second.entries.iter().all(|entry| first
+            .entries
+            .iter()
+            .all(|row| row.event_id != entry.event_id)),
+        "no request may repeat across pages"
+    );
+    assert!(second.older.is_none());
+
+    // Replacing the pinned source invalidates an in-flight cursor page and
+    // never returns a body or a foreign row.
+    let path = fixture.root.source_root("pi");
+    let bytes = fs::read(&path).unwrap();
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor,
+            before: Some(cursor),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(changed) = result else {
+        panic!("changed prompt page");
+    };
+    assert!(
+        matches!(
+            changed.availability,
+            agenturm_ui::PromptAvailability::Denied(_) | agenturm_ui::PromptAvailability::Stale(_)
+        ),
+        "{:?}",
+        changed.availability
+    );
+    assert!(changed.entries.is_empty());
+}
+
+#[test]
 fn worker_prompt_scopes_filter_both_workers_exactly() {
     let mut fixture = PromptFixture::new(FixtureRoot::build());
     let worker_a_path = fixture.root.root().join("worker-a.jsonl");

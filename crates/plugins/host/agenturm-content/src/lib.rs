@@ -3888,6 +3888,7 @@ mod portable_prompt_proof_tests {
     struct PromptFixture {
         root: FixtureRoot,
         store: Store,
+        cursors: BTreeMap<String, String>,
     }
 
     impl PromptFixture {
@@ -3898,7 +3899,50 @@ mod portable_prompt_proof_tests {
             Self {
                 store: Store::open_collector(&db).unwrap(),
                 root,
+                cursors: BTreeMap::new(),
             }
+        }
+
+        fn commit_foreign(
+            &mut self,
+            source_id: &str,
+            event_id: &str,
+            session_id: &str,
+            turn_id: &str,
+            observed_at_unix_ns: u64,
+        ) {
+            use agenturm_kernel::{
+                Observation, ObservationIdentity, ObservationKind, ObservationStore,
+            };
+            let previous = self.cursors.get(source_id).cloned();
+            let next = format!(
+                "v2:{source_id}:{}:{}:{}:{}:fixture-next",
+                previous.as_deref().unwrap_or("initial"),
+                "d".repeat(64),
+                "e".repeat(64),
+                "f".repeat(64),
+            );
+            let source = ExtensionId::parse(source_id).unwrap();
+            let mut identity = ObservationIdentity::session(session_id);
+            identity.turn_id = Some(turn_id.to_owned());
+            ObservationStore::commit(
+                &mut self.store,
+                source_id,
+                previous.as_deref(),
+                &next,
+                &[Observation {
+                    harness_id: source,
+                    event_id: event_id.to_owned(),
+                    revision: 0,
+                    identity,
+                    observed_at_unix_ns,
+                    kind: ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            self.cursors.insert(source_id.to_owned(), next);
         }
 
         fn resolver(&self) -> impl Fn(&ExtensionId) -> Result<ResolvedSource, String> + '_ {
@@ -4019,6 +4063,8 @@ mod portable_prompt_proof_tests {
                 }],
             )
             .unwrap();
+            self.cursors
+                .insert(entry.source_id.to_owned(), cursor.clone());
             PromptCase {
                 provider: entry.provider,
                 source_id: entry.source_id,
@@ -4080,6 +4126,8 @@ mod portable_prompt_proof_tests {
                 }],
             )
             .unwrap();
+            self.cursors
+                .insert(entry.source_id.to_owned(), cursor.clone());
             PromptCase {
                 provider: "opencode",
                 source_id: entry.source_id,
@@ -4432,6 +4480,229 @@ mod portable_prompt_proof_tests {
         assert!(output.is_empty(), "mutation must not leak private bytes");
         assert!(!error.contains(PI_SENTINEL));
         assert!(error.contains("no longer matches"), "{error}");
+    }
+
+    #[test]
+    fn registered_adapters_fail_closed_on_replaced_sources_and_foreign_event_ids() {
+        for provider in ["codex", "claude", "pi", "opencode", "kiro"] {
+            let mut fixture = PromptFixture::build();
+            let case = fixture.seed(provider);
+            let other_provider = if provider == "pi" { "claude" } else { "pi" };
+            let other = fixture.root.provider(other_provider);
+            fixture.commit_foreign(
+                other.source_id,
+                &case.event_id,
+                other.session_id,
+                &format!("{other_provider}-foreign-turn"),
+                BASE_NS,
+            );
+            let source = ExtensionId::parse(case.source_id).unwrap();
+            let other_source = ExtensionId::parse(other.source_id).unwrap();
+            let reference = {
+                let resolver = fixture.resolver();
+                let references = list_for_worker(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    case.session_id,
+                    case.worker_id,
+                )
+                .unwrap_or_else(|error| panic!("{provider} list failed: {error}"));
+                assert_eq!(references.len(), 1, "{provider}");
+                assert_eq!(references[0].event_id, case.event_id, "{provider}");
+
+                // The same recorded event ID under another provider must never
+                // become readable through that provider.
+                let foreign_list = list_for_worker(
+                    &fixture.store,
+                    &resolver,
+                    &other_source,
+                    other.session_id,
+                    None,
+                );
+                match foreign_list {
+                    Ok(rows) => assert!(
+                        rows.iter().all(|row| row.event_id != case.event_id),
+                        "{provider}: foreign event ID listed under {other_provider}"
+                    ),
+                    Err(error) => assert!(!error.contains(case.prompt), "{provider}: {error}"),
+                }
+                let mut output = Vec::new();
+                let error = reveal_selected_prompt(
+                    &fixture.store,
+                    &resolver,
+                    &other_source,
+                    PromptSelection {
+                        session_id: Some(other.session_id),
+                        worker_id: None,
+                        event_id: &case.event_id,
+                        revision: 0,
+                        snapshot_id: None,
+                        history_identity: None,
+                    },
+                    &mut output,
+                )
+                .unwrap_err();
+                assert!(output.is_empty(), "{provider}");
+                assert!(!error.contains(case.prompt), "{provider}: {error}");
+                references[0].clone()
+            };
+
+            // Replace the source with a new inode carrying identical bytes.
+            if provider == "opencode" {
+                let replaced = fixture.root.variant_replaced_db();
+                fixture.root = replaced;
+            } else {
+                let path = fixture.root.source_root(provider);
+                let bytes = fs::read(&path).unwrap();
+                let replacement = path.with_extension("replaced");
+                fs::write(&replacement, &bytes).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+            }
+            let resolver = fixture.resolver();
+            let list_after = list_for_worker(
+                &fixture.store,
+                &resolver,
+                &source,
+                case.session_id,
+                case.worker_id,
+            );
+            match list_after {
+                Ok(rows) => assert!(
+                    rows.is_empty(),
+                    "{provider}: replaced source still listed {} rows",
+                    rows.len()
+                ),
+                Err(error) => assert!(!error.contains(case.prompt), "{provider}: {error}"),
+            }
+            let mut output = Vec::new();
+            let error = reveal_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                PromptSelection {
+                    session_id: Some(case.session_id),
+                    worker_id: case.worker_id,
+                    event_id: &reference.event_id,
+                    revision: reference.revision,
+                    snapshot_id: reference.snapshot_id,
+                    history_identity: reference.history_identity.as_deref(),
+                },
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(
+                output.is_empty(),
+                "{provider}: replaced source leaked bytes"
+            );
+            assert!(!error.contains(case.prompt), "{provider}: {error}");
+        }
+    }
+
+    #[test]
+    fn changed_source_grant_scope_and_revocation_fail_closed() {
+        let mut fixture = PromptFixture::build();
+        let case = fixture.seed("pi");
+        let source = ExtensionId::parse(case.source_id).unwrap();
+        let registry = ContentProviderRegistry::bundled();
+        let scope_a = {
+            let resolver_a = fixture.resolver();
+            BoundSource::open(&registry, &resolver_a, &source)
+                .unwrap()
+                .scope()
+                .clone()
+        };
+        let grant = fixture.store.grant_content(&scope_a).unwrap();
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_a)
+                .unwrap()
+                .is_some()
+        );
+        fixture
+            .store
+            .verify_content_grant(&scope_a, &grant)
+            .unwrap();
+
+        let scope_b = {
+            let resolver_b = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+                let entry = fixture
+                    .root
+                    .providers()
+                    .into_iter()
+                    .find(|entry| entry.source_id == id.as_str())
+                    .ok_or_else(|| "source is not configured".to_owned())?;
+                Ok(ResolvedSource {
+                    source_id: entry.source_id.into(),
+                    plugin_id: entry.plugin_id.into(),
+                    plugin_host: fixture.root.root().join("plugin-host"),
+                    adapter: fixture.root.root().join("adapter"),
+                    artifact_sha256: Some("b".repeat(64)),
+                    features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                    source_root: fixture.root.source_root(entry.provider),
+                })
+            };
+            BoundSource::open(&registry, &resolver_b, &source)
+                .unwrap()
+                .scope()
+                .clone()
+        };
+        assert_ne!(scope_a, scope_b);
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_b)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            fixture.store.verify_content_grant(&scope_b, &grant),
+            Err(agenturm_store::StoreError::StaleContentGrant)
+        ));
+
+        assert!(
+            fixture
+                .store
+                .revoke_content(&source, scope_a.kind())
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_a)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            fixture.store.verify_content_grant(&scope_a, &grant),
+            Err(agenturm_store::StoreError::StaleContentGrant)
+        ));
+        // Local prompts stay grant-free but still require exact committed bytes;
+        // revoking a source grant does not authorize cached/foreign text.
+        let resolver = fixture.resolver();
+        let mut output = Vec::new();
+        reveal_selected_prompt(
+            &fixture.store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(case.session_id),
+                worker_id: case.worker_id,
+                event_id: &format!("generation-unknown:{}", case.turn_id),
+                revision: 0,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(output.is_empty());
+        assert!(!output_contains(&output, case.prompt));
+    }
+
+    fn output_contains(output: &[u8], prompt: &str) -> bool {
+        String::from_utf8_lossy(output).contains(prompt)
     }
 
     #[test]
