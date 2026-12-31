@@ -284,6 +284,7 @@ pub enum SessionView {
     Metrics,
     Usage,
     Traces,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3654,13 +3655,26 @@ impl Workspace {
     }
 
     fn open_inspector_activity(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        let Some((session, _)) = self.inspector_session() else {
+        self.open_inspector_view(sender, SessionView::Activity);
+    }
+
+    fn open_inspector_changes(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
+        self.open_inspector_view(sender, SessionView::Changes);
+    }
+
+    fn open_inspector_view(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        view: SessionView,
+    ) {
+        let Some(session) = self.selected_session().cloned() else {
             return;
         };
-        self.open(
-            sender,
-            HistorySelection::Session(session.clone(), SessionView::Activity),
-        );
+        if self.pending.is_some() && self.foreground_read.is_none() {
+            return;
+        }
+        self.close_prompts();
+        self.select_session_mode(sender, session, view);
     }
 
     fn open_inspector_usage(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
@@ -3727,6 +3741,7 @@ impl Workspace {
             }
             KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
             KeyCode::Char('u') => self.open_inspector_usage(sender),
+            KeyCode::Char('c') => self.open_inspector_changes(sender),
             KeyCode::Char('K') => self.open_inspector_metrics(sender),
             _ => return false,
         }
@@ -4179,7 +4194,12 @@ impl Workspace {
             && !self.inspect_picker.is_open()
             && inline_prompt_supports_picker
         {
-            self.inspect_picker.open();
+            let in_session = self.inspector_session().is_some()
+                || matches!(
+                    self.history.last().map(|view| &view.selection),
+                    Some(HistorySelection::Session(_, _))
+                );
+            self.inspect_picker.open_for(in_session);
         }
     }
 
@@ -4196,6 +4216,12 @@ impl Workspace {
             }
             navigation::PickerOutcome::Open(destination) => {
                 self.switch_view(sender, destination);
+                false
+            }
+            navigation::PickerOutcome::OpenSession(view) => {
+                if let Some(session) = self.selected_session().cloned() {
+                    self.select_session_mode(sender, session, view);
+                }
                 false
             }
         }
@@ -7113,6 +7139,7 @@ impl Workspace {
                     self.select_session_mode(sender, session, SessionView::Activity);
                 }
             }
+            keymap::id::SESSION_CHANGES => return self.send_key(sender, plain_key('c')),
             keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
             keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
             keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
@@ -8009,6 +8036,9 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
         }
+        HistorySelection::Session(_, SessionView::Changes) => {
+            Some(("Session inspector", "Changes"))
+        }
         HistorySelection::Session(_, SessionView::Permissions) => {
             Some(("Session inspector", "Permissions"))
         }
@@ -8879,6 +8909,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                         SessionView::Metrics => "metrics",
                         SessionView::Usage => "usage",
                         SessionView::Traces => "traces",
+                        SessionView::Changes => "changes",
                         SessionView::Tools => "tools",
                         SessionView::Mcp => unreachable!("MCP has its own scoped heading"),
                     };
@@ -11599,22 +11630,16 @@ mod tests {
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Prompts(Vec::new()))));
         assert!(workspace.prompt_nav.is_some());
         assert!(workspace.work.is_none());
-        // The prompt list is a section and Tab advances to Details without Back.
+        // The prompt list is a section and Tab advances to Changes without Back.
         assert!(!press(&mut workspace, &sender, KeyCode::Tab));
         assert!(workspace.prompt_nav.is_none());
         assert!(
-            matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Details), .. }) if row.session_id == "selected")
+            matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Changes), .. }) if row.session_id == "selected")
         );
-        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
-        for mode in [
-            SessionView::Activity,
-            SessionView::Mcp,
-            SessionView::Tools,
-            SessionView::Permissions,
-            SessionView::Overview,
-        ] {
+        for mode in [SessionView::Activity, SessionView::Usage, SessionView::Overview] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
             assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, selected), ..
@@ -11636,9 +11661,9 @@ mod tests {
                 "Session overview",
             ),
             (
-                SessionView::Details,
-                "app.session-details.1",
-                "Session details",
+                SessionView::Changes,
+                "app.session-changes",
+                "Changes",
             ),
             (SessionView::Activity, "app.session-activity", "Activity"),
         ] {
@@ -11660,7 +11685,7 @@ mod tests {
         let (sender, requests) = mpsc::channel();
         for tab in [
             inspector::Tab::Prompts,
-            inspector::Tab::Details,
+            inspector::Tab::Changes,
             inspector::Tab::Activity,
         ] {
             press(&mut workspace, &sender, KeyCode::Tab);
@@ -11681,8 +11706,8 @@ mod tests {
                     HistorySelection::Session(selected, view) if selected == &row && *view == mode));
                 assert_eq!(
                     workspace.history[0].page.ui.selected_title(),
-                    Some(if mode == SessionView::Details {
-                        "Session details"
+                    Some(if mode == SessionView::Changes {
+                        "Changes"
                     } else {
                         "Activity"
                     })
@@ -11693,7 +11718,7 @@ mod tests {
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Mcp),
+                selection: HistorySelection::Session(_, SessionView::Usage),
                 ..
             })
         ));
@@ -13307,12 +13332,12 @@ mod tests {
             ]))));
 
             let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "Details", click));
+            assert!(mouse_at(&mut workspace, &sender, &screen, "Changes", click));
             assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(row, SessionView::Details), ..
+                selection: HistorySelection::Session(row, SessionView::Changes), ..
             }) if row == target));
             workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
-                "Session details",
+                "Changes",
             ]))));
             let screen = workspace_text(&mut workspace, width, height);
             assert!(mouse_at(
@@ -14459,10 +14484,9 @@ mod tests {
         for expected in [
             "Overview",
             "Prompts",
-            "Details",
-            "Work log",
-            "MCP",
-            "Tools",
+            "Changes",
+            "Activity",
+            "Usage",
             "Codex session",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
@@ -14482,14 +14506,14 @@ mod tests {
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Details),
+                selection: HistorySelection::Session(_, SessionView::Changes),
                 ..
             })
         ));
         workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
-            "Session details",
+            "Changes",
         ]))));
-        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         terminal
             .draw(|frame| draw_workspace(frame, &mut workspace))
             .unwrap();
@@ -14500,15 +14524,13 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Session details value"), "{text}");
+        assert!(text.contains("Changes value"), "{text}");
 
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
             (SessionView::Activity, "Work log"),
-            (SessionView::Mcp, "MCP"),
-            (SessionView::Tools, "Operations"),
-            (SessionView::Permissions, "Permissions"),
+            (SessionView::Usage, "Usage"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));
@@ -15459,7 +15481,7 @@ mod tests {
                             &mut workspace,
                             &sender,
                             &screen,
-                            if action == 4 { "Details" } else { "1 Ag" },
+                            if action == 4 { "Changes" } else { "1 Ag" },
                             event::MouseEventKind::Down(event::MouseButton::Left)
                         ));
                     }

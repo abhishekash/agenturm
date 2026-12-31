@@ -582,6 +582,16 @@ impl Workspace {
         {
             return None;
         }
+        // In a selected session inspector, lowercase `c` opens the Changes
+        // section; Ctrl+C (handled above) and other views keep copy.
+        if key.code == KeyCode::Char('c')
+            && self.history.last().is_some_and(|view| {
+                matches!(&view.selection, HistorySelection::Session(_, session_view)
+                    if inspector::Tab::from_view(*session_view).is_some())
+            })
+        {
+            return None;
+        }
         let document = self.loaded_view()?;
         let text = match document.plain_text() {
             Ok(text) => text,

@@ -1738,6 +1738,16 @@ fn draw_view_bar(
 }
 
 pub(crate) fn render_selected_pane(frame: &mut Frame, model: &UiModel, area: Rect) {
+    render_selected_pane_in(frame, model, area, true);
+}
+
+/// Render the selected pane body without repeating a section title already
+/// shown by the inspector tab strip.
+pub(crate) fn render_selected_pane_untitled(frame: &mut Frame, model: &UiModel, area: Rect) {
+    render_selected_pane_in(frame, model, area, false);
+}
+
+fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_title: bool) {
     let Some(pane) = model.panes.get(model.selected) else {
         frame.render_widget(
             Paragraph::new("No section content is available for this session.")
@@ -1747,7 +1757,15 @@ pub(crate) fn render_selected_pane(frame: &mut Frame, model: &UiModel, area: Rec
         );
         return;
     };
-    let block = panel(pane.title.as_str());
+    let block = if show_title {
+        panel(pane.title.as_str())
+    } else {
+        ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::TOP)
+            .padding(ratatui::widgets::Padding::new(1, 1, 0, 1))
+            .border_style(theme::foreground(theme::palette().border_subtle))
+            .style(surface(theme::palette().surface))
+    };
     let inner = block.inner(area);
     let width = inner.width.max(1);
     let uncached;

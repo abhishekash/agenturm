@@ -616,7 +616,7 @@ fn v2_g02_prompts_isolation() {
     assert!(picker.contains("Operations") && picker.contains("Usage"), "{picker}");
     assert!(!press(&mut workspace, &sender, KeyCode::Tab));
     let tabbed = workspace_text(&mut workspace, 120, 32);
-    assert!(tabbed.contains("› MCP"), "{tabbed}");
+    assert!(tabbed.contains("› Details"), "{tabbed}");
     assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
     assert_eq!(workspace.focus(), keymap::Focus::InspectPicker);
     assert!(

@@ -36,6 +36,7 @@ pub(super) struct SessionPaneIds {
     pub(super) review: Option<ExtensionId>,
     pub(super) usage: Option<ExtensionId>,
     pub(super) permissions: Option<ExtensionId>,
+    pub(super) changes: Option<ExtensionId>,
 }
 
 pub(super) struct WorkspacePaneIds {
@@ -286,15 +287,18 @@ pub(super) fn add_workspace_panes_with_providers(
     let findings = insert_pane(snapshot, "app.workspace-findings", "Findings", findings);
     let usage = insert_pane(snapshot, "app.workspace-usage", "Usage", usage);
     let traces = insert_pane(snapshot, "app.workspace-traces", "Traces", traces);
+    let mut evidence: EvidenceTables = [
+        (activity.clone(), activity_table),
+        (findings.clone(), findings_table),
+        (usage.clone(), usage_table),
+    ]
+    .into();
+    if !trace_table.rows.is_empty() {
+        evidence.insert(traces.clone(), trace_table);
+    }
     WorkspacePaneIds {
         tables: [(mcp.clone(), calls), (operations.clone(), groups)].into(),
-        evidence: [
-            (activity.clone(), activity_table),
-            (findings.clone(), findings_table),
-            (usage.clone(), usage_table),
-            (traces.clone(), trace_table),
-        ]
-        .into(),
+        evidence,
         activity,
         mcp,
         findings,
@@ -395,6 +399,8 @@ pub(super) fn add_session_panes_for_view(
     let mut activity_table = work_log::evidence_table(&session_work_log, true);
     activity_table.spec.empty = "No recorded work for this session on this page.";
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
+    let changes = needs(SessionView::Changes)
+        .then(|| changes_presentation(&evidence, snapshot.history_snapshot_id));
     let usage = needs(SessionView::Usage).then(|| {
         (
             usage_rows(&evidence, ViewScope::Session),
@@ -428,12 +434,19 @@ pub(super) fn add_session_panes_for_view(
         evidence_tables.insert(id.clone(), table);
         id
     });
+    let changes = changes.map(|(rows, table)| {
+        let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
+        evidence_tables.insert(id.clone(), table);
+        id
+    });
     let review = review.map(|rows| insert_pane(snapshot, "app.session-review", "Review", rows));
     if let Some((traces, trace_table)) = traces
         && !traces.is_empty()
     {
         let id = insert_pane(snapshot, "app.session-traces", "Traces", traces);
-        evidence_tables.insert(id, trace_table);
+        if !trace_table.rows.is_empty() {
+            evidence_tables.insert(id, trace_table);
+        }
     }
     SessionPaneIds {
         tables,
@@ -452,7 +465,160 @@ pub(super) fn add_session_panes_for_view(
         usage,
         permissions: permissions
             .map(|rows| insert_pane(snapshot, "app.session-permissions", "Permissions", rows)),
+        changes,
     }
+}
+
+fn changes_presentation(
+    evidence: &[&Observation],
+    snapshot_id: agenturm_kernel::ReadSnapshot,
+) -> (Vec<MetricRow>, EvidenceTable) {
+    use crate::session_evidence::changes::facts::{
+        RecordedFileAction, inventory_observations,
+    };
+    use crate::session_evidence::changes::group::group_changes;
+    use agenturm_ui::changes::list::{
+        ChangeList, ChangeOperation, ChangeRow, ChangeScope, LineDelta,
+    };
+    let inventory = inventory_observations(evidence, Some(snapshot_id));
+    let scopes = group_changes(&inventory);
+    let mut rows = Vec::new();
+    let mut metrics = Vec::new();
+    let operation = |action: RecordedFileAction| match action {
+        RecordedFileAction::Report => ChangeOperation::ReportedEdit,
+        RecordedFileAction::Read => ChangeOperation::Read,
+        RecordedFileAction::Write => ChangeOperation::Write,
+        RecordedFileAction::Edit => ChangeOperation::Edit,
+        RecordedFileAction::Create => ChangeOperation::Create,
+        RecordedFileAction::Delete => ChangeOperation::Delete,
+        RecordedFileAction::Patch => ChangeOperation::Patch,
+        RecordedFileAction::Rename => ChangeOperation::Rename,
+        RecordedFileAction::Move => ChangeOperation::Move,
+        RecordedFileAction::Checkout => ChangeOperation::Checkout,
+        RecordedFileAction::Commit => ChangeOperation::Commit,
+        RecordedFileAction::WorkspaceRevision => ChangeOperation::WorkspaceRevision,
+        RecordedFileAction::Unknown => ChangeOperation::Unknown,
+    };
+    for scope in scopes {
+        let change_scope = ChangeScope {
+            source: scope.scope.source_id.clone().unwrap_or_default(),
+            session: scope.scope.session_id.clone().unwrap_or_default(),
+            worker: scope.scope.worker_id.clone(),
+        };
+        for group in &scope.paths {
+            let attempt = &group.attempts[0];
+            let scope_key = format!(
+                "{}:{}:{}",
+                change_scope.source,
+                change_scope.session,
+                change_scope.worker.as_deref().unwrap_or("main")
+            );
+            let attempts = group
+                .attempts
+                .iter()
+                .map(|fact| {
+                    format!(
+                        "{}:{}",
+                        fact.identity.event_id().unwrap_or("event"),
+                        fact.identity.revision().unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let rename = group
+                .renames
+                .first()
+                .map(|pair| (pair.from.clone(), pair.to.clone()));
+            rows.push(ChangeRow {
+                id: format!("{scope_key}:{}", group.path),
+                scope: change_scope.clone(),
+                path: Some(group.path.clone()),
+                operation: operation(attempt.action),
+                line_delta: None::<LineDelta>,
+                attempts,
+                rename,
+            });
+        }
+        for (index, fact) in scope.activity_without_paths.iter().enumerate() {
+            let scope_key = format!(
+                "{}:{}:{}",
+                change_scope.source,
+                change_scope.session,
+                change_scope.worker.as_deref().unwrap_or("main")
+            );
+            rows.push(ChangeRow {
+                id: format!(
+                    "{scope_key}:activity:{}:{index}",
+                    fact.identity.event_id().unwrap_or("event")
+                ),
+                scope: change_scope.clone(),
+                path: None,
+                operation: operation(fact.action),
+                line_delta: None,
+                attempts: vec![format!(
+                    "{}:{}",
+                    fact.identity.event_id().unwrap_or("event"),
+                    fact.identity.revision().unwrap_or(0)
+                )],
+                rename: None,
+            });
+        }
+    }
+    let list = ChangeList::new(rows);
+    let labels = list.display_labels();
+    let table_rows = list
+        .rows()
+        .iter()
+        .map(|row| {
+            let label = labels
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(|| row.path_label());
+            let mut cells = vec![label, row.operation.label().to_owned()];
+            if let Some(delta) = row.line_delta {
+                cells.push(delta.label());
+            }
+            let details = row
+                .detail_rows()
+                .into_iter()
+                .map(|(label, value)| metric(label, value))
+                .collect();
+            agenturm_ui::EvidenceRow { cells, details }
+        })
+        .collect::<Vec<_>>();
+    if table_rows.is_empty() {
+        metrics.push(metric(
+            "Changes",
+            "No recorded file change evidence for this session",
+        ));
+    } else {
+        for row in list.rows() {
+            let label = labels
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(|| row.path_label());
+            metrics.push(metric(
+                row.operation.label(),
+                format!(
+                    "{label} · {}",
+                    row.scope
+                        .worker
+                        .as_deref()
+                        .filter(|worker| !worker.is_empty())
+                        .map_or_else(
+                            || format!("{} · main agent", row.scope.session),
+                            |worker| format!("{} · worker {worker}", row.scope.session),
+                        )
+                ),
+            ));
+        }
+    }
+    let spec = agenturm_ui::EvidenceSpec {
+        title: "Changes",
+        inspector: "Change detail",
+        columns: &[("Path", 5), ("Operation", 3), ("Lines", 2)],
+        empty: "No recorded file change evidence for this session.",
+    };
+    (metrics, spec.table(table_rows))
 }
 
 fn permission_rows(evidence: &[&Observation], session: &RecordedSession) -> Vec<MetricRow> {
@@ -1631,21 +1797,22 @@ fn trace_presentation_with_providers(
             .spans
             .sort_unstable_by_key(|&(row, span)| (span.started_at_unix_ns, observation_order(row)));
     }
-    groups.sort_unstable_by_key(|(identity, evidence)| {
-        let earliest = evidence
+    // Error traces first, then slowest wall-clock duration, then the stable
+    // BTreeMap identity order (never an ID as a display label).
+    groups.sort_by(|(_, left), (_, right)| {
+        let left_error = left
             .spans
-            .first()
-            .map(|(_, span)| span.started_at_unix_ns)
-            .into_iter()
-            .chain(
-                evidence
-                    .progress
-                    .values()
-                    .map(|(row, _)| row.observed_at_unix_ns),
-            )
-            .min()
-            .unwrap_or_default();
-        (earliest, *identity)
+            .iter()
+            .any(|(_, span)| span.status == agenturm_kernel::TraceStatus::Error);
+        let right_error = right
+            .spans
+            .iter()
+            .any(|(_, span)| span.status == agenturm_kernel::TraceStatus::Error);
+        let left_duration = table::trace_wall_duration_ns(&left.spans).unwrap_or(0);
+        let right_duration = table::trace_wall_duration_ns(&right.spans).unwrap_or(0);
+        right_error
+            .cmp(&left_error)
+            .then_with(|| right_duration.cmp(&left_duration))
     });
 
     let mut rows = Vec::new();
@@ -1662,11 +1829,13 @@ fn trace_presentation_with_providers(
                     .cloned()
                     .unwrap_or_else(|| provider_label(source, None))
             });
-        let (trace_row, operation_targets, references) =
-            table::trace(source, session, _trace, &evidence, owner, &runtime);
-        trace_rows.push(trace_row);
-        trace_targets.push(operation_targets);
-        trace_references.push(references);
+        if !evidence.spans.is_empty() {
+            let (trace_row, operation_targets, references) =
+                table::trace(source, session, _trace, &evidence, owner, &runtime);
+            trace_rows.push(trace_row);
+            trace_targets.push(operation_targets);
+            trace_references.push(references);
+        }
         let label = match scope {
             ViewScope::Workspace | ViewScope::Session => {
                 format!("Trace {} · {runtime}", index + 1)
@@ -1674,10 +1843,7 @@ fn trace_presentation_with_providers(
         };
         rows.push(metric("Trace", label));
         for (row, progress) in evidence.progress.into_values() {
-            let mut value = with_time(row, progress_description(progress));
-            if row.identity.worker_id.is_some() {
-                value.push_str(" · Worker");
-            }
+            let value = with_time(row, progress_description(progress));
             rows.push(metric("Latest progress", value));
         }
         for (row, span) in evidence.spans {
@@ -2250,29 +2416,17 @@ mod tests {
         assert_eq!(rows[0].label, "Trace");
         assert_eq!(rows[1].label, "Latest progress");
         assert!(rows[1].value.contains("new-stage · percent unavailable"));
-        assert!(rows[1].value.ends_with(" · Worker"));
+        assert!(!rows[1].value.contains(" · Worker"));
         assert!(!rows[1].value.contains("worker-one"));
         assert!(rows[2].value.contains("sibling-stage · 0%"));
-        assert!(rows[2].value.ends_with(" · Worker"));
+        assert!(!rows[2].value.contains(" · Worker"));
         assert!(!rows[2].value.contains("worker-two"));
-        for value in rows
-            .iter()
-            .map(|row| row.value.as_str())
-            .chain(table.rows[0].details.iter().map(|row| row.value.as_str()))
-        {
+        for value in rows.iter().map(|row| row.value.as_str()) {
             assert!(!value.contains("harness.codex"), "{value}");
             assert!(!value.contains("otlp.fixture"), "{value}");
         }
-        assert!(
-            table.references[0]
-                .iter()
-                .any(|row| row.label == "Progress target" && row.value == "harness.codex")
-        );
-        assert!(
-            table.references[0]
-                .iter()
-                .any(|row| row.label == "Source" && row.value == "otlp.fixture")
-        );
+        // With no spans there is no execution tree inspector to attach.
+        assert!(table.rows.is_empty());
         let activity = activity_row(&old, ViewScope::Session);
         assert!(activity.value.contains("first-stage · 0%"));
         assert!(!activity.value.contains("harness.codex"));
@@ -2325,7 +2479,10 @@ mod tests {
             None,
         );
         assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].cells, ["ok", "00:00:00Z", "1", "0 / —"]);
+        assert_eq!(
+            table.rows[0].cells,
+            ["ok", "00:00:00Z", "999.999999 ms", "1"]
+        );
         let started = format!("Started {}", timestamp_at(1));
         assert!(
             table.rows[0]
@@ -2353,12 +2510,20 @@ mod tests {
                 .iter()
                 .any(|detail| { detail.label == "Trace" && detail.value == trace_id })
         );
+        let tokens_of = |table: &EvidenceTable| {
+            table.rows[0]
+                .details
+                .iter()
+                .find(|detail| detail.label == "Root tokens in / out")
+                .map(|detail| detail.value.clone())
+                .unwrap()
+        };
         let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace, None);
-        assert_eq!(table.rows[0].cells[3], "Unavailable");
+        assert_eq!(tokens_of(&table), "Unavailable");
         let duplicate = usage(4, Some("root-turn"), 9999);
         let (_, table) =
             trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
-        assert_eq!(table.rows[0].cells[3], "Unavailable");
+        assert_eq!(tokens_of(&table), "Unavailable");
     }
 
     #[test]
@@ -3811,7 +3976,7 @@ mod tests {
 
         let mut empty = Snapshot::default();
         add_session_panes(&mut empty, &recorded_session("harness.codex", "session-a"));
-        assert_eq!(empty.panes.len(), 8);
+        assert_eq!(empty.panes.len(), 9);
         let overview = &pane(&empty, "overview").rows;
         assert!(
             overview
@@ -3875,7 +4040,7 @@ mod tests {
             Coverage::Complete,
         );
         assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
-        assert!(panes.permissions.is_none());
+        assert!(panes.permissions.is_none() && panes.changes.is_none());
         for id in [
             &panes.overview,
             &panes.details,

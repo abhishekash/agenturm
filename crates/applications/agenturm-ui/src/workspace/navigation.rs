@@ -33,7 +33,14 @@ pub(super) enum PickerControl {
     #[default]
     Search,
     Destination(Destination),
+    Session(SessionView),
     Back,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerItem {
+    Destination(Destination),
+    Session(SessionView),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +48,46 @@ pub(super) enum PickerOutcome {
     None,
     Close,
     Open(Destination),
+    OpenSession(SessionView),
     Help,
+}
+
+const SESSION_INSPECT: [(SessionView, &str, &str); 7] = [
+    (
+        SessionView::Details,
+        "Details",
+        "Environment and context for this run",
+    ),
+    (SessionView::Mcp, "MCP", "MCP calls for this run"),
+    (
+        SessionView::Tools,
+        "Operations",
+        "Recorded tool operations for this run",
+    ),
+    (
+        SessionView::Permissions,
+        "Permissions",
+        "Permission timeline for this run",
+    ),
+    (SessionView::Review, "Review", "Review this run"),
+    (
+        SessionView::Metrics,
+        "Metrics",
+        "Metric instruments for this run",
+    ),
+    (
+        SessionView::Traces,
+        "Traces",
+        "Traces linked to this run",
+    ),
+];
+
+fn session_inspect_copy(view: SessionView) -> (&'static str, &'static str) {
+    SESSION_INSPECT
+        .iter()
+        .find(|(candidate, _, _)| *candidate == view)
+        .map(|(_, label, detail)| (*label, *detail))
+        .unwrap_or(("", ""))
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +96,7 @@ pub(super) struct InspectPicker {
     query: String,
     focus: PickerControl,
     selected: usize,
+    session_entries: Vec<SessionView>,
 }
 
 impl InspectPicker {
@@ -57,11 +104,16 @@ impl InspectPicker {
         self.open
     }
 
-    pub(super) fn open(&mut self) {
+    pub(super) fn open_for(&mut self, in_session: bool) {
         self.open = true;
         self.query.clear();
         self.focus = PickerControl::Search;
         self.selected = 0;
+        self.session_entries = if in_session {
+            SESSION_INSPECT.iter().map(|(view, _, _)| *view).collect()
+        } else {
+            Vec::new()
+        };
     }
 
     pub(super) fn close(&mut self) {
@@ -69,29 +121,44 @@ impl InspectPicker {
         self.query.clear();
         self.focus = PickerControl::Search;
         self.selected = 0;
+        self.session_entries.clear();
     }
 
-    fn visible(&self) -> Vec<Destination> {
+    fn visible(&self) -> Vec<PickerItem> {
         let query = self.query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
-        INSPECT_DESTINATIONS
+        let matches = |label: &str, detail: &str| {
+            let haystack = format!("{label} {detail}").to_lowercase();
+            words.iter().all(|word| {
+                haystack
+                    .split_whitespace()
+                    .any(|candidate| fuzzy_subsequence(word, candidate))
+            })
+        };
+        let destinations = INSPECT_DESTINATIONS
             .iter()
             .copied()
             .filter(|destination| {
                 let (label, detail) = inspect_destination_copy(*destination);
-                let haystack = format!("{label} {detail}").to_lowercase();
-                words.iter().all(|word| {
-                    haystack
-                        .split_whitespace()
-                        .any(|candidate| fuzzy_subsequence(word, candidate))
-                })
+                matches(label, detail)
             })
+            .map(PickerItem::Destination);
+        let sessions = self.session_entries.iter().copied().filter(|view| {
+            let (label, detail) = session_inspect_copy(*view);
+            matches(label, detail)
+        });
+        sessions
+            .map(PickerItem::Session)
+            .chain(destinations)
             .collect()
     }
 
     fn controls(&self) -> Vec<PickerControl> {
         let mut controls = vec![PickerControl::Search];
-        controls.extend(self.visible().into_iter().map(PickerControl::Destination));
+        controls.extend(self.visible().into_iter().map(|item| match item {
+            PickerItem::Destination(destination) => PickerControl::Destination(destination),
+            PickerItem::Session(view) => PickerControl::Session(view),
+        }));
         controls.push(PickerControl::Back);
         controls
     }
@@ -99,15 +166,37 @@ impl InspectPicker {
     fn refresh(&mut self) {
         let visible = self.visible();
         self.selected = self.selected.min(visible.len().saturating_sub(1));
-        if let PickerControl::Destination(destination) = self.focus
-            && !visible.contains(&destination)
-        {
-            self.focus = PickerControl::Search;
+        let present = |item: &PickerItem| visible.contains(item);
+        match self.focus {
+            PickerControl::Destination(destination)
+                if !present(&PickerItem::Destination(destination)) =>
+            {
+                self.focus = PickerControl::Search;
+            }
+            PickerControl::Session(view) if !present(&PickerItem::Session(view)) => {
+                self.focus = PickerControl::Search;
+            }
+            _ => {}
         }
         if self.focus == PickerControl::Search {
             // Search has no highlighted destination row, so Enter always
             // activates the first visible match rather than a remembered row.
             self.selected = 0;
+        }
+    }
+
+    fn control_for(item: PickerItem) -> PickerControl {
+        match item {
+            PickerItem::Destination(destination) => PickerControl::Destination(destination),
+            PickerItem::Session(view) => PickerControl::Session(view),
+        }
+    }
+
+    fn item_for(control: PickerControl) -> Option<PickerItem> {
+        match control {
+            PickerControl::Destination(destination) => Some(PickerItem::Destination(destination)),
+            PickerControl::Session(view) => Some(PickerItem::Session(view)),
+            PickerControl::Search | PickerControl::Back => None,
         }
     }
 
@@ -128,17 +217,12 @@ impl InspectPicker {
             (current + controls.len() - 1) % controls.len()
         };
         self.focus = controls[next];
-        match self.focus {
-            PickerControl::Destination(destination) => {
-                if let Some(position) = self.visible().iter().position(|item| *item == destination)
-                {
-                    self.selected = position;
-                }
-            }
-            PickerControl::Search => {
-                self.selected = 0;
-            }
-            PickerControl::Back => {}
+        if let Some(item) = Self::item_for(self.focus)
+            && let Some(position) = self.visible().iter().position(|candidate| *candidate == item)
+        {
+            self.selected = position;
+        } else if self.focus == PickerControl::Search {
+            self.selected = 0;
         }
     }
 
@@ -147,12 +231,8 @@ impl InspectPicker {
         if visible.is_empty() {
             return;
         }
-        let current = match self.focus {
-            PickerControl::Destination(destination) => {
-                visible.iter().position(|item| *item == destination)
-            }
-            PickerControl::Search | PickerControl::Back => None,
-        };
+        let current = Self::item_for(self.focus)
+            .and_then(|item| visible.iter().position(|candidate| *candidate == item));
         let next = match (current, down) {
             (Some(index), true) => (index + 1) % visible.len(),
             (Some(index), false) => (index + visible.len() - 1) % visible.len(),
@@ -160,16 +240,17 @@ impl InspectPicker {
             (None, false) => visible.len() - 1,
         };
         self.selected = next;
-        self.focus = PickerControl::Destination(visible[next]);
+        self.focus = Self::control_for(visible[next]);
     }
 
     fn activate(&mut self) -> PickerOutcome {
-        let destination = match self.focus {
+        let item = match self.focus {
             PickerControl::Back => {
                 self.close();
                 return PickerOutcome::Close;
             }
-            PickerControl::Destination(destination) => Some(destination),
+            PickerControl::Destination(destination) => Some(PickerItem::Destination(destination)),
+            PickerControl::Session(view) => Some(PickerItem::Session(view)),
             PickerControl::Search => {
                 let visible = self.visible();
                 visible
@@ -177,10 +258,14 @@ impl InspectPicker {
                     .copied()
             }
         };
-        match destination {
-            Some(destination) => {
+        match item {
+            Some(PickerItem::Destination(destination)) => {
                 self.close();
                 PickerOutcome::Open(destination)
+            }
+            Some(PickerItem::Session(view)) => {
+                self.close();
+                PickerOutcome::OpenSession(view)
             }
             None => PickerOutcome::None,
         }
@@ -268,12 +353,25 @@ impl InspectPicker {
                 PickerOutcome::Close
             }
             PickerControl::Destination(destination) => {
+                let item = PickerItem::Destination(destination);
                 let visible = self.visible();
-                if let Some(position) = visible.iter().position(|item| *item == destination) {
+                if let Some(position) = visible.iter().position(|candidate| *candidate == item) {
                     self.focus = PickerControl::Destination(destination);
                     self.selected = position;
                     self.close();
                     PickerOutcome::Open(destination)
+                } else {
+                    PickerOutcome::None
+                }
+            }
+            PickerControl::Session(view) => {
+                let item = PickerItem::Session(view);
+                let visible = self.visible();
+                if let Some(position) = visible.iter().position(|candidate| *candidate == item) {
+                    self.focus = PickerControl::Session(view);
+                    self.selected = position;
+                    self.close();
+                    PickerOutcome::OpenSession(view)
                 } else {
                     PickerOutcome::None
                 }
@@ -346,12 +444,23 @@ impl InspectPicker {
                 Rect::new(list.x, list.y, list.width, 1),
             );
         } else {
-            for (y, destination) in (list.y..).zip(visible.iter()) {
+            let rows = usize::from(list.height).max(1);
+            let selected_index = Self::item_for(self.focus)
+                .and_then(|item| visible.iter().position(|candidate| *candidate == item))
+                .unwrap_or(0);
+            let offset = selected_index.saturating_sub(rows.saturating_sub(1));
+            let starting_y = list.y.saturating_sub(u16::try_from(offset).unwrap_or(u16::MAX));
+            let _ = starting_y;
+            for (slot, item) in visible.iter().skip(offset).enumerate() {
+                let y = list.y + u16::try_from(slot).unwrap_or(0);
                 if y >= list.bottom() {
                     break;
                 }
-                let focused = self.focus == PickerControl::Destination(*destination);
-                let (label, detail) = inspect_destination_copy(*destination);
+                let focused = Self::item_for(self.focus) == Some(*item);
+                let (label, detail) = match item {
+                    PickerItem::Destination(destination) => inspect_destination_copy(*destination),
+                    PickerItem::Session(view) => session_inspect_copy(*view),
+                };
                 let marker = if focused { "› " } else { "  " };
                 let row_style = if focused {
                     selection_style()
@@ -380,10 +489,7 @@ impl InspectPicker {
                 ]);
                 let row = Rect::new(list.x, y, list.width, 1);
                 frame.render_widget(Paragraph::new(line).style(row_style), row);
-                pointer.add(
-                    row,
-                    Target::InspectPicker(PickerControl::Destination(*destination)),
-                );
+                pointer.add(row, Target::InspectPicker(Self::control_for(*item)));
             }
         }
 
@@ -644,6 +750,11 @@ impl Workspace {
                         PickerOutcome::None | PickerOutcome::Close => {}
                         PickerOutcome::Open(destination) => {
                             self.switch_view(sender, destination);
+                        }
+                        PickerOutcome::OpenSession(view) => {
+                            if let Some(session) = self.selected_session().cloned() {
+                                self.select_session_mode(sender, session, view);
+                            }
                         }
                         PickerOutcome::Help => self.open_help(),
                     },

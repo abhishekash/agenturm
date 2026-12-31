@@ -24,30 +24,35 @@ pub(super) enum Tab {
     #[default]
     Overview,
     Prompts,
-    Details,
+    Changes,
     Activity,
+    Usage,
+    Details,
     Mcp,
     Tools,
     Permissions,
 }
 
 impl Tab {
-    const ORDER: [Tab; 7] = [
+    /// Everyday primary sections. Specialist sections (Details, MCP, Tools,
+    /// Permissions, metrics, review) remain reachable through Inspect and
+    /// direct keys without taking space in the primary strip.
+    pub(super) const ORDER: [Tab; 5] = [
         Tab::Overview,
         Tab::Prompts,
-        Tab::Details,
+        Tab::Changes,
         Tab::Activity,
-        Tab::Mcp,
-        Tab::Tools,
-        Tab::Permissions,
+        Tab::Usage,
     ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Prompts => "Prompts",
+            Self::Changes => "Changes",
+            Self::Activity => "Activity",
+            Self::Usage => "Usage",
             Self::Details => "Details",
-            Self::Activity => "Work log",
             Self::Mcp => "MCP",
             Self::Tools => "Tools",
             Self::Permissions => "Permissions",
@@ -58,7 +63,9 @@ impl Tab {
         match view {
             SessionView::Overview => Some(Self::Overview),
             SessionView::Details => Some(Self::Details),
+            SessionView::Changes => Some(Self::Changes),
             SessionView::Activity => Some(Self::Activity),
+            SessionView::Usage => Some(Self::Usage),
             SessionView::Mcp => Some(Self::Mcp),
             SessionView::Tools => Some(Self::Tools),
             SessionView::Permissions => Some(Self::Permissions),
@@ -69,12 +76,14 @@ impl Tab {
     pub(super) fn view(self) -> Option<SessionView> {
         match self {
             Self::Overview => Some(SessionView::Overview),
-            Self::Details => Some(SessionView::Details),
+            Self::Prompts => None,
+            Self::Changes => Some(SessionView::Changes),
             Self::Activity => Some(SessionView::Activity),
+            Self::Usage => Some(SessionView::Usage),
+            Self::Details => Some(SessionView::Details),
             Self::Mcp => Some(SessionView::Mcp),
             Self::Tools => Some(SessionView::Tools),
             Self::Permissions => Some(SessionView::Permissions),
-            Self::Prompts => None,
         }
     }
 
@@ -90,7 +99,8 @@ impl Tab {
         let index = Self::ORDER
             .iter()
             .position(|tab| *tab == self)
-            .unwrap_or_default() as isize;
+            .map(|index| index as isize)
+            .unwrap_or(if direction > 0 { -1 } else { 0 });
         let next = (index + direction).rem_euclid(Self::ORDER.len() as isize);
         Self::ORDER[next as usize]
     }
@@ -198,7 +208,7 @@ pub(super) fn draw(
             ))
         }
     } else {
-        crate::render_selected_pane(frame, ui, body);
+        crate::render_selected_pane_untitled(frame, ui, body);
         match tab {
             Tab::Details if page.session_references.is_some() => Some(
                 if page.showing_session_references {
@@ -357,7 +367,7 @@ pub(super) fn draw_tabs(
     let mut line = Vec::new();
     for (tab, compact) in Tab::ORDER
         .into_iter()
-        .zip(["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"])
+        .zip(["Over", "Prompts", "Changes", "Act", "Usage"])
     {
         let label = if full { tab.label() } else { compact };
         let span = crate::components::tab(label, tab == current);
@@ -440,7 +450,7 @@ mod tests {
                 .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
                 .map(|cell| cell.symbol())
                 .collect();
-            let expected = ["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"]
+            let expected = ["Over", "Prompts", "Changes", "Act", "Usage"]
                 [Tab::ORDER.iter().position(|t| *t == tab).unwrap()];
             assert_eq!(label.trim_start_matches('>'), expected);
         }

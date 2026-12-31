@@ -3801,7 +3801,9 @@ fn load_workspace_history_with_sources(
                 let (pane, evidence) =
                     session_evidence::add_session_trace_pane_for_session(&mut snapshot, &session);
                 let mut page = inspector_activity::overview_page(snapshot);
-                page.evidence_tables.insert(pane.clone(), evidence);
+                if !evidence.rows.is_empty() {
+                    page.evidence_tables.insert(pane.clone(), evidence);
+                }
                 page.initial_pane = Some(pane);
                 return Ok(page);
             }
@@ -3948,6 +3950,7 @@ fn load_workspace_history_with_sources(
                 SessionView::Review => panes.review,
                 SessionView::Permissions => panes.permissions,
                 SessionView::Usage => panes.usage,
+                SessionView::Changes => panes.changes,
                 SessionView::Traces => unreachable!("traces have their own projection"),
             };
             Ok(page)

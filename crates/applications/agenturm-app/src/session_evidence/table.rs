@@ -2,7 +2,7 @@ use super::{
     TraceOwnerContext, describe_observation, duration_millis, metric, progress_description,
     timestamp, timestamp_at,
 };
-use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
+use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan, TraceStatus};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
 use std::collections::{BTreeSet, HashMap};
 
@@ -29,10 +29,10 @@ pub(super) const TRACES: EvidenceSpec = EvidenceSpec {
     title: "Traces",
     inspector: "Execution tree",
     columns: &[
-        ("Root result", 3),
+        ("Result", 3),
         ("Started", 5),
+        ("Duration", 3),
         ("Spans", 2),
-        ("Root tok in/out", 4),
     ],
     empty: "No trace evidence on this page.",
 };
@@ -175,6 +175,8 @@ pub(super) fn trace(
             |(input, output)| format!("{} / {}", token_count(input), token_count(output)),
         );
     let count = evidence.spans.len().to_string();
+    let duration_ns = trace_wall_duration_ns(&evidence.spans);
+    let duration = duration_ns.map_or_else(|| "—".into(), duration_millis);
     let runtime = owner
         .and_then(|owner| owner.runtime.as_deref())
         .map(str::trim)
@@ -331,12 +333,28 @@ pub(super) fn trace(
     }
     (
         EvidenceRow {
-            cells: vec![status.into(), clock_at(started_ns), count, tokens],
+            cells: vec![
+                status.into(),
+                clock_at(started_ns),
+                duration,
+                count,
+            ],
             details,
         },
         targets,
         references,
     )
+}
+
+pub(super) fn trace_wall_duration_ns(spans: &[(&Observation, &TraceSpan)]) -> Option<u64> {
+    let first = spans.first()?;
+    let mut start = first.1.started_at_unix_ns;
+    let mut end = first.0.observed_at_unix_ns;
+    for (row, span) in spans.iter().skip(1) {
+        start = start.min(span.started_at_unix_ns);
+        end = end.max(row.observed_at_unix_ns);
+    }
+    Some(end.saturating_sub(start))
 }
 
 fn token_count(value: Option<u64>) -> String {
@@ -366,6 +384,30 @@ fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
         }
     }
 
+    let error_first = |left: &usize, right: &usize| {
+        let left_span = spans[*left].1;
+        let right_span = spans[*right].1;
+        let left_error = left_span.status == TraceStatus::Error;
+        let right_error = right_span.status == TraceStatus::Error;
+        right_error
+            .cmp(&left_error)
+            .then_with(|| {
+                let left_duration = spans[*left]
+                    .0
+                    .observed_at_unix_ns
+                    .saturating_sub(left_span.started_at_unix_ns);
+                let right_duration = spans[*right]
+                    .0
+                    .observed_at_unix_ns
+                    .saturating_sub(right_span.started_at_unix_ns);
+                right_duration.cmp(&left_duration)
+            })
+            .then_with(|| left.cmp(right))
+    };
+    roots.sort_by(error_first);
+    for children in &mut children {
+        children.sort_by(error_first);
+    }
     let mut rows = Vec::with_capacity(spans.len());
     let mut visited = vec![false; spans.len()];
     let mut stack: Vec<_> = roots
