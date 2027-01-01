@@ -421,7 +421,6 @@ pub(super) fn add_session_panes_for_view(
     let mut tables = OperationTables::new();
     let (operations, groups) = operation_rows(&evidence);
     let mut activity_table = work_log::evidence_table(&session_work_log, true);
-    activity_table.spec.empty = "No recorded work for this session on this page.";
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
     let changes = needs(SessionView::Changes)
         .then(|| changes_presentation(&evidence, snapshot.history_snapshot_id));
@@ -3344,7 +3343,7 @@ mod tests {
                 "Shell command",
                 "Opened PR owner/repo#42",
                 "lint · failed",
-                "kiro_error · error",
+                "Reported error",
                 "Edit · 1 added · 2 updated"
             ]
         );
@@ -4044,17 +4043,21 @@ mod tests {
             ..Snapshot::default()
         };
         let panes = add_workspace_panes(&mut snapshot);
-        // Work log: usage, credits and costs produce no rows; the three
-        // tool operations and one diagnostic remain, chronologically.
-        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 4);
+        // Work log: usage, credits and costs produce no rows; the three tool
+        // operations remain and the material-loss diagnostic stays in
+        // Findings with one coverage note.
+        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 3);
         assert!(
             panes.evidence[&panes.activity]
                 .work_log
                 .iter()
-                .all(
-                    |entry| !matches!(entry.action, agenturm_ui::WorkLogAction::Diagnostic)
-                        || entry.label.starts_with("possible_source_gap")
-                )
+                .all(|entry| !matches!(entry.action, agenturm_ui::WorkLogAction::Diagnostic))
+        );
+        assert!(
+            panes.evidence[&panes.activity]
+                .context
+                .iter()
+                .any(|row| row.label == "Coverage")
         );
         assert_eq!(snapshot.panes[&panes.mcp].rows.len(), 2);
         let findings = &snapshot.panes[&panes.findings].rows;

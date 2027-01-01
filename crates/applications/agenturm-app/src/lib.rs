@@ -3919,7 +3919,6 @@ fn load_workspace_history_with_sources(
                     retained.has_more,
                 );
                 let mut work_table = session_evidence::work_log::evidence_table(&work_page, true);
-                work_table.spec.empty = "No recorded work for this session on this page.";
                 if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
                     pane.rows = session_evidence::work_log_rows(&work_page, true);
                 }
