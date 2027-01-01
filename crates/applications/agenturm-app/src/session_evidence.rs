@@ -341,6 +341,29 @@ pub(super) fn add_session_panes_for_view(
         .collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
 
+    // Changes is the measured hot path and uses only its own projection.
+    // Avoid projecting summary, work log, operations and overview panes that
+    // this view neither displays nor places in the shared inspector list.
+    if view == Some(SessionView::Changes) {
+        let (rows, table, targets) = changes_presentation(&evidence, snapshot.history_snapshot_id);
+        let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
+        let evidence_tables = EvidenceTables::from([(id.clone(), table)]);
+        return SessionPaneIds {
+            overview: id.clone(),
+            details: id.clone(),
+            activity: id.clone(),
+            mcp: None,
+            tools: id.clone(),
+            tables: OperationTables::new(),
+            evidence: evidence_tables,
+            review: None,
+            usage: None,
+            permissions: None,
+            changes: Some(id),
+            change_targets: targets,
+        };
+    }
+
     let work =
         summary::project_session_summary(session, &evidence, None, snapshot.observations_truncated);
     let mut details =

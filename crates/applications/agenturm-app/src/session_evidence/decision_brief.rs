@@ -4780,10 +4780,7 @@ mod tests {
         assert_ne!(failed_risk, interrupted_risk);
         assert_ne!(failed_risk, missing_risk);
         assert_ne!(interrupted_risk, missing_risk);
-        assert_eq!(
-            failed.overview().rows.len() <= MAX_BRIEF_OVERVIEW_ROWS,
-            true
-        );
+        assert!(failed.overview().rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
     }
 
     #[test]

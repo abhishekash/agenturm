@@ -3858,11 +3858,27 @@ fn load_workspace_history_with_sources(
                 Some(view),
                 coverage,
             );
+            if view == SessionView::Changes {
+                // Changes uses its own pane only; no shared inspector panes
+                // or session-level overview/detail summaries are displayed.
+                let mut page = inspector_activity::overview_page(snapshot);
+                page.features.continuation = continuation.map(Box::new);
+                page.operation_details = std::mem::take(&mut panes.change_targets);
+                page.evidence_tables = std::mem::take(&mut panes.evidence);
+                page.initial_pane = panes.changes;
+                return Ok(page);
+            }
             session_display::add_context_for_view(
                 &mut snapshot,
                 &panes.overview,
                 &session,
-                view == SessionView::Overview,
+                matches!(
+                    view,
+                    SessionView::Overview
+                        | SessionView::Details
+                        | SessionView::Activity
+                        | SessionView::Tools
+                ),
             );
             let references =
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
