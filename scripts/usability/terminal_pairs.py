@@ -86,7 +86,7 @@ def capture(binary, fixture, arm, mode, cols, rows, output):
                 (":", "Command palette", "palette"), ("\x1b", "command center", None),
                 ("\x1bOQ", "Appearance", "appearance"), ("\x1b", "command center", None),
                 ("?", "Help · Command center", "help"), ("\x1b", "command center", None),
-                ("\r", "Recorded state", "inspector"), ("1", "command center", None),
+                ("\r", "Outstanding risk", "inspector"), ("1", "command center", None),
                 ("P", "Inspect the checkout screenshot", "reader"), ("\x1b", "command center", None),
                 ("b", "Saved tasks", "saved"), ("\x1b[3~", "Confirm deletion", "confirmation"),
                 ("\x1b", "Saved tasks", None),

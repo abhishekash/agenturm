@@ -720,16 +720,16 @@ fn inline_tool_facts(
 }
 
 /// Narrow path validation before a patch part becomes a count/digest fact.
-/// Native paths outside the content-detail path bound are withheld with the
-/// rest of the malformed patch rather than reported as valid targets.
+/// Control-bearing or empty native paths are withheld with the rest of the
+/// malformed patch. Long paths remain countable; content detail truncates
+/// each disclosed path to the shared 512-byte edit-path bound.
 fn valid_patch_paths(raw: &Value) -> bool {
     raw.get("files")
         .and_then(Value::as_array)
         .is_some_and(|files| {
             files.iter().all(|file| {
-                file.as_str().is_some_and(|path| {
-                    !path.is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
-                })
+                file.as_str()
+                    .is_some_and(|path| !path.is_empty() && !path.chars().any(char::is_control))
             })
         })
 }
@@ -2141,12 +2141,13 @@ mod tests {
     }
 
     #[test]
-    fn patch_path_validation_rejects_control_and_oversized_paths() {
+    fn patch_path_validation_rejects_control_paths_and_allows_long_paths() {
         assert!(valid_patch_paths(&json!({"files":["/a","/b"]})));
         assert!(!valid_patch_paths(&json!({"files":["/a\nb"]})));
-        assert!(!valid_patch_paths(
-            &json!({"files":[format!("/{}", "x".repeat(512))]})
+        assert!(valid_patch_paths(
+            &json!({"files":[format!("fixture/{}", "x".repeat(1000))]})
         ));
+        assert!(!valid_patch_paths(&json!({"files":[""]})));
         assert!(!valid_patch_paths(&json!({"files":[123]})));
         assert!(!valid_patch_paths(&json!({})));
     }
