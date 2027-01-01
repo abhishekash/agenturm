@@ -276,3 +276,47 @@ fn opening_a_reply_uses_the_existing_reader_channel_only_when_available() {
     assert_eq!(entry.event_id, "reply-1");
     assert!(workspace.prompt_receiver.is_some());
 }
+
+#[test]
+fn late_reply_body_is_dropped_after_the_exact_selection_changes() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    let (sender, requests) = mpsc::channel();
+    workspace.maybe_request_conversation(&sender);
+    let current = workspace.conversation_generation;
+    let _ = requests.try_recv();
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            current,
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                "Reviewed the checkout retry path.",
+            )),
+        ),
+    );
+    press(&mut workspace, &sender, KeyCode::Char('r'));
+    assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::RevealReply(..)))));
+    // Simulate the body arriving after the exact selection/permission changed.
+    workspace.conversation = None;
+    let (frames, received) = mpsc::channel();
+    let (acknowledgement, _ack) = mpsc::channel();
+    let receiver = PromptReceiver {
+        frames: received,
+        acknowledgement,
+        active: Arc::new(Mutex::new(true)),
+        guarded_active: Arc::new(AtomicBool::new(true)),
+        kind: PromptKind::AgentReply,
+    };
+    frames
+        .send(serde_json::to_vec("LATE_PRIVATE_REPLY_BODY").unwrap())
+        .unwrap();
+    workspace.prompt_receiver = Some(receiver);
+    assert!(workspace.poll_prompt_delivery());
+    assert!(workspace.prompt.is_none());
+    assert!(workspace.message.as_deref().is_some_and(|m| m.contains("Discarded")));
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(!text.contains("LATE_PRIVATE_REPLY_BODY"), "{text}");
+}

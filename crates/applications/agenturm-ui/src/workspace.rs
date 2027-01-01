@@ -1559,6 +1559,7 @@ struct Workspace {
     conversation_key: Option<(WorkAnchor, ReadSnapshot, Option<String>)>,
     conversation_generation: u64,
     conversation_pending: Option<u64>,
+    pending_reply: Option<ReplyEntry>,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1633,6 +1634,7 @@ impl Workspace {
             conversation_key: None,
             conversation_generation: 0,
             conversation_pending: None,
+            pending_reply: None,
             generation: 0,
             pending_generation: None,
         }
@@ -2277,6 +2279,7 @@ impl Workspace {
                     "Could not load the selected history or complete the action",
                 );
                 self.prompt_receiver = None;
+                self.pending_reply = None;
                 if let Some(form) = &mut self.view_io.review_form {
                     form.message = Some(error.clone());
                 }
@@ -2717,6 +2720,7 @@ impl Workspace {
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
+        self.pending_reply = None;
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.clear_conversation_ui();
     }
@@ -2731,6 +2735,7 @@ impl Workspace {
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.conversation = None;
         self.conversation_pending = None;
+        self.pending_reply = None;
         self.clear_conversation_ui();
         self.conversation_key = current.clone();
         let Some((anchor, snapshot_id, history_identity)) = current else {
@@ -2814,6 +2819,7 @@ impl Workspace {
         }
         let (delivery, receiver) = prompt_channel(PromptKind::AgentReply);
         self.prompt_receiver = Some(receiver);
+        self.pending_reply = Some(entry.clone());
         self.request(
             sender,
             WorkspaceRequest::Work(WorkCommand::RevealReply(Box::new(entry), delivery)),
@@ -4282,7 +4288,42 @@ impl Workspace {
         );
     }
 
+    /// Accept one delivered prompt frame only for the exact selected reply
+    /// identity. A late authorized body after selection or permission change
+    /// is dropped without opening the reader or retaining its text.
+    fn poll_prompt_delivery(&mut self) -> bool {
+        let Some(receiver) = &self.prompt_receiver else {
+            return false;
+        };
+        let Ok(bytes) = receiver.frames.try_recv() else {
+            return false;
+        };
+        let receiver = self
+            .prompt_receiver
+            .take()
+            .expect("prompt delivery arrived");
+        if receiver.kind == PromptKind::AgentReply {
+            let current = self.current_reply_entry();
+            if self.pending_reply.as_ref().is_none()
+                || current.as_ref() != self.pending_reply.as_ref()
+            {
+                self.pending_reply = None;
+                self.message =
+                    Some("Discarded a late reply for a previous selection".into());
+                return true;
+            }
+        }
+        if let Ok(text) = serde_json::from_slice::<String>(&bytes) {
+            self.prompt = Some(PromptScreen::new(text, receiver, Instant::now()));
+        } else {
+            self.message = Some("Invalid private content delivery".into());
+            self.pending_reply = None;
+        }
+        true
+    }
+
     fn dismiss_prompt(&mut self) -> bool {
+        self.pending_reply = None;
         let Some(mut prompt) = self.prompt.take() else {
             return false;
         };
@@ -8102,20 +8143,7 @@ fn run_workspace_internal(
                     }
                     dirty |= t.poll();
                 }
-                if let Some(receiver) = &workspace.prompt_receiver
-                    && let Ok(bytes) = receiver.frames.try_recv()
-                {
-                    let receiver = workspace
-                        .prompt_receiver
-                        .take()
-                        .expect("prompt delivery arrived");
-                    if let Ok(text) = serde_json::from_slice::<String>(&bytes) {
-                        workspace.prompt = Some(PromptScreen::new(text, receiver, Instant::now()));
-                    } else {
-                        workspace.message = Some("Invalid private content delivery".into());
-                    }
-                    dirty = true;
-                }
+                dirty |= workspace.poll_prompt_delivery();
                 dirty |= workspace.poll_readers(&mut roster_wake_render_at);
                 let prompt_body_held = prompt_body_wait(
                     prompt_shell_frame,
