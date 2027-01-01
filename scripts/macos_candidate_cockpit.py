@@ -585,10 +585,17 @@ def run_prompts101(cockpit, manifest):
     cockpit.key("\r")
     cockpit.wait(["Overview", "Prompts", "Outstanding risk"])
     cockpit.key("\x1b[C")
-    cockpit.wait(["Requests", "100 loaded"], absent=["101 loaded"])
-    cockpit.key("\x1b[5~")
-    cockpit.wait(["101 loaded"], absent=private)
+    cockpit.wait(
+        ["Requests", "Enter to read this prompt."],
+        absent=["Prompt history", "loaded · oldest"],
+    )
     cockpit.key("\x1b[H")
+    cockpit.wait(["2026-11-20 12:00:01 UTC"], absent=private)
+    cockpit.key("[")
+    cockpit.wait(["2026-11-20 12:00:00 UTC"], absent=private)
+    cockpit.key("\x1b[H")
+    cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
+    cockpit.key("\r")
     cockpit.wait([manifest["oldest"]], absent=private)
     cockpit.key("\x1b")
     cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
@@ -819,7 +826,7 @@ def main():
             run_prompts101(cockpit, manifest)
         finally:
             cockpit.close()
-        print("Verified packaged cockpit 101-prompt pagination: 100 loaded then 101 loaded")
+        print("Verified packaged cockpit 101-prompt pagination: older-page load and oldest request read")
     elif args.command == "local-time":
         for timezone, expected in (
             (args.timezone, 1),
