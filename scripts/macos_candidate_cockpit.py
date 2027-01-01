@@ -609,10 +609,13 @@ def run_prompts101(cockpit, manifest):
     cockpit.key("\x1b")
     screen = cockpit.wait(
         ["Overview", "Prompts", "Action", manifest["title"]],
-        absent=private + [manifest["oldest"]],
+        absent=private + ["Enter to read this prompt."],
     )
     assert manifest["title"] in screen, screen
     assert "Action" in screen, screen
+    # The repaired Overview preserves the earliest assignment, so the oldest
+    # request text may legitimately appear here; the prompt navigator must be
+    # closed and the selected session identity restored.
     cockpit.key("\x1b")
     cockpit.wait(["command center"], absent=[manifest["oldest"]])
     assert_private_absent(cockpit, private, "101-prompt pagination")
