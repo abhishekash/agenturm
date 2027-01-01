@@ -1024,8 +1024,35 @@ def main() -> int:
     }
     for scenario in args.scenarios:
         print(f"[ux32-review] capturing {args.arm} scenario {scenario} ...", flush=True)
-        runner.manifest["scenarios"][scenario] = dispatch[scenario]()
+        entry = dispatch[scenario]()
+        entry["captured_at"] = datetime.now(UTC).isoformat()
+        entry["capture_anchor"] = (
+            runner.manifest["anchor_now"] if now is not None else None
+        )
+        entry["fixture_module_sha256"] = sha256_file(fixture_path)
+        runner.manifest["scenarios"][scenario] = entry
     manifest_path = args.review_root / f"{args.arm}-manifest.json"
+    if manifest_path.exists():
+        try:
+            existing = json.loads(manifest_path.read_text())
+        except Exception:
+            existing = None
+        if isinstance(existing, dict) and existing.get("arm") == args.arm:
+            previous_scenarios = dict(existing.get("scenarios", {}))
+            previous_scenarios.update(runner.manifest["scenarios"])
+            existing["updated_at"] = datetime.now(UTC).isoformat()
+            existing["binary"] = runner.manifest["binary"]
+            existing["fixture_module"] = runner.manifest["fixture_module"]
+            existing["scenarios"] = previous_scenarios
+            existing["last_capture"] = {
+                "completed_at": existing["updated_at"],
+                "scenarios": list(args.scenarios),
+                "anchor_now": runner.manifest["anchor_now"],
+                "fixture_module": runner.manifest["fixture_module"],
+            }
+            if now is not None:
+                existing["anchor_now"] = runner.manifest["anchor_now"]
+            runner.manifest = existing
     manifest_path.write_text(json.dumps(runner.manifest, indent=2, default=str))
     print(f"[ux32-review] wrote {manifest_path}")
     return 0
