@@ -385,7 +385,6 @@ fn saved_agents_open_while_an_older_writer_holds_the_history() {
         ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
-            operation: None,
         },
     ));
     writer
@@ -415,7 +414,7 @@ fn saved_agents_open_while_an_older_writer_holds_the_history() {
     );
     screen.key_until(
         "\r",
-        &["Overview", "Next action"],
+        &["Overview", "Prompts"],
         &["Loading session evidence"],
         12,
     );

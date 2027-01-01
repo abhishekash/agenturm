@@ -65,12 +65,21 @@ def capture(binary, fixture, arm, mode, cols, rows, output):
     def key(value):
         term.feed_child(value.encode())
     def expect(token):
+        def matches(text):
+            return token(text) if callable(token) else token in text
+
         for _ in range(125):
             pump(.04)
-            if token in (term.get_text_format(Vte.Format.TEXT) or ""):
+            text = term.get_text_format(Vte.Format.TEXT) or ""
+            if matches(text):
                 pump(.05)
                 return
-        raise RuntimeError(f"{arm} {mode} {cols}×{rows}: missing {token!r}")
+        label = getattr(token, "__name__", repr(token))
+        raise RuntimeError(f"{arm} {mode} {cols}×{rows}: missing {label}")
+    def inspector_open(text):
+        # Navigation state, not a fixed risk heading: the session inspector
+        # exposes its tabs once opened from the command center.
+        return "Overview" in text and "Prompts" in text and "command center" not in text
     def save(label):
         if CANARY in term.get_text_format(Vte.Format.TEXT):
             raise RuntimeError("private payload canary visible; refusing capture")
@@ -86,7 +95,7 @@ def capture(binary, fixture, arm, mode, cols, rows, output):
                 (":", "Command palette", "palette"), ("\x1b", "command center", None),
                 ("\x1bOQ", "Appearance", "appearance"), ("\x1b", "command center", None),
                 ("?", "Help · Command center", "help"), ("\x1b", "command center", None),
-                ("\r", "Outstanding risk", "inspector"), ("1", "command center", None),
+                ("\r", inspector_open, "inspector"), ("1", "command center", None),
                 ("P", "Inspect the checkout screenshot", "reader"), ("\x1b", "command center", None),
                 ("b", "Saved tasks", "saved"), ("\x1b[3~", "Confirm deletion", "confirmation"),
                 ("\x1b", "Saved tasks", None),
