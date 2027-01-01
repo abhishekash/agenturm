@@ -12,6 +12,7 @@ const FIXTURE: &str = include_str!(concat!(
     "/../../../test-support/fixtures/native_review/opencode-2.2.5.assistant.synthetic.json"
 ));
 const SECRET: &str = "ASSISTANT_FIXTURE_SECRET";
+const HARNESS_TEXT_LIMIT: usize = 16 * 1024;
 const SOURCE_CHANGED: &str =
     "OpenCode assistant reply source changed or no longer matches the committed checkpoint";
 
@@ -300,6 +301,9 @@ fn proves_visible_final_answer_and_excludes_hidden_parts_and_intermediate_progre
     assert_eq!(proved.observed_at_unix_ns, reply.time_ns);
     assert!(proved.final_step);
     assert!(proved.complete);
+    assert!(!proved.truncated);
+    assert_eq!(proved.full_bytes, proved.text.len());
+    assert_eq!(proved.text_limit_bytes, HARNESS_TEXT_LIMIT);
     assert!(proved.admitted_proof.starts_with("oc7:"));
     assert_eq!(proved.admitted_proof.len(), 4 + 64);
     assert!(!proved.text.contains(SECRET));
@@ -531,21 +535,17 @@ fn bounded_sizes_malformed_parts_and_unsupported_schema_fail_closed() {
         .unwrap();
     assert!(prove_one(&path, &cursor, "ses_assistant_fixture", &reply, None).is_err());
 
-    // Oversized visible text exceeds the reply bound.
-    let (_scratch, path) = fixture_db("oversized-text");
-    let (cursor, records) = collect_observations(&path);
-    let reply = assistant_observations(&records, "ses_assistant_fixture")[1].clone();
-    Connection::open(&path)
-        .unwrap()
-        .execute(
-            "UPDATE session_part SET data=?1 WHERE message_id='msg_reply' AND ordinal=1",
-            [json!({"type":"text","text":"x".repeat(17 * 1024)}).to_string()],
-        )
-        .unwrap();
-    let error = prove_one(&path, &cursor, "ses_assistant_fixture", &reply, None)
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("text bound"));
+    // Visible text above the returned excerpt bound is still proved as a
+    // bounded prefix with explicit truncation metadata rather than omitted.
+    let oversized = "x".repeat(17 * 1024);
+    let (_scratch, path, cursor, reply) = standalone_reply("above-excerpt-bound", &[&oversized]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, oversized.len());
+    assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
+    assert_eq!(proved.text_limit_bytes, HARNESS_TEXT_LIMIT);
+    assert_eq!(proved.text, "x".repeat(HARNESS_TEXT_LIMIT));
 
     // Oversized raw part row exceeds the per-row bound.
     let (_scratch, path) = fixture_db("oversized-row");
@@ -753,6 +753,165 @@ fn legacy_inline_content_part_table_and_shadowing_are_bounded() {
         proven.replies.get(&part_table[0].event_id).unwrap().text,
         "First part-table text.\n\nSecond part-table text."
     );
+}
+
+fn standalone_reply(label: &str, parts: &[&str]) -> (Scratch, PathBuf, String, Obs) {
+    let (scratch, path, db) = standalone_db(label, false);
+    insert_session(&db, "ses_long", None);
+    insert_message(
+        &db,
+        "msg_long_user",
+        "ses_long",
+        "user",
+        10,
+        1_794_650_501_000,
+        &json!({"text": "Long request"}),
+    );
+    insert_message(
+        &db,
+        "msg_long_reply",
+        "ses_long",
+        "assistant",
+        20,
+        1_794_650_501_020,
+        &json!({"finish":"stop","content":[]}),
+    );
+    for (index, part) in parts.iter().enumerate() {
+        insert_part(
+            &db,
+            "msg_long_reply",
+            "ses_long",
+            index as i64,
+            "text",
+            1_794_650_501_020,
+            &json!({"type":"text","text":part}),
+        );
+    }
+    insert_message(
+        &db,
+        "msg_long_idle",
+        "ses_long",
+        "idle",
+        30,
+        1_794_650_501_030,
+        &json!({"outcome":"succeeded"}),
+    );
+    drop(db);
+    let (cursor, records) = collect_observations(&path);
+    let observations = assistant_observations(&records, "ses_long");
+    assert_eq!(observations.len(), 1);
+    (scratch, path, cursor, observations[0].clone())
+}
+
+#[test]
+fn long_reply_boundaries_are_exact_and_truncate_only_above_16_kib() {
+    for len in [8 * 1024usize, 16 * 1024] {
+        let original = "a".repeat(len);
+        let (_scratch, path, cursor, reply) =
+            standalone_reply(&format!("bound-{len}"), &[&original]);
+        let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+        let proved = proven.replies.get(&reply.event_id).unwrap();
+        assert!(!proved.truncated, "len {len}");
+        assert_eq!(proved.full_bytes, len);
+        assert_eq!(proved.text, original);
+        assert_eq!(proved.text_limit_bytes, HARNESS_TEXT_LIMIT);
+    }
+
+    // Exactly above the harness excerpt limit: a UTF-8-safe prefix plus exact
+    // full length and a stable admission proof.
+    let mut original = "a".repeat(16_383);
+    original.push('界');
+    assert_eq!(original.len(), 16_386);
+    let (_scratch, path, cursor, reply) = standalone_reply("cut-inside-multibyte", &[&original]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, original.len());
+    assert_eq!(proved.text, "a".repeat(16_383));
+    assert!(original.starts_with(&proved.text));
+    assert!(!proved.text.contains('\u{FFFD}'));
+    let proof = proved.admitted_proof.clone();
+    let again = prove_one(&path, &cursor, "ses_long", &reply, Some(&proof)).unwrap();
+    assert_eq!(
+        again.replies.get(&reply.event_id).unwrap().text,
+        proved.text
+    );
+
+    let cjk = "界".repeat(6_000);
+    let (_scratch, path, cursor, reply) = standalone_reply("cut-cjk", &[&cjk]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, cjk.len());
+    assert_eq!(proved.text.len(), 16_383);
+    assert!(cjk.starts_with(&proved.text));
+    assert!(!proved.text.contains('\u{FFFD}'));
+}
+
+#[test]
+fn reported_9_9_kb_and_18_9_kb_replies_never_vanish() {
+    let tail = "TAIL_CANARY_AFTER_CUT";
+    let text_9_9 = format!("{}{tail}", "b".repeat(10_137 - tail.len()));
+    let (fixture, path, cursor, reply) = standalone_reply("reported-9-9kb", &[&text_9_9]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(!proved.truncated, "9.9 KB fits the 16 KiB harness limit");
+    assert_eq!(proved.full_bytes, text_9_9.len());
+    assert_eq!(proved.text, text_9_9);
+    drop(fixture);
+
+    let text_18_9 = format!("{}{tail}", "c".repeat(19_353 - tail.len()));
+    let (_fixture, path, cursor, reply) = standalone_reply("reported-18-9kb", &[&text_18_9]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, 19_353);
+    assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
+    assert!(text_18_9.starts_with(&proved.text));
+    assert!(!proved.text.contains(tail));
+    assert!(!proved.text.contains('\u{FFFD}'));
+    let proof = proved.admitted_proof.clone();
+
+    // Rewriting only the unseen tail changes the exact proof.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE session_part SET data=?1 WHERE message_id='msg_long_reply' AND ordinal=0",
+            [
+                json!({"type":"text","text":text_18_9.replace(tail, "TAIL_CHANGED_AFTER_CUT")})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+    let rewritten = prove_one(&path, &cursor, "ses_long", &reply, Some(&proof)).unwrap();
+    assert!(rewritten.replies.is_empty());
+}
+
+#[test]
+fn multipart_reply_boundary_and_64_kib_proof_limit_are_explicit() {
+    let first = "a".repeat(10_000);
+    let second = "b".repeat(10_000);
+    let (_scratch, path, cursor, reply) = standalone_reply("multi-part", &[&first, &second]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, 20_002);
+    assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
+    assert!(proved.text.starts_with(&format!("{first}\n\n")));
+    assert!(
+        proved
+            .text
+            .ends_with(&"b".repeat(HARNESS_TEXT_LIMIT - first.len() - 2))
+    );
+
+    let huge_first = "x".repeat(40 * 1024);
+    let huge_second = "y".repeat(40 * 1024);
+    let (_scratch, path, cursor, reply) =
+        standalone_reply("over-proof-limit", &[&huge_first, &huge_second]);
+    let error = prove_one(&path, &cursor, "ses_long", &reply, None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("64 KiB proof limit"), "{error}");
 }
 
 #[test]

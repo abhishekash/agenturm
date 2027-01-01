@@ -3372,6 +3372,62 @@ mod tests {
         assert_eq!(wrap_line("word another", 10), ["word ", "another"]);
     }
 
+    #[test]
+    fn reader_word_wrap_keeps_words_and_unicode_at_eighty_columns() {
+        let prose = format!(
+            "The refund flag stays intact across café e\u{301} 界 👩🏽‍💻 and wrapped prose {} END_MARKER",
+            "segment ".repeat(20)
+        );
+        let wrapped = wrap_line(&prose, 80);
+        assert_eq!(
+            wrapped.concat(),
+            prose,
+            "reader wrap never drops characters"
+        );
+        assert!(
+            wrapped.iter().any(|row| row.contains("flag")),
+            "{wrapped:?}"
+        );
+        assert!(
+            !wrapped
+                .iter()
+                .any(|row| row.trim_end().ends_with("fl") || row.trim_start().starts_with("ag")),
+            "{wrapped:?}"
+        );
+        assert!(!wrapped.concat().contains('\u{FFFD}'));
+        assert!(wrapped.concat().contains('界'));
+        assert!(wrapped.concat().contains('🚀') || wrapped.concat().contains('👩'));
+
+        let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+        let text = format!(
+            "{prose}\n\n```rust\n    let refund_flag = \"café 界\";\n    let long = \"{}\";\n```\n\nFinal paragraph stays separate.",
+            "y".repeat(120)
+        );
+        let screen = PromptScreen::new_agent_reply(text, receiver, Instant::now());
+        let body = screen.body;
+        let lines = body
+            .build(80)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(
+            lines.iter().any(|line| line.trim().is_empty()),
+            "blank paragraph row preserved: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("let refund_flag = \"café 界\";")),
+            "fenced code keeps its line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Final paragraph stays separate."))
+        );
+        assert!(!lines.iter().any(|line| line.contains('\u{FFFD}')));
+    }
+
     fn draw_prompt(terminal: &mut Terminal<TestBackend>, prompt: &mut PromptScreen) -> String {
         let buffer = terminal.draw(|frame| prompt.draw(frame)).unwrap().buffer;
         buffer

@@ -407,16 +407,8 @@ fn overview_rows(
             push("Last action", text);
         }
     }
-    if outcome_state == Some(OutcomeState::Completed)
-        && !leads.iter().any(|lead| {
-            matches!(
-                lead.kind,
-                PriorityKind::PendingInput | PriorityKind::ActiveOperation
-            )
-        })
-    {
-        push("Reported outcome", "Completed".into());
-    }
+    // The completed header already states Completed; do not repeat it as a
+    // redundant "Reported outcome Completed" row.
     let children = declared_child_workers(rows);
     if !children.is_empty() {
         let count = children.len();
@@ -1365,7 +1357,11 @@ mod tests {
             }
             if row.label == "Action" {
                 assert_eq!(index, rows.len() - 1, "Action must remain last: {rows:?}");
-                assert_eq!(row.value, "Enter · Open exact evidence");
+                assert!(
+                    row.value.starts_with("Enter · Open Work log · "),
+                    "Action must name Work log and the target: {rows:?}"
+                );
+                assert!(!row.value.contains("exact evidence"), "{rows:?}");
             }
         }
     }
@@ -1442,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open exact evidence")
+            Some("Enter · Open Work log · request")
         );
         assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
         assert_eq!(action.target.source_id, SOURCE);
@@ -1491,7 +1487,7 @@ mod tests {
             row_value(rows, "Changes"),
             Some("edited file · 1 added (reported)")
         );
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(row_value(rows, "Duration"), Some("10s"));
         assert!(row_value(rows, "Checks").is_none());
         assert!(row_value(rows, "Next action").is_none());
@@ -1544,7 +1540,7 @@ mod tests {
             "Check 'test' passed before a later recorded change; the pass does not cover it."
         );
         assert_eq!(row_value(rows, "Changes"), Some("edited 1 file (reported)"));
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert!(
             rows.iter().all(|row| !row.value.contains("check-failed")
                 && !row.value.contains(TURN)
@@ -1667,10 +1663,10 @@ mod tests {
             row_value(rows, "Changes"),
             Some("edited file · no line counts reported (reported)")
         );
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open exact evidence")
+            Some("Enter · Open Work log · failed operation")
         );
         assert_eq!(action.key, "Enter");
         assert_eq!(action.target.source_id, SOURCE);
@@ -1735,13 +1731,13 @@ mod tests {
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Failed operation");
         assert_eq!(rows[0].value, "Check test failed. Recovery unknown.");
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open exact evidence")
+            Some("Enter · Open Work log · failed operation")
         );
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.label, "Open Work log · failed operation");
         assert_eq!(action.target.source_id, SOURCE);
         assert_eq!(action.target.session_id, SESSION);
         assert_eq!(action.target.worker_id.as_deref(), Some(WORKER));
@@ -1858,7 +1854,7 @@ mod tests {
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(rows[0].value, "Shell command denied. Recovery unknown.");
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             action.locality,
             decision_brief::BriefActionLocality::DeniedLocal
@@ -2066,7 +2062,7 @@ mod tests {
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(row_value(rows, "Last action"), Some("read succeeded"));
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(row_value(rows, "Duration"), Some("29s"));
         assert!(row_value(rows, "Changes").is_none(), "{rows:?}");
         assert!(row_value(rows, "Checks").is_none(), "{rows:?}");
@@ -2116,8 +2112,8 @@ mod tests {
             .expect("request route");
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
-        assert_eq!(row_value(rows, "Request"), Some("Recorded"), "{rows:?}");
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Request").is_none(), "{rows:?}");
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
         assert_eq!(action.target.event_id, "user-request");
         assert_eq!(
@@ -2212,7 +2208,7 @@ mod tests {
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Failed operation");
         assert_eq!(rows[0].value, "cargo clippy failed.");
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert!(row_value(rows, "Checks").is_none());
         assert_eq!(
             action.target.kind,
@@ -2289,7 +2285,7 @@ mod tests {
             row_value(rows, "Changes"),
             Some("edited file · 1 added (reported)")
         );
-        assert_eq!(row_value(rows, "Reported outcome"), Some("Completed"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert!(row_value(rows, "Checks").is_none());
         let plain = rows
             .iter()

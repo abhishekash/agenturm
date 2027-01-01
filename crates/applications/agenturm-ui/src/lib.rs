@@ -126,6 +126,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use std::collections::BTreeMap;
 use std::io;
 use theme::wrap_cells as wrap_display_width;
+use theme::wrap_words as wrap_display_words;
 
 const VERSION_BADGE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MIN_WIDTH: u16 = 38;
@@ -1948,7 +1949,7 @@ fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine>
     let mut push_row = |row: &MetricRow| {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
-        for (index, text) in wrap_display_width(&text, width).into_iter().enumerate() {
+        for (index, text) in wrap_display_words(&text, width).into_iter().enumerate() {
             let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
             output.push(WrappedLine { text, label_end });
         }
@@ -2188,6 +2189,53 @@ mod tests {
     }
 
     #[test]
+    fn overview_rows_wrap_words_at_eighty_columns_and_preserve_unicode() {
+        use ratatui::buffer::CellWidth;
+        let pane = Pane {
+            id: None,
+            title: "Session overview".into(),
+            rows: vec![
+                MetricRow {
+                    label: "Agent reported".into(),
+                    value: "The refund flag stays intact after reviewing café e\u{301} 界 👩🏽‍💻 and the remaining checks completed without any further changes."
+                        .into(),
+                },
+                MetricRow {
+                    label: "You asked".into(),
+                    value: "Check refund handling for duplicate payments".into(),
+                },
+            ],
+        };
+        let lines = pane_lines(&pane, 80, &[]);
+        assert!(
+            lines
+                .iter()
+                .all(|line| usize::from(line.text.as_str().cell_width()) <= 80),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.text.contains("flag")),
+            "flag must stay whole at 80 columns: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.text.trim_end().ends_with("fl")
+                || line.text.trim_start().starts_with("ag")),
+            "{lines:?}"
+        );
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains('\u{FFFD}'), "{joined}");
+        assert!(
+            joined.contains("café") && joined.contains('界') && joined.contains('👩'),
+            "{joined}"
+        );
+        assert!(joined.contains("You asked") && joined.contains("duplicate payments"));
+    }
+
+    #[test]
     fn wrapped_pane_matches_full_paragraph_at_each_width() {
         let mut snapshot = snapshot_with_panes();
         snapshot
@@ -2225,7 +2273,7 @@ mod tests {
                         .iter()
                         .flat_map(|row| {
                             let label = visible_text(&row.label);
-                            wrap_display_width(
+                            wrap_display_words(
                                 &format!("{label}  {}", visible_text(&row.value)),
                                 usize::from(width - 2),
                             )

@@ -6,7 +6,8 @@
 //! disclosure. Registered-provider wiring and grants live outside this module.
 
 use crate::assistant_text::{
-    AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider, ProvenAssistantReply,
+    AssistantReplyBounds, AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider,
+    ProvenAssistantReply, ProvenAssistantReplyWithBounds,
 };
 use agenturm_opencode_harness::{
     AssistantTextEvidence, PromptSourceStamp, prove_assistant_replies,
@@ -45,6 +46,16 @@ impl AssistantTextProvider for OpenCodeAssistantText {
         selection: &AssistantReplySelection<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ProvenAssistantReply, String> {
+        self.prove_reply_with_bounds(source_path, selection, cancel)
+            .map(|proven| proven.reply)
+    }
+
+    fn prove_reply_with_bounds(
+        &self,
+        source_path: &Path,
+        selection: &AssistantReplySelection<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ProvenAssistantReplyWithBounds, String> {
         check_cancel(cancel)?;
         if selection.session_id.is_empty()
             || selection.session_id.len() > 256
@@ -99,18 +110,26 @@ impl AssistantTextProvider for OpenCodeAssistantText {
         } else {
             AssistantReplyFinality::Latest
         };
-        Ok(ProvenAssistantReply {
-            text: reply.text,
-            event_id: reply.event_id,
-            turn_id: reply.turn_id,
-            revision: selection.revision,
-            observed_at_unix_ns: reply.observed_at_unix_ns,
-            finality,
-            source_binding: format!(
-                "{BINDING_PREFIX}{}|{}",
-                reply.admitted_proof,
-                proven.stamp.binding()
-            ),
+        let full_bytes = reply.full_bytes.max(reply.text.len());
+        Ok(ProvenAssistantReplyWithBounds {
+            reply: ProvenAssistantReply {
+                text: reply.text,
+                event_id: reply.event_id,
+                turn_id: reply.turn_id,
+                revision: selection.revision,
+                observed_at_unix_ns: reply.observed_at_unix_ns,
+                finality,
+                source_binding: format!(
+                    "{BINDING_PREFIX}{}|{}",
+                    reply.admitted_proof,
+                    proven.stamp.binding()
+                ),
+            },
+            bounds: AssistantReplyBounds {
+                truncated: reply.truncated,
+                full_bytes,
+                provider_limit_bytes: Some(reply.text_limit_bytes),
+            },
         })
     }
 
@@ -438,6 +457,57 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn provider_bounds_reported_9_9_kb_and_18_9_kb_replies() {
+        let marker = "PROVIDER_TAIL_MARKER";
+        for (label, len, expect_truncated) in [
+            ("provider-9-9kb", 10_137usize, false),
+            ("provider-18-9kb", 19_353usize, true),
+        ] {
+            let scratch = Scratch::new(label);
+            let path = scratch.path();
+            fixture_db_at(&path);
+            let marker_text = format!("{marker}_{len}");
+            let text = format!("{}{marker_text}", "d".repeat(len - marker_text.len()));
+            assert_eq!(text.len(), len);
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE session_part SET data=?1 WHERE message_id='msg_reply' AND ordinal=1",
+                [serde_json::json!({"type":"text","text":text}).to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE session_part SET data=?1 WHERE message_id='msg_reply' AND ordinal=3",
+                [serde_json::json!({"type":"text","text":""}).to_string()],
+            )
+            .unwrap();
+            drop(db);
+            let (cursor, records) = collect_observations(&path);
+            let reply = &assistant_observations(&records, "ses_assistant_fixture")[1];
+            let proved = OpenCodeAssistantText
+                .prove_reply_with_bounds(
+                    &path,
+                    &selection("ses_assistant_fixture", &cursor, reply),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(proved.bounds.truncated, expect_truncated, "{label}");
+            assert_eq!(proved.bounds.full_bytes, len, "{label}");
+            assert_eq!(proved.bounds.provider_limit_bytes, Some(16 * 1024));
+            if expect_truncated {
+                assert_eq!(proved.reply.text.len(), 16 * 1024);
+                assert!(text.starts_with(&proved.reply.text));
+                assert!(!proved.reply.text.contains(marker));
+            } else {
+                assert_eq!(proved.reply.text, text);
+            }
+            assert!(!proved.reply.text.contains('\u{FFFD}'));
+            OpenCodeAssistantText
+                .verify_source(&path, &proved.reply.source_binding)
+                .unwrap();
+        }
     }
 
     #[test]

@@ -43,7 +43,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 mod assistant_text;
 mod opencode_assistant;
 pub use assistant_text::{
-    AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider, ProvenAssistantReply,
+    AssistantReplyBounds, AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider,
+    ProvenAssistantReply, ProvenAssistantReplyWithBounds,
 };
 pub use opencode_assistant::OpenCodeAssistantText;
 const APPROVAL_REQUIRED_SUFFIX: &str = " preview requires approval for the current source";
@@ -54,6 +55,9 @@ const ASSISTANT_SOURCE_CHANGED: &str =
     "Assistant reply source changed or no longer matches its verified binding";
 const ASSISTANT_UNAVAILABLE: &str =
     "The selected assistant reply is unavailable in the current source";
+/// Specific surfaced limitation when a provider cannot prove a reply within
+/// its exact proof byte bound. Carries no private body or identifiers.
+pub const ASSISTANT_TEXT_PROOF_LIMIT: &str = "The selected assistant reply is unavailable: the full reply exceeds the 64 KiB exact proof limit";
 const MAX_ASSISTANT_TEXT_BYTES: usize = 8 * 1024;
 
 /// Whether a content proof error reports the existing source content approval grant is missing.
@@ -165,13 +169,47 @@ pub struct VerifiedAssistantReply {
     revision: u32,
     observed_at_unix_ns: u64,
     finality: AssistantReplyFinality,
+    truncated: bool,
+    full_bytes: usize,
+    excerpt_bytes: usize,
+    content_limit_bytes: usize,
+    provider_limit_bytes: Option<usize>,
     grant_binding: [u8; 32],
     source_fingerprint: [u8; 32],
 }
 
 impl VerifiedAssistantReply {
+    /// Verified reply excerpt text. For a truncated reply the text starts with
+    /// an explicit `[Truncated excerpt: ...]` notice followed by the verified
+    /// prefix, and the complete payload fits the 8 KiB content bound.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether `text()` is incomplete relative to the full visible reply.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Exact UTF-8 byte length of the full visible reply when known.
+    pub fn full_bytes(&self) -> usize {
+        self.full_bytes
+    }
+
+    /// Bytes of the verified reply prefix included in `text()`, excluding the
+    /// truncation notice when one is present.
+    pub fn excerpt_bytes(&self) -> usize {
+        self.excerpt_bytes
+    }
+
+    /// Content-layer byte bound for delivered reply text (8 KiB).
+    pub fn content_limit_bytes(&self) -> usize {
+        self.content_limit_bytes
+    }
+
+    /// Provider-side returned-text byte bound when the provider reported one.
+    pub fn provider_limit_bytes(&self) -> Option<usize> {
+        self.provider_limit_bytes
     }
 
     pub fn session_id(&self) -> &str {
@@ -860,6 +898,117 @@ pub fn bind_assistant_with_registry(
     Ok(bound)
 }
 
+struct BoundedAssistantText {
+    text: String,
+    truncated: bool,
+    full_bytes: usize,
+    excerpt_bytes: usize,
+    provider_limit_bytes: Option<usize>,
+}
+
+fn truncate_to_char_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn kib(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+fn assistant_truncation_notice(
+    shown_bytes: usize,
+    full_bytes: usize,
+    provider_truncated: bool,
+    provider_limit_bytes: Option<usize>,
+) -> String {
+    let shown = kib(shown_bytes);
+    let full = kib(full_bytes);
+    let content_limit = kib(MAX_ASSISTANT_TEXT_BYTES);
+    match (provider_truncated, provider_limit_bytes) {
+        (true, Some(limit)) => format!(
+            "[Truncated excerpt: first {shown} of {full}; full reply exceeds the {} source limit (preview limit {content_limit}). Open Work log for the recorded source record.]",
+            kib(limit)
+        ),
+        (true, None) => format!(
+            "[Truncated excerpt: first {shown} of {full}; full reply exceeds the source proof limit (preview limit {content_limit}). Open Work log for the recorded source record.]"
+        ),
+        (false, Some(limit)) => format!(
+            "[Truncated excerpt: first {shown} of {full}; preview limit {content_limit}, source limit {}. Open Work log for the recorded source record.]",
+            kib(limit)
+        ),
+        (false, None) => format!(
+            "[Truncated excerpt: first {shown} of {full}; preview limit {content_limit}. Open Work log for the recorded source record.]"
+        ),
+    }
+}
+
+/// Keep the delivered verified text within the content byte limit. Complete
+/// replies pass through unchanged; larger replies become a `[Truncated
+/// excerpt: ...]` notice plus a UTF-8-safe verified prefix whose total stays
+/// within the limit. Never drops a response or labels an excerpt complete.
+fn bounded_assistant_text(
+    text: String,
+    bounds: AssistantReplyBounds,
+) -> Result<BoundedAssistantText, String> {
+    let full_bytes = bounds.full_bytes.max(text.len());
+    let provider_truncated = bounds.truncated || full_bytes > text.len();
+    if !provider_truncated && text.len() <= MAX_ASSISTANT_TEXT_BYTES {
+        let len = text.len();
+        return Ok(BoundedAssistantText {
+            text,
+            truncated: false,
+            full_bytes: len,
+            excerpt_bytes: len,
+            provider_limit_bytes: bounds.provider_limit_bytes,
+        });
+    }
+    // Start with room for the notice and tighten only if the exact notice is
+    // longer. The ASCII notice template is fixed and small.
+    let mut prefix =
+        truncate_to_char_boundary(&text, MAX_ASSISTANT_TEXT_BYTES.saturating_sub(220)).to_owned();
+    let mut notice = assistant_truncation_notice(
+        prefix.len(),
+        full_bytes,
+        provider_truncated,
+        bounds.provider_limit_bytes,
+    );
+    for _ in 0..8 {
+        if notice.len() + 2 + prefix.len() <= MAX_ASSISTANT_TEXT_BYTES {
+            break;
+        }
+        let allowed = MAX_ASSISTANT_TEXT_BYTES.saturating_sub(notice.len() + 2);
+        let next = truncate_to_char_boundary(&text, allowed.min(prefix.len())).to_owned();
+        if next.len() == prefix.len() {
+            break;
+        }
+        prefix = next;
+        notice = assistant_truncation_notice(
+            prefix.len(),
+            full_bytes,
+            provider_truncated,
+            bounds.provider_limit_bytes,
+        );
+    }
+    if notice.len() + 2 + prefix.len() > MAX_ASSISTANT_TEXT_BYTES {
+        return Err(ASSISTANT_UNAVAILABLE.into());
+    }
+    let excerpt_bytes = prefix.len();
+    Ok(BoundedAssistantText {
+        text: format!("{notice}\n\n{prefix}"),
+        truncated: true,
+        full_bytes,
+        excerpt_bytes,
+        provider_limit_bytes: bounds.provider_limit_bytes,
+    })
+}
+
 /// Proves and consumes one exact assistant reply under the current assistant
 /// grant. The proof, grant, store evidence and source binding are rechecked
 /// inside the content fence immediately before `consume` sees the body.
@@ -956,32 +1105,36 @@ pub fn with_selected_assistant_reply_with_registry_cancellable<T>(
             };
             let proven = source
                 .provider
-                .prove_reply(&source.bound.source_path, &proof_selection, cancel)
+                .prove_reply_with_bounds(&source.bound.source_path, &proof_selection, cancel)
                 .map_err(|error| {
                     if assistant_text_unsupported(&error) {
                         error
                     } else if error == SOURCE_CHANGED || error.contains("source changed") {
                         ASSISTANT_SOURCE_CHANGED.to_owned()
+                    } else if error.contains("proof limit") {
+                        ASSISTANT_TEXT_PROOF_LIMIT.to_owned()
                     } else {
                         ASSISTANT_UNAVAILABLE.to_owned()
                     }
                 })?;
+            let ProvenAssistantReplyWithBounds { reply, bounds } = proven;
             check_cancel(cancel)?;
-            if proven.event_id != event_id
-                || proven.turn_id != evidence.turn_id
-                || proven.revision != evidence.revision
-                || proven.observed_at_unix_ns != evidence.observed_at_unix_ns
+            if reply.event_id != event_id
+                || reply.turn_id != evidence.turn_id
+                || reply.revision != evidence.revision
+                || reply.observed_at_unix_ns != evidence.observed_at_unix_ns
             {
                 return Err(ASSISTANT_UNAVAILABLE.into());
             }
-            let text = bounded_local_prompt(proven.text.clone(), MAX_ASSISTANT_TEXT_BYTES)
+            let bounded = bounded_assistant_text(reply.text.clone(), bounds)?;
+            let text = bounded_local_prompt(bounded.text, MAX_ASSISTANT_TEXT_BYTES)
                 .map_err(|_| ASSISTANT_UNAVAILABLE.to_owned())?;
             check_cancel(cancel)?;
             let fresh = source.recheck(registry, resolver, source_id)?;
             check_cancel(cancel)?;
             fresh
                 .provider
-                .verify_source(&fresh.bound.source_path, &proven.source_binding)
+                .verify_source(&fresh.bound.source_path, &reply.source_binding)
                 .map_err(|_| ASSISTANT_SOURCE_CHANGED.to_owned())?;
             if !fresh.bound.stamp.matches(&fresh.bound.file) {
                 return Err(ASSISTANT_SOURCE_CHANGED.into());
@@ -998,7 +1151,7 @@ pub fn with_selected_assistant_reply_with_registry_cancellable<T>(
             check_cancel(cancel)?;
             fresh
                 .provider
-                .verify_source(&fresh.bound.source_path, &proven.source_binding)
+                .verify_source(&fresh.bound.source_path, &reply.source_binding)
                 .map_err(|_| ASSISTANT_SOURCE_CHANGED.to_owned())?;
             if !fresh.bound.stamp.matches(&fresh.bound.file) {
                 return Err(ASSISTANT_SOURCE_CHANGED.into());
@@ -1012,7 +1165,12 @@ pub fn with_selected_assistant_reply_with_registry_cancellable<T>(
                 event_id: event_id.to_owned(),
                 revision: evidence.revision,
                 observed_at_unix_ns: evidence.observed_at_unix_ns,
-                finality: proven.finality,
+                finality: reply.finality,
+                truncated: bounded.truncated,
+                full_bytes: bounded.full_bytes,
+                excerpt_bytes: bounded.excerpt_bytes,
+                content_limit_bytes: MAX_ASSISTANT_TEXT_BYTES,
+                provider_limit_bytes: bounded.provider_limit_bytes,
                 grant_binding: grant.binding_fingerprint(),
                 source_fingerprint: fresh.bound.scope.source_fingerprint(),
             };
@@ -6072,6 +6230,16 @@ mod assistant_text_tests {
             selection: &AssistantReplySelection<'_>,
             cancel: Option<&AtomicBool>,
         ) -> Result<ProvenAssistantReply, String> {
+            self.prove_reply_with_bounds(source_path, selection, cancel)
+                .map(|proven| proven.reply)
+        }
+
+        fn prove_reply_with_bounds(
+            &self,
+            source_path: &Path,
+            selection: &AssistantReplySelection<'_>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<ProvenAssistantReplyWithBounds, String> {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
                 return Err("cancelled".into());
             }
@@ -6093,6 +6261,9 @@ mod assistant_text_tests {
                         == Some(selection.event_id)
                 })
                 .ok_or_else(|| "reply is missing".to_owned())?;
+            if let Some(error) = row.get("error").and_then(serde_json::Value::as_str) {
+                return Err(error.to_owned());
+            }
             if row.get("turn_id").and_then(serde_json::Value::as_str) != Some(selection.turn_id)
                 || row.get("revision").and_then(serde_json::Value::as_u64)
                     != Some(u64::from(selection.revision))
@@ -6108,14 +6279,40 @@ mod assistant_text_tests {
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "reply text is missing".to_owned())?
                 .to_owned();
-            Ok(ProvenAssistantReply {
-                text,
-                event_id: selection.event_id.to_owned(),
-                turn_id: selection.turn_id.to_owned(),
-                revision: selection.revision,
-                observed_at_unix_ns: selection.observed_at_unix_ns,
-                finality: AssistantReplyFinality::Complete,
-                source_binding: format!("{:x}", Sha256::digest(&bytes)),
+            let truncated = row
+                .get("truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let full_bytes = row
+                .get("full_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(text.len());
+            let provider_limit_bytes = row
+                .get("provider_limit_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as usize);
+            let finality =
+                if row.get("complete").and_then(serde_json::Value::as_bool) == Some(false) {
+                    AssistantReplyFinality::Latest
+                } else {
+                    AssistantReplyFinality::Complete
+                };
+            Ok(ProvenAssistantReplyWithBounds {
+                reply: ProvenAssistantReply {
+                    text,
+                    event_id: selection.event_id.to_owned(),
+                    turn_id: selection.turn_id.to_owned(),
+                    revision: selection.revision,
+                    observed_at_unix_ns: selection.observed_at_unix_ns,
+                    finality,
+                    source_binding: format!("{:x}", Sha256::digest(&bytes)),
+                },
+                bounds: AssistantReplyBounds {
+                    truncated,
+                    full_bytes,
+                    provider_limit_bytes,
+                },
             })
         }
 
@@ -6226,16 +6423,82 @@ mod assistant_text_tests {
     }
 
     fn assistant_document(text: &str) -> serde_json::Value {
+        assistant_document_with(text, serde_json::json!({}))
+    }
+
+    fn assistant_document_with(text: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut row = serde_json::json!({
+            "event_id": "synthetic:assistant-1",
+            "turn_id": TURN_ID,
+            "revision": 0,
+            "observed_at_unix_ns": 200u64,
+            "text": text,
+        });
+        if let (Some(row), Some(extra)) = (row.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                row.insert(key.clone(), value.clone());
+            }
+        }
         serde_json::json!({
             "cursor": CURSOR,
-            "messages": [{
-                "event_id": "synthetic:assistant-1",
-                "turn_id": TURN_ID,
-                "revision": 0,
-                "observed_at_unix_ns": 200u64,
-                "text": text,
-            }],
+            "messages": [row],
         })
+    }
+
+    fn assistant_fixture(
+        label: &str,
+        source: serde_json::Value,
+    ) -> (Fixture, ContentProviderRegistry, AssistantReference) {
+        let mut fixture = Fixture::new(label, source);
+        fixture.commit_messages(&[
+            ("synthetic:user-1", TURN_ID, "user", "100"),
+            ("synthetic:assistant-1", TURN_ID, "assistant", "200"),
+        ]);
+        let registry = fixture.registry(true);
+        let resolver = fixture.resolver();
+        let scope = bind_assistant_with_registry(&registry, &resolver, &fixture.source)
+            .unwrap()
+            .scope()
+            .clone();
+        fixture.store.grant_content(&scope).unwrap();
+        let references = list_assistant_references_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            SESSION_ID,
+            None,
+        )
+        .unwrap();
+        assert_eq!(references.len(), 1);
+        (fixture, registry, references[0].clone())
+    }
+
+    fn read_reply<T>(
+        fixture: &Fixture,
+        registry: &ContentProviderRegistry,
+        reference: &AssistantReference,
+        cancel: Option<&AtomicBool>,
+        consume: impl FnOnce(&VerifiedAssistantReply) -> T,
+    ) -> Result<T, String> {
+        let resolver = fixture.resolver();
+        with_selected_assistant_reply_with_registry_cancellable(
+            registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            cancel,
+            consume,
+        )
     }
 
     #[test]
@@ -6421,6 +6684,174 @@ mod assistant_text_tests {
         assert!(output.is_empty());
         assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
         assert!(!error.contains("SYNTHETIC_ASSISTANT_CHANGED"), "{error}");
+    }
+
+    #[test]
+    fn assistant_reply_size_boundaries_keep_complete_and_truncate_with_notice() {
+        let cases = [
+            (8 * 1024usize, false, None),
+            (16 * 1024usize, true, Some("16 KiB")),
+            (9_900usize, true, Some("9.7 KiB")),
+            (10_137usize, true, Some("9.9 KiB")),
+            (18_900usize, true, Some("18.5 KiB")),
+            (19_353usize, true, Some("18.9 KiB")),
+        ];
+        for (index, (len, expect_truncated, expect_full_kib)) in cases.into_iter().enumerate() {
+            let tail = format!("TAIL_CANARY_{len}");
+            let original = format!("{}{tail}", "a".repeat(len - tail.len()));
+            assert_eq!(original.len(), len);
+            let (fixture, registry, reference) =
+                assistant_fixture(&format!("bounds-{index}"), assistant_document(&original));
+            let (text, truncated, full_bytes, excerpt_bytes, content_limit, provider_limit) =
+                read_reply(&fixture, &registry, &reference, None, |reply| {
+                    (
+                        reply.text().to_owned(),
+                        reply.truncated(),
+                        reply.full_bytes(),
+                        reply.excerpt_bytes(),
+                        reply.content_limit_bytes(),
+                        reply.provider_limit_bytes(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(content_limit, MAX_ASSISTANT_TEXT_BYTES);
+            assert_eq!(provider_limit, None);
+            assert_eq!(full_bytes, len);
+            assert_eq!(truncated, expect_truncated, "len {len}");
+            assert!(text.len() <= MAX_ASSISTANT_TEXT_BYTES, "len {len}");
+            assert!(
+                !text.contains('\u{FFFD}'),
+                "valid UTF-8 excerpt at len {len}"
+            );
+            if expect_truncated {
+                assert!(text.starts_with("[Truncated excerpt:"), "{text:.120}");
+                assert!(text.contains("Open Work log"), "{text:.180}");
+                assert!(
+                    text.contains(expect_full_kib.unwrap()),
+                    "missing {} in {:.200}",
+                    expect_full_kib.unwrap(),
+                    text
+                );
+                let (_, body) = text.split_once("\n\n").expect("notice separator");
+                assert_eq!(body.len(), excerpt_bytes);
+                assert_eq!(body, &original[..excerpt_bytes]);
+                assert!(!body.contains(&tail), "tail must stay beyond the cut");
+                assert!(
+                    text.len() > excerpt_bytes,
+                    "notice must be part of the verified text"
+                );
+                assert!(
+                    excerpt_bytes < len,
+                    "a truncated reply must not claim complete length"
+                );
+            } else {
+                assert_eq!(text, original);
+                assert_eq!(excerpt_bytes, len);
+                assert!(!text.contains("Truncated excerpt"));
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_reply_unicode_cut_keeps_valid_characters_without_replacement() {
+        let mut original = String::new();
+        while original.len() < 10_000 {
+            original.push_str("界 e\u{301} café 🚀 ");
+        }
+        let marker = "UNICODE_TAIL_CANARY";
+        original.push_str(marker);
+        let (fixture, registry, reference) =
+            assistant_fixture("unicode-cut", assistant_document(&original));
+        let (text, truncated, full_bytes, excerpt_bytes) =
+            read_reply(&fixture, &registry, &reference, None, |reply| {
+                (
+                    reply.text().to_owned(),
+                    reply.truncated(),
+                    reply.full_bytes(),
+                    reply.excerpt_bytes(),
+                )
+            })
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(full_bytes, original.len());
+        assert!(text.len() <= MAX_ASSISTANT_TEXT_BYTES);
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(!text.contains(marker));
+        let (notice, body) = text.split_once("\n\n").expect("notice separator");
+        assert!(notice.starts_with("[Truncated excerpt:"), "{notice}");
+        assert_eq!(body.len(), excerpt_bytes);
+        assert!(
+            original.starts_with(body),
+            "excerpt must be an exact prefix"
+        );
+        assert!(
+            original.is_char_boundary(excerpt_bytes),
+            "cut must stay on a UTF-8 character boundary"
+        );
+        // Combining marks/emoji/CJK remain present in the prefix without any
+        // replacement character introduced by truncation.
+        assert!(body.contains('界') && body.contains("café") && body.contains('🚀'));
+    }
+
+    #[test]
+    fn provider_bounded_prefix_reports_incomplete_source_limit_excerpt() {
+        let full_len = 19_353usize;
+        let prefix = "b".repeat(16 * 1024);
+        let document = assistant_document_with(
+            &prefix,
+            serde_json::json!({
+                "truncated": true,
+                "full_bytes": full_len,
+                "provider_limit_bytes": 16 * 1024,
+            }),
+        );
+        let (fixture, registry, reference) = assistant_fixture("provider-bounded", document);
+        let (text, truncated, full_bytes, excerpt_bytes, provider_limit) =
+            read_reply(&fixture, &registry, &reference, None, |reply| {
+                (
+                    reply.text().to_owned(),
+                    reply.truncated(),
+                    reply.full_bytes(),
+                    reply.excerpt_bytes(),
+                    reply.provider_limit_bytes(),
+                )
+            })
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(full_bytes, full_len);
+        assert_eq!(provider_limit, Some(16 * 1024));
+        assert!(text.len() <= MAX_ASSISTANT_TEXT_BYTES);
+        assert!(text.contains("Truncated excerpt"), "{text:.180}");
+        assert!(text.contains("18.9 KiB"), "{text:.200}");
+        assert!(text.contains("16 KiB source limit"), "{text:.220}");
+        assert!(text.contains("preview limit 8 KiB"), "{text:.240}");
+        assert!(text.contains("Open Work log"), "{text:.260}");
+        let (notice, body) = text.split_once("\n\n").expect("notice separator");
+        assert!(notice.starts_with("[Truncated excerpt:"), "{notice}");
+        assert_eq!(body.len(), excerpt_bytes);
+        assert_eq!(body, &prefix[..excerpt_bytes]);
+        assert!(!text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn assistant_reply_over_proof_limit_surfaces_specific_limit_without_body() {
+        let canary = "PRIVATE_PROOF_LIMIT_TAIL_CANARY_9d2a";
+        let document = assistant_document_with(
+            canary,
+            serde_json::json!({
+                "error": "The selected assistant reply is unavailable: OpenCode assistant reply exceeds its 64 KiB proof limit",
+            }),
+        );
+        let (fixture, registry, reference) = assistant_fixture("proof-limit", document);
+        let error = read_reply(&fixture, &registry, &reference, None, |reply| {
+            reply.text().to_owned()
+        })
+        .unwrap_err();
+        assert_eq!(error, ASSISTANT_TEXT_PROOF_LIMIT);
+        assert!(error.contains("unavailable"), "{error}");
+        assert!(error.contains("64 KiB exact proof limit"), "{error}");
+        assert!(!error.contains(canary), "{error}");
+        assert!(!error.contains("TAIL_CANARY"), "{error}");
     }
 
     #[test]

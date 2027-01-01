@@ -1048,7 +1048,19 @@ pub(crate) struct BriefAction {
 
 impl BriefAction {
     pub(crate) const KEY: &'static str = "Enter";
-    pub(crate) const LABEL: &'static str = "Open exact evidence";
+
+    /// Name the actual destination (Work log) and the exact selected target
+    /// kind instead of generic "Open exact evidence" filler.
+    pub(crate) fn label_for(target: &BriefTarget) -> &'static str {
+        match target.kind {
+            BriefTargetKind::Incident => "Open Work log · failed operation",
+            BriefTargetKind::Request => "Open Work log · request",
+            BriefTargetKind::Operation => "Open Work log · operation",
+            BriefTargetKind::Check => "Open Work log · check",
+            BriefTargetKind::Change => "Open Work log · change",
+            BriefTargetKind::Outcome => "Open Work log · outcome",
+        }
+    }
 
     pub(crate) fn row_value(&self) -> String {
         format!("{} · {}", self.key, self.label)
@@ -1538,37 +1550,22 @@ impl CompletionBrief {
             push_unique_row(&mut rows, &mut seen_values, "Last command", command.clone());
         }
 
-        // Agent-claim row stays separate from observed checks and failures.
-        match outcome_state {
-            Some(OutcomeState::Completed)
-                if !matches!(
-                    lead.kind,
-                    BriefOverviewLeadKind::Waiting | BriefOverviewLeadKind::CurrentWork
-                ) =>
-            {
-                push_unique_row(
-                    &mut rows,
-                    &mut seen_values,
-                    "Reported outcome",
-                    "Completed".to_owned(),
-                );
-            }
-            Some(OutcomeState::Failed | OutcomeState::Interrupted)
-                if lead.kind != BriefOverviewLeadKind::Outcome =>
-            {
-                let label = if outcome_state == Some(OutcomeState::Failed) {
-                    "Failed"
-                } else {
-                    "Interrupted"
-                };
-                push_unique_row(
-                    &mut rows,
-                    &mut seen_values,
-                    "Reported outcome",
-                    label.to_owned(),
-                );
-            }
-            _ => {}
+        // A completed header already states Completed; keep only non-success
+        // reported outcomes so they stay distinct from observed failures.
+        if let Some(OutcomeState::Failed | OutcomeState::Interrupted) = outcome_state
+            && lead.kind != BriefOverviewLeadKind::Outcome
+        {
+            let label = if outcome_state == Some(OutcomeState::Failed) {
+                "Failed"
+            } else {
+                "Interrupted"
+            };
+            push_unique_row(
+                &mut rows,
+                &mut seen_values,
+                "Reported outcome",
+                label.to_owned(),
+            );
         }
 
         if let Some(duration_ns) = self.observed.duration_ns
@@ -1595,23 +1592,9 @@ impl CompletionBrief {
             push_unique_row(&mut rows, &mut seen_values, "Reported usage", value);
         }
 
-        let has_work_row = rows.iter().any(|row| {
-            matches!(
-                row.label.as_str(),
-                "Checks" | "Changes" | "Last action" | "Last command"
-            )
-        });
-        if self.observed.request_fact.is_some()
-            && lead.kind != BriefOverviewLeadKind::Waiting
-            && !has_work_row
-        {
-            push_unique_row(
-                &mut rows,
-                &mut seen_values,
-                "Request",
-                "Recorded".to_owned(),
-            );
-        }
+        // "Request Recorded" is redundant whenever the authorized request is
+        // already visible; the action row and Work log keep the exact route.
+        let _ = &self.observed.request_fact;
         if rows.is_empty() {
             push_unique_row(
                 &mut rows,
@@ -1676,7 +1659,7 @@ impl CompletionBrief {
         (
             Some(BriefAction {
                 key: BriefAction::KEY,
-                label: BriefAction::LABEL,
+                label: BriefAction::label_for(target),
                 lead: lead.kind,
                 target: target.clone(),
                 locality,
@@ -6931,7 +6914,11 @@ mod tests {
         match (&overview.action, overview.rows.last()) {
             (Some(action), Some(last)) => {
                 assert_eq!(last.label, "Action");
-                assert_eq!(last.value, "Enter · Open exact evidence");
+                assert!(
+                    last.value.starts_with("Enter · Open Work log · "),
+                    "{last:?}"
+                );
+                assert!(!last.value.contains("exact evidence"), "{last:?}");
                 assert_eq!(action.key, "Enter");
                 assert_eq!(action.row_value(), last.value);
                 assert!(overview.action_block.is_none());
@@ -6962,12 +6949,12 @@ mod tests {
         assert!(!brief.current_worktree_verified());
         let overview = brief.overview();
         assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
-        assert_eq!(overview_row(&overview, "Reported outcome"), "Completed");
+        assert!(row_missing(&overview, "Reported outcome"));
         assert!(row_missing(&overview, "Next action"));
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("outcome action");
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.label, "Open Work log · outcome");
         assert_eq!(action.locality, BriefActionLocality::LocalMetadata);
         assert_eq!(action.target.kind, BriefTargetKind::Outcome);
         assert_eq!(action.target.event_id, "complete-only");
@@ -6979,7 +6966,7 @@ mod tests {
         );
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · outcome"
         );
     }
 
@@ -7107,7 +7094,7 @@ mod tests {
             overview_row(&overview, "Changes"),
             "edited file · 1 added (reported)"
         );
-        assert_eq!(overview_row(&overview, "Reported outcome"), "Completed");
+        assert!(row_missing(&overview, "Reported outcome"));
         assert_no_checklist_rows(&overview);
         let plain = overview
             .rows
@@ -7133,7 +7120,7 @@ mod tests {
         assert_eq!(action.locality, BriefActionLocality::PrivateLocal);
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · change"
         );
         let references = overview
             .references
@@ -7174,7 +7161,7 @@ mod tests {
         let overview = brief.overview();
         assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
         assert_eq!(overview_row(&overview, "Checks"), "test check passed");
-        assert_eq!(overview_row(&overview, "Reported outcome"), "Completed");
+        assert!(row_missing(&overview, "Reported outcome"));
         assert!(row_missing(&overview, "Next action"));
         let plain = overview
             .rows
@@ -7328,7 +7315,7 @@ mod tests {
             "An earlier operation failed. Recovery unknown."
         );
         assert!(row_missing(&overview, "Next action"));
-        assert_eq!(overview_row(&overview, "Reported outcome"), "Completed");
+        assert!(row_missing(&overview, "Reported outcome"));
         assert_no_checklist_rows(&overview);
         let plain = overview
             .rows
@@ -7515,7 +7502,7 @@ mod tests {
         );
         assert_eq!(
             waiting_row_value(&waiting, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · request"
         );
         assert_no_checklist_rows(&waiting);
 
@@ -7560,7 +7547,7 @@ mod tests {
         );
         assert_eq!(
             waiting_row_value(&current, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · operation"
         );
         assert_no_checklist_rows(&current);
 
@@ -7973,7 +7960,7 @@ mod tests {
         assert!(row_missing(&overview, "Next action"));
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · failed operation"
         );
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("failed operation action");

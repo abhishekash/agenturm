@@ -218,25 +218,7 @@ pub(super) fn draw(
                 }
                 .into(),
             ),
-            Tab::Overview if overview_action_available(ui) || ui.overview_reply_available() => {
-                let mut hint = String::new();
-                if overview_action_available(ui) {
-                    hint.push_str("Enter open exact evidence");
-                }
-                if ui.overview_reply_available() {
-                    if !hint.is_empty() {
-                        hint.push_str(" · ");
-                    }
-                    hint.push_str("r read agent reply");
-                }
-                hint.push_str(
-                    " · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back",
-                );
-                Some(hint)
-            }
-            Tab::Overview => Some(
-                "P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".into(),
-            ),
+            Tab::Overview => Some(overview_content_hint(ui, body)),
             _ => None,
         }
     };
@@ -262,7 +244,15 @@ pub(super) fn draw(
         pages.push_str("l latest · ");
     }
     let keys = format!("{pages}{hints}");
-    footer_lines.push(crate::components::legend(&keys, footer));
+    // Build the styled legend without silently dropping shortcuts on narrow
+    // terminals; the wrapping footer paragraph breaks it at word boundaries
+    // within the three reserved rows.
+    let legend_width = footer
+        .width
+        .max(u16::try_from(keys.chars().count()).unwrap_or(u16::MAX))
+        .max(1);
+    let legend_area = Rect::new(footer.x, footer.y, legend_width, 1);
+    footer_lines.push(crate::components::legend(&keys, legend_area));
     frame.render_widget(
         Paragraph::new(footer_lines).wrap(Wrap { trim: true }),
         footer,
@@ -397,18 +387,76 @@ pub(super) fn draw_tabs(
     frame.render_widget(Paragraph::new(Line::from(line)), area);
 }
 
-/// Footer affordance for the single Overview contextual action. The action key
-/// is advertised only when the Overview projection emitted one exact action
-/// row, so a missing/stale target never shows a dead key.
+/// Actual destination named by the single Overview contextual action row, taken
+/// from the pane itself so a missing/stale target never advertises a dead key.
+fn overview_action_destination(ui: &crate::UiModel) -> Option<&str> {
+    let pane = ui
+        .panes
+        .iter()
+        .find(|pane| pane.title == "Session overview")?;
+    let value = pane
+        .rows
+        .iter()
+        .find(|row| row.label == "Action" && row.value.starts_with("Enter"))?
+        .value
+        .as_str();
+    let rest = value.strip_prefix("Enter")?.trim_start();
+    let rest = rest.strip_prefix('·').unwrap_or(rest).trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Footer affordance for the single Overview contextual action.
 fn overview_action_available(ui: &crate::UiModel) -> bool {
-    ui.panes
+    overview_action_destination(ui).is_some()
+}
+
+/// Whether the Action row is currently inside the visible Overview body. When
+/// it is visible the footer omits its Enter hint so the pane and footer do not
+/// duplicate the same instruction.
+fn overview_action_visible(ui: &crate::UiModel, body: Rect) -> bool {
+    if from_overview_body_metrics(ui, body).is_none() {
+        return false;
+    }
+    let Some(pane) = ui
+        .panes
         .iter()
         .find(|pane| pane.title == "Session overview")
-        .is_some_and(|pane| {
-            pane.rows
-                .iter()
-                .any(|row| row.label == "Action" && row.value.starts_with("Enter"))
-        })
+    else {
+        return false;
+    };
+    let inner_width = body.width.saturating_sub(2).max(1);
+    let inner_height = usize::from(body.height.saturating_sub(2));
+    if inner_height == 0 {
+        return false;
+    }
+    let lines = crate::pane_lines(pane, inner_width, &ui.overview_prefix);
+    let Some(action_line) = lines
+        .iter()
+        .position(|line| line.label_end.is_some() && line.text.starts_with("Action"))
+    else {
+        return false;
+    };
+    action_line >= ui.scroll && action_line < ui.scroll.saturating_add(inner_height)
+}
+
+fn from_overview_body_metrics(ui: &crate::UiModel, body: Rect) -> Option<()> {
+    overview_action_destination(ui)?;
+    (body.width >= 2 && body.height > 2).then_some(())
+}
+
+fn overview_content_hint(ui: &crate::UiModel, body: Rect) -> String {
+    let mut parts = Vec::new();
+    if overview_action_available(ui)
+        && !overview_action_visible(ui, body)
+        && let Some(destination) = overview_action_destination(ui)
+    {
+        parts.push(format!("Enter {destination}"));
+    }
+    if ui.overview_reply_available() {
+        parts.push("r read agent reply".to_owned());
+    }
+    parts.push("P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".to_owned());
+    parts.join(" · ")
 }
 
 fn project_label(session: &RecordedSession) -> String {
@@ -536,10 +584,141 @@ mod tests {
             .rows
             .push(MetricRow {
                 label: "Action".into(),
-                value: "Enter · Open exact evidence".into(),
+                value: "Enter · Open Work log · failed operation".into(),
             });
         let with = crate::UiModel::from_snapshot(snapshot);
         assert!(overview_action_available(&with));
+        assert_eq!(
+            overview_action_destination(&with),
+            Some("Open Work log · failed operation")
+        );
+    }
+
+    #[test]
+    fn overview_footer_omits_duplicate_enter_and_preserves_named_destination_and_hints() {
+        use agenturm_kernel::{ExtensionId, MetricRow, PaneModel, Snapshot};
+        let overview = ExtensionId::parse("app.session-overview").unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.panes.insert(
+            overview,
+            PaneModel {
+                title: "Session overview".into(),
+                rows: vec![
+                    MetricRow {
+                        label: "Failed operation".into(),
+                        value: "cargo test failed".into(),
+                    },
+                    MetricRow {
+                        label: "Action".into(),
+                        value: "Enter · Open Work log · failed operation".into(),
+                    },
+                ],
+            },
+        );
+        let mut model = crate::UiModel::from_snapshot(snapshot);
+        model.set_overview_conversation(Vec::new(), true);
+        // Visible Action row: footer does not repeat the Enter instruction.
+        let visible = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
+        assert!(!visible.contains("Enter "), "{visible}");
+        assert!(!visible.contains("exact evidence"), "{visible}");
+        assert!(visible.contains("r read agent reply"), "{visible}");
+        for expected in [
+            "P prompts",
+            "s work log",
+            "Ctrl+R review",
+            "u usage",
+            "t traces",
+            "Esc back",
+        ] {
+            assert!(visible.contains(expected), "missing {expected}: {visible}");
+        }
+        // Scrolled past the Action row: footer advertises the actual key and
+        // destination from the pane rather than a hardcoded generic phrase.
+        model.scroll = 5;
+        let scrolled = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
+        assert!(
+            scrolled.contains("Enter Open Work log · failed operation"),
+            "{scrolled}"
+        );
+        assert!(scrolled.contains("r read agent reply"), "{scrolled}");
+        assert!(!scrolled.contains("exact evidence"), "{scrolled}");
+        for (width, height) in [(60u16, 18u16), (80, 24), (120, 36)] {
+            let hint = overview_content_hint(&model, Rect::new(0, 0, width, height));
+            assert!(hint.contains("Enter Open Work log · failed operation"));
+            assert!(hint.contains("Esc back"));
+        }
+    }
+
+    #[test]
+    fn overview_inspector_renders_action_destination_without_duplicate_enter_at_review_sizes() {
+        use agenturm_kernel::{ExtensionId, MetricRow};
+        for (width, height) in [(60u16, 18u16), (80, 24), (120, 36)] {
+            let mut row = super::super::tests::session(
+                "harness.opencode.review",
+                "ses-review",
+                "completed",
+                None,
+            );
+            row.task_title = Some("Refund review".into());
+            let mut page = super::super::tests::session_history_page(&["Session overview"]);
+            let overview = ExtensionId::parse("app.session-0").unwrap();
+            page.snapshot.panes.get_mut(&overview).unwrap().rows = vec![
+                MetricRow {
+                    label: "Failed operation".into(),
+                    value: "cargo test failed".into(),
+                },
+                MetricRow {
+                    label: "You asked".into(),
+                    value: "Check refund handling for duplicate payments".into(),
+                },
+                MetricRow {
+                    label: "Agent reported".into(),
+                    value: "The refund flag was fixed after retrying.".into(),
+                },
+                MetricRow {
+                    label: "Action".into(),
+                    value: "Enter · Open Work log · failed operation".into(),
+                },
+            ];
+            let mut view = super::super::HistoryView::new(
+                super::super::HistorySelection::Session(
+                    row.clone(),
+                    super::super::SessionView::Overview,
+                ),
+                page,
+            );
+            view.page.ui.set_overview_conversation(Vec::new(), true);
+            let mut workspace = super::super::Workspace::new();
+            workspace
+                .agents
+                .update(super::super::tests::catalog(vec![row]));
+            workspace.history.push(view);
+            let rendered = super::super::tests::workspace_text(&mut workspace, width, height);
+            assert!(
+                rendered.contains("Open Work log · failed operation"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("exact evidence"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("Enter open"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("r read agent reply"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("s work log"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Refund flag") || rendered.contains("refund flag"),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
     }
 
     #[test]

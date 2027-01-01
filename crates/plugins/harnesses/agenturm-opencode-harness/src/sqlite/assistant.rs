@@ -22,7 +22,13 @@ const ASSISTANT_SOURCE_CHANGED: &str =
 const ASSISTANT_SCHEMA_UNSUPPORTED: &str = "unsupported OpenCode schema for assistant reply proof";
 const MAX_ASSISTANT_EVIDENCE: usize = 64;
 const MAX_ASSISTANT_PARTS: usize = 256;
+/// Maximum bytes returned in one verified reply excerpt. Longer visible
+/// replies are returned as a UTF-8-safe prefix with `truncated = true` and the
+/// exact full byte length, never silently omitted.
 const MAX_ASSISTANT_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum full visible reply accepted for exact proof. A reply above this
+/// bound fails with an explicit proof-limit error instead of disappearing.
+const MAX_ASSISTANT_PROOF_BYTES: usize = 64 * 1024;
 const ASSISTANT_PROOF_PREFIX: &str = "oc7:";
 const ASSISTANT_TEXT_SEPARATOR: &str = "\n\n";
 
@@ -49,6 +55,12 @@ pub struct ProvenAssistantText {
     pub final_step: bool,
     /// A following `idle` boundary with a known outcome closed the turn.
     pub complete: bool,
+    /// `text` is only a verified prefix of the full visible reply.
+    pub truncated: bool,
+    /// Exact UTF-8 byte length of the full visible reply.
+    pub full_bytes: usize,
+    /// Byte bound applied to `text` (16 KiB).
+    pub text_limit_bytes: usize,
     /// Exact `oc7:<sha256>` admission commitment for this reply.
     pub admitted_proof: String,
 }
@@ -73,7 +85,10 @@ struct IdleBoundary {
 }
 
 struct ExtractedText {
+    /// Bounded verified prefix (at most `MAX_ASSISTANT_TEXT_BYTES`).
     text: String,
+    /// Exact byte length of the full visible reply including part separators.
+    full_bytes: usize,
     binding_parts: Vec<String>,
 }
 
@@ -98,26 +113,34 @@ fn visible_part_text(raw: &Value) -> Result<Option<&str>> {
     Ok(Some(text))
 }
 
-fn append_visible_text(
-    target: &mut String,
-    binding_parts: &mut Vec<String>,
-    text: &str,
-    binding: String,
-) -> Result<()> {
-    let separator = usize::from(!target.is_empty()) * ASSISTANT_TEXT_SEPARATOR.len();
-    if target
-        .len()
-        .saturating_add(separator)
-        .saturating_add(text.len())
-        > MAX_ASSISTANT_TEXT_BYTES
-    {
-        return Err(invalid("OpenCode assistant reply exceeds its text bound"));
+fn append_visible_text(extracted: &mut ExtractedText, text: &str, binding: String) -> Result<()> {
+    let separator = usize::from(extracted.full_bytes > 0) * ASSISTANT_TEXT_SEPARATOR.len();
+    let full_bytes = extracted
+        .full_bytes
+        .checked_add(separator)
+        .and_then(|bytes| bytes.checked_add(text.len()))
+        .ok_or_else(|| invalid("OpenCode assistant reply exceeds its 64 KiB proof limit"))?;
+    if full_bytes > MAX_ASSISTANT_PROOF_BYTES {
+        return Err(invalid(
+            "OpenCode assistant reply exceeds its 64 KiB proof limit",
+        ));
     }
-    if !target.is_empty() {
-        target.push_str(ASSISTANT_TEXT_SEPARATOR);
+    if extracted.text.len() < MAX_ASSISTANT_TEXT_BYTES {
+        let remaining = MAX_ASSISTANT_TEXT_BYTES - extracted.text.len();
+        if separator <= remaining {
+            if separator > 0 {
+                extracted.text.push_str(ASSISTANT_TEXT_SEPARATOR);
+            }
+            let room = MAX_ASSISTANT_TEXT_BYTES - extracted.text.len();
+            let mut end = room.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            extracted.text.push_str(&text[..end]);
+        }
     }
-    target.push_str(text);
-    binding_parts.push(binding);
+    extracted.full_bytes = full_bytes;
+    extracted.binding_parts.push(binding);
     Ok(())
 }
 
@@ -144,6 +167,7 @@ fn session_part_visible(
     let mut seen_ordinals = HashSet::new();
     let mut extracted = ExtractedText {
         text: String::new(),
+        full_bytes: 0,
         binding_parts: Vec::new(),
     };
     while let Some(row) = rows.next()? {
@@ -173,8 +197,7 @@ fn session_part_visible(
             continue;
         };
         append_visible_text(
-            &mut extracted.text,
-            &mut extracted.binding_parts,
+            &mut extracted,
             text,
             format!("session_part:{ordinal}:{data}"),
         )?;
@@ -204,6 +227,7 @@ fn native_part_visible(
     let mut present = false;
     let mut extracted = ExtractedText {
         text: String::new(),
+        full_bytes: 0,
         binding_parts: Vec::new(),
     };
     let mut scanned = 0usize;
@@ -227,12 +251,7 @@ fn native_part_visible(
         let Some(text) = visible_part_text(&raw)? else {
             continue;
         };
-        append_visible_text(
-            &mut extracted.text,
-            &mut extracted.binding_parts,
-            text,
-            format!("part:{id}:{data}"),
-        )?;
+        append_visible_text(&mut extracted, text, format!("part:{id}:{data}"))?;
     }
     Ok(present.then_some(extracted))
 }
@@ -240,6 +259,7 @@ fn native_part_visible(
 fn inline_visible_text(message: &Value) -> Result<ExtractedText> {
     let mut extracted = ExtractedText {
         text: String::new(),
+        full_bytes: 0,
         binding_parts: Vec::new(),
     };
     let Some(blocks) = message.get("content").and_then(Value::as_array) else {
@@ -252,12 +272,7 @@ fn inline_visible_text(message: &Value) -> Result<ExtractedText> {
         let Some(text) = visible_part_text(block)? else {
             continue;
         };
-        append_visible_text(
-            &mut extracted.text,
-            &mut extracted.binding_parts,
-            text,
-            format!("inline:{index}:{block}"),
-        )?;
+        append_visible_text(&mut extracted, text, format!("inline:{index}:{block}"))?;
     }
     Ok(extracted)
 }
@@ -389,6 +404,8 @@ fn assistant_reply_digest(
     complete: bool,
     message_raw: &str,
     text: &str,
+    full_bytes: usize,
+    truncated: bool,
     binding_parts: &[String],
 ) -> String {
     let mut hash = Sha256::new();
@@ -405,6 +422,14 @@ fn assistant_reply_digest(
     hash.update((binding_parts.len() as u64).to_be_bytes());
     for value in binding_parts {
         feed_digest(&mut hash, value.as_bytes());
+    }
+    // Keep the historic digest byte-for-byte unchanged for complete replies so
+    // stored admissions remain valid. Truncated replies are a new state and add
+    // their exact full length to the proof.
+    if truncated {
+        hash.update(b"agenturm.opencode-assistant-truncated/1");
+        hash.update((full_bytes as u64).to_be_bytes());
+        hash.update((text.len() as u64).to_be_bytes());
     }
     format!("{:x}", hash.finalize())
 }
@@ -571,6 +596,7 @@ pub fn prove_assistant_replies(
             continue;
         }
         let complete = boundary.as_ref().is_some_and(|boundary| boundary.complete);
+        let truncated = extracted.text.len() < extracted.full_bytes;
         let digest = assistant_reply_digest(
             event_id,
             &turn,
@@ -585,6 +611,8 @@ pub fn prove_assistant_replies(
             complete,
             &message_raw,
             &extracted.text,
+            extracted.full_bytes,
+            truncated,
             &extracted.binding_parts,
         );
         let admitted_proof = format!("{ASSISTANT_PROOF_PREFIX}{digest}");
@@ -602,6 +630,9 @@ pub fn prove_assistant_replies(
                 observed_at_unix_ns: expected.observed_at_unix_ns,
                 final_step: true,
                 complete,
+                truncated,
+                full_bytes: extracted.full_bytes,
+                text_limit_bytes: MAX_ASSISTANT_TEXT_BYTES,
                 admitted_proof,
             },
         );
