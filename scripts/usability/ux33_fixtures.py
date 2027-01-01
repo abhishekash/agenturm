@@ -61,6 +61,18 @@ REPLY_PENDING_1 = "First reply: the retry path was reviewed."
 REQUEST_PENDING_2 = "Second: check timeout handling."
 REPLY_PENDING_2 = "Second reply: timeout now retries once."
 REQUEST_PENDING_3 = "Third: is the settlement ledger updated?"
+REQUEST_UNICODE = "Review how payment messages handle Unicode and long lines."
+REPLY_UNICODE = (
+    "Reviewed the payment message path for 支払い notices.\n\n"
+    "The retry handler now keeps the original Cafe\u0301 encoding, the \U0001f469\u200d\U0001f4bb marker and a deliberately long explanatory line that must wrap cleanly once at narrow widths without losing any words or replacing any Unicode characters.\n\n"
+    "```rust\nlet refund = true;\nlet retry = 1;\n```\n\n"
+    "No files were modified beyond reading the handler."
+)
+REQUEST_LATEST = "Check the unfinished retry path and report what remains."
+REPLY_LATEST = (
+    "I have reviewed the retry path and one timeout branch is still unfinished; "
+    "the next step is to verify the refund flag before completion."
+)
 
 
 def _base(now: datetime | None, *, minutes: int = 6) -> tuple[datetime, datetime]:
@@ -1071,18 +1083,136 @@ def build_unsupported_pi(root, binaries, *, now: datetime | None = None):
     }
 
 
+def build_unicode_reply(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Completed OpenCode review with a long multi-paragraph Unicode reply."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=4)
+    project = _workspace(f, "ux33-unicode-payments")
+    source = "harness.opencode.ux33unicode"
+    session = "ses_ux33unicode"
+    config = _configure_opencode(f, "ux33-unicode", source, f.home / "opencode.db")
+    _single_turn_db(
+        f.home / "opencode.db",
+        base,
+        session,
+        project,
+        "Unicode payment review",
+        request=REQUEST_UNICODE,
+        reply=REPLY_UNICODE,
+        reasoning=CANARY + "-unicode-reasoning",
+        tools=[
+            {
+                "call_id": "call_unicode_read",
+                "name": "read",
+                "path": "/synthetic/not-shown/src/payment_message.rs",
+                "output": CANARY + "-unicode-read-output",
+            }
+        ],
+        outcome="succeeded",
+        finished=True,
+    )
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Unicode payment review",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "unicode-reply",
+            "request": REQUEST_UNICODE,
+            "reply": REPLY_UNICODE,
+            "excluded": [CANARY + "-unicode-reasoning", CANARY + "-unicode-read-output"],
+            "no_checks": True,
+            "no_edits": True,
+            "unicode": True,
+        },
+    )
+    return f, meta
+
+
+def build_latest_reply(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Visible assistant reply with no completion boundary (latest reply)."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=4)
+    project = _workspace(f, "ux33-latest-retry")
+    source = "harness.opencode.ux33latest"
+    session = "ses_ux33latest"
+    config = _configure_opencode(f, "ux33-latest", source, f.home / "opencode.db")
+    _single_turn_db(
+        f.home / "opencode.db",
+        base,
+        session,
+        project,
+        "Unfinished retry check",
+        request=REQUEST_LATEST,
+        reply=REPLY_LATEST,
+        reasoning=CANARY + "-latest-reasoning",
+        tools=[
+            {
+                "call_id": "call_latest_read",
+                "name": "read",
+                "path": "/synthetic/not-shown/src/checkout.rs",
+                "output": CANARY + "-latest-read-output",
+            }
+        ],
+        outcome="succeeded",
+        finished=False,
+    )
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Unfinished retry check",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "latest-reply",
+            "request": REQUEST_LATEST,
+            "reply": REPLY_LATEST,
+            "excluded": [CANARY + "-latest-reasoning", CANARY + "-latest-read-output"],
+            "latest_reply": True,
+        },
+    )
+    return f, meta
+
+
+def build_revoked(root, binaries, *, now: datetime | None = None):
+    f, meta = build_review_no_checks(root, binaries, now=now, grant=True)
+    set_assistant_grant(f, Path(meta["config"]), meta["source"], enable=False)
+    meta["assistant_grant"] = False
+    meta["expected"] = {**meta["expected"], "revoked": True}
+    return f, meta
+
+
+def build_unauthorized(root, binaries, *, now: datetime | None = None):
+    f, meta = build_review_no_checks(root, binaries, now=now, grant=False)
+    meta["expected"] = {**meta["expected"], "unauthorized": True}
+    return f, meta
+
+
+def _build_interrupted(root, binaries, *, now=None, grant=True):
+    return build_failure_interruption(
+        root, binaries, now=now, grant=grant, outcome="interrupted"
+    )
+
+
 BUILDERS = {
     "review-no-checks": build_review_no_checks,
     "implementation": build_implementation,
     "research": build_research,
     "failure": build_failure_interruption,
-    "interrupted": lambda root, binaries, *, now=None: build_failure_interruption(
-        root, binaries, now=now, outcome="interrupted"
-    ),
+    "interrupted": _build_interrupted,
     "contradiction": build_contradiction,
     "delegation": build_delegation,
     "pending-third": build_pending_third,
     "unsupported": build_unsupported_pi,
+    "unicode-reply": build_unicode_reply,
+    "latest-reply": build_latest_reply,
+    "revoked": build_revoked,
+    "unauthorized": build_unauthorized,
 }
 
 
