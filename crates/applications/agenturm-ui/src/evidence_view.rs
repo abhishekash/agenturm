@@ -175,6 +175,12 @@ impl EvidenceTable {
     /// filter matching and selected-row copy/export.
     pub(crate) fn reference_rows(&self, selected: usize) -> Vec<MetricRow> {
         let mut lines = Vec::new();
+        // Target-derived references attached during exact local navigation
+        // lead so the requested turn/occurrence remains visible in compact
+        // layouts; the exact row references follow unchanged.
+        if let Some(references) = self.references.get(selected) {
+            lines.extend(references.iter().cloned());
+        }
         if let Some(entry) = self.work_log.get(selected) {
             lines.extend(entry.reference_lines().into_iter().map(|line| {
                 let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
@@ -183,9 +189,6 @@ impl EvidenceTable {
                     value: value.to_owned(),
                 }
             }));
-        }
-        if let Some(references) = self.references.get(selected) {
-            lines.extend(references.iter().cloned());
         }
         lines
     }
