@@ -218,10 +218,22 @@ pub(super) fn draw(
                 }
                 .into(),
             ),
-            Tab::Overview if overview_action_available(ui) => Some(
-                "Enter open exact evidence · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back"
-                    .into(),
-            ),
+            Tab::Overview if overview_action_available(ui) || ui.overview_reply_available() => {
+                let mut hint = String::new();
+                if overview_action_available(ui) {
+                    hint.push_str("Enter open exact evidence");
+                }
+                if ui.overview_reply_available() {
+                    if !hint.is_empty() {
+                        hint.push_str(" · ");
+                    }
+                    hint.push_str("r read agent reply");
+                }
+                hint.push_str(
+                    " · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back",
+                );
+                Some(hint)
+            }
             Tab::Overview => Some(
                 "P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".into(),
             ),

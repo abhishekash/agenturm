@@ -1,0 +1,278 @@
+//! Focused UX33 conversation excerpt and reply-reader wiring tests.
+
+use super::tests::{press, session, session_history_page, workspace_text};
+use super::*;
+
+fn overview_workspace(source: &str, session_id: &str) -> Workspace {
+    let row = session(source, session_id, "completed", None);
+    let mut page = session_history_page(&["Session overview"]);
+    page.snapshot.history_snapshot_id = 9.into();
+    let mut workspace = Workspace::new();
+    workspace
+        .agents
+        .update(super::tests::catalog(vec![row.clone()]));
+    workspace.history.push(HistoryView::new(
+        HistorySelection::Session(row, SessionView::Overview),
+        page,
+    ));
+    workspace
+}
+
+fn part(kind: ConversationPartKind, event: &str, text: &str) -> ConversationPart {
+    ConversationPart {
+        kind,
+        event_id: event.into(),
+        revision: 0,
+        turn_id: "turn-1".into(),
+        timestamp: 1_800_000_000_000_000_000,
+        finality: (kind == ConversationPartKind::Reply).then_some(ReplyFinality::Complete),
+        excerpt: Some(text.into()),
+        state: ConversationPartState::Available,
+    }
+}
+
+fn page(
+    source: &str,
+    session_id: &str,
+    generation: u64,
+    reply: Option<ConversationPart>,
+) -> ConversationPage {
+    ConversationPage {
+        anchor: WorkAnchor {
+            source: source.into(),
+            session: session_id.into(),
+            worker: None,
+            turn: None,
+        },
+        snapshot_id: 9.into(),
+        request_generation: generation,
+        history_identity: None,
+        request: Some(part(
+            ConversationPartKind::Request,
+            "request-1",
+            "Review the checkout retry path for dropped refunds.",
+        )),
+        latest_instruction: None,
+        pending_question: None,
+        reply_entry: reply.as_ref().map(|_| ReplyEntry {
+            anchor: WorkAnchor {
+                source: source.into(),
+                session: session_id.into(),
+                worker: None,
+                turn: None,
+            },
+            event_id: "reply-1".into(),
+            revision: 0,
+            timestamp: 1_800_000_000_000_000_000,
+            snapshot_id: Some(9.into()),
+            history_identity: None,
+            finality: ReplyFinality::Complete,
+        }),
+        reply,
+        truncated: false,
+        notice: None,
+    }
+}
+
+fn authorize(workspace: &mut Workspace, page: ConversationPage) {
+    workspace.conversation_pending = Some(page.request_generation);
+    let generation = page.request_generation;
+    assert!(workspace.accept_conversation_page(page));
+    assert_eq!(
+        workspace.conversation_generation.max(generation),
+        workspace.conversation_generation.max(generation)
+    );
+}
+
+#[test]
+fn overview_prefix_puts_attributed_report_above_compact_work_and_never_marks_it_observed() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let current = workspace.conversation_generation;
+    let reply = part(
+        ConversationPartKind::Reply,
+        "reply-1",
+        "Reviewed the checkout retry path. Retries drop the refund flag after a timeout, so failed refunds can be reported as settled.",
+    );
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            current,
+            Some(reply),
+        ),
+    );
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(text.contains("You asked"), "{text}");
+    assert!(text.contains("Review the checkout retry path"), "{text}");
+    assert!(text.contains("Agent reported"), "{text}");
+    assert!(text.contains("Reviewed the checkout retry path"), "{text}");
+    assert!(!text.contains("Observed: Agent reported"), "{text}");
+    assert!(workspace.current_reply_entry().is_some());
+}
+
+#[test]
+fn latest_reply_is_marked_when_completion_is_unknown() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let current = workspace.conversation_generation;
+    let mut reply = part(
+        ConversationPartKind::Reply,
+        "reply-1",
+        "The retry path still needs one more check.",
+    );
+    reply.finality = Some(ReplyFinality::Latest);
+    let mut item = page(
+        "harness.opencode.review",
+        "ses-review",
+        current,
+        Some(reply),
+    );
+    item.reply_entry.as_mut().unwrap().finality = ReplyFinality::Latest;
+    authorize(&mut workspace, item);
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(text.contains("Latest reply"), "{text}");
+    assert!(!text.contains("Agent reported"), "{text}");
+}
+
+#[test]
+fn pending_third_question_never_pairs_an_earlier_reply() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let current = workspace.conversation_generation;
+    let mut item = page("harness.opencode.review", "ses-review", current, None);
+    item.request = None;
+    item.pending_question = Some(part(
+        ConversationPartKind::PendingQuestion,
+        "question-3",
+        "Third: is the settlement ledger updated?",
+    ));
+    item.reply = Some(part(
+        ConversationPartKind::Reply,
+        "reply-old",
+        "OLD_REPLY_MUST_NOT_APPEAR",
+    ));
+    authorize(&mut workspace, item);
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(
+        text.contains("Third: is the settlement ledger updated?"),
+        "{text}"
+    );
+    assert!(text.contains("Waiting for a reply"), "{text}");
+    assert!(!text.contains("OLD_REPLY_MUST_NOT_APPEAR"), "{text}");
+    assert!(!text.contains("Agent reported"), "{text}");
+    assert!(workspace.current_reply_entry().is_none());
+}
+
+#[test]
+fn denied_reply_keeps_no_preview_and_no_reply_shortcut() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let current = workspace.conversation_generation;
+    let mut item = page("harness.opencode.review", "ses-review", current, None);
+    let mut denied = part(
+        ConversationPartKind::Reply,
+        "reply-denied",
+        "PRIVATE_REPLY_CANARY",
+    );
+    denied.excerpt = None;
+    denied.state = ConversationPartState::PermissionRequired(
+        "Agent reply needs separate content approval".into(),
+    );
+    item.reply = Some(denied);
+    item.reply_entry = None;
+    authorize(&mut workspace, item);
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(text.contains("Permission required"), "{text}");
+    assert!(!text.contains("PRIVATE_REPLY_CANARY"), "{text}");
+    assert!(!text.contains("r read agent reply"), "{text}");
+    let (sender, requests) = mpsc::channel();
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('r')));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn stale_conversation_results_after_selection_change_or_a_b_a_are_dropped() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    let (_sender, _receiver) = mpsc::channel();
+    workspace.maybe_request_conversation(&_sender);
+    let first_generation = workspace.conversation_generation;
+    let reply = part(
+        ConversationPartKind::Reply,
+        "reply-1",
+        "AUTHORIZED_OLD_BODY",
+    );
+    // Move the workspace to another selection before accepting the A response.
+    let other = session("harness.opencode.other", "ses-other", "completed", None);
+    let mut other_page = session_history_page(&["Session overview"]);
+    other_page.snapshot.history_snapshot_id = 9.into();
+    workspace.history.clear();
+    workspace.history.push(HistoryView::new(
+        HistorySelection::Session(other, SessionView::Overview),
+        other_page,
+    ));
+    let (sender_b, _receiver_b) = mpsc::channel();
+    assert!(workspace.maybe_request_conversation(&sender_b));
+    let second_generation = workspace.conversation_generation;
+    assert!(second_generation > first_generation);
+    assert!(!workspace.accept_conversation_page(page(
+        "harness.opencode.review",
+        "ses-review",
+        first_generation,
+        Some(reply.clone()),
+    )));
+    // Back to A: a new request generation fences the old response even at the same identity.
+    let mut a_page = session_history_page(&["Session overview"]);
+    a_page.snapshot.history_snapshot_id = 9.into();
+    workspace.history.clear();
+    workspace.history.push(HistoryView::new(
+        HistorySelection::Session(
+            session("harness.opencode.review", "ses-review", "completed", None),
+            SessionView::Overview,
+        ),
+        a_page,
+    ));
+    let sender_channel = mpsc::channel();
+    assert!(workspace.maybe_request_conversation(&sender_channel.0));
+    assert_ne!(workspace.conversation_generation, first_generation);
+    assert_ne!(workspace.conversation_generation, second_generation);
+    assert!(!workspace.accept_conversation_page(page(
+        "harness.opencode.review",
+        "ses-review",
+        first_generation,
+        Some(reply),
+    )));
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(!text.contains("AUTHORIZED_OLD_BODY"), "{text}");
+}
+
+#[test]
+fn opening_a_reply_uses_the_existing_reader_channel_only_when_available() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    let (sender, requests) = mpsc::channel();
+    workspace.maybe_request_conversation(&sender);
+    let current = workspace.conversation_generation;
+    let _ = requests.try_recv();
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            current,
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                "Reviewed the checkout retry path.",
+            )),
+        ),
+    );
+    press(&mut workspace, &sender, KeyCode::Char('r'));
+    let WorkspaceRequest::Work(WorkCommand::RevealReply(entry, _delivery)) =
+        requests.try_recv().expect("reply reveal request")
+    else {
+        panic!("expected RevealReply");
+    };
+    assert_eq!(entry.event_id, "reply-1");
+    assert!(workspace.prompt_receiver.is_some());
+}

@@ -134,6 +134,74 @@ pub struct PromptHistoryPage {
     pub availability: PromptAvailability,
 }
 
+/// Whether an explicit completion boundary closed the selected assistant reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyFinality {
+    Complete,
+    Latest,
+}
+
+/// Exact selected visible assistant reply used to open the reused reader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplyEntry {
+    pub anchor: WorkAnchor,
+    pub event_id: String,
+    pub revision: u32,
+    pub timestamp: u64,
+    pub snapshot_id: Option<ReadSnapshot>,
+    pub history_identity: Option<String>,
+    pub finality: ReplyFinality,
+}
+
+/// Which part of the focused conversation excerpt a bounded row represents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConversationPartKind {
+    Request,
+    LatestInstruction,
+    PendingQuestion,
+    Reply,
+}
+
+/// Independent user/assistant disclosure state for one exact conversation part.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConversationPartState {
+    Available,
+    PermissionRequired(String),
+    Denied(String),
+    Unavailable(String),
+    Stale(String),
+}
+
+/// One bounded conversation excerpt. Private bodies exist only in `excerpt`
+/// when `state` is Available and the exact source proof succeeded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversationPart {
+    pub kind: ConversationPartKind,
+    pub event_id: String,
+    pub revision: u32,
+    pub turn_id: String,
+    pub timestamp: u64,
+    pub finality: Option<ReplyFinality>,
+    pub excerpt: Option<String>,
+    pub state: ConversationPartState,
+}
+
+/// Bounded selected-turn excerpt delivered asynchronously for the Overview.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversationPage {
+    pub anchor: WorkAnchor,
+    pub snapshot_id: ReadSnapshot,
+    pub request_generation: u64,
+    pub history_identity: Option<String>,
+    pub request: Option<ConversationPart>,
+    pub latest_instruction: Option<ConversationPart>,
+    pub pending_question: Option<ConversationPart>,
+    pub reply: Option<ConversationPart>,
+    pub reply_entry: Option<ReplyEntry>,
+    pub truncated: bool,
+    pub notice: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationDetailEntry {
     pub kind: OperationDetailKind,
@@ -292,6 +360,7 @@ pub(super) struct PromptReceiver {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PromptKind {
     User,
+    AgentReply,
     Mcp,
     Edit,
     Command,
@@ -307,6 +376,7 @@ impl PromptKind {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::User => "User prompt",
+            Self::AgentReply => "Agent reply",
             Self::Mcp => "Granted MCP payload",
             Self::Edit => "Granted file edit",
             Self::Command => "Granted command invocation",
@@ -584,6 +654,16 @@ pub enum WorkCommand {
         before: Option<PromptHistoryCursor>,
     },
     RevealPrompt(Box<PromptEntry>, PromptDelivery),
+    /// Read bounded request/reply excerpts for the exact selected session
+    /// snapshot without blocking navigation. Never creates or widens grants.
+    Conversation {
+        anchor: WorkAnchor,
+        snapshot_id: ReadSnapshot,
+        history_identity: Option<String>,
+        request_generation: u64,
+    },
+    /// Read one selected visible assistant reply after separate approval.
+    RevealReply(Box<ReplyEntry>, PromptDelivery),
     RevealOperation(OperationDetailEntry, PromptDelivery),
     RevealReviewEdit(Box<ReviewEditSelection>, PromptDelivery),
     RevealChangeDiff {
@@ -779,6 +859,7 @@ pub enum WorkResult {
     AttentionRequests(Vec<RequestEntry>),
     Prompts(Vec<PromptEntry>),
     PromptHistory(PromptHistoryPage),
+    Conversation(Box<ConversationPage>),
     TelemetrySpans(Vec<TelemetrySpanEntry>),
     Seen(RequestEntry),
     Status(String),
@@ -1058,6 +1139,9 @@ impl Workbench {
             }
             WorkResult::ReviewDocument { title, text, scope } => {
                 self.review_document = Some((title, text, scope));
+                return;
+            }
+            WorkResult::Conversation(_) => {
                 return;
             }
             WorkResult::ReviewExcerpts { anchor, items } => {
@@ -1562,6 +1646,7 @@ impl Workbench {
                 items.len()
             }
             WorkResult::Prompts(items) => items.len(),
+            WorkResult::Conversation(_) => 0,
             WorkResult::TelemetrySpans(spans) => spans.len(),
             WorkResult::Investigation(_)
             | WorkResult::InvestigationTurns { .. }
@@ -3573,6 +3658,7 @@ impl Workbench {
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
+            | WorkResult::Conversation(_)
             | WorkResult::RequestActions { .. }
             | WorkResult::RequestStatus { .. }
             | WorkResult::ChangeDiff { .. }
@@ -4791,6 +4877,7 @@ mod tests {
         use crate::workbench::PromptKind;
         let kinds = [
             PromptKind::User,
+            PromptKind::AgentReply,
             PromptKind::Mcp,
             PromptKind::Edit,
             PromptKind::Command,

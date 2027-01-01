@@ -109,6 +109,7 @@ impl PromptPresentation {
 fn prompt_kind_tag(kind: PromptKind) -> u8 {
     match kind {
         PromptKind::User => 0,
+        PromptKind::AgentReply => 10,
         PromptKind::Mcp => 1,
         PromptKind::Edit => 2,
         PromptKind::Command => 3,

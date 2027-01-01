@@ -79,12 +79,13 @@ pub use permission_timeline::{
     PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionRoute, PermissionTimeline,
 };
 pub use workbench::{
+    ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState,
     CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
     PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
-    RequestActions, RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest,
-    ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry,
-    TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult,
-    WorkflowAlertInbox,
+    ReplyEntry, ReplyFinality, RequestActions, RequestEntry, RequestLiveStatus, RequestProof,
+    ReviewDocumentRequest, ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry,
+    TaskDecisionEntry, TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand,
+    WorkResult, WorkflowAlertInbox,
 };
 
 pub use overview_action::{
@@ -181,6 +182,10 @@ pub struct UiModel {
     viewport_width: u16,
     viewport_height: u16,
     wrapped_pane: Option<WrappedPane>,
+    /// Transient, exact-identity conversation rows for the overview pane.
+    /// Cleared whenever a new page replaces this model or identity changes.
+    overview_prefix: Vec<MetricRow>,
+    overview_reply_available: bool,
     observations: usize,
     truncated: bool,
     older_cursor: Option<ObservationPosition>,
@@ -260,6 +265,8 @@ impl UiModel {
             viewport_width: 0,
             viewport_height: 0,
             wrapped_pane: None,
+            overview_prefix: Vec::new(),
+            overview_reply_available: false,
             observations: snapshot.observations.len(),
             truncated: snapshot.observations_truncated,
             older_cursor,
@@ -267,6 +274,34 @@ impl UiModel {
             turn_available: false,
             in_turn: false,
         }
+    }
+
+    /// Replace the transient conversation prefix above the observed-work
+    /// rows of the Session overview pane. The observed rows are preserved.
+    pub(crate) fn set_overview_conversation(
+        &mut self,
+        rows: Vec<MetricRow>,
+        reply_available: bool,
+    ) {
+        self.overview_prefix = rows;
+        self.overview_reply_available = reply_available;
+        self.wrapped_pane = None;
+        self.scroll = 0;
+        self.update_scroll_limit();
+    }
+
+    pub(crate) fn clear_overview_conversation(&mut self) {
+        if self.overview_prefix.is_empty() && !self.overview_reply_available {
+            return;
+        }
+        self.overview_prefix.clear();
+        self.overview_reply_available = false;
+        self.wrapped_pane = None;
+        self.scroll = self.scroll.min(self.scroll_limit);
+    }
+
+    pub(crate) fn overview_reply_available(&self) -> bool {
+        self.overview_reply_available
     }
 
     pub fn older_cursor(&self) -> Option<&ObservationPosition> {
@@ -1047,7 +1082,7 @@ impl UiModel {
             *wrapped = Some(WrappedPane {
                 pane: self.selected,
                 width,
-                lines: pane_lines(pane, width),
+                lines: pane_lines(pane, width, &self.overview_prefix),
             });
         }
         let visible_lines = usize::from(self.viewport_height.saturating_sub(8).max(1));
@@ -1872,7 +1907,7 @@ fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_
     {
         &cache.lines
     } else {
-        uncached = pane_lines(pane, width);
+        uncached = pane_lines(pane, width, &model.overview_prefix);
         &uncached
     };
     let lines = lines
@@ -1893,22 +1928,27 @@ fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn pane_lines(pane: &Pane, width: u16) -> Vec<WrappedLine> {
-    if pane.rows.is_empty() {
-        return vec![WrappedLine {
-            text: "No data in this view yet".into(),
-            label_end: None,
-        }];
-    }
+fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine> {
     let width = usize::from(width);
     let mut output = Vec::new();
-    for row in &pane.rows {
+    let prefix = if pane.title == "Session overview" {
+        prefix
+    } else {
+        &[]
+    };
+    for row in prefix.iter().chain(pane.rows.iter()) {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
         for (index, text) in wrap_display_width(&text, width).into_iter().enumerate() {
             let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
             output.push(WrappedLine { text, label_end });
         }
+    }
+    if output.is_empty() {
+        return vec![WrappedLine {
+            text: "No data in this view yet".into(),
+            label_end: None,
+        }];
     }
     output
 }

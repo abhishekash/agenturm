@@ -7,7 +7,10 @@ use crate::decision_refresh::{
 };
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
-use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
+use crate::workbench::{
+    ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState, PromptKind,
+    PromptReceiver, ReplyEntry, ReplyFinality, WorkInput, Workbench, prompt_channel,
+};
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
 use agenturm_kernel::{
@@ -31,6 +34,8 @@ pub(super) mod command_center;
 #[cfg(test)]
 #[path = "workspace/command_center_visual_tests.rs"]
 mod command_center_visual_tests;
+#[cfg(test)]
+mod conversation_ux33_tests;
 mod inspector;
 mod mcp;
 pub(super) mod navigation;
@@ -1548,6 +1553,12 @@ struct Workspace {
     pending_task_search: bool,
     /// Exact Overview action target waiting for its local Activity page.
     pending_overview_jump: Option<OverviewActionTarget>,
+    /// Bounded selected-turn excerpt state; exact identity and request
+    /// generation fence late results and clear transient content on change.
+    conversation: Option<ConversationPage>,
+    conversation_key: Option<(WorkAnchor, ReadSnapshot, Option<String>)>,
+    conversation_generation: u64,
+    conversation_pending: Option<u64>,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1618,6 +1629,10 @@ impl Workspace {
             privacy: PrivacyNotice::first_use(),
             pending_task_search: false,
             pending_overview_jump: None,
+            conversation: None,
+            conversation_key: None,
+            conversation_generation: 0,
+            conversation_pending: None,
             generation: 0,
             pending_generation: None,
         }
@@ -2125,6 +2140,9 @@ impl Workspace {
     }
 
     fn finish(&mut self, result: Result<WorkspaceResponse, String>) {
+        if matches!(&result, Ok(WorkspaceResponse::History(_))) {
+            self.reset_conversation();
+        }
         let Some(change) = self.pending.take() else {
             return;
         };
@@ -2670,6 +2688,136 @@ impl Workspace {
             before,
             include_reviews: self.include_reviews,
         }
+    }
+
+    fn current_overview_conversation(&self) -> Option<(WorkAnchor, ReadSnapshot, Option<String>)> {
+        let view = self.history.last()?;
+        let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+            return None;
+        };
+        Some((
+            WorkAnchor {
+                source: session.harness_id.clone(),
+                session: session.session_id.clone(),
+                worker: session.worker_id.clone(),
+                turn: session.turn_id.clone(),
+            },
+            view.page.snapshot_id,
+            view.page.history_identity.clone(),
+        ))
+    }
+
+    fn clear_conversation_ui(&mut self) {
+        for view in &mut self.history {
+            view.page.ui.clear_overview_conversation();
+        }
+    }
+
+    fn reset_conversation(&mut self) {
+        self.conversation = None;
+        self.conversation_key = None;
+        self.conversation_pending = None;
+        self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
+        self.clear_conversation_ui();
+    }
+
+    /// Request bounded excerpts for the exact selected Overview page through
+    /// the ordered loader lane so navigation and upstream reads stay free.
+    fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        let current = self.current_overview_conversation();
+        if current.as_ref() == self.conversation_key.as_ref() {
+            return false;
+        }
+        self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
+        self.conversation = None;
+        self.conversation_pending = None;
+        self.clear_conversation_ui();
+        self.conversation_key = current.clone();
+        let Some((anchor, snapshot_id, history_identity)) = current else {
+            return true;
+        };
+        let generation = self.conversation_generation;
+        let request = WorkspaceRequest::Work(WorkCommand::Conversation {
+            anchor,
+            snapshot_id,
+            history_identity,
+            request_generation: generation,
+        });
+        if sender.send(request).is_err() {
+            return false;
+        }
+        self.conversation_pending = Some(generation);
+        true
+    }
+
+    fn finish_conversation_result(&mut self, result: Result<WorkspaceResponse, String>) -> bool {
+        match result {
+            Ok(WorkspaceResponse::Work(WorkResult::Conversation(page))) => {
+                self.accept_conversation_page(*page)
+            }
+            Ok(_) => false,
+            Err(_) => {
+                // Conversation requests are unsolicited on the ordered lane.
+                // Drop the failure without attributing it to a newer selection.
+                if self.conversation_pending.take().is_some() {
+                    self.clear_conversation_ui();
+                    self.conversation = None;
+                }
+                false
+            }
+        }
+    }
+
+    fn accept_conversation_page(&mut self, page: ConversationPage) -> bool {
+        if self.conversation_pending != Some(page.request_generation) {
+            return false;
+        }
+        let Some(current) = self.current_overview_conversation() else {
+            return false;
+        };
+        if current.0 != page.anchor
+            || current.1 != page.snapshot_id
+            || current.2 != page.history_identity
+        {
+            return false;
+        }
+        self.conversation_pending = None;
+        let (rows, reply_available) = compose_conversation_rows(&page);
+        let reply_key = reply_available && page.reply_entry.is_some();
+        if let Some(view) = self.history.last_mut() {
+            view.page.ui.set_overview_conversation(rows, reply_key);
+        }
+        self.conversation = Some(page);
+        true
+    }
+
+    fn current_reply_entry(&self) -> Option<ReplyEntry> {
+        let page = self.conversation.as_ref()?;
+        let current = self.current_overview_conversation()?;
+        if current.0 != page.anchor
+            || current.1 != page.snapshot_id
+            || current.2 != page.history_identity
+        {
+            return None;
+        }
+        let reply = page.reply.as_ref()?;
+        if reply.state != ConversationPartState::Available || reply.excerpt.is_none() {
+            return None;
+        }
+        page.reply_entry.clone()
+    }
+
+    fn open_reply(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, entry: ReplyEntry) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+        self.prompt_receiver = Some(receiver);
+        self.request(
+            sender,
+            WorkspaceRequest::Work(WorkCommand::RevealReply(Box::new(entry), delivery)),
+            Change::Work(None),
+        );
     }
 
     fn toggle_review_visibility(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
@@ -3881,6 +4029,14 @@ impl Workspace {
                 };
                 if self.pending.is_none() {
                     self.open_overview_action(sender, action);
+                }
+            }
+            KeyCode::Char('r') if self.inspector_tab() == inspector::Tab::Overview => {
+                let Some(entry) = self.current_reply_entry() else {
+                    return false;
+                };
+                if self.pending.is_none() {
+                    self.open_reply(sender, entry);
                 }
             }
             KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
@@ -7970,23 +8126,28 @@ fn run_workspace_internal(
                 )
                 .is_some();
                 if !prompt_body_held && let Ok(result) = results.try_recv() {
-                    if matches!(workspace.pending, Some(Change::RefreshSessions)) {
-                        let wake = workspace.roster_wake_at.take();
-                        if matches!(&result, Ok(WorkspaceResponse::Sessions(_))) {
-                            roster_wake_render_at = wake;
+                    if workspace.pending.is_none() {
+                        dirty |= workspace.finish_conversation_result(result);
+                    } else {
+                        if matches!(workspace.pending, Some(Change::RefreshSessions)) {
+                            let wake = workspace.roster_wake_at.take();
+                            if matches!(&result, Ok(WorkspaceResponse::Sessions(_))) {
+                                roster_wake_render_at = wake;
+                            }
                         }
+                        workspace.finish(result);
+                        if let Some((next, change)) = workspace.deferred_request.take() {
+                            workspace.request(&request, next, change);
+                        }
+                        if workspace.work.is_some()
+                            && let Some(queued) = workspace.queued_prompt.take()
+                        {
+                            workspace.reveal(&request, queued);
+                        }
+                        dirty = true;
                     }
-                    workspace.finish(result);
-                    if let Some((next, change)) = workspace.deferred_request.take() {
-                        workspace.request(&request, next, change);
-                    }
-                    if workspace.work.is_some()
-                        && let Some(queued) = workspace.queued_prompt.take()
-                    {
-                        workspace.reveal(&request, queued);
-                    }
-                    dirty = true;
                 }
+                dirty |= workspace.maybe_request_conversation(&request);
                 workspace.start_deferred_prompt_read(&request);
                 if workspace.pending.is_none()
                     && !workspace.agents.paused
@@ -8460,6 +8621,107 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
         .style(surface(theme::palette().surface)),
         area,
     );
+}
+
+fn clean_conversation_excerpt(text: &str, limit: usize) -> Option<String> {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    if joined.chars().count() <= limit {
+        return Some(joined);
+    }
+    let mut bounded: String = joined.chars().take(limit.saturating_sub(1)).collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+fn clean_conversation_status(reason: &str) -> String {
+    let joined = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return "unavailable".into();
+    }
+    if joined.chars().count() <= 140 {
+        joined
+    } else {
+        joined.chars().take(139).collect::<String>() + "…"
+    }
+}
+
+fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> Option<MetricRow> {
+    let value = match &part.state {
+        ConversationPartState::Available => {
+            clean_conversation_excerpt(part.excerpt.as_deref()?, limit)?
+        }
+        ConversationPartState::PermissionRequired(reason) => {
+            format!(
+                "Permission required · {}",
+                clean_conversation_status(reason)
+            )
+        }
+        ConversationPartState::Denied(reason) => {
+            format!("Denied · {}", clean_conversation_status(reason))
+        }
+        ConversationPartState::Unavailable(_) | ConversationPartState::Stale(_) => return None,
+    };
+    Some(MetricRow {
+        label: label.into(),
+        value,
+    })
+}
+
+/// Compose the compact Overview's transient conversation rows above C's
+/// observed-work rows. The agent reply is attributed and the largest section;
+/// pending questions never display a previous reply; permission or denial
+/// states carry no private body.
+fn compose_conversation_rows(page: &ConversationPage) -> (Vec<MetricRow>, bool) {
+    let mut rows = Vec::new();
+    if let Some(pending) = &page.pending_question {
+        if let Some(row) = conversation_part_row(pending, "You asked", 180) {
+            rows.push(row);
+        }
+        rows.push(MetricRow {
+            label: "Agent reply".into(),
+            value: "Waiting for a reply · this question is not paired with an earlier answer"
+                .into(),
+        });
+        return (rows, false);
+    }
+    if let Some(request) = &page.request {
+        if let Some(row) = conversation_part_row(request, "You asked", 180) {
+            rows.push(row);
+        }
+    }
+    if let Some(instruction) = &page.latest_instruction {
+        if page
+            .request
+            .as_ref()
+            .is_none_or(|request| request.event_id != instruction.event_id)
+            && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
+        {
+            rows.push(row);
+        }
+    }
+    let mut reply_available = false;
+    if let Some(reply) = &page.reply {
+        let complete = reply.finality == Some(ReplyFinality::Complete);
+        let label = if reply.kind == ConversationPartKind::Reply {
+            if complete {
+                "Agent reported"
+            } else {
+                "Latest reply"
+            }
+        } else {
+            "Agent reply"
+        };
+        if let Some(row) = conversation_part_row(reply, label, 520) {
+            if reply.state == ConversationPartState::Available && reply.excerpt.is_some() {
+                reply_available = page.reply_entry.is_some();
+            }
+            rows.push(row);
+        }
+    }
+    (rows, reply_available)
 }
 
 fn merge_status_line(base: &str, overlay: &str) -> String {
