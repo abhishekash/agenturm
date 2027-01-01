@@ -389,13 +389,14 @@ def work_facts_ok(scenario: str, markers: dict, work_text: str) -> tuple[bool, s
         return ok, "cargo test failed" if ok else None, ""
     if scenario in {"delegation", "revoked-worker"}:
         named = next((p for p in work_markers if contains_re(work_text, p)), None)
-        status_only = contains_re(work_text, r"Reported outcome") and contains_re(
-            work_text, r"Duration"
-        )
+        # The redundant "Reported outcome Completed" row was removed; the
+        # recorded Duration remains observed work when the parent source has
+        # no tool action, while the header keeps the lifecycle outcome.
+        status_only = contains_re(work_text, r"\bDuration\b")
         if named:
             return True, named, ""
         if status_only:
-            return True, "duration/outcome only", "no tool action on parent source; duration/outcome shown"
+            return True, "duration only", "no tool action on parent source; recorded duration shown"
         return False, None, ""
     if scenario == "pending-third":
         hit = next(
@@ -1590,10 +1591,10 @@ def checker_common(
             work_ok = any_re(work_section, [r"cargo test"]) and any_re(work_section, [r"fail"])
         elif scenario in {"delegation", "revoked-worker"}:
             named = any_re(work_section, work_markers) if work_markers else False
-            status_only = any_re(work_section, [r"Reported outcome"]) and any_re(work_section, [r"Duration"])
+            status_only = any_re(work_section, [r"\bDuration\b"])
             work_ok = named or status_only
             if not named and status_only:
-                work_note = "parent view shows observed duration/outcome; no tool action on parent source"
+                work_note = "parent view shows observed duration; no tool action on parent source"
         elif scenario == "pending-third":
             work_ok = any_re(work_section, [r"no current operation", r"no (?:recorded )?(?:work|activity|operations?|actions?)", r"Known failure|Failed operation"])
         elif scenario == "latest-reply":

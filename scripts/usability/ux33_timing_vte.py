@@ -121,7 +121,7 @@ def back_to_overview(session: VteSession) -> None:
     raise TimeoutError("could not return to overview")
 
 
-def measure_size(binary: Path, fx, meta: dict, cols: int, rows: int) -> dict:
+def measure_size(binary: Path, fx, meta: dict, cols: int, rows: int, warm_count: int = 3) -> dict:
     title = meta["title"]
     # Cold Overview: fresh process, first Enter from roster.
     cold = VteSession(binary, fx.home, fx.db, cols, rows)
@@ -140,17 +140,17 @@ def measure_size(binary: Path, fx, meta: dict, cols: int, rows: int) -> dict:
     try:
         wait_text(warm, lambda t: roster_ready(t, title), 10.0, "warm roster")
         overview_samples = []
-        for index in range(5):
+        for index in range(warm_count):
             if index == 0:
                 wait_text(warm, lambda t: roster_ready(t, title), 3.0, "warm roster0")
             else:
                 back_to_roster(warm, title)
             overview_samples.append(open_overview(warm, title))
-        # Warm reply reveal: reader -> Esc Overview -> r five times.
+        # Warm reply reveal: reader -> Esc Overview -> r repeated.
         reply_samples = []
         if not overview_ready(warm.text()):
             raise TimeoutError("warm Overview not ready before reply reveal")
-        for _ in range(5):
+        for _ in range(warm_count):
             reply_samples.append(open_reader(warm))
             back_to_overview(warm)
     finally:
@@ -180,6 +180,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--now", default=None)
     parser.add_argument("--sizes", nargs="+", default=["80x24", "120x36"])
+    parser.add_argument("--warm-samples", type=int, default=5)
     args = parser.parse_args()
     binary = (args.bin_dir / "agenturm").resolve()
     if not binary.is_file():
@@ -217,7 +218,11 @@ def main() -> int:
             "sha256": sha256_file(args.fixtures.resolve()),
         },
         "fixture": "review-no-checks",
-        "sizes": [measure_size(binary, fx, meta, c, r) for c, r in sizes],
+        "warm_samples": args.warm_samples,
+        "sizes": [
+            measure_size(binary, fx, meta, c, r, args.warm_samples)
+            for c, r in sizes
+        ],
         "definitions": {
             "cold": "fresh cockpit process, first key action after roster is ready",
             "warm": "same already-started process; reset with Escape back to roster/Overview",
@@ -227,7 +232,7 @@ def main() -> int:
         },
         "notes": [
             "Automated debug-profile offscreen VTE timings, not human measurements",
-            "One cold + five warm samples; median/min/max only",
+            f"One cold + {args.warm_samples} warm samples; median/min/max only",
             "Includes local file read/verify and UI render in the event loop",
         ],
     }

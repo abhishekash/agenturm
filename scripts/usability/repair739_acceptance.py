@@ -206,9 +206,18 @@ def case_access(bin_dir: Path, review_root: Path, root: Path, label: str) -> Cas
             case.check("modal-explicit-confirm", "Enter" in modal and "Esc" in modal, "explicit confirm/cancel")
             case.check("modal-no-reply-body", REPLY_REVIEW_TOKEN not in modal, "no private body in modal")
             session.key("\x1b")
-            back = wait_absent(session, ["Permits:", "Enter approve"], timeout=3.0, label="modal cancel")
+            back = session.wait(
+                ["Reply access"],
+                absent=["Permits:", "Enter approve"],
+                timeout=3.0,
+                label="modal cancel",
+            )
             capture(case, cap, session, "access-cancelled")
-            case.check("cancel-safe", "Reply access" in back and REPLY_REVIEW_TOKEN not in back, "cancel keeps denial safe")
+            case.check(
+                "cancel-safe",
+                "Reply access" in back and REPLY_REVIEW_TOKEN not in " ".join(back.split()),
+                "cancel keeps denial safe",
+            )
             # Confirm approve.
             session.key("a")
             wait_text(session, "Permits:", timeout=3.0, label="access modal reopen")
@@ -225,11 +234,14 @@ def case_access(bin_dir: Path, review_root: Path, root: Path, label: str) -> Cas
             capture(case, cap, session, "access-granted-modal")
             case.check("granted-modal-revoke", "x" in modal2 and "revoke" in modal2.lower(), "explicit revoke action shown")
             session.key("x")
-            revoked, _ = wait_absent(
+            wait_absent(
                 session,
                 [REPLY_REVIEW_TOKEN, "drop the refund flag", "Permits:"],
                 timeout=8.0,
                 label="ui revoke",
+            )
+            revoked, _ = wait_text(
+                session, "Reply access", timeout=5.0, label="revoked overview refreshed"
             )
             capture(case, cap, session, "access-revoked-overview")
             case.check("ui-revoke-clears", REPLY_REVIEW_TOKEN not in revoked and "drop the refund flag" not in revoked, "UI revoke clears reply")
@@ -541,8 +553,19 @@ def case_long(bin_dir: Path, review_root: Path, root: Path, label: str) -> CaseR
             ),
             "explicit specific size limit/error shown, not silent omission",
         )
+        flat_text = " ".join(text.split())
         case.check("too-long-not-waiting", "Waiting for a reply" not in text, "oversized answer is not mislabelled as waiting")
-        case.check("too-long-no-body", "Reviewed the payment retry path" not in text, "unproven over-bound body not disclosed")
+        case.check(
+            "too-long-verified-excerpt",
+            "Reviewed the payment retry path" in flat_text,
+            "bounded verified excerpt shown instead of dropping the answer",
+        )
+        case.check(
+            "too-long-specific-source-limit",
+            "18.4 KiB" in flat_text and "16 KiB source limit" in flat_text,
+            "exact full-size and 16 KiB source limit reported",
+        )
+        case.check("too-long-unicode-intact", "\ufffd" not in text, "no replacement character in bounded excerpt")
     except Exception as exc:  # noqa: BLE001
         case.error(f"too-long-reply: {type(exc).__name__}: {exc}")
         try:
@@ -571,8 +594,9 @@ def case_legibility(bin_dir: Path, review_root: Path, root: Path, label: str) ->
         capture(case, cap, session, "review-no-checks-overview")
         assert_no_canary(case, text, "review overview")
         inspect_overview_text(case, text, "review overview")
-        case.check("review-request", "checkout retry path" in text, "request shown")
-        case.check("review-reply", REPLY_REVIEW_TOKEN in text and "Restore the flag" in text, "reply shown")
+        flat_text = " ".join(text.split())
+        case.check("review-request", "checkout retry path" in flat_text, "request shown")
+        case.check("review-reply", REPLY_REVIEW_TOKEN in flat_text and "Restore the flag" in flat_text, "reply shown and words wrap whole")
         case.check("review-observed-read", "checkout.rs" in text or "read" in text.lower(), "named observed work present")
         case.check(
             "word-wrap",
