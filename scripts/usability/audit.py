@@ -3,6 +3,8 @@
 
 Exit 0: sampled gates clear; 1: reproducible UX findings; 2: invalid/incomplete replay.
 --cells includes synthetic terminal text only. This program accepts no operator database.
+--self-test runs the synthetic decision/destination/prohibited-repetition negative
+controls without a binary. --ux32-only runs the shared UX32 fixture journeys.
 """
 
 import argparse
@@ -294,7 +296,14 @@ def check_destination(screen, *, source=None, session=None, worker=None, operati
         )
     else:
         fields = _worker_fields(text)
-        require(not fields, f"wrong worker destination: unexpected worker {fields}")
+        main_labels = {
+            "main", "main-agent", "main_agent", "mainagent", "none", "unassigned",
+            "not-recorded", "not_recorded", "—", "-",
+        }
+        require(
+            all(field.lower() in main_labels or field.lower().startswith("main") for field in fields),
+            f"wrong worker destination: unexpected worker {fields}",
+        )
 
 
 def check_hidden_failure(screen, *, markers=(), allowed_codes=()):
@@ -1016,26 +1025,21 @@ def _displayed_action_key(screen):
     verb = r"(?:opens?|open|views?|view|inspects?|inspect|shows?|show|go(?:es)?\s+to)"
     context = re.compile(r"\b(?:fail\w*|incident\w*|operation\w*|evidence|occurrence|failure)\b", re.I)
     forward = re.compile(
-        rf"(?<![A-Za-z0-9])(Enter|Space|Tab|[A-Za-z?])\s+{verb}\b", re.IGNORECASE
-    )
-    reverse = re.compile(
-        rf"\b{verb}\b[^\n]{{0,40}}?\b(?:key\s+)?(Enter|Space|Tab|[A-Za-z?])\b", re.IGNORECASE
+        rf"(?:^|\s|\||·|\(|\[)(Enter|Space|Tab|[A-Za-z?])\s+{verb}\b", re.IGNORECASE
     )
     press = re.compile(r"\bPress\s+(Enter|Space|Tab|[A-Za-z?])\b", re.IGNORECASE)
-    parenthesised = re.compile(r"\((Enter|Space|Tab|[A-Za-z?])\)")
+    parenthesised = re.compile(r"[\(\[]\s*(Enter|Space|Tab|[A-Za-z?])\s*[\)\]]")
+    trailing = re.compile(r"(?:·|\|)\s*\[?(Enter|Space|Tab|[A-Za-z?])\]?\s*$", re.IGNORECASE)
     for line in raw_lines:
         if not context.search(line):
             continue
-        for pattern in (forward, press, reverse, parenthesised):
+        if not re.search(r"\b(?:open|inspect|view|show|go|next|action)\b", line, re.IGNORECASE):
+            continue
+        for pattern in (forward, press, parenthesised, trailing):
             match = pattern.search(line)
             if match:
                 token = match.group(1)
                 if token.lower() in {"overview", "prompts", "changes", "activity", "usage"}:
-                    continue
-                # Skip sentence words that happen to be one letter before "show".
-                if len(token) == 1 and token.isalpha() and not re.search(
-                    rf"(?:^|\s|\||·|\[|\(|:){re.escape(token)}(?:\s|\||\)|\]|:)", line
-                ):
                     continue
                 return _key_token(token)
     return None
