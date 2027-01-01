@@ -31,10 +31,12 @@ use agenturm_store::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -45,10 +47,23 @@ pub use assistant_text::{
 };
 pub use opencode_assistant::OpenCodeAssistantText;
 const APPROVAL_REQUIRED_SUFFIX: &str = " preview requires approval for the current source";
+/// Clear refusal for a provider that has not registered the optional
+/// assistant-text capability.
+pub const ASSISTANT_TEXT_UNSUPPORTED: &str = "Assistant reply preview requires an optional assistant-text capability for this content provider";
+const ASSISTANT_SOURCE_CHANGED: &str =
+    "Assistant reply source changed or no longer matches its verified binding";
+const ASSISTANT_UNAVAILABLE: &str =
+    "The selected assistant reply is unavailable in the current source";
+const MAX_ASSISTANT_TEXT_BYTES: usize = 8 * 1024;
 
 /// Whether a content proof error reports the existing source content approval grant is missing.
 pub fn requires_content_approval(error: &str) -> bool {
     error.ends_with(APPROVAL_REQUIRED_SUFFIX)
+}
+
+/// Whether an assistant-reply error reports that no capability was registered.
+pub fn assistant_text_unsupported(error: &str) -> bool {
+    error == ASSISTANT_TEXT_UNSUPPORTED
 }
 
 const PI_PLUGIN_ID: &str = "example.rust-pi-harness";
@@ -108,6 +123,92 @@ pub struct VerifiedPrompt {
     pub turn_id: String,
     pub observed_at_unix_ns: u64,
     pub source_binding: [u8; 32],
+}
+
+/// Proof-eligible metadata for one retained assistant message. Bodies are
+/// never included in metadata and require the separate assistant grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantReference {
+    pub event_id: String,
+    pub revision: u32,
+    pub turn_id: String,
+    pub observed_at_unix_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<ReadSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_identity: Option<String>,
+}
+
+/// Exact locally selected assistant reply coordinates. All components are
+/// rechecked before any body is disclosed.
+pub struct AssistantSelection<'a> {
+    pub session_id: &'a str,
+    pub worker_id: Option<&'a str>,
+    pub turn_id: &'a str,
+    pub event_id: &'a str,
+    pub revision: u32,
+    pub snapshot_id: Option<ReadSnapshot>,
+    pub history_identity: Option<&'a str>,
+}
+
+/// One assistant reply proved from the current source under its own grant.
+/// The body is transient and never serialized into logs, telemetry, exports or
+/// generic copy. Accessors keep struct literals from accidentally exposing it
+/// through generic debug formatting.
+pub struct VerifiedAssistantReply {
+    text: String,
+    session_id: String,
+    worker_id: Option<String>,
+    turn_id: String,
+    event_id: String,
+    revision: u32,
+    observed_at_unix_ns: u64,
+    finality: AssistantReplyFinality,
+    grant_binding: [u8; 32],
+    source_fingerprint: [u8; 32],
+}
+
+impl VerifiedAssistantReply {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn worker_id(&self) -> Option<&str> {
+        self.worker_id.as_deref()
+    }
+
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub fn observed_at_unix_ns(&self) -> u64 {
+        self.observed_at_unix_ns
+    }
+
+    pub fn finality(&self) -> AssistantReplyFinality {
+        self.finality
+    }
+
+    pub fn grant_binding(&self) -> [u8; 32] {
+        self.grant_binding
+    }
+
+    pub fn source_fingerprint(&self) -> [u8; 32] {
+        self.source_fingerprint
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,21 +344,69 @@ impl ContentProviderContract {
             Self::Generic => b"agenturm.generic-user-text-preview/1",
         }
     }
+
+    /// Assistant text is currently a separate opt-in capability on the
+    /// OpenCode content contract. Other native runtimes remain deferred and
+    /// fail closed until they define their own grant scope/domain.
+    fn assistant_access(self) -> Option<(ContentKind, &'static [u8])> {
+        match self {
+            Self::OpenCode => Some((
+                ContentKind::OpenCodeAssistantText,
+                b"agenturm.opencode-assistant-text-preview/1",
+            )),
+            // Generic configured sources exercise the registered synthetic
+            // adapter contract without adding another native runtime.
+            Self::Generic => Some((
+                ContentKind::OpenCodeAssistantText,
+                b"agenturm.generic-assistant-text-preview/1",
+            )),
+            Self::Pi | Self::Codex | Self::Claude | Self::Kiro => None,
+        }
+    }
 }
 
-/// One provider plugin ID bound to an explicit prompt-content contract.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// One provider plugin ID bound to an explicit prompt-content contract with
+/// an optional separately negotiated assistant-text capability.
+#[derive(Clone)]
 pub struct ContentProviderDescriptor {
     plugin_id: ExtensionId,
     contract: ContentProviderContract,
+    assistant_text: Option<Arc<dyn AssistantTextProvider>>,
 }
+
+impl fmt::Debug for ContentProviderDescriptor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContentProviderDescriptor")
+            .field("plugin_id", &self.plugin_id)
+            .field("contract", &self.contract)
+            .field("assistant_text", &self.assistant_text.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for ContentProviderDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        self.plugin_id == other.plugin_id && self.contract == other.contract
+    }
+}
+
+impl Eq for ContentProviderDescriptor {}
 
 impl ContentProviderDescriptor {
     pub fn new(plugin_id: ExtensionId, contract: ContentProviderContract) -> Self {
         Self {
             plugin_id,
             contract,
+            assistant_text: None,
         }
+    }
+
+    /// Attaches the optional provider-owned assistant-text capability without
+    /// changing registration or prompt-only behavior.
+    pub fn with_assistant_text(mut self, provider: Arc<dyn AssistantTextProvider>) -> Self {
+        self.assistant_text = Some(provider);
+        self
     }
 
     pub fn plugin_id(&self) -> &ExtensionId {
@@ -267,12 +416,20 @@ impl ContentProviderDescriptor {
     pub fn contract(&self) -> ContentProviderContract {
         self.contract
     }
+
+    pub fn assistant_text_provider(&self) -> Option<Arc<dyn AssistantTextProvider>> {
+        self.assistant_text.clone()
+    }
+
+    pub fn supports_assistant_text(&self) -> bool {
+        self.assistant_text.is_some()
+    }
 }
 
 /// Typed lookup of configured provider plugin IDs to their content contracts.
 #[derive(Clone, Debug)]
 pub struct ContentProviderRegistry {
-    providers: BTreeMap<ExtensionId, ContentProviderContract>,
+    providers: BTreeMap<ExtensionId, ContentProviderDescriptor>,
 }
 
 impl Default for ContentProviderRegistry {
@@ -299,8 +456,13 @@ impl ContentProviderRegistry {
         ] {
             let plugin_id =
                 ExtensionId::parse(plugin_id).expect("bundled content provider ID is valid");
+            let descriptor = ContentProviderDescriptor::new(plugin_id, contract);
+            let descriptor = match bundled_assistant_text_provider(descriptor.plugin_id()) {
+                Some(provider) => descriptor.with_assistant_text(provider),
+                None => descriptor,
+            };
             registry
-                .register(ContentProviderDescriptor::new(plugin_id, contract))
+                .register(descriptor)
                 .expect("bundled content provider IDs are unique");
         }
         registry
@@ -314,16 +476,43 @@ impl ContentProviderRegistry {
             ));
         }
         self.providers
-            .insert(descriptor.plugin_id().clone(), descriptor.contract());
+            .insert(descriptor.plugin_id().clone(), descriptor);
+        Ok(())
+    }
+
+    /// Completes an already-registered bundled descriptor with the optional
+    /// assistant-text provider. Old plugins stay registered without one and
+    /// fail closed when assistant replies are requested.
+    pub fn attach_assistant_text(
+        &mut self,
+        plugin_id: &str,
+        provider: Arc<dyn AssistantTextProvider>,
+    ) -> Result<(), String> {
+        let plugin_id =
+            ExtensionId::parse(plugin_id).map_err(|_| "invalid content provider plugin ID")?;
+        let descriptor = self.providers.get_mut(&plugin_id).ok_or_else(|| {
+            format!(
+                "Content provider plugin is not registered: {}",
+                plugin_id.as_str()
+            )
+        })?;
+        descriptor.assistant_text = Some(provider);
         Ok(())
     }
 
     pub fn provider(&self, plugin_id: &str) -> Option<ContentProviderDescriptor> {
         let plugin_id = ExtensionId::parse(plugin_id).ok()?;
-        self.providers
-            .get(&plugin_id)
-            .map(|contract| ContentProviderDescriptor::new(plugin_id, *contract))
+        self.providers.get(&plugin_id).cloned()
     }
+}
+
+/// Bundled descriptor completion hook for the provider-owned native assistant
+/// reply proof. Until the native OpenCode assistant provider is linked here,
+/// bundled descriptors carry no assistant-text capability and fail closed.
+fn bundled_assistant_text_provider(
+    _plugin_id: &ExtensionId,
+) -> Option<Arc<dyn AssistantTextProvider>> {
+    None
 }
 
 const MAX_PREFIX: u64 = 64 * 1024 * 1024;
@@ -560,6 +749,301 @@ pub fn list_for_worker_with_registry_cancellable(
             Ok(references)
         })
         .map_err(|error| error.to_string())?
+}
+
+/// Lists bounded chronological assistant-message metadata through the bundled
+/// content provider registry. Metadata never carries message bodies and does
+/// not require an assistant disclosure grant.
+pub fn list_assistant_references(
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    worker_id: Option<&str>,
+) -> Result<Vec<AssistantReference>, String> {
+    let registry = ContentProviderRegistry::bundled();
+    list_assistant_references_with_registry(
+        &registry, store, resolver, source_id, session_id, worker_id,
+    )
+}
+
+pub fn list_assistant_references_with_registry(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    worker_id: Option<&str>,
+) -> Result<Vec<AssistantReference>, String> {
+    list_assistant_references_with_registry_cancellable(
+        registry, store, resolver, source_id, session_id, worker_id, None,
+    )
+}
+
+pub fn list_assistant_references_with_registry_cancellable(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    worker_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<AssistantReference>, String> {
+    if !valid_id(session_id) {
+        return Err("invalid selected session ID".into());
+    }
+    if worker_id.is_some_and(|id| !valid_id(id)) {
+        return Err("invalid selected worker ID".into());
+    }
+    check_cancel(cancel)?;
+    store
+        .with_local_prompt_snapshot(|store| {
+            check_cancel(cancel)?;
+            let source = AssistantSource::open(registry, resolver, source_id)?;
+            check_cancel(cancel)?;
+            let evidence = store
+                .current_assistant_text_references(source.bound.scope(), session_id, worker_id)
+                .map_err(|error| error.to_string())?;
+            check_cancel(cancel)?;
+            let Some((_, first)) = evidence.first() else {
+                return Ok(Vec::new());
+            };
+            if evidence.iter().any(|(_, row)| {
+                row.cursor != first.cursor
+                    || row.session_id != first.session_id
+                    || row.turn_id.is_empty()
+            }) {
+                return Err(SOURCE_CHANGED.into());
+            }
+            let identity = store
+                .history_identity()
+                .map_err(|error| error.to_string())?;
+            let references = evidence
+                .into_iter()
+                .map(|(event_id, row)| AssistantReference {
+                    event_id,
+                    revision: row.revision,
+                    turn_id: row.turn_id,
+                    observed_at_unix_ns: row.observed_at_unix_ns,
+                    snapshot_id: Some(row.snapshot_id),
+                    history_identity: Some(identity.clone()),
+                })
+                .collect();
+            let fresh = source.recheck(registry, resolver, source_id)?;
+            check_cancel(cancel)?;
+            if fresh.bound.scope != source.bound.scope {
+                return Err(SOURCE_CHANGED.into());
+            }
+            Ok(references)
+        })
+        .map_err(|error| error.to_string())?
+}
+
+/// Computes the exact assistant-text grant scope after negotiating the
+/// optional provider capability. Never proves or returns a body.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn bind_assistant(
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+) -> Result<BoundSource, String> {
+    let registry = ContentProviderRegistry::bundled();
+    bind_assistant_with_registry(&registry, resolver, source_id)
+}
+
+pub fn bind_assistant_with_registry(
+    registry: &ContentProviderRegistry,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+) -> Result<BoundSource, String> {
+    let (bound, _) = BoundSource::open_assistant(registry, resolver, source_id)?;
+    Ok(bound)
+}
+
+/// Proves and consumes one exact assistant reply under the current assistant
+/// grant. The proof, grant, store evidence and source binding are rechecked
+/// inside the content fence immediately before `consume` sees the body.
+#[allow(clippy::too_many_arguments)]
+pub fn with_selected_assistant_reply_with_registry_cancellable<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: AssistantSelection<'_>,
+    cancel: Option<&AtomicBool>,
+    consume: impl FnOnce(&VerifiedAssistantReply) -> T,
+) -> Result<T, String> {
+    check_cancel(cancel)?;
+    let AssistantSelection {
+        session_id,
+        worker_id,
+        turn_id,
+        event_id,
+        revision,
+        snapshot_id,
+        history_identity,
+    } = selection;
+    if event_id.is_empty() || event_id.len() > 256 {
+        return Err("invalid assistant reply event ID".into());
+    }
+    if !valid_id(session_id) {
+        return Err("invalid selected session ID".into());
+    }
+    if worker_id.is_some_and(|id| !valid_id(id)) {
+        return Err("invalid selected worker ID".into());
+    }
+    if !valid_id(turn_id) {
+        return Err("invalid selected turn ID".into());
+    }
+    let (Some(snapshot_id), Some(history_identity)) = (snapshot_id, history_identity) else {
+        return Err("The selected assistant reply reference is incomplete".into());
+    };
+    store
+        .with_user_content_fence(|store| {
+            check_cancel(cancel)?;
+            let source = AssistantSource::open(registry, resolver, source_id)?;
+            check_cancel(cancel)?;
+            let grant = store
+                .current_content_grant(source.bound.scope())
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "{} assistant reply{APPROVAL_REQUIRED_SUFFIX}",
+                        source.bound.label()
+                    )
+                })?;
+            check_cancel(cancel)?;
+            if store
+                .history_identity()
+                .map_err(|error| error.to_string())?
+                != history_identity
+            {
+                return Err("The assistant reply reference belongs to different history".into());
+            }
+            check_cancel(cancel)?;
+            if !store
+                .contains_observation_at_snapshot(source_id, event_id, revision, snapshot_id)
+                .map_err(|error| error.to_string())?
+            {
+                return Err(NO_EVIDENCE.into());
+            }
+            check_cancel(cancel)?;
+            let evidence = store
+                .current_assistant_text_evidence(
+                    source.bound.scope(),
+                    event_id,
+                    revision,
+                    worker_id,
+                )
+                .map_err(|error| error.to_string())?
+                .filter(|row| {
+                    row.session_id == session_id
+                        && row.turn_id == turn_id
+                        && row.worker_id.as_deref() == worker_id
+                        && row.snapshot_id == snapshot_id
+                })
+                .ok_or(NO_EVIDENCE)?;
+            check_cancel(cancel)?;
+            let proof_selection = AssistantReplySelection {
+                session_id: &evidence.session_id,
+                worker_id: evidence.worker_id.as_deref(),
+                event_id,
+                turn_id: &evidence.turn_id,
+                revision: evidence.revision,
+                observed_at_unix_ns: evidence.observed_at_unix_ns,
+                cursor: &evidence.cursor,
+                admitted_cursor: evidence.admitted_cursor.as_deref(),
+            };
+            let proven = source
+                .provider
+                .prove_reply(&source.bound.source_path, &proof_selection, cancel)
+                .map_err(|error| {
+                    if assistant_text_unsupported(&error) {
+                        error
+                    } else if error == SOURCE_CHANGED || error.contains("source changed") {
+                        ASSISTANT_SOURCE_CHANGED.to_owned()
+                    } else {
+                        ASSISTANT_UNAVAILABLE.to_owned()
+                    }
+                })?;
+            check_cancel(cancel)?;
+            if proven.event_id != event_id
+                || proven.turn_id != evidence.turn_id
+                || proven.revision != evidence.revision
+                || proven.observed_at_unix_ns != evidence.observed_at_unix_ns
+            {
+                return Err(ASSISTANT_UNAVAILABLE.into());
+            }
+            let text = bounded_local_prompt(proven.text.clone(), MAX_ASSISTANT_TEXT_BYTES)
+                .map_err(|_| ASSISTANT_UNAVAILABLE.to_owned())?;
+            check_cancel(cancel)?;
+            let fresh = source.recheck(registry, resolver, source_id)?;
+            check_cancel(cancel)?;
+            fresh
+                .provider
+                .verify_source(&fresh.bound.source_path, &proven.source_binding)
+                .map_err(|_| ASSISTANT_SOURCE_CHANGED.to_owned())?;
+            if !fresh.bound.stamp.matches(&fresh.bound.file) {
+                return Err(ASSISTANT_SOURCE_CHANGED.into());
+            }
+            store
+                .verify_content_grant(fresh.bound.scope(), &grant)
+                .map_err(|error| error.to_string())?;
+            let current = store
+                .current_assistant_text_evidence(fresh.bound.scope(), event_id, revision, worker_id)
+                .map_err(|error| error.to_string())?
+                .filter(|row| row == &evidence)
+                .ok_or(NO_EVIDENCE)?;
+            let _ = current;
+            check_cancel(cancel)?;
+            fresh
+                .provider
+                .verify_source(&fresh.bound.source_path, &proven.source_binding)
+                .map_err(|_| ASSISTANT_SOURCE_CHANGED.to_owned())?;
+            if !fresh.bound.stamp.matches(&fresh.bound.file) {
+                return Err(ASSISTANT_SOURCE_CHANGED.into());
+            }
+            check_cancel(cancel)?;
+            let verified = VerifiedAssistantReply {
+                text,
+                session_id: evidence.session_id,
+                worker_id: evidence.worker_id,
+                turn_id: evidence.turn_id,
+                event_id: event_id.to_owned(),
+                revision: evidence.revision,
+                observed_at_unix_ns: evidence.observed_at_unix_ns,
+                finality: proven.finality,
+                grant_binding: grant.binding_fingerprint(),
+                source_fingerprint: fresh.bound.scope.source_fingerprint(),
+            };
+            Ok(consume(&verified))
+        })
+        .map_err(|error| error.to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reveal_assistant_reply_with_registry_cancellable(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: AssistantSelection<'_>,
+    output: &mut dyn Write,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let text = with_selected_assistant_reply_with_registry_cancellable(
+        registry,
+        store,
+        resolver,
+        source_id,
+        selection,
+        cancel,
+        |reply| reply.text().to_owned(),
+    )?;
+    check_cancel(cancel)?;
+    let mut line =
+        serde_json::to_vec(&text).map_err(|_| "cannot encode assistant reply preview")?;
+    line.push(b'\n');
+    write_output(output, &line)
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
@@ -1187,20 +1671,28 @@ pub struct BoundSource {
     opencode_stamp: Option<PromptSourceStamp>,
 }
 
+fn resolve_source_descriptor(
+    registry: &ContentProviderRegistry,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+) -> Result<(ResolvedSource, ContentProviderDescriptor), String> {
+    let source = resolver(source_id)?;
+    if source.source_id != source_id.as_str() {
+        return Err("Content resolver returned a different source".into());
+    }
+    let descriptor = registry
+        .provider(&source.plugin_id)
+        .ok_or_else(|| "Prompt preview requires a supported pinned source".to_owned())?;
+    Ok((source, descriptor))
+}
+
 fn resolve_source(
     registry: &ContentProviderRegistry,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
 ) -> Result<(ResolvedSource, Harness), String> {
-    let source = resolver(source_id)?;
-    if source.source_id != source_id.as_str() {
-        return Err("Content resolver returned a different source".into());
-    }
-    let harness = registry
-        .provider(&source.plugin_id)
-        .map(|provider| provider.contract())
-        .ok_or_else(|| "Prompt preview requires a supported pinned source".to_owned())?;
-    Ok((source, harness))
+    let (source, descriptor) = resolve_source_descriptor(registry, resolver, source_id)?;
+    Ok((source, descriptor.contract()))
 }
 
 fn source_scope(
@@ -1238,6 +1730,46 @@ fn source_scope(
 }
 
 impl BoundSource {
+    /// Opens the exact configured source for assistant-text capability
+    /// negotiation. A descriptor without the optional capability fails closed
+    /// before any assistant grant or source bytes are consulted.
+    fn open_assistant(
+        registry: &ContentProviderRegistry,
+        resolver: &SourceResolver<'_>,
+        source_id: &ExtensionId,
+    ) -> Result<(Self, Arc<dyn AssistantTextProvider>), String> {
+        let (source, descriptor) = resolve_source_descriptor(registry, resolver, source_id)?;
+        let provider = descriptor
+            .assistant_text_provider()
+            .ok_or_else(|| ASSISTANT_TEXT_UNSUPPORTED.to_owned())?;
+        let harness = descriptor.contract();
+        let (kind, domain) = harness
+            .assistant_access()
+            .ok_or_else(|| ASSISTANT_TEXT_UNSUPPORTED.to_owned())?;
+        if source.artifact_sha256.is_none() {
+            return Err(
+                "Assistant reply preview requires a SHA-256-pinned adapter in catalog configuration"
+                    .into(),
+            );
+        }
+        let member = source_member_path(&source.source_root, harness);
+        let (file, stamp) = open_member(&member, harness)?;
+        let scope = source_scope(source_id, &source, &stamp, domain, kind);
+        Ok((
+            Self {
+                file,
+                stamp,
+                scope,
+                harness,
+                source_path: member,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                operation_kind: None,
+                opencode_stamp: None,
+            },
+            provider,
+        ))
+    }
+
     fn open(
         registry: &ContentProviderRegistry,
         resolver: &SourceResolver<'_>,
@@ -1693,6 +2225,41 @@ impl BoundSource {
             return Err(SOURCE_CHANGED.into());
         }
         Ok(fresh)
+    }
+}
+
+struct AssistantSource {
+    bound: BoundSource,
+    provider: Arc<dyn AssistantTextProvider>,
+}
+
+impl AssistantSource {
+    fn open(
+        registry: &ContentProviderRegistry,
+        resolver: &SourceResolver<'_>,
+        source_id: &ExtensionId,
+    ) -> Result<Self, String> {
+        let (bound, provider) = BoundSource::open_assistant(registry, resolver, source_id)?;
+        Ok(Self { bound, provider })
+    }
+
+    fn recheck(
+        &self,
+        registry: &ContentProviderRegistry,
+        resolver: &SourceResolver<'_>,
+        source_id: &ExtensionId,
+    ) -> Result<Self, String> {
+        let (fresh, provider) = BoundSource::open_assistant(registry, resolver, source_id)?;
+        if self.bound.stamp != fresh.stamp
+            || self.bound.scope != fresh.scope
+            || !fresh.stamp.matches(&fresh.file)
+        {
+            return Err(SOURCE_CHANGED.into());
+        }
+        Ok(Self {
+            bound: fresh,
+            provider,
+        })
     }
 }
 
@@ -5463,5 +6030,453 @@ mod portable_prompt_proof_tests {
             references[50].observed_at_unix_ns, references[51].observed_at_unix_ns,
             "fixture tie must stay exact and deterministic"
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod assistant_text_tests {
+    use super::*;
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use std::fs;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-content-assistant-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(fs::canonicalize(root).unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct SyntheticAssistantProvider;
+
+    impl AssistantTextProvider for SyntheticAssistantProvider {
+        fn prove_reply(
+            &self,
+            source_path: &Path,
+            selection: &AssistantReplySelection<'_>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<ProvenAssistantReply, String> {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+                return Err("cancelled".into());
+            }
+            let bytes = fs::read(source_path).map_err(|_| "source unavailable".to_owned())?;
+            let document: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "source is invalid".to_owned())?;
+            if document.get("cursor").and_then(serde_json::Value::as_str) != Some(selection.cursor)
+            {
+                return Err("source changed".into());
+            }
+            let rows = document
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "source rows are missing".to_owned())?;
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.get("event_id").and_then(serde_json::Value::as_str)
+                        == Some(selection.event_id)
+                })
+                .ok_or_else(|| "reply is missing".to_owned())?;
+            if row.get("turn_id").and_then(serde_json::Value::as_str) != Some(selection.turn_id)
+                || row.get("revision").and_then(serde_json::Value::as_u64)
+                    != Some(u64::from(selection.revision))
+                || row
+                    .get("observed_at_unix_ns")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(selection.observed_at_unix_ns)
+            {
+                return Err("reply identity mismatch".into());
+            }
+            let text = row
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "reply text is missing".to_owned())?
+                .to_owned();
+            Ok(ProvenAssistantReply {
+                text,
+                event_id: selection.event_id.to_owned(),
+                turn_id: selection.turn_id.to_owned(),
+                revision: selection.revision,
+                observed_at_unix_ns: selection.observed_at_unix_ns,
+                finality: AssistantReplyFinality::Complete,
+                source_binding: format!("{:x}", Sha256::digest(&bytes)),
+            })
+        }
+
+        fn verify_source(&self, source_path: &Path, source_binding: &str) -> Result<(), String> {
+            let bytes = fs::read(source_path).map_err(|_| "source unavailable".to_owned())?;
+            if format!("{:x}", Sha256::digest(&bytes)) != source_binding {
+                return Err("source binding changed".into());
+            }
+            Ok(())
+        }
+    }
+
+    const PLUGIN_ID: &str = "fixture.synthetic-assistant-provider";
+    const SOURCE_ID: &str = "harness.synthetic-assistant";
+    const SESSION_ID: &str = "synthetic-assistant-session";
+    const TURN_ID: &str = "synthetic-assistant-turn";
+    const ASSISTANT_SENTINEL: &str = "SYNTHETIC_ASSISTANT_PRIVATE_BODY_1f5c";
+    const CURSOR: &str = "v2:1:2:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:opaque";
+
+    struct Fixture {
+        scratch: Scratch,
+        source_root: PathBuf,
+        source_path: PathBuf,
+        store: Store,
+        source: ExtensionId,
+        plugin: ExtensionId,
+    }
+
+    impl Fixture {
+        fn new(label: &str, source_json: serde_json::Value) -> Self {
+            let scratch = Scratch::new(label);
+            let source_root = scratch.0.join("synthetic-source");
+            fs::create_dir(&source_root).unwrap();
+            let source_path = source_root.join("source.txt");
+            fs::write(&source_path, serde_json::to_vec(&source_json).unwrap()).unwrap();
+            let store = Store::open_collector(scratch.0.join("history.sqlite")).unwrap();
+            let source = ExtensionId::parse(SOURCE_ID).unwrap();
+            let plugin = ExtensionId::parse(PLUGIN_ID).unwrap();
+            Self {
+                scratch,
+                source_root,
+                source_path,
+                store,
+                source,
+                plugin,
+            }
+        }
+
+        fn resolver(&self) -> impl Fn(&ExtensionId) -> Result<ResolvedSource, String> + use<> {
+            let source = self.source.clone();
+            let plugin_id = self.plugin.as_str().to_owned();
+            let root = self.scratch.0.clone();
+            let source_root = self.source_root.clone();
+            move |id| {
+                if id != &source {
+                    return Err("source is not configured".into());
+                }
+                Ok(ResolvedSource {
+                    source_id: SOURCE_ID.into(),
+                    plugin_id: plugin_id.clone(),
+                    plugin_host: root.join("plugin-host"),
+                    adapter: root.join("adapter"),
+                    artifact_sha256: Some("d".repeat(64)),
+                    features: Some(vec!["source-adapter/1".into(), "configured-root/1".into()]),
+                    source_root: source_root.clone(),
+                })
+            }
+        }
+
+        fn registry(&self, with_capability: bool) -> ContentProviderRegistry {
+            let mut registry = ContentProviderRegistry::new();
+            let descriptor = ContentProviderDescriptor::new(
+                self.plugin.clone(),
+                ContentProviderContract::Generic,
+            );
+            let descriptor = if with_capability {
+                descriptor.with_assistant_text(Arc::new(SyntheticAssistantProvider))
+            } else {
+                descriptor
+            };
+            registry.register(descriptor).unwrap();
+            registry
+        }
+
+        fn commit_messages(&mut self, rows: &[(&str, &str, &str, &str)]) {
+            let observations = rows
+                .iter()
+                .map(|(event_id, turn_id, role, timestamp)| {
+                    let mut identity = ObservationIdentity::session(SESSION_ID);
+                    identity.turn_id = Some((*turn_id).to_owned());
+                    Observation {
+                        harness_id: self.source.clone(),
+                        event_id: (*event_id).to_owned(),
+                        revision: 0,
+                        identity,
+                        observed_at_unix_ns: (*timestamp).parse().unwrap(),
+                        kind: ObservationKind::Message {
+                            role: (*role).to_owned(),
+                        },
+                    }
+                })
+                .collect::<Vec<_>>();
+            ObservationStore::commit(&mut self.store, SOURCE_ID, None, CURSOR, &observations)
+                .unwrap();
+            let _ = rows.len();
+            let _ = &self.source_path;
+        }
+    }
+
+    fn assistant_document(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "cursor": CURSOR,
+            "messages": [{
+                "event_id": "synthetic:assistant-1",
+                "turn_id": TURN_ID,
+                "revision": 0,
+                "observed_at_unix_ns": 200u64,
+                "text": text,
+            }],
+        })
+    }
+
+    #[test]
+    fn registered_synthetic_provider_negotiates_capability_and_isolation() {
+        let mut fixture = Fixture::new("capability", assistant_document(ASSISTANT_SENTINEL));
+        fixture.commit_messages(&[
+            ("synthetic:user-1", TURN_ID, "user", "100"),
+            ("synthetic:assistant-1", TURN_ID, "assistant", "200"),
+        ]);
+        let registry = fixture.registry(true);
+        let resolver = fixture.resolver();
+        let references = list_assistant_references_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            SESSION_ID,
+            None,
+        )
+        .unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].event_id, "synthetic:assistant-1");
+        assert_eq!(references[0].turn_id, TURN_ID);
+        assert!(
+            !serde_json::to_string(&references)
+                .unwrap()
+                .contains(ASSISTANT_SENTINEL)
+        );
+
+        let assistant_scope = bind_assistant_with_registry(&registry, &resolver, &fixture.source)
+            .unwrap()
+            .scope()
+            .clone();
+        assert_eq!(assistant_scope.kind(), ContentKind::OpenCodeAssistantText);
+        let user_scope = bind_with_registry(&registry, &resolver, &fixture.source, None)
+            .unwrap()
+            .scope()
+            .clone();
+        assert_eq!(user_scope.kind(), ContentKind::GenericUserText);
+        assert_ne!(
+            assistant_scope.source_fingerprint(),
+            user_scope.source_fingerprint()
+        );
+
+        let reference = &references[0];
+        let read = |store: &Store, cancel: Option<&AtomicBool>| {
+            with_selected_assistant_reply_with_registry_cancellable(
+                &registry,
+                store,
+                &resolver,
+                &fixture.source,
+                AssistantSelection {
+                    session_id: SESSION_ID,
+                    worker_id: None,
+                    turn_id: &reference.turn_id,
+                    event_id: &reference.event_id,
+                    revision: reference.revision,
+                    snapshot_id: reference.snapshot_id,
+                    history_identity: reference.history_identity.as_deref(),
+                },
+                cancel,
+                |reply| reply.text().to_owned(),
+            )
+        };
+
+        // No grant at all is denied with a clear approval error and no body.
+        let error = read(&fixture.store, None).unwrap_err();
+        assert!(requires_content_approval(&error), "{error}");
+        assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
+
+        // A prompt-only user-text grant never authorizes assistant replies.
+        fixture.store.grant_content(&user_scope).unwrap();
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&assistant_scope)
+                .unwrap()
+                .is_none()
+        );
+        let error = read(&fixture.store, None).unwrap_err();
+        assert!(requires_content_approval(&error), "{error}");
+        assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
+
+        // The separate assistant grant authorizes exactly the proved reply.
+        fixture.store.grant_content(&assistant_scope).unwrap();
+        assert_eq!(read(&fixture.store, None).unwrap(), ASSISTANT_SENTINEL);
+        let mut revealed = Vec::new();
+        reveal_assistant_reply_with_registry_cancellable(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            &mut revealed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&revealed).unwrap(),
+            ASSISTANT_SENTINEL
+        );
+        let cancelled = AtomicBool::new(true);
+        let error = read(&fixture.store, Some(&cancelled)).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&user_scope)
+                .unwrap()
+                .is_some()
+        );
+
+        // Wrong selection coordinates fail closed without body disclosure.
+        let error = with_selected_assistant_reply_with_registry_cancellable(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: Some("other-worker"),
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            None,
+            |reply| reply.text().to_owned(),
+        )
+        .unwrap_err();
+        assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
+
+        // Revocation denies again while preserving the separate user grant.
+        fixture
+            .store
+            .revoke_content(&fixture.source, ContentKind::OpenCodeAssistantText)
+            .unwrap();
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&user_scope)
+                .unwrap()
+                .is_some()
+        );
+        let error = read(&fixture.store, None).unwrap_err();
+        assert!(requires_content_approval(&error), "{error}");
+        assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
+
+        // Re-authorization then a changed source fails the binding recheck.
+        fixture.store.grant_content(&assistant_scope).unwrap();
+        assert_eq!(read(&fixture.store, None).unwrap(), ASSISTANT_SENTINEL);
+        let mut changed = assistant_document("SYNTHETIC_ASSISTANT_CHANGED_2b7e");
+        changed["cursor"] = serde_json::json!(format!("{CURSOR}-changed"));
+        fs::write(&fixture.source_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let mut output = Vec::new();
+        let error = reveal_assistant_reply_with_registry_cancellable(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            &mut output,
+            None,
+        )
+        .unwrap_err();
+        assert!(output.is_empty());
+        assert!(!error.contains(ASSISTANT_SENTINEL), "{error}");
+        assert!(!error.contains("SYNTHETIC_ASSISTANT_CHANGED"), "{error}");
+    }
+
+    #[test]
+    fn old_plugin_without_capability_keeps_prompt_reads_and_refuses_assistant() {
+        let prompt = "LEGACY_PROMPT_SENTINEL_73a1";
+        let mut fixture = Fixture::new(
+            "old-plugin",
+            serde_json::json!({"cursor": CURSOR, "messages": []}),
+        );
+        fs::write(&fixture.source_path, prompt).unwrap();
+        fixture.commit_messages(&[("synthetic:user-1", TURN_ID, "user", "100")]);
+        let registry = fixture.registry(false);
+        let resolver = fixture.resolver();
+        let prompt_references = list_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            SESSION_ID,
+        )
+        .unwrap();
+        assert_eq!(prompt_references.len(), 1);
+        let mut output = Vec::new();
+        reveal_selected_prompt_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            PromptSelection {
+                session_id: Some(SESSION_ID),
+                worker_id: None,
+                event_id: &prompt_references[0].event_id,
+                revision: prompt_references[0].revision,
+                snapshot_id: prompt_references[0].snapshot_id,
+                history_identity: prompt_references[0].history_identity.as_deref(),
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&output).unwrap(), prompt);
+
+        let error = list_assistant_references_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &fixture.source,
+            SESSION_ID,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, ASSISTANT_TEXT_UNSUPPORTED);
+        assert!(assistant_text_unsupported(&error));
+        assert!(!error.contains(prompt));
+        let error = bind_assistant_with_registry(&registry, &resolver, &fixture.source)
+            .err()
+            .unwrap();
+        assert_eq!(error, ASSISTANT_TEXT_UNSUPPORTED);
+        assert!(!error.contains(prompt));
     }
 }

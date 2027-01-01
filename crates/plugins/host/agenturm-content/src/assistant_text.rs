@@ -5,6 +5,7 @@
 //! does not register this capability refuses assistant-reply disclosure while
 //! keeping existing user-prompt reads intact.
 
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -24,7 +25,7 @@ pub struct AssistantReplySelection<'a> {
 }
 
 /// Whether explicit completion evidence was observed for the selected reply.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AssistantReplyFinality {
     /// A recorded completion boundary closed this reply turn.
     Complete,

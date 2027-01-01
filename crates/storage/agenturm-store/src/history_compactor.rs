@@ -80,7 +80,8 @@ impl ArchiveGrantTarget {
             ContentKind::OpenCodeEditDetail => Some(Self::OpenCodeEditDetail),
             ContentKind::PiMcpDetail => Some(Self::PiMcpDetail),
             ContentKind::CodexCommandDetail => Some(Self::CodexCommandDetail),
-            ContentKind::TelemetrySpanPayload
+            ContentKind::OpenCodeAssistantText
+            | ContentKind::TelemetrySpanPayload
             | ContentKind::EvalResultDetail
             | ContentKind::TelemetryLogText => None,
         }
