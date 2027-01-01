@@ -71,6 +71,7 @@ fn tool_succeeded(category: &str) -> ObservationFact {
     ObservationFact::Tool(Tool {
         category: category.into(),
         result: "succeeded".into(),
+        operation: None,
     })
 }
 
