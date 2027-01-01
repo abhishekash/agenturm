@@ -2066,3 +2066,682 @@ fn prompt_timing_archive_has_cold_and_five_warm_phase_samples() {
     });
     body_samples.report("body_verify_extract", cold_body, source_bytes);
 }
+
+mod conversation_ux33_tests {
+    use super::*;
+    use agenturm_content::{
+        AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider,
+        ContentProviderContract, ContentProviderDescriptor, ContentProviderRegistry,
+        ProvenAssistantReply, ResolvedSource,
+    };
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use std::sync::Arc;
+
+    const SOURCE_ID: &str = "harness.ux33.conversation";
+    const PLUGIN_ID: &str = "fixture.ux33.conversation";
+    const SESSION_ID: &str = "conversation-session";
+    const TURN_ID: &str = "conversation-turn";
+    const REQUEST_SENTINEL: &str = "CONVERSATION_REQUEST_SENTINEL_4a9c";
+    const REPLY_SENTINEL: &str = "CONVERSATION_REPLY_SENTINEL_7b2d";
+    const CURSOR: &str = "v2:1:2:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:opaque";
+
+    fn sidecar_path(source_path: &Path) -> PathBuf {
+        source_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("assistant-fixture.json")
+    }
+
+    struct SyntheticConversationProvider;
+
+    impl AssistantTextProvider for SyntheticConversationProvider {
+        fn prove_reply(
+            &self,
+            source_path: &Path,
+            selection: &AssistantReplySelection<'_>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<ProvenAssistantReply, String> {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+                return Err("Assistant reply read cancelled".into());
+            }
+            let bytes =
+                fs::read(sidecar_path(source_path)).map_err(|_| "source unavailable".to_owned())?;
+            let document: Value =
+                serde_json::from_slice(&bytes).map_err(|_| "source is invalid".to_owned())?;
+            if document.get("cursor").and_then(Value::as_str) != Some(selection.cursor) {
+                return Err("source changed".into());
+            }
+            let row = document
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|rows| {
+                    rows.iter().find(|row| {
+                        row.get("event_id").and_then(Value::as_str) == Some(selection.event_id)
+                    })
+                })
+                .ok_or_else(|| "reply missing".to_owned())?;
+            if row.get("turn_id").and_then(Value::as_str) != Some(selection.turn_id)
+                || row.get("revision").and_then(Value::as_u64)
+                    != Some(u64::from(selection.revision))
+                || row.get("observed_at_unix_ns").and_then(Value::as_u64)
+                    != Some(selection.observed_at_unix_ns)
+            {
+                return Err("reply identity mismatch".into());
+            }
+            let text = row
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "reply text missing".to_owned())?
+                .to_owned();
+            let finality = if row.get("complete").and_then(Value::as_bool) == Some(true) {
+                AssistantReplyFinality::Complete
+            } else {
+                AssistantReplyFinality::Latest
+            };
+            Ok(ProvenAssistantReply {
+                text,
+                event_id: selection.event_id.to_owned(),
+                turn_id: selection.turn_id.to_owned(),
+                revision: selection.revision,
+                observed_at_unix_ns: selection.observed_at_unix_ns,
+                finality,
+                source_binding: format!("{:x}", Sha256::digest(&bytes)),
+            })
+        }
+
+        fn verify_source(&self, source_path: &Path, source_binding: &str) -> Result<(), String> {
+            let bytes =
+                fs::read(sidecar_path(source_path)).map_err(|_| "source unavailable".to_owned())?;
+            if format!("{:x}", Sha256::digest(&bytes)) != source_binding {
+                return Err("source binding changed".into());
+            }
+            Ok(())
+        }
+    }
+
+    struct ConversationFixture {
+        root: PathBuf,
+        source_root: PathBuf,
+        prompt_path: PathBuf,
+        sidecar_path: PathBuf,
+        db: PathBuf,
+        source_id: ExtensionId,
+        plugin_id: ExtensionId,
+        registry: ContentProviderRegistry,
+        store: Store,
+    }
+
+    impl ConversationFixture {
+        fn new(label: &str, prompt: &str, reply: &str, complete: bool) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-ux33-conversation-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let source_root = root.join("source");
+            fs::create_dir(&source_root).unwrap();
+            let prompt_path = source_root.join("source.txt");
+            fs::write(&prompt_path, prompt).unwrap();
+            let sidecar_path = sidecar_path(&prompt_path);
+            fs::write(
+                &sidecar_path,
+                serde_json::to_vec(&json!({
+                    "cursor": CURSOR,
+                    "messages": [{
+                        "event_id": "conversation:assistant-1",
+                        "turn_id": TURN_ID,
+                        "revision": 0,
+                        "observed_at_unix_ns": 200u64,
+                        "text": reply,
+                        "complete": complete,
+                    }],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let source_id = ExtensionId::parse(SOURCE_ID).unwrap();
+            let plugin_id = ExtensionId::parse(PLUGIN_ID).unwrap();
+            let mut registry = ContentProviderRegistry::new();
+            registry
+                .register(
+                    ContentProviderDescriptor::new(
+                        plugin_id.clone(),
+                        ContentProviderContract::Generic,
+                    )
+                    .with_assistant_text(Arc::new(SyntheticConversationProvider)),
+                )
+                .unwrap();
+            let db = root.join("history.sqlite");
+            let mut store = Store::open_collector(&db).unwrap();
+            let mut user_identity = ObservationIdentity::session(SESSION_ID);
+            user_identity.turn_id = Some(TURN_ID.into());
+            let mut assistant_identity = ObservationIdentity::session(SESSION_ID);
+            assistant_identity.turn_id = Some(TURN_ID.into());
+            ObservationStore::commit(
+                &mut store,
+                SOURCE_ID,
+                None,
+                CURSOR,
+                &[
+                    Observation {
+                        harness_id: source_id.clone(),
+                        event_id: "conversation:user-1".into(),
+                        revision: 0,
+                        identity: user_identity,
+                        observed_at_unix_ns: 100,
+                        kind: ObservationKind::Message {
+                            role: "user".into(),
+                        },
+                    },
+                    Observation {
+                        harness_id: source_id.clone(),
+                        event_id: "conversation:assistant-1".into(),
+                        revision: 0,
+                        identity: assistant_identity,
+                        observed_at_unix_ns: 200,
+                        kind: ObservationKind::Message {
+                            role: "assistant".into(),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+            Self {
+                root,
+                source_root,
+                prompt_path,
+                sidecar_path,
+                db,
+                source_id,
+                plugin_id,
+                registry,
+                store,
+            }
+        }
+
+        fn scope(&self) -> conversation::ConversationScope {
+            conversation::ConversationScope {
+                source_id: self.source_id.clone(),
+                session_id: SESSION_ID.into(),
+                worker_id: None,
+                turn_id: None,
+            }
+        }
+
+        fn snapshot_and_history(&self) -> (ReadSnapshot, String) {
+            let references = list_user_prompts(
+                &self.db,
+                self,
+                &self.source_id,
+                SESSION_ID,
+                None,
+                Some(&self.store),
+            )
+            .unwrap();
+            let reference = references.first().unwrap();
+            (reference.snapshot_id.unwrap(), store_history(&self.store))
+        }
+
+        fn assistant_grant(&self) -> agenturm_store::ContentGrantScope {
+            agenturm_content::bind_assistant_with_registry(
+                &self.registry,
+                &super::source_resolver(self),
+                &self.source_id,
+            )
+            .unwrap()
+            .scope()
+            .clone()
+        }
+
+        fn grant_scope(&mut self) -> agenturm_store::ContentGrantScope {
+            let scope = self.assistant_grant();
+            self.store.grant_content(&scope).unwrap();
+            scope
+        }
+
+        fn overview(
+            &mut self,
+            snapshot: ReadSnapshot,
+            history: &str,
+        ) -> Result<ConversationOverview, String> {
+            let scope = self.scope();
+            load_conversation_overview(
+                &self.db,
+                self,
+                scope,
+                snapshot,
+                Some(history),
+                Some(&self.store),
+                None,
+            )
+        }
+    }
+
+    impl ContentSourceConfig for ConversationFixture {
+        fn resolve_content_source(&self, id: &ExtensionId) -> Result<ResolvedSource, String> {
+            if id != &self.source_id {
+                return Err("Source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: self.source_id.as_str().into(),
+                plugin_id: self.plugin_id.as_str().into(),
+                plugin_host: self.root.join("plugin-host"),
+                adapter: self.root.join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(vec!["source-adapter/1".into(), "configured-root/1".into()]),
+                source_root: self.source_root.clone(),
+            })
+        }
+
+        fn content_provider_registry(&self) -> ContentProviderRegistry {
+            self.registry.clone()
+        }
+    }
+
+    impl Drop for ConversationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn store_history(store: &Store) -> String {
+        store.history_identity().unwrap()
+    }
+
+    #[test]
+    fn conversation_permissions_states_and_transient_stale_delivery() {
+        let mut fixture =
+            ConversationFixture::new("stale", REQUEST_SENTINEL, REPLY_SENTINEL, false);
+        let (snapshot, history) = fixture.snapshot_and_history();
+        let scope = fixture.assistant_grant();
+        let source = fixture.source_id.clone();
+
+        // Prompt-only: request excerpt works while assistant reply is denied.
+        let permissions = resolve_conversation_permissions(&fixture.store, &fixture, &source);
+        assert_eq!(permissions.request, ConversationPermission::Granted);
+        assert!(matches!(
+            permissions.reply,
+            ConversationPermission::ApprovalRequired(_)
+        ));
+        let prompt_only = fixture.overview(snapshot, &history).unwrap();
+        assert_eq!(
+            prompt_only
+                .request
+                .as_ref()
+                .map(|excerpt| excerpt.text.as_str()),
+            Some(REQUEST_SENTINEL)
+        );
+        assert!(prompt_only.reply.is_none());
+        assert!(matches!(
+            prompt_only.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+        assert!(!format!("{:?}", prompt_only.reply_failure).contains(REPLY_SENTINEL));
+
+        // Grant the separate assistant scope: both excerpts become available
+        // and the reply finality is Latest when completion is unknown.
+        fixture.store.grant_content(&scope).unwrap();
+        let both = fixture.overview(snapshot, &history).unwrap();
+        assert_eq!(both.request.as_ref().unwrap().text, REQUEST_SENTINEL);
+        assert_eq!(both.reply.as_ref().unwrap().text, REPLY_SENTINEL);
+        assert_eq!(
+            both.reply_finality,
+            Some(conversation::ReplyFinality::Latest)
+        );
+        let reply_excerpt = both.reply.as_ref().unwrap();
+        let identity = both.reply_identity.clone().unwrap();
+        let grant_binding = reply_excerpt.grant_binding.unwrap();
+        assert_eq!(identity.kind, PreviewKind::AssistantReply);
+        assert_eq!(identity.turn_id.as_deref(), Some(TURN_ID));
+        let mut results = PreviewResults::default();
+        let receipt = results.publish(identity.clone(), grant_binding, reply_excerpt.text.clone());
+        assert_eq!(results.resolve(&receipt), Some(REPLY_SENTINEL));
+
+        // Selection and generation changes drop the old body, including A -> B
+        // -> A with the same identities.
+        let mut wrong_selection = identity.clone();
+        wrong_selection.event_id = "conversation:other".into();
+        assert!(
+            results
+                .get(&wrong_selection, grant_binding, receipt.generation)
+                .is_none()
+        );
+        let older_generation = receipt.generation;
+        let invalidated = results.invalidate();
+        assert_ne!(invalidated, older_generation);
+        assert!(results.resolve(&receipt).is_none());
+        let again = fixture.overview(snapshot, &history).unwrap();
+        let receipt_a = results.publish(
+            again.reply_identity.clone().unwrap(),
+            again.reply.as_ref().unwrap().grant_binding.unwrap(),
+            again.reply.as_ref().unwrap().text.clone(),
+        );
+        assert!(results.resolve(&receipt).is_none());
+        assert_eq!(results.resolve(&receipt_a), Some(REPLY_SENTINEL));
+
+        // Revocation clears transient reply content while prompt access stays
+        // available; a later re-approval is a fresh grant binding/epoch.
+        fixture
+            .store
+            .revoke_content(&source, agenturm_store::ContentKind::OpenCodeAssistantText)
+            .unwrap();
+        let revoked_permissions =
+            resolve_conversation_permissions(&fixture.store, &fixture, &source);
+        assert_eq!(revoked_permissions.request, ConversationPermission::Granted);
+        assert!(matches!(
+            revoked_permissions.reply,
+            ConversationPermission::ApprovalRequired(_)
+        ));
+        results.revoke_source(&source);
+        assert!(results.resolve(&receipt_a).is_none());
+        let revoked = fixture.overview(snapshot, &history).unwrap();
+        assert_eq!(revoked.request.as_ref().unwrap().text, REQUEST_SENTINEL);
+        assert!(revoked.reply.is_none());
+        assert!(matches!(
+            revoked.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+        let revoked_scope = fixture.grant_scope();
+        assert_eq!(
+            revoked_scope.source_fingerprint(),
+            scope.source_fingerprint()
+        );
+        let regranted = fixture.overview(snapshot, &history).unwrap();
+        let new_binding = regranted.reply.as_ref().unwrap().grant_binding.unwrap();
+        assert_ne!(
+            new_binding, grant_binding,
+            "re-approval changes grant epoch"
+        );
+
+        // Snapshot changes and source replacement never disclose a body.
+        let wrong_snapshot: ReadSnapshot = 999u64.into();
+        let stale = fixture.overview(wrong_snapshot, &history).unwrap();
+        assert!(stale.stale.is_some());
+        assert!(stale.request.is_none() && stale.reply.is_none());
+        assert!(matches!(
+            stale.reply_failure,
+            Some(ConversationPartFailure::Stale(_))
+        ));
+        let changed = json!({
+            "cursor": format!("{CURSOR}-changed"),
+            "messages": [{
+                "event_id": "conversation:assistant-1",
+                "turn_id": TURN_ID,
+                "revision": 0,
+                "observed_at_unix_ns": 200u64,
+                "text": "CONVERSATION_CHANGED_REPLY_2c8f",
+                "complete": true,
+            }],
+        });
+        fs::write(&fixture.sidecar_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let replaced = fixture.overview(snapshot, &history).unwrap();
+        assert!(replaced.reply.is_none());
+        assert!(matches!(
+            replaced.reply_failure,
+            Some(ConversationPartFailure::Stale(_))
+        ));
+        let debug = format!(
+            "{:?} {:?} {:?}",
+            replaced.reply_failure, replaced.notice, replaced.stale
+        );
+        assert!(!debug.contains(REPLY_SENTINEL), "{debug}");
+        assert!(
+            !debug.contains("CONVERSATION_CHANGED_REPLY_2c8f"),
+            "{debug}"
+        );
+        results.revoke_source(&source);
+        assert!(results.resolve(&receipt_a).is_none());
+
+        // An explicit assistant read is usable independently from the prompt
+        // path (reply-only) and honors cancellation.
+        let assistant_refs = list_assistant_references_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            SESSION_ID,
+            None,
+            Some(&fixture.store),
+            None,
+        )
+        .unwrap();
+        assert_eq!(assistant_refs.len(), 1);
+        assert!(
+            !serde_json::to_string(&assistant_refs)
+                .unwrap()
+                .contains(REPLY_SENTINEL)
+        );
+        let reference = &assistant_refs[0];
+        let reply_only = read_assistant_reply_excerpt_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            Some(&fixture.store),
+            None,
+        );
+        // The sidecar was changed above and the source grant is current; the
+        // stale proof fails without body disclosure.
+        let error = reply_only.err().unwrap();
+        assert!(!error.contains(REPLY_SENTINEL), "{error}");
+        assert!(
+            !error.contains("CONVERSATION_CHANGED_REPLY_2c8f"),
+            "{error}"
+        );
+        let changed = json!({
+            "cursor": CURSOR,
+            "messages": [{
+                "event_id": "conversation:assistant-1",
+                "turn_id": TURN_ID,
+                "revision": 0,
+                "observed_at_unix_ns": 200u64,
+                "text": REPLY_SENTINEL,
+                "complete": true,
+            }],
+        });
+        fs::write(&fixture.sidecar_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let reply_only = read_assistant_reply_excerpt_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            Some(&fixture.store),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reply_only.text, REPLY_SENTINEL);
+        assert_eq!(reply_only.finality, conversation::ReplyFinality::Complete);
+        assert!(!format!("{reply_only:?}").contains(REPLY_SENTINEL));
+        let cancelled = AtomicBool::new(true);
+        let error = read_assistant_reply_excerpt_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            AssistantSelection {
+                session_id: SESSION_ID,
+                worker_id: None,
+                turn_id: &reference.turn_id,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            Some(&fixture.store),
+            Some(&cancelled),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!error.contains(REPLY_SENTINEL), "{error}");
+        let _ = fixture.prompt_path;
+        let _: Option<ContentProviderDescriptor> = None;
+    }
+
+    #[test]
+    fn assistant_cli_kind_parses_for_grant_and_revoke() {
+        let grant = content_options(&[
+            "grant",
+            "--db",
+            "history.sqlite",
+            "--source-id",
+            SOURCE_ID,
+            "--config",
+            "sources.json",
+            "--kind",
+            "opencode.assistant_text",
+        ]);
+        assert!(matches!(
+            grant.action,
+            Action::Grant {
+                kind: Some(ContentOperationKind::Assistant),
+                ..
+            }
+        ));
+        let revoke = content_options(&[
+            "revoke",
+            "--db",
+            "history.sqlite",
+            "--source-id",
+            SOURCE_ID,
+            "--kind",
+            "opencode.assistant_text",
+        ]);
+        assert!(matches!(
+            revoke.action,
+            Action::Revoke {
+                kind: Some(ContentOperationKind::Assistant)
+            }
+        ));
+        assert_eq!(
+            revoke_kind(ContentOperationKind::Assistant),
+            agenturm_store::ContentKind::OpenCodeAssistantText
+        );
+        let preview = parse(
+            &[
+                "preview",
+                "--db",
+                "history.sqlite",
+                "--source-id",
+                SOURCE_ID,
+                "--config",
+                "sources.json",
+                "--kind",
+                "opencode.assistant_text",
+                "--session-id",
+                SESSION_ID,
+                "--turn-id",
+                TURN_ID,
+                "--operation-id",
+                "operation",
+                "--event-id",
+                "event",
+                "--revision",
+                "0",
+            ]
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>(),
+        );
+        assert!(preview.is_err());
+    }
+    #[test]
+    fn conversation_dispatch_returns_independent_page_states() {
+        let mut fixture =
+            ConversationFixture::new("dispatch", REQUEST_SENTINEL, REPLY_SENTINEL, true);
+        let (snapshot, history) = fixture.snapshot_and_history();
+        let _scope = fixture.grant_scope();
+        let anchor = agenturm_ui::WorkAnchor {
+            source: SOURCE_ID.into(),
+            session: SESSION_ID.into(),
+            worker: None,
+            turn: None,
+        };
+        let result = crate::cockpit_workflows::execute_prompt_with_config(
+            &fixture.db,
+            Some(&fixture.store),
+            agenturm_ui::WorkCommand::Conversation {
+                anchor: anchor.clone(),
+                snapshot_id: snapshot,
+                history_identity: Some(history.clone()),
+                request_generation: 11,
+            },
+            Some(&fixture),
+        )
+        .unwrap();
+        let agenturm_ui::WorkResult::Conversation(page) = result else {
+            panic!("conversation page");
+        };
+        assert_eq!(page.request_generation, 11);
+        assert_eq!(page.anchor, anchor);
+        assert_eq!(page.snapshot_id, snapshot);
+        assert_eq!(page.history_identity.as_deref(), Some(history.as_str()));
+        let request = page.request.as_ref().expect("request part");
+        assert_eq!(request.state, agenturm_ui::ConversationPartState::Available);
+        assert_eq!(request.excerpt.as_deref(), Some(REQUEST_SENTINEL));
+        let reply = page.reply.as_ref().expect("reply part");
+        assert_eq!(reply.state, agenturm_ui::ConversationPartState::Available);
+        assert_eq!(reply.excerpt.as_deref(), Some(REPLY_SENTINEL));
+        assert_eq!(reply.finality, Some(agenturm_ui::ReplyFinality::Complete));
+        let entry = page.reply_entry.as_ref().expect("reply entry");
+        assert_eq!(entry.anchor.turn.as_deref(), Some(TURN_ID));
+        assert_eq!(entry.finality, agenturm_ui::ReplyFinality::Complete);
+
+        // Without the assistant grant the same request still shows, while the
+        // reply carries PermissionRequired with no body or reply entry.
+        fixture
+            .store
+            .revoke_content(
+                &fixture.source_id,
+                agenturm_store::ContentKind::OpenCodeAssistantText,
+            )
+            .unwrap();
+        let result = crate::cockpit_workflows::execute_prompt_with_config(
+            &fixture.db,
+            Some(&fixture.store),
+            agenturm_ui::WorkCommand::Conversation {
+                anchor: anchor.clone(),
+                snapshot_id: snapshot,
+                history_identity: Some(history.clone()),
+                request_generation: 12,
+            },
+            Some(&fixture),
+        )
+        .unwrap();
+        let agenturm_ui::WorkResult::Conversation(page) = result else {
+            panic!("conversation page");
+        };
+        assert_eq!(
+            page.request.as_ref().unwrap().excerpt.as_deref(),
+            Some(REQUEST_SENTINEL)
+        );
+        let reply = page.reply.as_ref().expect("reply part");
+        assert!(reply.excerpt.is_none());
+        assert!(matches!(
+            reply.state,
+            agenturm_ui::ConversationPartState::PermissionRequired(_)
+        ));
+        assert!(page.reply_entry.is_none());
+        let debug = format!("{page:?}");
+        assert!(!debug.contains(REPLY_SENTINEL), "{debug}");
+    }
+}

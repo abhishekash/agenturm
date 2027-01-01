@@ -10,6 +10,7 @@ use agenturm_ui::{
     ReviewNoteEntry, ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand,
     WorkResult,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 mod request_status;
@@ -513,6 +514,8 @@ pub(super) fn is_prompt_command(command: &WorkCommand) -> bool {
         WorkCommand::Prompts(_)
             | WorkCommand::PromptPage { .. }
             | WorkCommand::RevealPrompt(_, _)
+            | WorkCommand::Conversation { .. }
+            | WorkCommand::RevealReply(_, _)
             | WorkCommand::RevealOperation(_, _)
             | WorkCommand::RevealReviewEdit(_, _)
             | WorkCommand::RevealChangeDiff { .. }
@@ -537,6 +540,253 @@ fn saved_handoff(
         .next()
         .filter(|row| row.id == id)
         .ok_or_else(|| "That handoff is no longer available".into())
+}
+
+fn conversation_page_unavailable(
+    anchor: WorkAnchor,
+    snapshot_id: ReadSnapshot,
+    history_identity: Option<String>,
+    request_generation: u64,
+    reason: String,
+) -> agenturm_ui::ConversationPage {
+    agenturm_ui::ConversationPage {
+        anchor,
+        snapshot_id,
+        request_generation,
+        history_identity,
+        request: None,
+        latest_instruction: None,
+        pending_question: None,
+        reply: None,
+        reply_entry: None,
+        truncated: false,
+        notice: Some(reason),
+    }
+}
+
+fn conversation_page(
+    db: &Path,
+    writer: Option<&Store>,
+    anchor: WorkAnchor,
+    snapshot_id: ReadSnapshot,
+    history_identity: Option<String>,
+    request_generation: u64,
+    config: Result<&dyn super::content_preview::ContentSourceConfig, String>,
+) -> Result<WorkResult, String> {
+    let config = match config {
+        Ok(config) => config,
+        Err(error) => {
+            return Ok(WorkResult::Conversation(Box::new(
+                conversation_page_unavailable(
+                    anchor,
+                    snapshot_id,
+                    history_identity,
+                    request_generation,
+                    error,
+                ),
+            )));
+        }
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let source = match ExtensionId::parse(&anchor.source) {
+            Ok(source) => source,
+            Err(_) => {
+                return Ok(WorkResult::Conversation(Box::new(
+                    conversation_page_unavailable(
+                        anchor,
+                        snapshot_id,
+                        history_identity,
+                        request_generation,
+                        "The selected conversation source is invalid".into(),
+                    ),
+                )));
+            }
+        };
+        let scope = super::content_preview::conversation::ConversationScope {
+            source_id: source,
+            session_id: anchor.session.clone(),
+            worker_id: anchor.worker.clone(),
+            turn_id: anchor.turn.clone(),
+        };
+        match super::content_preview::load_conversation_overview(
+            db,
+            config,
+            scope,
+            snapshot_id,
+            history_identity.as_deref(),
+            writer,
+            None,
+        ) {
+            Ok(overview) => Ok(WorkResult::Conversation(Box::new(
+                convert_conversation_overview(
+                    anchor,
+                    snapshot_id,
+                    history_identity,
+                    request_generation,
+                    overview,
+                ),
+            ))),
+            Err(error) => Ok(WorkResult::Conversation(Box::new(
+                conversation_page_unavailable(
+                    anchor,
+                    snapshot_id,
+                    history_identity,
+                    request_generation,
+                    error,
+                ),
+            ))),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (db, writer, config);
+        Ok(WorkResult::Conversation(Box::new(
+            conversation_page_unavailable(
+                anchor,
+                snapshot_id,
+                history_identity,
+                request_generation,
+                "Conversation excerpts require Linux or macOS".into(),
+            ),
+        )))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn convert_conversation_overview(
+    anchor: WorkAnchor,
+    snapshot_id: ReadSnapshot,
+    history_identity: Option<String>,
+    request_generation: u64,
+    overview: super::content_preview::ConversationOverview,
+) -> agenturm_ui::ConversationPage {
+    use super::content_preview::{ConversationExcerpt, ConversationPartFailure, conversation};
+    use agenturm_ui::{
+        ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState,
+        ReplyEntry, ReplyFinality,
+    };
+
+    let failure_state = |failure: &ConversationPartFailure| match failure {
+        ConversationPartFailure::PermissionRequired(reason) => {
+            ConversationPartState::PermissionRequired(reason.clone())
+        }
+        ConversationPartFailure::Denied(reason) => ConversationPartState::Denied(reason.clone()),
+        ConversationPartFailure::Unavailable(reason) => {
+            ConversationPartState::Unavailable(reason.clone())
+        }
+        ConversationPartFailure::Stale(reason) => ConversationPartState::Stale(reason.clone()),
+    };
+    let finality = |value: conversation::ReplyFinality| match value {
+        conversation::ReplyFinality::Complete => ReplyFinality::Complete,
+        conversation::ReplyFinality::Latest => ReplyFinality::Latest,
+    };
+    let part = |kind: ConversationPartKind,
+                message: &conversation::ConversationMessageRef,
+                excerpt: Option<&ConversationExcerpt>,
+                failure: Option<&ConversationPartFailure>,
+                reply_finality: Option<ReplyFinality>| {
+        let (state, excerpt) = match (excerpt, failure) {
+            (Some(excerpt), _) => (ConversationPartState::Available, Some(excerpt.text.clone())),
+            (None, Some(failure)) => (failure_state(failure), None),
+            (None, None) => (
+                ConversationPartState::Unavailable("No verified excerpt is available".into()),
+                None,
+            ),
+        };
+        ConversationPart {
+            kind,
+            event_id: message.event_id.clone(),
+            revision: message.revision,
+            turn_id: message.turn_id.clone(),
+            timestamp: message.observed_at_unix_ns,
+            finality: reply_finality,
+            excerpt,
+            state,
+        }
+    };
+
+    let selection = &overview.selection;
+    let request = selection.original_request.as_ref().map(|message| {
+        part(
+            ConversationPartKind::Request,
+            message,
+            overview.request.as_ref(),
+            overview.request_failure.as_ref(),
+            None,
+        )
+    });
+    let latest_instruction = selection.latest_instruction.as_ref().map(|message| {
+        part(
+            ConversationPartKind::LatestInstruction,
+            message,
+            overview.latest_instruction.as_ref(),
+            overview.latest_instruction_failure.as_ref(),
+            None,
+        )
+    });
+    let pending_question = selection.pending_question.as_ref().map(|message| {
+        part(
+            ConversationPartKind::PendingQuestion,
+            message,
+            overview.pending_question.as_ref(),
+            overview.pending_question_failure.as_ref(),
+            None,
+        )
+    });
+    let reply_finality = overview.reply_finality.map(finality);
+    let reply = selection.reply.as_ref().map(|reply| {
+        part(
+            ConversationPartKind::Reply,
+            &reply.message,
+            overview.reply.as_ref(),
+            overview.reply_failure.as_ref(),
+            reply_finality,
+        )
+    });
+    let reply_entry = if reply.as_ref().is_some_and(|reply| {
+        reply.state == ConversationPartState::Available && reply.excerpt.is_some()
+    }) {
+        selection
+            .reply
+            .as_ref()
+            .zip(reply_finality)
+            .map(|(reply, finality)| {
+                let mut reply_anchor = anchor.clone();
+                reply_anchor.turn = Some(reply.message.turn_id.clone());
+                ReplyEntry {
+                    anchor: reply_anchor,
+                    event_id: reply.message.event_id.clone(),
+                    revision: reply.message.revision,
+                    timestamp: reply.message.observed_at_unix_ns,
+                    snapshot_id: overview
+                        .reply_identity
+                        .as_ref()
+                        .and_then(|identity| identity.snapshot_id),
+                    history_identity: overview
+                        .reply_identity
+                        .as_ref()
+                        .and_then(|identity| identity.history_identity.clone())
+                        .or_else(|| history_identity.clone()),
+                    finality,
+                }
+            })
+    } else {
+        None
+    };
+    ConversationPage {
+        anchor,
+        snapshot_id,
+        request_generation,
+        history_identity,
+        request,
+        latest_instruction,
+        pending_question,
+        reply,
+        reply_entry,
+        truncated: overview.truncated,
+        notice: overview.notice,
+    }
 }
 
 fn prompt_history_page(
@@ -716,6 +966,62 @@ pub(super) fn execute_prompt_with_config(
             Ok(WorkResult::Status(
                 "Prompt shown from the verified current source".into(),
             ))
+        }
+        WorkCommand::Conversation {
+            anchor,
+            snapshot_id,
+            history_identity,
+            request_generation,
+        } => conversation_page(
+            db,
+            writer,
+            anchor,
+            snapshot_id,
+            history_identity,
+            request_generation,
+            config(),
+        ),
+        WorkCommand::RevealReply(entry, mut delivery) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let config = config()?;
+                let source = ExtensionId::parse(&entry.anchor.source)
+                    .map_err(|_| "The selected reply source is invalid".to_owned())?;
+                let turn = entry
+                    .anchor
+                    .turn
+                    .as_deref()
+                    .ok_or_else(|| "The selected reply has no exact turn".to_owned())?;
+                let excerpt = super::content_preview::read_assistant_reply_excerpt_cancellable(
+                    db,
+                    config,
+                    &source,
+                    super::content_preview::AssistantSelection {
+                        session_id: &entry.anchor.session,
+                        worker_id: entry.anchor.worker.as_deref(),
+                        turn_id: turn,
+                        event_id: &entry.event_id,
+                        revision: entry.revision,
+                        snapshot_id: entry.snapshot_id,
+                        history_identity: entry.history_identity.as_deref(),
+                    },
+                    writer,
+                    None,
+                )?;
+                let mut frame = serde_json::to_vec(&excerpt.text)
+                    .map_err(|_| "Cannot encode the verified agent reply".to_owned())?;
+                frame.push(b'\n');
+                delivery
+                    .write_all(&frame)
+                    .and_then(|()| delivery.flush())
+                    .map_err(|_| "Cannot deliver the verified agent reply".to_owned())?;
+                Ok(WorkResult::Status(String::new()))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (entry, delivery);
+                Err("Agent replies require Linux or macOS".into())
+            }
         }
         WorkCommand::RevealOperation(operation, mut delivery) => {
             let config = config()?;

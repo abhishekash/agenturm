@@ -826,6 +826,29 @@ fn execute_private_cockpit(
         }
         WorkCommand::Prompts(owner) => broker_prompt_history(store, owner, None),
         WorkCommand::PromptPage { anchor, before } => broker_prompt_history(store, anchor, before),
+        WorkCommand::Conversation {
+            anchor,
+            snapshot_id,
+            history_identity,
+            request_generation,
+        } => Ok(WorkResult::Conversation(Box::new(
+            agenturm_ui::ConversationPage {
+                anchor,
+                snapshot_id,
+                request_generation,
+                history_identity,
+                request: None,
+                latest_instruction: None,
+                pending_question: None,
+                reply: None,
+                reply_entry: None,
+                truncated: false,
+                notice: Some("Conversation excerpts are unavailable from the remote broker".into()),
+            },
+        ))),
+        WorkCommand::RevealReply(_, _) => {
+            Err("Agent replies are unavailable from the remote broker".into())
+        }
         WorkCommand::RevealPrompt(prompt, mut output) => {
             let selection = PrivateEvidenceSelection {
                 source_id: ExtensionId::parse(&prompt.anchor.source)

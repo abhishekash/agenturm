@@ -3,16 +3,21 @@
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
+#[path = "conversation.rs"]
+pub(crate) mod conversation;
+
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_store::Store;
 use agenturm_ui::{OperationDetailKind, ReviewEditSelection};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
+const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|opencode.assistant_text|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
 
 /// The configuration that supplied the local source, resolved independently
 /// of the writer's source selection and ingestion queue.
@@ -93,6 +98,7 @@ enum ContentOperationKind {
     PiEdit,
     ClaudeEdit,
     OpenCodeEdit,
+    Assistant,
     Command,
 }
 
@@ -163,6 +169,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
         Some("pi.edit_detail") => Some(ContentOperationKind::PiEdit),
         Some("claude.edit_detail") => Some(ContentOperationKind::ClaudeEdit),
         Some("opencode.edit_detail") => Some(ContentOperationKind::OpenCodeEdit),
+        Some("opencode.assistant_text") => Some(ContentOperationKind::Assistant),
         Some("codex.command_detail") => Some(ContentOperationKind::Command),
         _ => return Err(USAGE.into()),
     };
@@ -191,6 +198,11 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
                 .and_then(|value| value.parse::<u32>().ok())
                 .ok_or("invalid content revision")?;
             if let Some(kind) = kind {
+                if matches!(kind, ContentOperationKind::Assistant) {
+                    return Err(
+                        "Assistant replies require an explicit scoped conversation read".into(),
+                    );
+                }
                 let turn_id = values.remove("--turn-id");
                 if !matches!(
                     kind,
@@ -296,8 +308,734 @@ fn check_preview_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
     }
 }
 
+/// Independent permission state for the request and assistant reply paths.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ConversationPermission {
+    Granted,
+    ApprovalRequired(String),
+    Denied(String),
+    Unsupported(String),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ConversationPermissions {
+    pub(crate) request: ConversationPermission,
+    pub(crate) reply: ConversationPermission,
+}
+
+/// Sanitized failure state for one conversation part. It never carries a body.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ConversationPartFailure {
+    PermissionRequired(String),
+    Denied(String),
+    Unavailable(String),
+    Stale(String),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct ConversationExcerpt {
+    pub(crate) text: String,
+    pub(crate) grant_binding: Option<[u8; 32]>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl fmt::Debug for ConversationExcerpt {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConversationExcerpt")
+            .field("text", &"[REDACTED]")
+            .field("grant_binding", &self.grant_binding)
+            .finish()
+    }
+}
+
+/// Exact selected assistant reply after current-grant proof. The body is
+/// transient and its Debug output is redacted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AuthorizedAssistantExcerpt {
+    pub(crate) text: String,
+    pub(crate) identity: PreviewIdentity,
+    pub(crate) grant_binding: [u8; 32],
+    pub(crate) finality: conversation::ReplyFinality,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl fmt::Debug for AuthorizedAssistantExcerpt {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthorizedAssistantExcerpt")
+            .field("identity", &self.identity)
+            .field("grant_binding", &self.grant_binding)
+            .field("finality", &self.finality)
+            .field("text", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Backend conversation projection for one exact selected scope. Excerpts
+/// exist only where the independent permission/proof succeeded.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) struct ConversationOverview {
+    pub(crate) scope: conversation::ConversationScope,
+    pub(crate) selection: conversation::ConversationSelection,
+    pub(crate) permissions: ConversationPermissions,
+    pub(crate) request: Option<ConversationExcerpt>,
+    pub(crate) latest_instruction: Option<ConversationExcerpt>,
+    pub(crate) pending_question: Option<ConversationExcerpt>,
+    pub(crate) reply: Option<ConversationExcerpt>,
+    pub(crate) reply_identity: Option<PreviewIdentity>,
+    pub(crate) reply_finality: Option<conversation::ReplyFinality>,
+    pub(crate) request_failure: Option<ConversationPartFailure>,
+    pub(crate) latest_instruction_failure: Option<ConversationPartFailure>,
+    pub(crate) pending_question_failure: Option<ConversationPartFailure>,
+    pub(crate) reply_failure: Option<ConversationPartFailure>,
+    pub(crate) stale: Option<String>,
+    pub(crate) truncated: bool,
+    pub(crate) notice: Option<String>,
+}
+
+/// Exact selected assistant reply coordinates for the local read path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AssistantSelection<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) worker_id: Option<&'a str>,
+    pub(crate) turn_id: &'a str,
+    pub(crate) event_id: &'a str,
+    pub(crate) revision: u32,
+    pub(crate) snapshot_id: Option<ReadSnapshot>,
+    pub(crate) history_identity: Option<&'a str>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn list_assistant_references_cancellable(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+    session: &str,
+    worker: Option<&str>,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<agenturm_content::AssistantReference>, String> {
+    check_preview_cancel(cancel)?;
+    let opened;
+    let store = if let Some(writer) = writer {
+        writer
+    } else {
+        opened = Store::open_read_only(db).map_err(|error| error.to_string())?;
+        &opened
+    };
+    let registry = config.content_provider_registry();
+    agenturm_content::list_assistant_references_with_registry_cancellable(
+        &registry,
+        store,
+        &source_resolver(config),
+        source,
+        session,
+        worker,
+        cancel,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn user_prompt_permission(
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+) -> ConversationPermission {
+    match config.resolve_content_source(source) {
+        Err(error) => ConversationPermission::Denied(error),
+        Ok(resolved) => {
+            let registry = config.content_provider_registry();
+            if registry.provider(&resolved.plugin_id).is_some() {
+                ConversationPermission::Granted
+            } else {
+                ConversationPermission::Unsupported(
+                    "Prompt preview requires a supported pinned source".into(),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn assistant_reply_permission(
+    store: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+) -> ConversationPermission {
+    let registry = config.content_provider_registry();
+    let resolver = source_resolver(config);
+    match agenturm_content::bind_assistant_with_registry(&registry, &resolver, source) {
+        Err(error) if agenturm_content::assistant_text_unsupported(&error) => {
+            ConversationPermission::Unsupported(error)
+        }
+        Err(error) => ConversationPermission::Denied(error),
+        Ok(bound) => match store.current_content_grant(bound.scope()) {
+            Ok(Some(_)) => ConversationPermission::Granted,
+            Ok(None) => ConversationPermission::ApprovalRequired(
+                "Agent reply needs separate content approval for this source".into(),
+            ),
+            Err(error) => ConversationPermission::Denied(error.to_string()),
+        },
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn resolve_conversation_permissions(
+    store: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+) -> ConversationPermissions {
+    ConversationPermissions {
+        request: user_prompt_permission(config, source),
+        reply: assistant_reply_permission(store, config, source),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn read_assistant_reply_excerpt(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source: &ExtensionId,
+    selection: AssistantSelection<'_>,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<AuthorizedAssistantExcerpt, String> {
+    read_assistant_reply_excerpt_cancellable(db, config, source, selection, writer, cancel)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_assistant_reply_excerpt_cancellable(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+    selection: AssistantSelection<'_>,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<AuthorizedAssistantExcerpt, String> {
+    check_preview_cancel(cancel)?;
+    let owned;
+    let store = if let Some(writer) = writer {
+        writer
+    } else {
+        owned = open_store(db)?;
+        &owned
+    };
+    let identity = PreviewIdentity::for_assistant(source_id, &selection);
+    let registry = config.content_provider_registry();
+    let (text, grant_binding, finality) =
+        agenturm_content::with_selected_assistant_reply_with_registry_cancellable(
+            &registry,
+            store,
+            &source_resolver(config),
+            source_id,
+            agenturm_content::AssistantSelection {
+                session_id: selection.session_id,
+                worker_id: selection.worker_id,
+                turn_id: selection.turn_id,
+                event_id: selection.event_id,
+                revision: selection.revision,
+                snapshot_id: selection.snapshot_id,
+                history_identity: selection.history_identity,
+            },
+            cancel,
+            |reply| {
+                let finality = match reply.finality() {
+                    agenturm_content::AssistantReplyFinality::Complete => {
+                        conversation::ReplyFinality::Complete
+                    }
+                    agenturm_content::AssistantReplyFinality::Latest => {
+                        conversation::ReplyFinality::Latest
+                    }
+                };
+                (reply.text().to_owned(), reply.grant_binding(), finality)
+            },
+        )?;
+    check_preview_cancel(cancel)?;
+    Ok(AuthorizedAssistantExcerpt {
+        text,
+        identity,
+        grant_binding,
+        finality,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn permission_failure(permission: &ConversationPermission) -> ConversationPartFailure {
+    match permission {
+        ConversationPermission::Granted => {
+            ConversationPartFailure::Unavailable("The selected content is unavailable".into())
+        }
+        ConversationPermission::ApprovalRequired(reason) => {
+            ConversationPartFailure::PermissionRequired(reason.clone())
+        }
+        ConversationPermission::Denied(reason) => ConversationPartFailure::Denied(reason.clone()),
+        ConversationPermission::Unsupported(reason) => {
+            ConversationPartFailure::Unavailable(reason.clone())
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn classify_conversation_error(error: &str, prompt: bool) -> ConversationPartFailure {
+    if agenturm_content::assistant_text_unsupported(error)
+        || error.contains("unsupported")
+        || error.contains("unavailable")
+        || error.contains("no provable")
+    {
+        return ConversationPartFailure::Unavailable(error.to_owned());
+    }
+    if error.contains("source changed")
+        || error.contains("no longer matches")
+        || error.contains("different history")
+        || error.contains("snapshot")
+        || error.contains("selected operation changed")
+    {
+        return ConversationPartFailure::Stale(error.to_owned());
+    }
+    if agenturm_content::requires_content_approval(error) {
+        return ConversationPartFailure::PermissionRequired(error.to_owned());
+    }
+    if error.contains("cancelled") {
+        return ConversationPartFailure::Denied(error.to_owned());
+    }
+    if prompt && (error.contains("Source is not configured") || error.contains("not configured")) {
+        return ConversationPartFailure::Denied(error.to_owned());
+    }
+    ConversationPartFailure::Denied(error.to_owned())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn read_request_excerpt(
+    store: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+    message: &conversation::ConversationMessageRef,
+    snapshot_id: Option<ReadSnapshot>,
+    history_identity: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    check_preview_cancel(cancel)?;
+    let registry = config.content_provider_registry();
+    let mut output = Vec::new();
+    agenturm_content::reveal_selected_prompt_with_registry_cancellable(
+        &registry,
+        store,
+        &source_resolver(config),
+        source_id,
+        agenturm_content::PromptSelection {
+            session_id: Some(&message.session_id),
+            worker_id: message.worker_id.as_deref(),
+            event_id: &message.event_id,
+            revision: message.revision,
+            snapshot_id,
+            history_identity,
+        },
+        &mut output,
+        cancel,
+    )?;
+    check_preview_cancel(cancel)?;
+    serde_json::from_slice(&output).map_err(|_| "Cannot decode verified prompt excerpt".to_owned())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn load_conversation_overview(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    scope: conversation::ConversationScope,
+    expected_snapshot: ReadSnapshot,
+    expected_history_identity: Option<&str>,
+    writer: Option<&Store>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ConversationOverview, String> {
+    check_preview_cancel(cancel)?;
+    let opened;
+    let store = if let Some(writer) = writer {
+        writer
+    } else {
+        opened = open_store(db)?;
+        &opened
+    };
+    let request_permission = user_prompt_permission(config, &scope.source_id);
+    let reply_permission = assistant_reply_permission(store, config, &scope.source_id);
+    let permissions = ConversationPermissions {
+        request: request_permission.clone(),
+        reply: reply_permission.clone(),
+    };
+    let mut stale: Option<String> = None;
+    if let Some(expected) = expected_history_identity {
+        let actual = store
+            .history_identity()
+            .map_err(|error| error.to_string())?;
+        if expected != actual {
+            stale = Some("The selected conversation history changed".into());
+        }
+    }
+
+    let mut prompt_meta = BTreeMap::new();
+    let mut request_refs = Vec::new();
+    let mut request_list_failure = None;
+    if matches!(request_permission, ConversationPermission::Granted) {
+        match list_user_prompts_cancellable(
+            db,
+            config,
+            &scope.source_id,
+            &scope.session_id,
+            scope.worker_id.as_deref(),
+            Some(store),
+            cancel,
+        ) {
+            Ok(references) => {
+                for reference in &references {
+                    prompt_meta.insert(
+                        (reference.event_id.clone(), reference.revision),
+                        (reference.snapshot_id, reference.history_identity.clone()),
+                    );
+                    request_refs.push(conversation::ConversationMessageRef {
+                        source_id: scope.source_id.clone(),
+                        session_id: scope.session_id.clone(),
+                        worker_id: scope.worker_id.clone(),
+                        turn_id: reference.turn_id.clone(),
+                        event_id: reference.event_id.clone(),
+                        revision: reference.revision,
+                        observed_at_unix_ns: reference.observed_at_unix_ns,
+                    });
+                }
+            }
+            Err(error) => {
+                request_list_failure = Some(classify_conversation_error(&error, true));
+            }
+        }
+    } else {
+        request_list_failure = Some(permission_failure(&request_permission));
+    }
+    let requests_truncated = request_refs.len() >= agenturm_store::MAX_PROMPT_REFERENCES;
+
+    let mut assistant_meta = BTreeMap::new();
+    let mut reply_refs = Vec::new();
+    let mut reply_list_failure = None;
+    let mut effective_reply_permission = reply_permission.clone();
+    if matches!(
+        effective_reply_permission,
+        ConversationPermission::Granted | ConversationPermission::ApprovalRequired(_)
+    ) {
+        match list_assistant_references_cancellable(
+            db,
+            config,
+            &scope.source_id,
+            &scope.session_id,
+            scope.worker_id.as_deref(),
+            Some(store),
+            cancel,
+        ) {
+            Ok(references) => {
+                for reference in &references {
+                    assistant_meta.insert(
+                        (reference.event_id.clone(), reference.revision),
+                        (reference.snapshot_id, reference.history_identity.clone()),
+                    );
+                    reply_refs.push(conversation::ConversationReplyRef {
+                        message: conversation::ConversationMessageRef {
+                            source_id: scope.source_id.clone(),
+                            session_id: scope.session_id.clone(),
+                            worker_id: scope.worker_id.clone(),
+                            turn_id: reference.turn_id.clone(),
+                            event_id: reference.event_id.clone(),
+                            revision: reference.revision,
+                            observed_at_unix_ns: reference.observed_at_unix_ns,
+                        },
+                        in_reply_to: None,
+                        visibility: conversation::ReplyVisibility::Visible,
+                        finality: None,
+                    });
+                }
+            }
+            Err(error) => {
+                if agenturm_content::assistant_text_unsupported(&error) {
+                    effective_reply_permission = ConversationPermission::Unsupported(error.clone());
+                }
+                reply_list_failure = Some(classify_conversation_error(&error, false));
+            }
+        }
+    } else {
+        reply_list_failure = Some(permission_failure(&effective_reply_permission));
+    }
+    let replies_truncated = reply_refs.len() >= agenturm_store::MAX_ASSISTANT_REFERENCES;
+
+    if stale.is_none()
+        && (prompt_meta
+            .values()
+            .any(|(snapshot, _)| snapshot.is_some_and(|snapshot| snapshot != expected_snapshot))
+            || assistant_meta.values().any(|(snapshot, _)| {
+                snapshot.is_some_and(|snapshot| snapshot != expected_snapshot)
+            }))
+    {
+        stale = Some("The selected conversation snapshot changed".into());
+    }
+
+    let references = conversation::ConversationReferences {
+        requests: request_refs,
+        replies: reply_refs,
+        requests_truncated,
+        replies_truncated,
+    };
+    let selection = conversation::select_conversation(&scope, &references);
+    let truncated = selection.truncated;
+    let notice = if truncated {
+        Some("Older conversation references were truncated".into())
+    } else {
+        None
+    };
+    if let Some(reason) = stale.clone() {
+        let failure =
+            |present: bool| present.then(|| ConversationPartFailure::Stale(reason.clone()));
+        return Ok(ConversationOverview {
+            scope,
+            permissions,
+            request: None,
+            latest_instruction: None,
+            pending_question: None,
+            reply: None,
+            reply_identity: None,
+            reply_finality: None,
+            request_failure: failure(selection.original_request.is_some()),
+            latest_instruction_failure: failure(selection.latest_instruction.is_some()),
+            pending_question_failure: failure(selection.pending_question.is_some()),
+            reply_failure: failure(selection.reply.is_some()),
+            stale: Some(reason.clone()),
+            truncated,
+            notice: Some(reason),
+            selection,
+        });
+    }
+
+    let same_ref = |left: &conversation::ConversationMessageRef,
+                    right: &conversation::ConversationMessageRef| {
+        left.event_id == right.event_id
+            && left.revision == right.revision
+            && left.turn_id == right.turn_id
+            && left.worker_id == right.worker_id
+            && left.source_id == right.source_id
+            && left.session_id == right.session_id
+    };
+
+    let mut request = None;
+    let mut request_failure = request_list_failure.clone();
+    if let Some(message) = selection.original_request.as_ref() {
+        if matches!(request_permission, ConversationPermission::Granted) {
+            let (snapshot, history) = prompt_meta
+                .get(&(message.event_id.clone(), message.revision))
+                .cloned()
+                .unwrap_or((None, None));
+            match read_request_excerpt(
+                store,
+                config,
+                &scope.source_id,
+                message,
+                snapshot,
+                history.as_deref(),
+                cancel,
+            ) {
+                Ok(text) => {
+                    request = Some(ConversationExcerpt {
+                        text,
+                        grant_binding: None,
+                    });
+                }
+                Err(error) => {
+                    request_failure = Some(classify_conversation_error(&error, true));
+                }
+            }
+        } else {
+            request_failure = Some(permission_failure(&request_permission));
+        }
+    }
+
+    let mut latest_instruction = None;
+    let mut latest_instruction_failure = request_list_failure.clone();
+    if let Some(message) = selection.latest_instruction.as_ref() {
+        if let Some(original) = selection.original_request.as_ref()
+            && same_ref(original, message)
+        {
+            latest_instruction = request.as_ref().map(|excerpt| ConversationExcerpt {
+                text: excerpt.text.clone(),
+                grant_binding: None,
+            });
+            latest_instruction_failure = request_failure.clone();
+        } else if matches!(request_permission, ConversationPermission::Granted) {
+            let (snapshot, history) = prompt_meta
+                .get(&(message.event_id.clone(), message.revision))
+                .cloned()
+                .unwrap_or((None, None));
+            match read_request_excerpt(
+                store,
+                config,
+                &scope.source_id,
+                message,
+                snapshot,
+                history.as_deref(),
+                cancel,
+            ) {
+                Ok(text) => {
+                    latest_instruction = Some(ConversationExcerpt {
+                        text,
+                        grant_binding: None,
+                    });
+                }
+                Err(error) => {
+                    latest_instruction_failure = Some(classify_conversation_error(&error, true));
+                }
+            }
+        } else {
+            latest_instruction_failure = Some(permission_failure(&request_permission));
+        }
+    }
+
+    let mut pending_question = None;
+    let mut pending_question_failure = request_list_failure.clone();
+    if let Some(message) = selection.pending_question.as_ref() {
+        if let Some(original) = selection.original_request.as_ref()
+            && same_ref(original, message)
+        {
+            pending_question = request.as_ref().map(|excerpt| ConversationExcerpt {
+                text: excerpt.text.clone(),
+                grant_binding: None,
+            });
+            pending_question_failure = request_failure.clone();
+        } else if let Some(latest) = selection.latest_instruction.as_ref()
+            && same_ref(latest, message)
+        {
+            pending_question = latest_instruction
+                .as_ref()
+                .map(|excerpt| ConversationExcerpt {
+                    text: excerpt.text.clone(),
+                    grant_binding: None,
+                });
+            pending_question_failure = latest_instruction_failure.clone();
+        } else if matches!(request_permission, ConversationPermission::Granted) {
+            let (snapshot, history) = prompt_meta
+                .get(&(message.event_id.clone(), message.revision))
+                .cloned()
+                .unwrap_or((None, None));
+            match read_request_excerpt(
+                store,
+                config,
+                &scope.source_id,
+                message,
+                snapshot,
+                history.as_deref(),
+                cancel,
+            ) {
+                Ok(text) => {
+                    pending_question = Some(ConversationExcerpt {
+                        text,
+                        grant_binding: None,
+                    });
+                }
+                Err(error) => {
+                    pending_question_failure = Some(classify_conversation_error(&error, true));
+                }
+            }
+        } else {
+            pending_question_failure = Some(permission_failure(&request_permission));
+        }
+    }
+
+    let mut reply = None;
+    let mut reply_identity = None;
+    let mut reply_finality = None;
+    let mut reply_failure = reply_list_failure.clone();
+    if let Some(reply_ref) = selection.reply.as_ref() {
+        match &effective_reply_permission {
+            ConversationPermission::Granted => {
+                let (snapshot, history) = assistant_meta
+                    .get(&(
+                        reply_ref.message.event_id.clone(),
+                        reply_ref.message.revision,
+                    ))
+                    .cloned()
+                    .unwrap_or((None, None));
+                let selection = AssistantSelection {
+                    session_id: &reply_ref.message.session_id,
+                    worker_id: reply_ref.message.worker_id.as_deref(),
+                    turn_id: &reply_ref.message.turn_id,
+                    event_id: &reply_ref.message.event_id,
+                    revision: reply_ref.message.revision,
+                    snapshot_id: snapshot,
+                    history_identity: history.as_deref(),
+                };
+                match read_assistant_reply_excerpt_cancellable(
+                    db,
+                    config,
+                    &scope.source_id,
+                    selection,
+                    Some(store),
+                    cancel,
+                ) {
+                    Ok(excerpt) => {
+                        reply_finality = Some(excerpt.finality);
+                        reply_identity = Some(excerpt.identity);
+                        reply = Some(ConversationExcerpt {
+                            text: excerpt.text,
+                            grant_binding: Some(excerpt.grant_binding),
+                        });
+                    }
+                    Err(error) => {
+                        reply_failure = Some(classify_conversation_error(&error, false));
+                    }
+                }
+            }
+            ConversationPermission::ApprovalRequired(reason) => {
+                reply_failure = Some(ConversationPartFailure::PermissionRequired(reason.clone()));
+            }
+            ConversationPermission::Unsupported(reason) => {
+                reply_failure = Some(ConversationPartFailure::Unavailable(reason.clone()));
+            }
+            ConversationPermission::Denied(reason) => {
+                reply_failure = Some(classify_conversation_error(reason, false));
+            }
+        }
+    }
+
+    Ok(ConversationOverview {
+        scope,
+        selection,
+        permissions: ConversationPermissions {
+            request: request_permission,
+            reply: effective_reply_permission,
+        },
+        request,
+        latest_instruction,
+        pending_question,
+        reply,
+        reply_identity,
+        reply_finality,
+        request_failure,
+        latest_instruction_failure,
+        pending_question_failure,
+        reply_failure,
+        stale: None,
+        truncated,
+        notice,
+    })
+}
+
 /// Exact identity for one temporary preview result. Every component that can
 /// change authorization or retained content is part of the key.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreviewKind {
+    UserPrompt,
+    AssistantReply,
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -305,6 +1043,8 @@ pub(crate) struct PreviewIdentity {
     pub(crate) source: ExtensionId,
     pub(crate) session: Option<String>,
     pub(crate) worker: Option<String>,
+    pub(crate) turn_id: Option<String>,
+    pub(crate) kind: PreviewKind,
     pub(crate) event_id: String,
     pub(crate) revision: u32,
     pub(crate) snapshot_id: Option<ReadSnapshot>,
@@ -319,6 +1059,22 @@ impl PreviewIdentity {
             source: source.clone(),
             session: Some(selection.session_id.to_owned()),
             worker: selection.worker_id.map(str::to_owned),
+            turn_id: None,
+            kind: PreviewKind::UserPrompt,
+            event_id: selection.event_id.to_owned(),
+            revision: selection.revision,
+            snapshot_id: selection.snapshot_id,
+            history_identity: selection.history_identity.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn for_assistant(source: &ExtensionId, selection: &AssistantSelection<'_>) -> Self {
+        Self {
+            source: source.clone(),
+            session: Some(selection.session_id.to_owned()),
+            worker: selection.worker_id.map(str::to_owned),
+            turn_id: Some(selection.turn_id.to_owned()),
+            kind: PreviewKind::AssistantReply,
             event_id: selection.event_id.to_owned(),
             revision: selection.revision,
             snapshot_id: selection.snapshot_id,
@@ -411,6 +1167,39 @@ impl PreviewResults {
         self.generation = PreviewGeneration(self.generation.0.wrapping_add(1));
         self.generation
     }
+
+    /// Publishes one transient excerpt and returns the exact receipt a late
+    /// delivery must present. Generation, grant binding and full selection
+    /// identity are all checked on retrieval.
+    pub(crate) fn publish(
+        &mut self,
+        identity: PreviewIdentity,
+        grant_binding: [u8; 32],
+        text: String,
+    ) -> PreviewReceipt {
+        let generation = self.insert(identity.clone(), grant_binding, text);
+        PreviewReceipt {
+            identity,
+            grant_binding,
+            generation,
+        }
+    }
+
+    pub(crate) fn resolve(&self, receipt: &PreviewReceipt) -> Option<&str> {
+        self.get(&receipt.identity, receipt.grant_binding, receipt.generation)
+    }
+}
+
+/// Exact token for one transient preview publication. A stale delivery after
+/// invalidation, revocation, source replacement or selection change resolves
+/// to no body.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreviewReceipt {
+    pub(crate) identity: PreviewIdentity,
+    pub(crate) grant_binding: [u8; 32],
+    pub(crate) generation: PreviewGeneration,
 }
 
 /// Sends an exact locally selected prompt after proving its source bytes.
@@ -674,6 +1463,7 @@ fn revoke_kind(kind: ContentOperationKind) -> agenturm_store::ContentKind {
         ContentOperationKind::PiEdit => ContentKind::PiEditDetail,
         ContentOperationKind::ClaudeEdit => ContentKind::ClaudeEditDetail,
         ContentOperationKind::OpenCodeEdit => ContentKind::OpenCodeEditDetail,
+        ContentOperationKind::Assistant => ContentKind::OpenCodeAssistantText,
         ContentOperationKind::Command => ContentKind::CodexCommandDetail,
     }
 }
@@ -688,6 +1478,7 @@ fn operation_description(kind: ContentOperationKind) -> &'static str {
         | ContentOperationKind::PiEdit
         | ContentOperationKind::ClaudeEdit
         | ContentOperationKind::OpenCodeEdit => "file edit",
+        ContentOperationKind::Assistant => "assistant reply",
         ContentOperationKind::Command => "command invocation",
     }
 }
@@ -703,6 +1494,7 @@ fn revoke_label(kind: ContentOperationKind) -> &'static str {
         ContentOperationKind::ClaudeEdit => "Claude Code",
         ContentOperationKind::PiEdit => "Pi",
         ContentOperationKind::OpenCodeEdit => "OpenCode",
+        ContentOperationKind::Assistant => "Assistant reply",
     }
 }
 
@@ -805,12 +1597,8 @@ mod operations {
         match &options.action {
             Action::Binding { config, kind } => {
                 let registry = config.content_provider_registry();
-                let source = agenturm_content::bind_with_registry(
-                    &registry,
-                    &source_resolver(config),
-                    &options.source_id,
-                    kind.map(content_kind),
-                )?;
+                let source =
+                    bind_selected_source(&registry, config, &options.source_id, kind.as_ref())?;
                 verify_kind_harness(kind.as_ref(), &source)?;
                 #[cfg(target_os = "linux")]
                 let binding = agenturm_storage_service::GrantBinding::from(source.scope());
@@ -835,12 +1623,8 @@ mod operations {
             Action::Grant { config, kind } => {
                 let mut store = open_store(&options.db)?;
                 let registry = config.content_provider_registry();
-                let source = agenturm_content::bind_with_registry(
-                    &registry,
-                    &source_resolver(config),
-                    &options.source_id,
-                    kind.map(content_kind),
-                )?;
+                let source =
+                    bind_selected_source(&registry, config, &options.source_id, kind.as_ref())?;
                 verify_kind_harness(kind.as_ref(), &source)?;
                 store
                     .grant_content(source.scope())
@@ -874,7 +1658,8 @@ mod operations {
                     &open_store(&options.db)?,
                     &source_resolver(config),
                     &options.source_id,
-                    content_kind(*kind),
+                    operation_detail_kind(*kind)
+                        .ok_or("Assistant replies require an explicit scoped conversation read")?,
                     &CodexOperationSelection {
                         session_id,
                         worker_id: None,
@@ -897,8 +1682,32 @@ mod operations {
             OperationDetailKind::Command => agenturm_content::OperationDetailKind::Command,
         }
     }
-    fn content_kind(kind: ContentOperationKind) -> agenturm_content::OperationDetailKind {
-        match kind {
+    fn bind_selected_source(
+        registry: &agenturm_content::ContentProviderRegistry,
+        config: &(impl ContentSourceConfig + ?Sized),
+        source_id: &ExtensionId,
+        kind: Option<&ContentOperationKind>,
+    ) -> Result<agenturm_content::BoundSource, String> {
+        if matches!(kind, Some(ContentOperationKind::Assistant)) {
+            agenturm_content::bind_assistant_with_registry(
+                registry,
+                &source_resolver(config),
+                source_id,
+            )
+        } else {
+            agenturm_content::bind_with_registry(
+                registry,
+                &source_resolver(config),
+                source_id,
+                kind.and_then(|kind| operation_detail_kind(*kind)),
+            )
+        }
+    }
+
+    fn operation_detail_kind(
+        kind: ContentOperationKind,
+    ) -> Option<agenturm_content::OperationDetailKind> {
+        Some(match kind {
             ContentOperationKind::Mcp => agenturm_content::OperationDetailKind::Mcp,
             ContentOperationKind::PiMcp => agenturm_content::OperationDetailKind::PiMcp,
             ContentOperationKind::ClaudeMcp => agenturm_content::OperationDetailKind::Mcp,
@@ -908,8 +1717,9 @@ mod operations {
             | ContentOperationKind::PiEdit
             | ContentOperationKind::ClaudeEdit
             | ContentOperationKind::OpenCodeEdit => agenturm_content::OperationDetailKind::Edit,
+            ContentOperationKind::Assistant => return None,
             ContentOperationKind::Command => agenturm_content::OperationDetailKind::Command,
-        }
+        })
     }
 
     /// The named CLI kind must resolve to the same durable grant kind the
