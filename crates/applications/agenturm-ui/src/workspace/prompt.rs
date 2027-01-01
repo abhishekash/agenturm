@@ -134,7 +134,6 @@ fn prompt_kind_tag(kind: PromptKind) -> u8 {
         PromptKind::Investigation => 7,
         PromptKind::LegacyReview => 8,
         PromptKind::LegacyFinding => 9,
-        PromptKind::AgentReply => 10,
     }
 }
 
