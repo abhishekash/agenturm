@@ -295,11 +295,11 @@ def collect_observation_index(f, *, markers: list[str] | None = None) -> dict:
     }
     with closing(__import__("sqlite3").connect(f.db)) as db:
         for row in db.execute(
-            "SELECT source_id, event_id, session_id, worker_id, turn_id, operation_id, "
+            "SELECT source_id, event_id, revision, session_id, worker_id, turn_id, operation_id, "
             "observed_at_unix_ns, kind_json FROM agenturm_observations "
             "ORDER BY observed_at_unix_ns, event_id"
         ):
-            source, event_id, session, worker, turn, operation, at, kind_json = row
+            source, event_id, revision, session, worker, turn, operation, at, kind_json = row
             try:
                 kind = json.loads(kind_json)
             except Exception:
@@ -312,6 +312,7 @@ def collect_observation_index(f, *, markers: list[str] | None = None) -> dict:
                     {
                         "source": source,
                         "event_id": event_id,
+                        "revision": revision,
                         "session": session,
                         "worker": worker,
                         "turn": turn,
@@ -324,6 +325,7 @@ def collect_observation_index(f, *, markers: list[str] | None = None) -> dict:
                 {
                     "source": source,
                     "event_id": event_id,
+                    "revision": revision,
                     "session": session,
                     "worker": worker,
                     "turn": turn,
@@ -354,6 +356,17 @@ def selected_failure_from_screen(text: str, failures: list[dict]) -> dict | None
         for item in titles:
             if item["title"] in line:
                 return item
+    return None
+
+
+def squash_text(text: str) -> str:
+    return "".join(text.split())
+
+
+def selected_row_text(text: str) -> str | None:
+    for line in text.splitlines():
+        if "›" in line:
+            return line.strip()
     return None
 
 
@@ -437,10 +450,21 @@ class Runner:
     # ------------------------------------------------------------------
     # Scenario 1a: Overview (completed delegated review, partial history)
     # ------------------------------------------------------------------
-    def capture_overview(self, sizes):
+    def capture_overview(self, sizes, action_key: str | None = None, worker_check: bool = False):
         f, meta = self.fixture("overview")
         index = collect_observation_index(
             f, markers=[meta["earlier_failure_marker"], "ux32-overview-edit"]
+        )
+        marker_rows = index.get("markers", {}).get(meta["earlier_failure_marker"], [])
+        failed_obs = next(
+            (
+                row
+                for row in marker_rows
+                if row["kind"] == "tool"
+                and isinstance(row.get("raw_kind"), dict)
+                and row["raw_kind"].get("result") == "failed"
+            ),
+            marker_rows[0] if marker_rows else None,
         )
         entry = {
             "scenario": "overview",
@@ -458,6 +482,7 @@ class Runner:
                 "agent_worker": None,
                 "overview_title": meta["title"],
                 "incident_marker": meta["earlier_failure_marker"],
+                "expected_failed_observation": failed_obs,
             },
         }
         for cols, rows in sizes:
@@ -476,16 +501,7 @@ class Runner:
                 )
                 session.settle()
                 frame = self._save_frame(session, "overview", "overview", cols, rows)
-                back_key = "\x1b"
-                session.key(back_key)
-                session.wait(
-                    ["command center", meta["title"], "State"],
-                    absent=["Session overview"],
-                    label=f"overview {cols}x{rows} back roster",
-                )
-                session.settle()
-                back = self._save_frame(session, "overview", "back", cols, rows)
-                return [
+                actions = [
                     {
                         "name": "open-overview",
                         "key": "Enter",
@@ -499,14 +515,193 @@ class Runner:
                         },
                         "frame": frame,
                         "roster_frame": frame_roster,
-                        "back": {
-                            "key": "Escape",
-                            "restored": "Classic Agents roster",
-                            "frame": back,
-                        },
-                        "assessment": "baseline_observed",
                     }
                 ]
+                if action_key is not None:
+                    key = decode_key(action_key)
+                    session.key(key)
+                    session.wait(
+                        ["Work log", "Selected operation"],
+                        absent=["Next action"],
+                        label=f"overview {cols}x{rows} action destination",
+                    )
+                    session.settle()
+                    opened = self._save_frame(
+                        session, "overview", "overview-open", cols, rows
+                    )
+                    # Open the selected operation detail so the full exact
+                    # references fit at 80x24 as well as larger sizes.
+                    session.key("\r")
+                    session.wait(
+                        ["Selected operation", "↑↓ scroll"],
+                        absent=["Time"],
+                        label=f"overview {cols}x{rows} action detail",
+                    )
+                    session.settle()
+                    detail = self._save_frame(
+                        session, "overview", "overview-open-detail", cols, rows
+                    )
+                    open_text = Path(detail["text"]).read_text()
+                    sq = squash_text(open_text)
+                    selected = selected_row_text(
+                        Path(opened["text"]).read_text()
+                    )
+                    verification = {
+                        "source_visible": meta["source"] in sq,
+                        "session_visible": meta["session"] in sq,
+                        "operation_visible": (
+                            bool(failed_obs and failed_obs.get("operation"))
+                            and failed_obs["operation"] in sq
+                        ),
+                        "invocation_event_visible": (
+                            bool(failed_obs and failed_obs.get("event_id"))
+                            and failed_obs["event_id"] in sq
+                        ),
+                        "revision_zero_visible": "revision0" in sq,
+                        "selected_row_text": selected,
+                        "selected_row_is_failed_shell": bool(
+                            selected
+                            and "Shell command" in selected
+                            and "Failed" in selected
+                        ),
+                        "expected": {
+                            "source": meta["source"],
+                            "session": meta["session"],
+                            "worker": None,
+                            "turn": failed_obs.get("turn") if failed_obs else None,
+                            "operation": failed_obs.get("operation") if failed_obs else None,
+                            "event_id": failed_obs.get("event_id") if failed_obs else None,
+                            "revision": failed_obs.get("revision") if failed_obs else None,
+                        },
+                    }
+                    action_action = {
+                        "name": "overview-primary-action",
+                        "key": display_key(action_key),
+                        "from": "Overview",
+                        "destination": {
+                            "screen": "Session Work log / Selected operation",
+                            "source": meta["source"],
+                            "session": meta["session"],
+                            "worker": None,
+                            "turn": failed_obs.get("turn") if failed_obs else None,
+                            "operation": failed_obs.get("operation") if failed_obs else None,
+                            "event_id": failed_obs.get("event_id") if failed_obs else None,
+                            "revision": failed_obs.get("revision") if failed_obs else None,
+                        },
+                        "frame": opened,
+                        "detail_frame": detail,
+                        "detail_key": "Enter",
+                        "rendered_verification": verification,
+                        "pressed_key_hex": key.encode("utf-8").hex(),
+                    }
+                    session.key("\x1b")
+                    session.wait(
+                        ["Work log", "Time"],
+                        absent=["↑↓ scroll"],
+                        label=f"overview {cols}x{rows} detail back to work log",
+                    )
+                    session.settle()
+                    session.key("\x1b")
+                    session.wait(
+                        ["Overview", meta["title"], "Next action", "Action"],
+                        absent=["Time"],
+                        label=f"overview {cols}x{rows} action back overview",
+                    )
+                    session.settle()
+                    opened_back = self._save_frame(
+                        session, "overview", "overview-open-back", cols, rows
+                    )
+                    action_action["back"] = {
+                        "key": "Escape (detail -> Work log -> Overview)",
+                        "restored": "Overview (Action row and lead restored)",
+                        "frame": opened_back,
+                    }
+                    actions.append(action_action)
+                session.key("\x1b")
+                session.wait(
+                    ["command center", meta["title"], "State"],
+                    absent=["Session overview"],
+                    label=f"overview {cols}x{rows} back roster",
+                )
+                session.settle()
+                back = self._save_frame(session, "overview", "back", cols, rows)
+                back_text = Path(back["text"]).read_text()
+                actions[0]["back"] = {
+                    "key": "Escape",
+                    "restored": "Classic Agents roster",
+                    "selected_row": selected_row_text(back_text),
+                    "selection_restored": bool(
+                        selected_row_text(back_text)
+                        and meta["title"] in selected_row_text(back_text)
+                    ),
+                    "frame": back,
+                }
+                if worker_check and (cols, rows) in SIZES_PRIMARY:
+                    selected_worker = False
+                    for _ in range(3):
+                        selected_line = selected_row_text(session.text()) or ""
+                        if "worker" in selected_line.lower():
+                            selected_worker = True
+                            break
+                        session.key("\x1b[B")
+                        session.settle()
+                    if not selected_worker:
+                        raise RuntimeError("could not select worker row for no-action check")
+                    session.key("\r")
+                    session.wait(
+                        ["Overview", "Pi worker"],
+                        absent=["Loading session evidence", "Loading Overview…"],
+                        label=f"overview {cols}x{rows} worker overview",
+                    )
+                    session.settle()
+                    worker_frame = self._save_frame(
+                        session, "overview", "worker-overview", cols, rows
+                    )
+                    worker_text = Path(worker_frame["text"]).read_text()
+                    action_row = any(
+                        line.strip().startswith("Action") for line in worker_text.splitlines()
+                    )
+                    worker_action = {
+                        "name": "overview-worker-no-action-check",
+                        "from": "Classic Agents roster",
+                        "selection": {
+                            "source": meta.get("worker_source"),
+                            "session": meta.get("worker_session"),
+                            "worker": meta.get("worker_id"),
+                        },
+                        "key": "Enter",
+                        "destination": {
+                            "screen": "Worker Session Overview",
+                            "title": "Pi worker",
+                        },
+                        "action_row_present": action_row,
+                        "frame": worker_frame,
+                    }
+                    session.key("\r")
+                    session.pump(0.45)
+                    session.settle()
+                    worker_enter = self._save_frame(
+                        session, "overview", "worker-overview-enter", cols, rows
+                    )
+                    enter_text = Path(worker_enter["text"]).read_text()
+                    worker_action["enter_result"] = {
+                        "key": "Enter",
+                        "stayed_on_overview": "Next action" in enter_text
+                        and "Action" in enter_text,
+                        "local_message_visible": "stayed on Overview" in enter_text,
+                        "navigated": "Work log" in enter_text
+                        and "Selected operation" in enter_text,
+                        "frame": worker_enter,
+                    }
+                    actions.append(worker_action)
+                    for _ in range(3):
+                        if "Agenturm command center" in session.text():
+                            break
+                        session.key("\x1b")
+                        session.settle()
+                    if "Agenturm command center" not in session.text():
+                        raise RuntimeError("did not return to roster after worker check")
+                return actions
             entry["actions"].extend(self.with_session(f, cols, rows, run))
         return entry
 
@@ -517,6 +712,32 @@ class Runner:
         f, meta = self.fixture("overview-failure")
         index = collect_observation_index(
             f, markers=[meta["native_operation"], "ux32-failure"]
+        )
+        tool_rows = [
+            row
+            for row in index["observations"]
+            if row["kind"] == "tool"
+            and row["source"] == meta["source"]
+            and row["session"] == meta["session"]
+            and row["operation"] == meta["native_operation"]
+        ]
+        failed_ev = next(
+            (
+                row
+                for row in reversed(tool_rows)
+                if isinstance(row.get("raw_kind"), dict)
+                and row["raw_kind"].get("result") == "failed"
+            ),
+            None,
+        )
+        started_ev = next(
+            (
+                row
+                for row in tool_rows
+                if isinstance(row.get("raw_kind"), dict)
+                and row["raw_kind"].get("result") == "started"
+            ),
+            None,
         )
         entry = {
             "scenario": "overview-failure",
@@ -530,6 +751,8 @@ class Runner:
                 "worker": None,
                 "turn_request": meta["expected"]["turn_request"],
                 "native_operation": meta["native_operation"],
+                "expected_failed_observation": failed_ev,
+                "started_observation": started_ev,
             },
         }
         for cols, rows in sizes:
@@ -567,8 +790,12 @@ class Runner:
                 if action_key is not None:
                     key = decode_key(action_key)
                     session.key(key)
+                    session.wait(
+                        ["Work log", "Selected operation"],
+                        absent=["Next action"],
+                        label=f"overview-failure {cols}x{rows} evidence destination",
+                    )
                     session.settle()
-                    session.pump(0.35)
                     opened = self._save_frame(
                         session,
                         "overview-failure",
@@ -576,32 +803,102 @@ class Runner:
                         cols,
                         rows,
                     )
-                    actions.append(
-                        {
-                            "name": meta["native_operation"],
-                            "key": display_key(action_key),
-                            "from": "Overview",
-                            "frame": opened,
-                            "pressed_key_hex": key.encode("utf-8").hex(),
-                        }
+                    session.key("\r")
+                    session.wait(
+                        ["Selected operation", "↑↓ scroll"],
+                        absent=["Time"],
+                        label=f"overview-failure {cols}x{rows} evidence detail",
                     )
-                    # Escape returns to the exact Overview selection.
+                    session.settle()
+                    detail = self._save_frame(
+                        session,
+                        "overview-failure",
+                        "evidence-detail",
+                        cols,
+                        rows,
+                    )
+                    open_text = Path(detail["text"]).read_text()
+                    sq = squash_text(open_text)
+                    selected = selected_row_text(Path(opened["text"]).read_text())
+                    verification = {
+                        "source_visible": meta["source"] in sq,
+                        "session_visible": meta["session"] in sq,
+                        "turn_request_visible": meta["expected"]["turn_request"] in sq,
+                        "operation_visible": meta["native_operation"] in sq,
+                        "failed_result_event_visible": bool(
+                            failed_ev and failed_ev.get("event_id") in sq
+                        ),
+                        "started_event_visible": bool(
+                            started_ev and started_ev.get("event_id") in sq
+                        ),
+                        "revision_zero_visible": "revision0" in sq,
+                        "selected_row_text": selected,
+                        "selected_row_is_failed": bool(selected and "Failed" in selected),
+                        "selected_row_is_started": bool(selected and "Started" in selected),
+                        "expected_failed": {
+                            "source": meta["source"],
+                            "session": meta["session"],
+                            "worker": None,
+                            "turn": failed_ev.get("turn") if failed_ev else None,
+                            "operation": meta["native_operation"],
+                            "event_id": failed_ev.get("event_id") if failed_ev else None,
+                            "revision": failed_ev.get("revision") if failed_ev else None,
+                        },
+                        "started_observation": {
+                            "source": started_ev.get("source") if started_ev else None,
+                            "session": started_ev.get("session") if started_ev else None,
+                            "turn": started_ev.get("turn") if started_ev else None,
+                            "operation": started_ev.get("operation") if started_ev else None,
+                            "event_id": started_ev.get("event_id") if started_ev else None,
+                            "revision": started_ev.get("revision") if started_ev else None,
+                        },
+                    }
+                    action_record = {
+                        "name": meta["native_operation"],
+                        "key": display_key(action_key),
+                        "from": "Overview",
+                        "destination": {
+                            "screen": "Session Work log / Selected operation",
+                            "source": meta["source"],
+                            "session": meta["session"],
+                            "worker": None,
+                            "operation": meta["native_operation"],
+                            "failed_result_event": failed_ev.get("event_id")
+                            if failed_ev
+                            else None,
+                            "started_event": started_ev.get("event_id")
+                            if started_ev
+                            else None,
+                        },
+                        "frame": opened,
+                        "detail_frame": detail,
+                        "detail_key": "Enter",
+                        "rendered_verification": verification,
+                        "pressed_key_hex": key.encode("utf-8").hex(),
+                    }
                     session.key("\x1b")
                     session.wait(
-                        ["Overview", meta["title"]],
-                        absent=["Loading session evidence"],
-                        label=f"overview-failure {cols}x{rows} back",
+                        ["Work log", "Time"],
+                        absent=["↑↓ scroll"],
+                        label=f"overview-failure {cols}x{rows} detail back work log",
+                    )
+                    session.settle()
+                    session.key("\x1b")
+                    session.wait(
+                        ["Overview", meta["title"], "Next action", "Action"],
+                        absent=["Time"],
+                        label=f"overview-failure {cols}x{rows} back overview",
                     )
                     session.settle()
                     back = self._save_frame(
                         session, "overview-failure", "evidence-back", cols, rows
                     )
-                    actions[-1]["back"] = {
-                        "key": "Escape",
+                    action_record["back"] = {
+                        "key": "Escape (detail -> Work log -> Overview)",
                         "restored": "Overview",
                         "frame": back,
                     }
-                # Return to Classic roster.
+                    actions.append(action_record)
                 session.key("\x1b")
                 session.wait(
                     ["command center", meta["title"], "State"],
@@ -800,6 +1097,7 @@ class Runner:
                         "turn": row["turn"],
                         "operation": row["operation"],
                         "event_id": row["event_id"],
+                        "revision": row["revision"],
                         "kind": row["kind"],
                         "detail": row.get("raw_kind"),
                         "observed_at_unix_ns": row["observed_at_unix_ns"],
@@ -832,6 +1130,8 @@ class Runner:
                 )
                 session.settle()
                 frame = self._save_frame(session, "work-log", "work-log", cols, rows)
+                default_text = Path(frame["text"]).read_text()
+                has_group = bool(re.search(r"\d+×", default_text))
                 actions = [
                     {
                         "name": "open-workspace-work-log",
@@ -849,8 +1149,11 @@ class Runner:
                 if inspect_key is not None:
                     key = decode_key(inspect_key)
                     session.key(key)
+                    session.wait(
+                        ["Selected operation", "Recorded result", "↑↓ scroll"],
+                        label=f"work-log {cols}x{rows} failure detail",
+                    )
                     session.settle()
-                    session.pump(0.35)
                     detail = self._save_frame(
                         session, "work-log", "work-log-detail", cols, rows
                     )
@@ -868,6 +1171,11 @@ class Runner:
                         }
                     )
                     session.key("\x1b")
+                    session.wait(
+                        ["Work log", "Time"],
+                        absent=["↑↓ scroll"],
+                        label=f"work-log {cols}x{rows} detail back",
+                    )
                     session.settle()
                     back = self._save_frame(
                         session, "work-log", "work-log-back", cols, rows
@@ -877,45 +1185,233 @@ class Runner:
                         "restored": "Workspace Work log",
                         "frame": back,
                     }
-                    # Escape leaves Work log for the Classic roster when no
-                    # inner detail layer is open.
+                if has_group and (cols, rows) in SIZES_PRIMARY:
+                    # Move from the selected failure row to the repeated-success group.
+                    selected_group = False
+                    for _ in range(4):
+                        line = selected_row_text(session.text()) or ""
+                        if "×" in line:
+                            selected_group = True
+                            break
+                        session.key("\x1b[A")
+                        session.settle()
+                    if not selected_group:
+                        raise RuntimeError("could not select grouped work-log row")
+                    session.wait(
+                        ["First", "Record 1"],
+                        label=f"work-log {cols}x{rows} group selected",
+                    )
+                    session.settle()
+                    group_selected = self._save_frame(
+                        session, "work-log", "work-log-group-selected", cols, rows
+                    )
+                    group_text = Path(group_selected["text"]).read_text()
+                    group_label_match = re.search(r"\d+×\s+[A-Za-z0-9_.-]+", group_text)
+                    time_range_match = re.search(
+                        r"\d{2}:\d{2}:\d{2}–\d{2}:\d{2}:\d{2}", group_text
+                    )
+                    records_selected = [
+                        line.strip()
+                        for line in group_text.splitlines()
+                        if "Record " in line
+                    ]
+                    group_actions = {
+                        "name": "work-log-group-select",
+                        "keys": ["Up", "Up"],
+                        "from": "Workspace Work log default failure selection",
+                        "destination": {
+                            "screen": "Work log repeated-success group",
+                            "group_label": group_label_match.group(0)
+                            if group_label_match
+                            else None,
+                            "time_range": time_range_match.group(0)
+                            if time_range_match
+                            else None,
+                            "selected_row_text": selected_row_text(group_text),
+                            "records": records_selected,
+                        },
+                        "frame": group_selected,
+                    }
+                    actions.append(group_actions)
+                    session.key("\r")
+                    session.wait(
+                        ["Selected operation", "Record 1", "Record 3"],
+                        absent=["Time"],
+                        label=f"work-log {cols}x{rows} group expanded",
+                    )
+                    session.settle()
+                    expanded = self._save_frame(
+                        session, "work-log", "work-log-group-expanded", cols, rows
+                    )
+                    expanded_text = Path(expanded["text"]).read_text()
+                    expanded_records = [
+                        line.strip()
+                        for line in expanded_text.splitlines()
+                        if "Record " in line
+                    ]
+                    group_actions["expansion"] = {
+                        "key": "Enter",
+                        "frame": expanded,
+                        "records": expanded_records,
+                        "record_count": len(expanded_records),
+                        "has_first_last": "First" in expanded_text
+                        and "Last" in expanded_text,
+                        "has_pytest_records": "pytest" in expanded_text and len(expanded_records) == 3,
+                    }
+                    # References on the expanded group screen expose every exact record.
+                    session.key("#")
+                    session.wait(
+                        ["References shown"],
+                        label=f"work-log {cols}x{rows} expanded group references",
+                    )
+                    session.settle()
+                    expanded_refs = self._save_frame(
+                        session, "work-log", "work-log-group-expanded-refs", cols, rows
+                    )
+                    group_actions["expansion"]["references"] = {
+                        "key": "#",
+                        "frame": expanded_refs,
+                        "references_shown": "References shown" in Path(expanded_refs["text"]).read_text(),
+                    }
+                    session.key("#")
+                    session.settle()
                     session.key("\x1b")
                     session.wait(
-                        ["Agenturm command center"],
-                        absent=["Selected operation"],
-                        label=f"work-log {cols}x{rows} roster back",
+                        ["Work log", "Time", "First", "Record 1"],
+                        absent=["↑↓ scroll"],
+                        label=f"work-log {cols}x{rows} group back",
                     )
                     session.settle()
-                    roster_back = self._save_frame(
-                        session, "work-log", "work-log-roster-back", cols, rows
+                    group_back = self._save_frame(
+                        session, "work-log", "work-log-group-back", cols, rows
                     )
-                    actions[0]["back"] = {
+                    back_text = Path(group_back["text"]).read_text()
+                    group_actions["back"] = {
                         "key": "Escape",
-                        "restored": "Classic Agents roster (Checkout work log selected)",
-                        "frame": roster_back,
+                        "restored": "Work log group selected (All filter)",
+                        "frame": group_back,
+                        "selected_row_text": selected_row_text(back_text),
+                        "same_group_selected": "×" in (selected_row_text(back_text) or ""),
                     }
-                    if (cols, rows) in SIZES_PRIMARY:
-                        session.key("2")
+                    # References on the group row.
+                    session.key("#")
+                    session.wait(
+                        ["references shown"],
+                        label=f"work-log {cols}x{rows} group references",
+                    )
+                    session.settle()
+                    refs = self._save_frame(
+                        session, "work-log", "work-log-group-refs", cols, rows
+                    )
+                    group_actions["references"] = {
+                        "key": "#",
+                        "frame": refs,
+                        "message": "Work log references shown",
+                    }
+                    session.key("#")
+                    session.settle()
+                    # Worker scope cycle.
+                    session.key("W")
+                    session.pump(0.3)
+                    session.settle()
+                    worker_frame = self._save_frame(
+                        session, "work-log", "work-log-group-worker", cols, rows
+                    )
+                    worker_text = Path(worker_frame["text"]).read_text()
+                    group_actions["worker"] = {
+                        "key": "W",
+                        "frame": worker_frame,
+                        "status_lines": [
+                            line.strip()
+                            for line in worker_text.splitlines()
+                            if line.strip().startswith("Work log worker")
+                        ],
+                    }
+                    # Filter cycle: All -> Changes -> Commands -> Failures -> Requests.
+                    filter_actions = []
+                    for token, name in [
+                        ("Work log · Changes · loaded actions only", "changes"),
+                        ("Work log · Commands · loaded actions only", "commands"),
+                        ("Work log · Failures · loaded actions only", "failures"),
+                        ("Work log · Requests · loaded actions only", "requests"),
+                    ]:
+                        session.key("f")
                         session.wait(
-                            ["Work log"],
-                            absent=["Agenturm command center"],
-                            label=f"work-log {cols}x{rows} reopen work log",
+                            [token],
+                            label=f"work-log {cols}x{rows} filter {name}",
                         )
                         session.settle()
-                else:
+                        fframe = self._save_frame(
+                            session, "work-log", f"work-log-filter-{name}", cols, rows
+                        )
+                        ftext = Path(fframe["text"]).read_text()
+                        filter_actions.append(
+                            {
+                                "key": "f",
+                                "filter": name,
+                                "frame": fframe,
+                                "selected_row_text": selected_row_text(ftext),
+                                "group_visible": "× pytest" in ftext,
+                                "failure_visible": "cargo test" in ftext
+                                and "Failed" in ftext,
+                                "status_visible": token in ftext.replace("  ", " ")
+                                or token in " ".join(ftext.split()),
+                            }
+                        )
+                    group_actions["filters"] = filter_actions
+                    # Escape clears the active filter and should return to All.
                     session.key("\x1b")
-                    session.settle()
-                    # Escape leaves the workspace Work log for the roster when
-                    # no layer is open; record whatever layer it restores.
-                    back = self._save_frame(
-                        session, "work-log", "work-log-back", cols, rows
+                    session.wait(
+                        ["3× pytest", "cargo build"],
+                        label=f"work-log {cols}x{rows} filter cleared",
                     )
-                    actions[0]["back"] = {
+                    session.settle()
+                    cleared = self._save_frame(
+                        session, "work-log", "work-log-filter-esc", cols, rows
+                    )
+                    cleared_text = Path(cleared["text"]).read_text()
+                    group_actions["filter_escape"] = {
                         "key": "Escape",
-                        "restored": "Classic Agents roster (Checkout work log selected)",
-                        "frame": back,
+                        "frame": cleared,
+                        "selected_row_text": selected_row_text(cleared_text),
+                        "all_rows_visible": all(
+                            token in cleared_text
+                            for token in ["User request", "3× pytest", "cargo build", "cargo test"]
+                        ),
+                        "stale_filter_status": [
+                            line.strip()
+                            for line in cleared_text.splitlines()
+                            if "Work log ·" in line
+                        ],
+                        "same_group_selected": "×" in (selected_row_text(cleared_text) or ""),
                     }
+                # Escape from Work log list returns to the Classic roster.
+                session.key("\x1b")
+                session.wait(
+                    ["Agenturm command center", "State"],
+                    absent=["Selected operation"],
+                    label=f"work-log {cols}x{rows} roster back",
+                )
+                session.settle()
+                roster_back = self._save_frame(
+                    session, "work-log", "work-log-roster-back", cols, rows
+                )
+                actions[0]["back"] = {
+                    "key": "Escape",
+                    "restored": "Classic Agents roster (Checkout work log selected)",
+                    "frame": roster_back,
+                    "selected_row_text": selected_row_text(
+                        Path(roster_back["text"]).read_text()
+                    ),
+                }
                 if (cols, rows) in SIZES_PRIMARY:
+                    session.key("2")
+                    session.wait(
+                        ["Work log"],
+                        absent=["Agenturm command center"],
+                        label=f"work-log {cols}x{rows} reopen work log",
+                    )
+                    session.settle()
                     session.key("d")
                     session.wait(
                         ["Collection diagnostics"],
@@ -961,7 +1457,6 @@ class Runner:
                     findings = self._save_frame(
                         session, "work-log", "work-log-findings", cols, rows
                     )
-                    # Move from the failure impact to the retained diagnostic impact.
                     session.key("\x1b[B")
                     session.wait(
                         ["unsupported_opencode_message"],
@@ -1031,7 +1526,6 @@ class Runner:
                 return actions
             entry["actions"].extend(self.with_session(f, cols, rows, run))
         return entry
-
 
 def display_key(spec: str) -> str:
     if spec in ("\\r", "Enter"):
@@ -1225,11 +1719,33 @@ def capture_classic_pair(
                     )
                     sess.settle(quiet=0.18)
                 cleared_raw, cleared_norm = snap("classic-cleared")
+                # Attention and To-review shortcut filters, matched in the same window.
+                for sess in (base_sess, cand_sess):
+                    sess.key("!")
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(["[Attention 23]"], label=f"classic pair {label} {cols}x{rows} attention")
+                    sess.settle(quiet=0.15)
+                att_raw, att_norm = snap("classic-attention")
+                for sess in (base_sess, cand_sess):
+                    sess.key("a")
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(["[All 23]"], label=f"classic pair {label} {cols}x{rows} reset all")
+                    sess.settle(quiet=0.15)
+                for sess in (base_sess, cand_sess):
+                    sess.key("Y")
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(["[To review 22]"], label=f"classic pair {label} {cols}x{rows} to review")
+                    sess.settle(quiet=0.15)
+                review_raw, review_norm = snap("classic-to-review")
                 attempt_result = {
                     "attempt": attempt,
                     "frames": frames,
-                    "raw_equal": all_raw and e_raw and cleared_raw,
-                    "normalized_text_equal": all_norm and e_norm and cleared_norm,
+                    "raw_equal": all_raw and e_raw and cleared_raw and att_raw and review_raw,
+                    "normalized_text_equal": all_norm
+                    and e_norm
+                    and cleared_norm
+                    and att_norm
+                    and review_norm,
                 }
                 attempts.append(attempt_result)
                 if attempt_result["raw_equal"]:
@@ -1273,6 +1789,275 @@ def capture_classic_pair(
     return 0
 
 
+def _send_and_time(
+    session: VteSession,
+    key: str,
+    present: list[str],
+    absent: list[str] | None = None,
+    timeout: float = 12.0,
+) -> dict:
+    absent = absent or []
+    payload = key.encode("utf-8")
+    t0 = time.perf_counter()
+    session.term.feed_child(payload)
+    t_write = time.perf_counter()
+    deadline = t0 + timeout
+    while True:
+        while session.Gtk.events_pending():
+            session.Gtk.main_iteration_do(False)
+        text = session.text()
+        if all(token in text for token in present) and not any(
+            token in text for token in absent
+        ):
+            end = time.perf_counter()
+            return {
+                "total_ms": round((end - t0) * 1000.0, 3),
+                "key_write_ms": round((t_write - t0) * 1000.0, 3),
+                "detect_ms": round((end - t_write) * 1000.0, 3),
+            }
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(
+                f"timing target {present!r} absent {absent!r}\n--- screen ---\n{text}"
+            )
+        time.sleep(0.001)
+
+
+def _calibrate_driver(session: VteSession, iterations: int = 120) -> dict:
+    samples = []
+    for _ in range(iterations):
+        t0 = time.perf_counter()
+        while session.Gtk.events_pending():
+            session.Gtk.main_iteration_do(False)
+        session.text()
+        time.sleep(0.001)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    samples.sort()
+
+    def pct(p: float) -> float:
+        return round(samples[min(len(samples) - 1, int(len(samples) * p))], 3)
+
+    return {
+        "iterations": iterations,
+        "poll_loop_overhead_ms_median": round(samples[len(samples) // 2], 3),
+        "poll_loop_overhead_ms_p95": pct(0.95),
+        "poll_sleep_ms": 1.0,
+        "text_read_included": True,
+    }
+
+
+def _summarize_samples(samples: list[float]) -> dict:
+    ordered = sorted(samples)
+    return {
+        "samples_ms": [round(v, 3) for v in samples],
+        "median_ms": round(ordered[len(ordered) // 2], 3),
+        "min_ms": round(ordered[0], 3),
+        "max_ms": round(ordered[-1], 3),
+        "range_ms": [round(ordered[0], 3), round(ordered[-1], 3)],
+    }
+
+
+def run_timings(
+    *,
+    arm: str,
+    bin_dir: Path,
+    fixtures_module,
+    fixture_path: Path,
+    review_root: Path,
+    now: datetime | None,
+) -> int:
+    """Measure one cold + five warm automated key-to-useful-frame samples."""
+    anchor = now or datetime.now(UTC)
+    fixture_root = Path(
+        os.environ.get("UX32_FIXTURE_ROOT", "/tmp/opencode/ux32-review-fixtures")
+    ) / "timing"
+    if fixture_root.exists():
+        shutil.rmtree(fixture_root)
+    fixture_root.mkdir(parents=True)
+    canary = getattr(fixtures_module, "CANARY", "fixture-payload-not-for-display")
+    report = {
+        "role": "H",
+        "arm": arm,
+        "kind": "automated_vte_key_to_useful_frame_timings",
+        "is_human_result": False,
+        "note": (
+            "Automated offscreen VTE key-to-visible-text timings at 120x36. "
+            "Not human response/task timings. Driver overhead is the measured "
+            "1 ms polling loop + text read + key write; both are reported."
+        ),
+        "created_at": datetime.now(UTC).isoformat(),
+        "anchor_now": anchor.isoformat(),
+        "candidate_binary": {
+            "path": str(bin_dir / "agenturm"),
+            "sha256": sha256_file(bin_dir / "agenturm"),
+        },
+        "fixture_module": {
+            "path": str(fixture_path),
+            "sha256": sha256_file(fixture_path),
+        },
+        "viewport": "120x36",
+        "driver": {
+            "type": "offscreen_linux_vte_python",
+            "sleep_quantum_ms": 1.0,
+            "text_extraction": "Vte.Terminal.get_text_format(TEXT)",
+        },
+        "scenarios": {},
+    }
+    cols, rows = 120, 36
+
+    def measure_block(
+        session: VteSession,
+        key: str,
+        present: list[str],
+        absent: list[str] | None,
+        *,
+        back_key: str,
+        back_wait_present: list[str],
+        back_wait_absent: list[str] | None,
+        warm_cycles: int = 5,
+        prepare=None,
+    ) -> dict:
+        samples = [_send_and_time(session, key, present, absent)]
+        for _ in range(warm_cycles):
+            session.key(back_key)
+            session.wait(back_wait_present, absent=back_wait_absent or [])
+            session.settle(quiet=0.08, timeout=0.6)
+            if prepare is not None:
+                prepare(session)
+            samples.append(_send_and_time(session, key, present, absent))
+        cold = samples[0]["total_ms"]
+        warm = [sample["total_ms"] for sample in samples[1:]]
+        return {
+            "cold_ms": round(cold, 3),
+            "cold_sample": samples[0],
+            "warm": _summarize_samples(warm),
+            "warm_samples_detail": samples[1:],
+            "key": "Enter" if key == "\r" else key,
+            "useful_frame_tokens": present,
+            "useful_frame_absent_tokens": absent or [],
+        }
+
+    # Overview key-to-useful-frame.
+    ov_dir = fixture_root / "overview"
+    ov_dir.mkdir()
+    ov_f, ov_meta = fixtures_module.build_overview(ov_dir, bin_dir, now=anchor)
+    session = VteSession(bin_dir / "agenturm", ov_f.home, ov_f.db, cols, rows)
+    session.private_sentinels = [canary]
+    try:
+        session.wait(
+            ["command center", ov_meta["title"], "State"],
+            label="timing overview roster",
+        )
+        session.settle(quiet=0.1, timeout=0.6)
+        overview = measure_block(
+            session,
+            "\r",
+            ["Next action", "Open exact evidence"],
+            ["Loading session evidence"],
+            back_key="\x1b",
+            back_wait_present=["command center", ov_meta["title"], "State"],
+            back_wait_absent=["Session overview"],
+            prepare=lambda s: s.settle(quiet=0.08, timeout=0.5),
+        )
+        overview["driver_calibration"] = _calibrate_driver(session)
+        report["scenarios"]["overview"] = overview
+    finally:
+        session.close()
+
+    # Work log / Activity key-to-useful-frame and group expansion.
+    wl_dir = fixture_root / "work-log"
+    wl_dir.mkdir()
+    wl_f, wl_meta = fixtures_module.build_work_log(wl_dir, bin_dir, now=anchor)
+    session = VteSession(bin_dir / "agenturm", wl_f.home, wl_f.db, cols, rows)
+    session.private_sentinels = [canary]
+    try:
+        session.wait(
+            ["command center", wl_meta["title"], "State"],
+            label="timing work-log roster",
+        )
+        session.settle(quiet=0.1, timeout=0.6)
+        worklog = measure_block(
+            session,
+            "2",
+            ["Work log", "3× pytest", "cargo build", "cargo test"],
+            ["Agenturm command center"],
+            back_key="\x1b",
+            back_wait_present=["command center", wl_meta["title"], "State"],
+            back_wait_absent=["Selected operation"],
+            prepare=lambda s: s.settle(quiet=0.08, timeout=0.5),
+        )
+        # Select the repeated-success group outside the measured interval.
+        for _ in range(4):
+            line = selected_row_text(session.text()) or ""
+            if "×" in line:
+                break
+            session.key("\x1b[A")
+            session.settle()
+        session.wait(["First", "Record 1"], label="timing group selected")
+        session.settle(quiet=0.08, timeout=0.5)
+        expansion = measure_block(
+            session,
+            "\r",
+            ["Selected operation", "↑↓ scroll", "Record 3"],
+            ["Time"],
+            back_key="\x1b",
+            back_wait_present=["Work log", "Time", "First", "Record 1"],
+            back_wait_absent=["↑↓ scroll"],
+            prepare=lambda s: s.settle(quiet=0.08, timeout=0.5),
+        )
+        worklog["driver_calibration"] = _calibrate_driver(session)
+        report["scenarios"]["work_log_activity"] = worklog
+        report["scenarios"]["group_expansion"] = expansion
+    finally:
+        session.close()
+
+    # Failure navigation key-to-useful-frame.
+    fail_dir = fixture_root / "overview-failure"
+    fail_dir.mkdir()
+    fail_f, fail_meta = fixtures_module.build_overview_failure(
+        fail_dir, bin_dir, now=anchor
+    )
+    session = VteSession(bin_dir / "agenturm", fail_f.home, fail_f.db, cols, rows)
+    session.private_sentinels = [canary]
+    try:
+        session.wait(
+            ["command center", fail_meta["title"], "State"],
+            label="timing failure roster",
+        )
+        session.settle(quiet=0.1, timeout=0.6)
+        session.key("\r")
+        session.wait(
+            ["Overview", fail_meta["title"], "Next action", "Action"],
+            absent=["Loading session evidence"],
+            label="timing failure overview",
+        )
+        session.settle(quiet=0.08, timeout=0.5)
+        failure = measure_block(
+            session,
+            "\r",
+            ["Work log", "Selected operation", "Invocation"],
+            ["Next action"],
+            back_key="\x1b",
+            back_wait_present=["Overview", fail_meta["title"], "Next action", "Action"],
+            back_wait_absent=["Selected operation"],
+            prepare=lambda s: s.settle(quiet=0.08, timeout=0.5),
+        )
+        failure["driver_calibration"] = _calibrate_driver(session)
+        report["scenarios"]["failure_navigation"] = failure
+    finally:
+        session.close()
+
+    out = review_root / f"{arm}-timings.json"
+    out.write_text(json.dumps(report, indent=2, default=str))
+    print(f"[ux32-review] wrote {out}")
+    for name, block in report["scenarios"].items():
+        print(
+            f"[ux32-timing] {name}: cold={block['cold_ms']:.3f}ms "
+            f"warm_median={block['warm']['median_ms']:.3f}ms "
+            f"range={block['warm']['range_ms']}"
+        )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", default="baseline")
@@ -1292,6 +2077,16 @@ def main() -> int:
         nargs="+",
         default=["all"],
         help="80x24 120x36 60x18 160x48 or all",
+    )
+    parser.add_argument(
+        "--overview-action-key",
+        default=None,
+        help="primary contextual action key on Overview (e.g. Enter)",
+    )
+    parser.add_argument(
+        "--overview-worker-check",
+        action="store_true",
+        help="also check the delegated worker Overview with/without an Action row",
     )
     parser.add_argument(
         "--failure-action-key",
@@ -1315,6 +2110,11 @@ def main() -> int:
         help="capture Classic baseline+candidate pair in the same age-stable window",
     )
     parser.add_argument(
+        "--timings",
+        action="store_true",
+        help="measure one cold + five warm automated VTE key-to-useful-frame timings",
+    )
+    parser.add_argument(
         "--no-save",
         action="store_true",
         help="run without writing frames (unused; kept for explicit safety)",
@@ -1330,6 +2130,15 @@ def main() -> int:
         now = now.replace(tzinfo=UTC)
     sizes = select_sizes(args.sizes)
     args.review_root.mkdir(parents=True, exist_ok=True)
+    if args.timings:
+        return run_timings(
+            arm=args.arm,
+            bin_dir=args.bin_dir.resolve(),
+            fixtures_module=fixtures_module,
+            fixture_path=fixture_path,
+            review_root=args.review_root,
+            now=now,
+        )
     if args.pair_baseline_bin_dir is not None:
         if args.scenarios != ["classic"]:
             parser.error("--pair-baseline-bin-dir requires --scenarios classic")
@@ -1352,7 +2161,9 @@ def main() -> int:
         now=now,
     )
     dispatch = {
-        "overview": lambda: runner.capture_overview(sizes),
+        "overview": lambda: runner.capture_overview(
+            sizes, args.overview_action_key, args.overview_worker_check
+        ),
         "overview-failure": lambda: runner.capture_overview_failure(
             sizes, args.failure_action_key
         ),
