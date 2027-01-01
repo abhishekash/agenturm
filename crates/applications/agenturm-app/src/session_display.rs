@@ -141,35 +141,53 @@ pub(super) fn add_context_for_view(
     session: &RecordedSession,
     include_brief: bool,
 ) {
-    let rows = {
+    let _ = add_context_and_action_for_view(snapshot, pane, session, include_brief);
+}
+
+/// Same projection as [`add_context_for_view`], also returning the optional
+/// contextual action bound to the selected lead's exact target. The host
+/// stores this on the inspected page for the shared Enter key.
+#[allow(dead_code)] // O wires this at the lib.rs Overview call site.
+pub(super) fn add_context_and_action_for_view(
+    snapshot: &mut Snapshot,
+    pane: &ExtensionId,
+    session: &RecordedSession,
+    include_brief: bool,
+) -> Option<decision_brief::BriefAction> {
+    let (rows, action) = {
         let evidence = scoped_evidence(snapshot, session);
         let summary = summary_for(session, &evidence, snapshot.observations_truncated);
         let latest = latest_rows(&evidence);
-        let brief = if include_brief {
-            decision_brief::session_overview_owner(session, &evidence).map(|owner| {
-                decision_brief::project_session_overview_brief(
-                    &evidence,
-                    &summary,
-                    &owner,
-                    Some(snapshot.history_snapshot_id),
-                    None,
-                    snapshot.observations_truncated,
-                )
-            })
+        if include_brief
+            && let Some(owner) = decision_brief::session_overview_owner(session, &evidence)
+        {
+            let brief = decision_brief::project_session_overview_brief(
+                &evidence,
+                &summary,
+                &owner,
+                Some(snapshot.history_snapshot_id),
+                None,
+                snapshot.observations_truncated,
+            );
+            let overview = brief.overview_for(Some(&summary));
+            (overview.rows, overview.action)
         } else {
-            None
-        };
-        overview_rows(
-            session,
-            &summary,
-            &latest,
-            snapshot.observations_truncated,
-            brief.as_ref(),
-        )
+            (
+                overview_rows(
+                    session,
+                    &summary,
+                    &latest,
+                    snapshot.observations_truncated,
+                    None,
+                ),
+                None,
+            )
+        }
     };
     if let Some(pane) = snapshot.panes.get_mut(pane) {
         pane.rows = rows;
     }
+    action
 }
 
 /// Replace Details pane rows with ordinary environment context and return the
@@ -1185,12 +1203,15 @@ mod tests {
     }
 
     fn assert_compact_overview(rows: &[MetricRow]) {
-        assert_eq!(
-            rows.len(),
-            2,
-            "Overview must show one lead and one next action: {rows:?}"
+        assert!(
+            rows.len() == 2 || rows.len() == 3,
+            "Overview must show one lead, one next action and at most one action: {rows:?}"
         );
         assert_eq!(rows[1].label, "Next action");
+        if rows.len() == 3 {
+            assert_eq!(rows[2].label, "Action");
+            assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        }
         for removed in [
             "Outstanding risk",
             "Recorded checks",
@@ -1279,7 +1300,9 @@ mod tests {
                 },
             ],
         );
-        add_context(&mut snapshot, &overview, &session);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("waiting action");
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Waiting");
@@ -1288,6 +1311,15 @@ mod tests {
             "Approval requested · unseen · waiting for your decision"
         );
         assert_eq!(rows[1].value, "Respond to the pending request.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::PrivateLocal
+        );
         assert!(
             rows.iter()
                 .all(|row| !row.value.contains("Checkout review")),
@@ -1347,15 +1379,6 @@ mod tests {
                 reason_code: None,
             },
         );
-        let mut failed = observation(
-            "check-failed",
-            20_000_000_000,
-            ObservationKind::Check {
-                category: "test".into(),
-                result: "failed".into(),
-            },
-        );
-        failed.identity.turn_id = None;
         let mut passed = observation(
             "check-passed",
             30_000_000_000,
@@ -1373,7 +1396,7 @@ mod tests {
                 digest: "c".repeat(64),
             }),
         );
-        let mut snapshot = snapshot_with(vec![lifecycle, failed, passed, change]);
+        let mut snapshot = snapshot_with(vec![lifecycle, passed, change]);
         snapshot.history_snapshot_id = ReadSnapshot::from(7);
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
         add_context(&mut snapshot, &overview, &session);
@@ -1499,7 +1522,8 @@ mod tests {
         snapshot.observations_truncated = true;
         snapshot.history_snapshot_id = ReadSnapshot::from(7);
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
-        add_context(&mut snapshot, &overview, &session);
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Failed operation");
@@ -1508,6 +1532,20 @@ mod tests {
             "An earlier operation failed. Recovery unknown."
         );
         assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.key, "Enter");
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.worker_id, None);
+        assert_eq!(action.target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(action.target.event_id, "failed-attempt");
+        assert_eq!(action.target.revision, 0);
+        assert_eq!(action.target.snapshot_id, Some(ReadSnapshot::from(7)));
+        assert_eq!(action.target.occurrence, Some(1));
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::LocalMetadata
+        );
         assert_eq!(session.state.as_deref(), Some("completed"));
         assert!(
             rows.iter().all(|row| {
@@ -1547,14 +1585,42 @@ mod tests {
         ]);
         for row in &mut snapshot.observations {
             row.identity.worker_id = Some(WORKER.into());
+            if row.event_id == "failed-check-event" {
+                row.identity.operation_id = Some("op-failed-check-event".into());
+            }
         }
         snapshot.history_snapshot_id = ReadSnapshot::from(9);
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
-        add_context(&mut snapshot, &overview, &session);
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Failed operation");
-        assert_eq!(rows[0].value, "Check 'test' failed. Recovery unknown.");
+        assert_eq!(rows[0].value, "Check test failed. Recovery unknown.");
+        assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.key, "Enter");
+        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(action.target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(
+            action.target.operation_id.as_deref(),
+            Some("op-failed-check-event")
+        );
+        assert_eq!(action.target.event_id, "failed-check-event");
+        assert_eq!(action.target.revision, 0);
+        assert_eq!(action.target.snapshot_id, Some(ReadSnapshot::from(9)));
+        assert_eq!(action.target.occurrence, Some(1));
+        assert_eq!(
+            action.target.operation_label.as_deref(),
+            Some("Check · test")
+        );
+        assert_eq!(
+            action.target.cause_label.as_deref(),
+            Some("Check test failed")
+        );
         let plain = rows
             .iter()
             .map(|row| row.value.as_str())
@@ -1599,6 +1665,80 @@ mod tests {
                 && references.contains("Worker")
                 && references.contains("Turn"),
             "{references}"
+        );
+    }
+
+    #[test]
+    fn session_display_overview_missing_evidence_has_no_action_or_dead_key() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(Vec::new());
+        snapshot.history_snapshot_id = ReadSnapshot::from(9);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true);
+        let rows = &snapshot.panes[&overview].rows;
+        assert!(action.is_none());
+        assert_compact_overview(rows);
+        assert_eq!(rows.len(), 2);
+        assert!(row_value(rows, "Action").is_none());
+        assert_eq!(rows[0].value, "No retained evidence for this scope.");
+        assert_eq!(session.state.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn session_display_overview_denied_failure_keeps_action_local_without_private_text() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "denied-attempt",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "denied".into(),
+                    operation: Some("private-command-name".into()),
+                },
+            ),
+            observation(
+                "complete-after-denial",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.history_snapshot_id = ReadSnapshot::from(7);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].value, "Shell command denied. Recovery unknown.");
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::DeniedLocal
+        );
+        assert_eq!(action.local_reason, Some("denied result stays local"));
+        assert_eq!(action.target.event_id, "denied-attempt");
+        for row in rows {
+            assert!(!row.value.contains("private-command-name"), "{row:?}");
+        }
+        assert!(
+            !action
+                .target
+                .operation_label
+                .as_deref()
+                .unwrap_or("")
+                .contains("private-command-name")
+        );
+        assert!(
+            !action
+                .target
+                .cause_label
+                .as_deref()
+                .unwrap_or("")
+                .contains("private-command-name")
         );
     }
 
