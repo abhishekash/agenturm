@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::session_evidence::summary::priority::{self, PriorityKind};
 use agenturm_kernel::decision_incidents::{
     DecisionIncident, DecisionIncidentReduction, IncidentAttempt, IncidentResult, IncidentSignal,
     IncidentState, reduce_decision_incidents,
@@ -41,7 +42,8 @@ use agenturm_kernel::revision_verification::{
 use agenturm_kernel::turn_lifecycle::reduce_turn_lifecycles;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{
-    CheckResult, FactRef, OutcomeState, SummaryValue, VerificationStatus, WorkSummary,
+    CheckResult, FactRef, OutcomeState, SummaryValue, VerificationStatus, WorkActionKind,
+    WorkSummary,
 };
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, ReadSnapshot,
@@ -416,6 +418,14 @@ pub(crate) struct BriefIncident {
     pub evidence: Vec<EvidenceReference>,
     pub evidence_truncated: bool,
     pub plain_language: String,
+    /// Safe operation label when the recorded signals prove one exactly; never
+    /// a raw command, path, prompt or tool payload.
+    pub operation: Option<String>,
+    /// Exact operation identity retained separately from its safe label.
+    pub operation_id: Option<String>,
+    /// Best known safe cause once the incidents projection supplies one.
+    /// Unestablished causes stay absent instead of being inferred.
+    pub cause: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -811,17 +821,99 @@ impl CompletionBrief {
     }
 }
 
-/// Maximum plain Overview rows emitted for one exact brief.
-pub(crate) const MAX_BRIEF_OVERVIEW_ROWS: usize = 8;
-/// Maximum check summaries in the default Overview row.
+/// Maximum plain Overview rows emitted for one exact brief: one lead concern
+/// and one strongest supported next action.
+pub(crate) const MAX_BRIEF_OVERVIEW_ROWS: usize = 2;
+/// Retained for compatibility with callers that still bound check summaries.
 pub(crate) const MAX_BRIEF_OVERVIEW_CHECKS: usize = 3;
 /// Maximum exact technical references kept separately from plain rows.
 pub(crate) const MAX_BRIEF_OVERVIEW_REFERENCES: usize = 14;
 
-/// Bounded Overview presentation: plain-language rows lead with risk and next
-/// inspection; exact identifiers stay only in the optional references rows.
+/// The five lead classes allowed on Overview. Exactly one is chosen from the
+/// strongest recorded evidence: waiting, failed operation, current work,
+/// stale checks, or outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BriefOverviewLeadKind {
+    Waiting,
+    FailedOperation,
+    CurrentWork,
+    StaleChecks,
+    Outcome,
+}
+
+impl BriefOverviewLeadKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting",
+            Self::FailedOperation => "Failed operation",
+            Self::CurrentWork => "Current work",
+            Self::StaleChecks => "Stale checks",
+            Self::Outcome => "Outcome",
+        }
+    }
+}
+
+/// Kind of exact evidence the selected lead points at. UX32-04 maps this
+/// typed target to the selected incident, request, change or recorded outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BriefTargetKind {
+    Incident,
+    Request,
+    Operation,
+    Check,
+    Change,
+    Outcome,
+}
+
+impl BriefTargetKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Incident => "incident",
+            Self::Request => "request",
+            Self::Operation => "operation",
+            Self::Check => "check",
+            Self::Change => "change",
+            Self::Outcome => "outcome",
+        }
+    }
+}
+
+/// Exact, scoped target for the selected lead. These fields mirror the typed
+/// incident target supplied by the incidents projection so the primary action
+/// can open the exact evidence without re-resolving display text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BriefTarget {
+    pub kind: BriefTargetKind,
+    pub source_id: String,
+    pub session_id: String,
+    pub worker_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub event_id: String,
+    pub revision: u32,
+    pub snapshot_id: Option<ReadSnapshot>,
+    pub observed_at_unix_ns: Option<u64>,
+    pub occurrence: Option<u32>,
+    pub cause: Option<String>,
+}
+
+/// One selected concern with its strongest supported next action and exact
+/// target identity. Plain concern/action text never contains raw identifiers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BriefLead {
+    pub kind: BriefOverviewLeadKind,
+    pub concern: String,
+    pub next_action: String,
+    pub operation: Option<String>,
+    pub cause: Option<String>,
+    pub target: Option<BriefTarget>,
+}
+
+/// Bounded Overview presentation: one concern row, one next-action row, and
+/// scoped technical references kept separately from the plain rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BriefOverview {
+    pub lead: BriefLead,
     pub rows: Vec<MetricRow>,
     pub references: Vec<MetricRow>,
 }
@@ -833,229 +925,100 @@ fn overview_metric(label: &str, value: impl Into<String>) -> MetricRow {
     }
 }
 
-fn overview_check_text(check: &BriefCheck) -> String {
-    let mut value = format!("{} {}", check.category, check_result_label(check.result));
-    if check.stale || check.chronology == DecisionCheckChronology::LaterReportedEdit {
-        value.push_str(" · later recorded change not covered");
+fn fact_reference_line(fact: &FactRef) -> String {
+    let snapshot = fact
+        .snapshot_id
+        .map(|snapshot| snapshot.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    format!(
+        "{} · {} · revision {} · snapshot {}",
+        fact.source_id.as_str(),
+        fact.event_id,
+        fact.revision,
+        snapshot
+    )
+}
+
+fn lead_target(
+    scope: &OutcomeScopeKey,
+    kind: BriefTargetKind,
+    fact: &FactRef,
+    operation_id: Option<String>,
+    occurrence: Option<u32>,
+    cause: Option<String>,
+) -> BriefTarget {
+    BriefTarget {
+        kind,
+        source_id: fact.source_id.as_str().to_owned(),
+        session_id: fact
+            .session_id
+            .clone()
+            .unwrap_or_else(|| scope.session_id.clone()),
+        worker_id: fact.worker_id.clone(),
+        turn_id: fact.turn_id.clone(),
+        operation_id: operation_id.or_else(|| fact.operation_id.clone()),
+        event_id: fact.event_id.clone(),
+        revision: fact.revision,
+        snapshot_id: fact.snapshot_id,
+        observed_at_unix_ns: fact.observed_at_unix_ns,
+        occurrence,
+        cause,
     }
-    if check.ordering_unknown || check.chronology == DecisionCheckChronology::UnknownOrdering {
-        value.push_str(" · ordering unknown");
-    }
-    if check.result == CheckResult::Passed && !check.matches_reviewed_artifact {
-        value.push_str(" · no exact artifact link");
-    }
-    if !check.failures_after.is_empty() {
-        value.push_str(" · later failure recorded");
-    }
-    if !check.latest {
-        value.push_str(" · earlier recorded check");
-    }
-    value
+}
+
+fn fact_matches_target(fact: &FactRef, target: &BriefTarget) -> bool {
+    fact.source_id.as_str() == target.source_id
+        && fact.event_id == target.event_id
+        && fact.revision == target.revision
+}
+
+fn latest_lead_check<'a>(
+    checks: &'a [BriefCheck],
+    matches: impl Fn(&BriefCheck) -> bool,
+) -> Option<&'a BriefCheck> {
+    checks
+        .iter()
+        .filter(|check| check.latest && matches(check))
+        .max_by(|left, right| {
+            (
+                left.observed_at_unix_ns.unwrap_or(0),
+                left.category.as_str(),
+                left.fact.event_id.as_str(),
+            )
+                .cmp(&(
+                    right.observed_at_unix_ns.unwrap_or(0),
+                    right.category.as_str(),
+                    right.fact.event_id.as_str(),
+                ))
+        })
 }
 
 impl CompletionBrief {
-    fn overview_completed_without_check(&self) -> bool {
-        self.checks.is_empty() && self.lifecycle.state == Some(OutcomeState::Completed)
-    }
-
-    fn overview_risk_text(&self) -> String {
-        match self.status {
-            CompletionBriefStatus::NoEvidence => {
-                "Missing evidence · no retained evidence was recorded for this scope.".into()
-            }
-            CompletionBriefStatus::Failed => {
-                if let Some(check) = self
-                    .checks
-                    .iter()
-                    .filter(|check| check.latest && check.result == CheckResult::Failed)
-                    .max_by(|left, right| {
-                        (left.observed_at_unix_ns.unwrap_or(0), left.category.as_str()).cmp(&(
-                            right.observed_at_unix_ns.unwrap_or(0),
-                            right.category.as_str(),
-                        ))
-                    })
-                {
-                    format!(
-                        "Failed check · {} failed; completion is not supported.",
-                        check.category
-                    )
-                } else if self.lifecycle.state == Some(OutcomeState::Interrupted) {
-                    "Interrupted · recorded agent outcome interrupted; completion is not supported."
-                        .into()
-                } else if self.lifecycle.state == Some(OutcomeState::Failed) {
-                    "Failed · recorded agent outcome failed; completion is not supported.".into()
-                } else if self
-                    .incidents
-                    .iter()
-                    .any(|incident| incident.state == IncidentState::Unresolved)
-                {
-                    "Failed · an earlier recorded failure has no linked recovery.".into()
-                } else {
-                    "Failed · retained evidence does not support completion.".into()
-                }
-            }
-            CompletionBriefStatus::LaterChangeWarning => {
-                "Stale check · a later recorded change is not covered by the recorded pass."
-                    .into()
-            }
-            CompletionBriefStatus::UnknownOrdering => {
-                "Unknown ordering · recorded check and change cannot be ordered; the pass is not established."
-                    .into()
-            }
-            CompletionBriefStatus::ChecksUnsupported => {
-                "Missing evidence · check results were not captured for this scope.".into()
-            }
-            CompletionBriefStatus::PartialCapture => {
-                "Missing evidence · coverage is partial or truncated; missing records could change this result."
-                    .into()
-            }
-            CompletionBriefStatus::NoApplicableCheck => {
-                if self.overview_completed_without_check() {
-                    "Unconfirmed · completed without a recorded check.".into()
-                } else {
-                    "Unconfirmed · no applicable check is recorded for this scope.".into()
-                }
-            }
-            CompletionBriefStatus::ConflictingClaims => {
-                "Unconfirmed · conflicting completion claims are recorded.".into()
-            }
-            CompletionBriefStatus::Unverified => {
-                if self.overview_completed_without_check() {
-                    "Unconfirmed · completed without a recorded check.".into()
-                } else {
-                    "Unconfirmed · retained evidence does not establish an exact recorded check result."
-                        .into()
-                }
-            }
-            CompletionBriefStatus::RecordedRevisionPass => {
-                "Recorded pass · retained recorded evidence only; the current worktree or release is not verified."
-                    .into()
-            }
-        }
-    }
-
-    fn overview_checks_text(&self) -> String {
-        let mut relevant: Vec<&BriefCheck> = {
-            let latest: Vec<&BriefCheck> =
-                self.checks.iter().filter(|check| check.latest).collect();
-            if latest.is_empty() {
-                self.checks.iter().collect()
-            } else {
-                latest
-            }
-        };
-        if relevant.is_empty() {
-            return if self.status == CompletionBriefStatus::NoEvidence {
-                "None recorded in retained evidence for this scope".into()
-            } else if self.coverage.partial {
-                "None recorded on this loaded page; coverage is partial".into()
-            } else {
-                "None recorded for this scope".into()
-            };
-        }
-        relevant.sort_by(|left, right| {
-            right
-                .observed_at_unix_ns
-                .unwrap_or(0)
-                .cmp(&left.observed_at_unix_ns.unwrap_or(0))
-                .then_with(|| left.category.cmp(&right.category))
-        });
-        let truncated = relevant.len() > MAX_BRIEF_OVERVIEW_CHECKS;
-        let mut values: Vec<String> = relevant
-            .into_iter()
-            .take(MAX_BRIEF_OVERVIEW_CHECKS)
-            .map(overview_check_text)
-            .collect();
-        if truncated {
-            values.push("additional recorded checks are in references".into());
-        }
-        values.join(" · ")
-    }
-
-    fn overview_recovery_text(&self) -> Option<String> {
-        if self.incidents.is_empty() && self.recovered_attempts.is_empty() {
-            return None;
-        }
-        let mut values: Vec<String> = Vec::new();
-        for incident in &self.incidents {
-            let text = clean_text(&incident.plain_language);
-            if !text.is_empty() && !values.contains(&text) {
-                values.push(text);
-            }
-            if values.len() == 2 {
-                break;
-            }
-        }
-        if self.incidents.len() > 2 {
-            values.push("additional recorded failures are in references".into());
-        }
-        if values.is_empty() && !self.recovered_attempts.is_empty() {
-            values.push(
-                "An earlier failed attempt was recovered by a linked later passing attempt.".into(),
-            );
-        }
-        (!values.is_empty()).then(|| values.join(" · "))
-    }
-
-    fn overview_freshness_text(&self) -> String {
-        if let Some(change) = &self.latest_change {
-            return clean_text(&change.plain_language);
-        }
-        if self.checks.is_empty() {
-            return if self.coverage.partial {
-                "No recorded check or change ordering on this partial page.".into()
-            } else {
-                "No recorded check to compare with later changes.".into()
-            };
-        }
-        if self.coverage.partial {
-            "No later recorded change on this loaded page; coverage is partial.".into()
-        } else {
-            "No later recorded change after the latest recorded check.".into()
-        }
-    }
-
-    fn overview_next_text(&self) -> String {
-        if self.overview_completed_without_check()
-            && matches!(
-                self.status,
-                CompletionBriefStatus::NoApplicableCheck | CompletionBriefStatus::Unverified
-            )
-        {
-            return "Choose and record an applicable check for this change before relying on completion."
-                .into();
-        }
-        clean_text(&self.next_step.text)
-    }
-
-    /// Bounded plain-language Overview rows plus separate exact references.
-    /// Default rows contain no raw identifiers, event ids or private text.
+    /// Select one lead and its strongest supported next action from retained
+    /// evidence. Missing facts are omitted instead of rendered as filler.
     pub(crate) fn overview(&self) -> BriefOverview {
-        let mut rows = Vec::new();
+        self.overview_for(None)
+    }
+
+    /// Same selection with the projected work summary available so waiting
+    /// requests and current operations join the same five lead classes.
+    pub(crate) fn overview_for(&self, work: Option<&WorkSummary>) -> BriefOverview {
+        let lead = self.select_overview_lead(work);
+        let mut rows = Vec::with_capacity(MAX_BRIEF_OVERVIEW_ROWS);
         rows.push(overview_metric(
-            "Outstanding risk",
-            self.overview_risk_text(),
+            lead.kind.label(),
+            clean_text(&lead.concern),
         ));
         rows.push(overview_metric(
-            if self.checks.is_empty() {
-                "Recorded checks"
-            } else {
-                "Relevant checks"
-            },
-            self.overview_checks_text(),
-        ));
-        if let Some(recovery) = self.overview_recovery_text() {
-            rows.push(overview_metric("Recovery", recovery));
-        }
-        rows.push(overview_metric("Freshness", self.overview_freshness_text()));
-        rows.push(overview_metric(
-            "Next inspection",
-            self.overview_next_text(),
+            "Next action",
+            clean_text(&lead.next_action),
         ));
         rows.truncate(MAX_BRIEF_OVERVIEW_ROWS);
+        let references = self.overview_reference_rows(&lead);
         BriefOverview {
+            lead,
             rows,
-            references: self.overview_reference_rows(),
+            references,
         }
     }
 
@@ -1063,18 +1026,687 @@ impl CompletionBrief {
         self.overview().rows
     }
 
-    fn overview_reference_rows(&self) -> Vec<MetricRow> {
+    fn select_overview_lead(&self, work: Option<&WorkSummary>) -> BriefLead {
+        if let Some(work) = work
+            && let Some(waiting) = priority::rank(work)
+                .into_iter()
+                .find(|lead| lead.kind == PriorityKind::PendingInput)
+        {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Waiting,
+                concern: clean_text(&waiting.row_value()),
+                next_action: "Respond to the pending request.".into(),
+                operation: None,
+                cause: None,
+                target: waiting.fact.as_ref().map(|fact| {
+                    lead_target(
+                        &self.scope,
+                        BriefTargetKind::Request,
+                        fact,
+                        None,
+                        None,
+                        None,
+                    )
+                }),
+            };
+        }
+        if let Some(lead) = self.failed_operation_lead() {
+            return lead;
+        }
+        if let Some(lead) = self.failed_outcome_lead(work) {
+            return lead;
+        }
+        if let Some(lead) = self.current_work_lead(work) {
+            return lead;
+        }
+        if let Some(lead) = self.stale_checks_lead() {
+            return lead;
+        }
+        self.outcome_lead()
+    }
+
+    fn failed_operation_lead(&self) -> Option<BriefLead> {
+        struct Candidate {
+            operation: Option<String>,
+            cause: Option<String>,
+            fact: FactRef,
+            operation_id: Option<String>,
+            occurrence: Option<u32>,
+            target_kind: BriefTargetKind,
+            observed_at: u64,
+            event_id: String,
+        }
+        let mut candidates = Vec::new();
+        for (index, incident) in self.incidents.iter().enumerate() {
+            if incident.state != IncidentState::Unresolved {
+                continue;
+            }
+            let observed_at = incident
+                .observed_at_unix_ns
+                .or(incident.original_fact.observed_at_unix_ns)
+                .unwrap_or(0);
+            candidates.push(Candidate {
+                operation: incident.operation.clone(),
+                cause: incident.cause.clone(),
+                fact: incident.original_fact.clone(),
+                operation_id: incident.operation_id.clone(),
+                occurrence: Some((index + 1) as u32),
+                target_kind: BriefTargetKind::Incident,
+                observed_at,
+                event_id: incident.original_fact.event_id.clone(),
+            });
+        }
+        for check in &self.checks {
+            if !(check.latest && check.result == CheckResult::Failed) {
+                continue;
+            }
+            if candidates
+                .iter()
+                .any(|candidate| same_fact_identity(&candidate.fact, &check.fact))
+            {
+                continue;
+            }
+            let category = clean_label(&check.category);
+            let operation = (!category.is_empty()).then(|| format!("Check '{category}'"));
+            let observed_at = check
+                .observed_at_unix_ns
+                .or(check.fact.observed_at_unix_ns)
+                .unwrap_or(0);
+            candidates.push(Candidate {
+                operation,
+                cause: None,
+                fact: check.fact.clone(),
+                operation_id: check.fact.operation_id.clone(),
+                occurrence: None,
+                target_kind: BriefTargetKind::Check,
+                observed_at,
+                event_id: check.fact.event_id.clone(),
+            });
+        }
+        let candidate = candidates.into_iter().max_by(|left, right| {
+            (
+                left.observed_at,
+                left.operation.is_some(),
+                left.event_id.as_str(),
+            )
+                .cmp(&(
+                    right.observed_at,
+                    right.operation.is_some(),
+                    right.event_id.as_str(),
+                ))
+        })?;
+        let concern = match (&candidate.operation, &candidate.cause) {
+            (Some(operation), Some(cause))
+                if cause
+                    .to_ascii_lowercase()
+                    .contains(&operation.to_ascii_lowercase()) =>
+            {
+                format!("{cause}. Recovery unknown.")
+            }
+            (Some(operation), Some(cause)) => {
+                format!("{operation} failed: {cause}. Recovery unknown.")
+            }
+            (Some(operation), None) => format!("{operation} failed. Recovery unknown."),
+            (None, _) => "An earlier operation failed. Recovery unknown.".into(),
+        };
+        let target = lead_target(
+            &self.scope,
+            candidate.target_kind,
+            &candidate.fact,
+            candidate.operation_id,
+            candidate.occurrence,
+            candidate.cause.clone(),
+        );
+        Some(BriefLead {
+            kind: BriefOverviewLeadKind::FailedOperation,
+            concern,
+            next_action: "Inspect the failed operation and its cause.".into(),
+            operation: candidate.operation,
+            cause: candidate.cause,
+            target: Some(target),
+        })
+    }
+
+    fn failed_outcome_lead(&self, work: Option<&WorkSummary>) -> Option<BriefLead> {
+        let (state, fact, cause) = match self.lifecycle.state {
+            Some(state @ (OutcomeState::Failed | OutcomeState::Interrupted)) => (
+                state,
+                self.lifecycle.fact.clone(),
+                self.lifecycle.reason_code.clone(),
+            ),
+            _ => {
+                let work = work?;
+                let outcome = work.outcome.known()?;
+                if !matches!(
+                    outcome.state,
+                    OutcomeState::Failed | OutcomeState::Interrupted
+                ) {
+                    return None;
+                }
+                (
+                    outcome.state,
+                    Some(outcome.fact.clone()),
+                    outcome.reason_code.as_deref().and_then(safe_reason_code),
+                )
+            }
+        };
+        let (concern, next_action) = match state {
+            OutcomeState::Failed => (
+                "Failed · recorded agent outcome failed.",
+                "Inspect the recorded failure and its cause.",
+            ),
+            OutcomeState::Interrupted => (
+                "Interrupted · recorded agent outcome interrupted.",
+                "Review the interrupted run before relying on completion.",
+            ),
+            _ => return None,
+        };
+        Some(BriefLead {
+            kind: BriefOverviewLeadKind::Outcome,
+            concern: concern.into(),
+            next_action: next_action.into(),
+            operation: None,
+            cause: cause.clone(),
+            target: fact.map(|fact| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Outcome,
+                    &fact,
+                    None,
+                    None,
+                    cause,
+                )
+            }),
+        })
+    }
+
+    fn current_work_lead(&self, work: Option<&WorkSummary>) -> Option<BriefLead> {
+        if let Some(work) = work
+            && let Some(active) = priority::rank(work)
+                .into_iter()
+                .find(|lead| lead.kind == PriorityKind::ActiveOperation)
+        {
+            return Some(BriefLead {
+                kind: BriefOverviewLeadKind::CurrentWork,
+                concern: clean_text(&active.row_value()),
+                next_action: "Wait for the active operation to finish or inspect it in Activity."
+                    .into(),
+                operation: None,
+                cause: None,
+                target: active.fact.as_ref().map(|fact| {
+                    lead_target(
+                        &self.scope,
+                        BriefTargetKind::Operation,
+                        fact,
+                        None,
+                        None,
+                        None,
+                    )
+                }),
+            });
+        }
+        let outcome_state = self
+            .lifecycle
+            .state
+            .or_else(|| work.and_then(|work| work.outcome.known().map(|outcome| outcome.state)));
+        let outcome_fact = self.lifecycle.fact.clone().or_else(|| {
+            work.and_then(|work| work.outcome.known().map(|outcome| outcome.fact.clone()))
+        });
+        match outcome_state {
+            Some(OutcomeState::Running) => Some(BriefLead {
+                kind: BriefOverviewLeadKind::CurrentWork,
+                concern: "Running · no current operation recorded.".into(),
+                next_action: "Wait for the run to finish or follow it in Activity.".into(),
+                operation: None,
+                cause: None,
+                target: outcome_fact.map(|fact| {
+                    lead_target(
+                        &self.scope,
+                        BriefTargetKind::Outcome,
+                        &fact,
+                        None,
+                        None,
+                        None,
+                    )
+                }),
+            }),
+            Some(OutcomeState::Paused) => Some(BriefLead {
+                kind: BriefOverviewLeadKind::CurrentWork,
+                concern: "Paused · no current operation recorded.".into(),
+                next_action: "Inspect the paused run before continuing.".into(),
+                operation: None,
+                cause: None,
+                target: outcome_fact.map(|fact| {
+                    lead_target(
+                        &self.scope,
+                        BriefTargetKind::Outcome,
+                        &fact,
+                        None,
+                        None,
+                        None,
+                    )
+                }),
+            }),
+            _ => None,
+        }
+    }
+
+    fn stale_checks_lead(&self) -> Option<BriefLead> {
+        let stale_check = latest_lead_check(&self.checks, |check| {
+            check.stale || check.chronology == DecisionCheckChronology::LaterReportedEdit
+        });
+        let ordering_check = latest_lead_check(&self.checks, |check| {
+            check.ordering_unknown || check.chronology == DecisionCheckChronology::UnknownOrdering
+        });
+        let change_after_pass = self.latest_change.as_ref().filter(|change| {
+            matches!(
+                change.relation,
+                BriefChangeRelation::AfterPassingCheck { .. }
+                    | BriefChangeRelation::ArtifactDiffersFromPassingCheck { .. }
+            )
+        });
+        let change_after_pass_category =
+            change_after_pass.and_then(|change| match &change.relation {
+                BriefChangeRelation::AfterPassingCheck { check_category }
+                | BriefChangeRelation::ArtifactDiffersFromPassingCheck { check_category } => {
+                    check_category.clone()
+                }
+                _ => None,
+            });
+        let stale = self.status == CompletionBriefStatus::LaterChangeWarning
+            || change_after_pass.is_some()
+            || stale_check.is_some()
+            || self.receipt.unmatched_later_change_warning.is_some()
+            || self.conflicts.iter().any(|conflict| {
+                matches!(
+                    conflict.kind,
+                    BriefConflictKind::StaleCheck | BriefConflictKind::LaterChangeAfterPass
+                )
+            });
+        let ordering = self.status == CompletionBriefStatus::UnknownOrdering
+            || ordering_check.is_some()
+            || self
+                .latest_change
+                .as_ref()
+                .is_some_and(|change| change.relation == BriefChangeRelation::OrderingUnknown)
+            || self
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.kind == BriefConflictKind::MissingOrdering);
+        if !stale && !ordering {
+            return None;
+        }
+        let category = stale_check
+            .map(|check| clean_label(&check.category))
+            .filter(|category| !category.is_empty())
+            .or_else(|| {
+                change_after_pass_category
+                    .map(|category| clean_label(&category))
+                    .filter(|category| !category.is_empty())
+            })
+            .or_else(|| {
+                ordering_check
+                    .map(|check| clean_label(&check.category))
+                    .filter(|category| !category.is_empty())
+            });
+        let concern = if stale {
+            match &category {
+                Some(category) => format!(
+                    "Check '{category}' passed before a later recorded change; the pass does not cover it."
+                ),
+                None => {
+                    "A recorded check passed before a later recorded change; the pass does not cover it."
+                        .into()
+                }
+            }
+        } else {
+            match &category {
+                Some(category) => format!(
+                    "Check '{category}' and a recorded change cannot be ordered; the pass is not established."
+                ),
+                None => {
+                    "A recorded check and a later change cannot be ordered; the pass is not established."
+                        .into()
+                }
+            }
+        };
+        let next_action = match (&category, stale) {
+            (Some(category), true) => {
+                format!("Re-run check '{category}' after the latest change.")
+            }
+            (Some(category), false) => {
+                format!(
+                    "Record distinct times, then re-run check '{category}' after the latest change."
+                )
+            }
+            (None, true) => "Re-run the check after the latest change.".into(),
+            (None, false) => {
+                "Record distinct times, then re-run the check after the latest change.".into()
+            }
+        };
+        let target = if let Some(change) = change_after_pass {
+            Some(lead_target(
+                &self.scope,
+                BriefTargetKind::Change,
+                &change.fact,
+                None,
+                None,
+                None,
+            ))
+        } else if let Some(check) = stale_check.or(ordering_check) {
+            Some(lead_target(
+                &self.scope,
+                BriefTargetKind::Check,
+                &check.fact,
+                check.fact.operation_id.clone(),
+                None,
+                None,
+            ))
+        } else {
+            self.latest_change.as_ref().map(|change| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Change,
+                    &change.fact,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+        Some(BriefLead {
+            kind: BriefOverviewLeadKind::StaleChecks,
+            concern,
+            next_action,
+            operation: None,
+            cause: None,
+            target,
+        })
+    }
+
+    fn outcome_lead(&self) -> BriefLead {
+        if self.lifecycle.state == Some(OutcomeState::Completed) {
+            return self.completed_outcome_lead();
+        }
+        self.missing_outcome_lead()
+    }
+
+    fn completed_outcome_lead(&self) -> BriefLead {
+        let target = |kind: BriefTargetKind, fact: &FactRef| {
+            Some(lead_target(
+                &self.scope,
+                kind,
+                fact,
+                fact.operation_id.clone(),
+                None,
+                None,
+            ))
+        };
+        let lifecycle_target = self
+            .lifecycle
+            .fact
+            .as_ref()
+            .and_then(|fact| target(BriefTargetKind::Outcome, fact));
+        let checks_unsupported = self.status == CompletionBriefStatus::ChecksUnsupported;
+        if checks_unsupported {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Completed · check results were not captured.".into(),
+                next_action:
+                    "Use a source that records check results or record an applicable check.".into(),
+                operation: None,
+                cause: None,
+                target: lifecycle_target,
+            };
+        }
+        if self.status == CompletionBriefStatus::ConflictingClaims {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Completed · conflicting completion claims are recorded.".into(),
+                next_action: "Reconcile the conflicting claims before relying on completion."
+                    .into(),
+                operation: None,
+                cause: None,
+                target: lifecycle_target,
+            };
+        }
+        if self.is_clean_recorded_pass() {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern:
+                    "Completed · recorded check passed for the reviewed revision (retained evidence only)."
+                        .into(),
+                next_action: "Review the retained evidence for the recorded revision.".into(),
+                operation: None,
+                cause: None,
+                target: lifecycle_target,
+            };
+        }
+        if self.checks.is_empty() {
+            let (concern, next_action) = if self.coverage.partial {
+                (
+                    "Completed · no check recorded in retained evidence.",
+                    "Load the remaining evidence or record an applicable check before relying on completion.",
+                )
+            } else {
+                (
+                    "Completed · no recorded check.",
+                    "Record an applicable check for this change before relying on completion.",
+                )
+            };
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: concern.into(),
+                next_action: next_action.into(),
+                operation: None,
+                cause: None,
+                target: lifecycle_target,
+            };
+        }
+        if self.status == CompletionBriefStatus::PartialCapture {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern:
+                    "Completed · recorded evidence is partial; no check result is established."
+                        .into(),
+                next_action: "Load the remaining evidence for this exact scope.".into(),
+                operation: None,
+                cause: None,
+                target: lifecycle_target,
+            };
+        }
+        let latest_checks: Vec<&BriefCheck> =
+            self.checks.iter().filter(|check| check.latest).collect();
+        let target_check = latest_checks
+            .first()
+            .and_then(|check| target(BriefTargetKind::Check, &check.fact));
+        if latest_checks
+            .iter()
+            .any(|check| check.result == CheckResult::Passed)
+        {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Completed · recorded check passed without an exact artifact link.".into(),
+                next_action: "Record an exact link to the reviewed revision or re-run the check."
+                    .into(),
+                operation: None,
+                cause: None,
+                target: target_check.or(lifecycle_target),
+            };
+        }
+        if latest_checks
+            .iter()
+            .any(|check| check.result == CheckResult::Unknown)
+        {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Completed · recorded check result is unknown.".into(),
+                next_action: "Record the check result or re-run the check.".into(),
+                operation: None,
+                cause: None,
+                target: target_check.or(lifecycle_target),
+            };
+        }
+        if latest_checks
+            .iter()
+            .any(|check| check.result == CheckResult::Failed)
+        {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Completed · a recorded check failed.".into(),
+                next_action: "Inspect the failed check before relying on completion.".into(),
+                operation: None,
+                cause: None,
+                target: target_check.or(lifecycle_target),
+            };
+        }
+        BriefLead {
+            kind: BriefOverviewLeadKind::Outcome,
+            concern: "Completed · no exact recorded check result covers this revision.".into(),
+            next_action: "Review the recorded check evidence before relying on completion.".into(),
+            operation: None,
+            cause: None,
+            target: target_check.or(lifecycle_target),
+        }
+    }
+
+    fn missing_outcome_lead(&self) -> BriefLead {
+        if self.status == CompletionBriefStatus::NoEvidence {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "No retained evidence for this scope.".into(),
+                next_action:
+                    "Load retained evidence for this exact scope before relying on completion."
+                        .into(),
+                operation: None,
+                cause: None,
+                target: None,
+            };
+        }
+        if self.status == CompletionBriefStatus::PartialCapture || self.coverage.partial {
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Partial history · no run outcome is recorded for this scope.".into(),
+                next_action: "Load the remaining evidence for this exact scope.".into(),
+                operation: None,
+                cause: None,
+                target: None,
+            };
+        }
+        if self.status == CompletionBriefStatus::RecordedRevisionPass {
+            let target = self.reviewed_artifact.exact.as_ref().map(|artifact| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Check,
+                    &artifact.fact,
+                    artifact.fact.operation_id.clone(),
+                    None,
+                    None,
+                )
+            });
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern:
+                    "Recorded check passed for the reviewed revision (retained evidence only)."
+                        .into(),
+                next_action: "Review the retained evidence for the recorded revision.".into(),
+                operation: None,
+                cause: None,
+                target,
+            };
+        }
+        if self.lifecycle.state == Some(OutcomeState::Unknown) {
+            let target = self.lifecycle.fact.as_ref().map(|fact| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Outcome,
+                    fact,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern: "Outcome unknown · the recorded run outcome is unknown.".into(),
+                next_action: "Review the recorded evidence before relying on completion.".into(),
+                operation: None,
+                cause: None,
+                target,
+            };
+        }
+        if let Some(check) =
+            latest_lead_check(&self.checks, |check| check.result == CheckResult::Failed)
+        {
+            let category = clean_label(&check.category);
+            let concern = if category.is_empty() {
+                "A recorded check failed; completion is not supported.".to_owned()
+            } else {
+                format!("Check '{category}' failed; completion is not supported.")
+            };
+            return BriefLead {
+                kind: BriefOverviewLeadKind::Outcome,
+                concern,
+                next_action: "Inspect the failed check before relying on completion.".into(),
+                operation: None,
+                cause: None,
+                target: Some(lead_target(
+                    &self.scope,
+                    BriefTargetKind::Check,
+                    &check.fact,
+                    check.fact.operation_id.clone(),
+                    None,
+                    None,
+                )),
+            };
+        }
+        let target = self
+            .lifecycle
+            .fact
+            .as_ref()
+            .map(|fact| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Outcome,
+                    fact,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .or_else(|| {
+                self.latest_change.as_ref().map(|change| {
+                    lead_target(
+                        &self.scope,
+                        BriefTargetKind::Change,
+                        &change.fact,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+            });
+        BriefLead {
+            kind: BriefOverviewLeadKind::Outcome,
+            concern: "Outcome unknown · retained evidence does not establish completion.".into(),
+            next_action: "Review the recorded evidence before relying on completion.".into(),
+            operation: None,
+            cause: None,
+            target,
+        }
+    }
+
+    fn overview_reference_rows(&self, lead: &BriefLead) -> Vec<MetricRow> {
         let mut references = Vec::new();
         let mut push = |label: &str, value: String| {
             if references.len() < MAX_BRIEF_OVERVIEW_REFERENCES {
-                references.push(overview_metric(label, value));
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    references.push(overview_metric(label, trimmed));
+                }
             }
         };
-        push("Review status", self.status.label().to_owned());
-        push(
-            "Next inspection kind",
-            self.next_step.kind.label().to_owned(),
-        );
+        push("Lead", lead.kind.label().to_owned());
         push("Source", self.scope.source_id.as_str().to_owned());
         push("Session", self.scope.session_id.clone());
         if let Some(worker) = &self.scope.worker_id {
@@ -1083,74 +1715,109 @@ impl CompletionBrief {
         if let Some(turn) = &self.scope.turn_id {
             push("Turn", turn.clone());
         }
-        if let Some(artifact) = &self.reviewed_artifact.exact {
-            push(
-                "Reviewed artifact",
-                format!(
-                    "{} · {} · revision {} · {}",
-                    artifact.artifact_kind,
-                    artifact.fact.event_id,
-                    artifact.fact.revision,
-                    artifact.fact.source_id.as_str()
-                ),
-            );
+        if let Some(operation) = &lead.operation {
+            push("Operation", operation.clone());
         }
-        if let Some(artifact) = &self.reviewed_artifact.selected {
-            push(
-                "Selected artifact",
-                format!(
-                    "{} · {} · revision {} · {}",
-                    artifact.artifact_kind,
-                    artifact.fact.event_id,
-                    artifact.fact.revision,
-                    artifact.fact.source_id.as_str()
-                ),
-            );
+        if let Some(cause) = &lead.cause {
+            push("Cause", cause.clone());
         }
-        for check in &self.checks {
-            push(
-                "Recorded check",
-                format!(
-                    "{} · {} · revision {} · {}",
-                    check.category,
-                    check.fact.event_id,
-                    check.fact.revision,
-                    check.fact.source_id.as_str()
-                ),
-            );
+        if let Some(target) = &lead.target {
+            push("Target", target.kind.label().to_owned());
+            if let Some(operation_id) = &target.operation_id {
+                push("Operation id", operation_id.clone());
+            }
+            push("Event", target.event_id.clone());
+            push("Revision", target.revision.to_string());
+            if let Some(snapshot) = target.snapshot_id {
+                push("Snapshot", snapshot.to_string());
+            }
+            if let Some(occurrence) = target.occurrence {
+                push("Occurrence", occurrence.to_string());
+            }
         }
-        for incident in &self.incidents {
-            push(
-                "Recorded failure",
-                format!(
-                    "{} · revision {} · {}",
-                    incident.original_fact.event_id,
-                    incident.original_fact.revision,
-                    incident.original_fact.source_id.as_str()
-                ),
-            );
+        if let Some(fact) = &self.lifecycle.fact {
+            push("Outcome", fact_reference_line(fact));
         }
-        for recovered in &self.recovered_attempts {
-            push(
-                "Recovery attempt",
-                format!(
-                    "{} · revision {} · {}",
-                    recovered.attempt.fact.event_id,
-                    recovered.attempt.fact.revision,
-                    recovered.attempt.fact.source_id.as_str()
-                ),
-            );
-        }
-        if let Some(change) = &self.latest_change {
-            push(
-                "Latest change",
-                format!(
-                    "{} · revision {} · {}",
-                    change.fact.event_id,
-                    change.fact.revision,
-                    change.fact.source_id.as_str()
-                ),
-            );
+        match lead.kind {
+            BriefOverviewLeadKind::FailedOperation => {
+                if let Some(target) = &lead.target {
+                    if let Some(incident) = self
+                        .incidents
+                        .iter()
+                        .find(|incident| fact_matches_target(&incident.original_fact, target))
+                    {
+                        for evidence in incident.evidence.iter().take(4) {
+                            push("Evidence", fact_reference_line(&evidence.fact));
+                        }
+                    } else if let Some(check) = self
+                        .checks
+                        .iter()
+                        .find(|check| fact_matches_target(&check.fact, target))
+                    {
+                        let category = clean_label(&check.category);
+                        let line = if category.is_empty() {
+                            fact_reference_line(&check.fact)
+                        } else {
+                            format!("{category} · {}", fact_reference_line(&check.fact))
+                        };
+                        push("Check", line);
+                    }
+                }
+            }
+            BriefOverviewLeadKind::StaleChecks => {
+                for check in self
+                    .checks
+                    .iter()
+                    .filter(|check| {
+                        check.latest
+                            && (check.stale
+                                || check.chronology == DecisionCheckChronology::LaterReportedEdit
+                                || check.ordering_unknown
+                                || check.chronology == DecisionCheckChronology::UnknownOrdering)
+                    })
+                    .take(3)
+                {
+                    let category = clean_label(&check.category);
+                    let line = if category.is_empty() {
+                        fact_reference_line(&check.fact)
+                    } else {
+                        format!("{category} · {}", fact_reference_line(&check.fact))
+                    };
+                    push("Check", line);
+                }
+                if let Some(change) = &self.latest_change {
+                    push(
+                        "Change",
+                        format!(
+                            "{} · {}",
+                            change.kind.label(),
+                            fact_reference_line(&change.fact)
+                        ),
+                    );
+                }
+            }
+            BriefOverviewLeadKind::Outcome => {
+                if let Some(artifact) = &self.reviewed_artifact.exact {
+                    push(
+                        "Reviewed artifact",
+                        format!(
+                            "{} · {}",
+                            artifact.artifact_kind,
+                            fact_reference_line(&artifact.fact)
+                        ),
+                    );
+                }
+                for check in self.checks.iter().filter(|check| check.latest).take(4) {
+                    let category = clean_label(&check.category);
+                    let line = if category.is_empty() {
+                        fact_reference_line(&check.fact)
+                    } else {
+                        format!("{category} · {}", fact_reference_line(&check.fact))
+                    };
+                    push("Check", line);
+                }
+            }
+            BriefOverviewLeadKind::Waiting | BriefOverviewLeadKind::CurrentWork => {}
         }
         references
     }
@@ -1665,6 +2332,12 @@ fn build_completion_brief(
             evidence: incident.evidence.clone(),
             evidence_truncated: incident.evidence_truncated,
             plain_language,
+            operation: incident_operation_label(incident),
+            operation_id: incident
+                .operation
+                .as_ref()
+                .map(|operation| operation.operation_id.clone()),
+            cause: None,
         });
     }
     let has_unresolved_incident = brief_incidents
@@ -2160,6 +2833,9 @@ fn build_completion_brief(
         incidents_truncated_by_bound,
     );
 
+    // A historical operation failure does not turn a completed run into a
+    // failed run; it stays a recorded operation concern on its own lead.
+    let completed_outcome = lifecycle.state == Some(OutcomeState::Completed);
     let failed_flag = decision_state.is_some_and(|state| {
         matches!(
             state,
@@ -2167,7 +2843,7 @@ fn build_completion_brief(
         )
     }) || revision_verdict == Some(RevisionVerdict::FailedForRecordedRevision)
         || any_latest_failed
-        || has_unresolved_incident
+        || (has_unresolved_incident && !completed_outcome)
         || lifecycle_failed;
     let checks_unsupported = decision_state == Some(DecisionVerificationState::ChecksUnsupported)
         || verdict.and_then(|value| value.coverage.checks_capture)
@@ -2482,6 +3158,63 @@ fn signal_noun(signal: &IncidentSignal) -> &'static str {
         IncidentSignal::McpCall { .. } => "MCP call attempt",
         IncidentSignal::Check { .. } => "check attempt",
     }
+}
+
+/// Safe operation name for an incident derived only from typed admitted
+/// signals. Generic tool records keep `None` so the Overview uses the exact
+/// fallback sentence instead of inventing an operation name.
+fn incident_operation_label(incident: &DecisionIncident) -> Option<String> {
+    let signals = &incident.original.signals;
+    if signals.iter().any(|signal| {
+        matches!(
+            signal,
+            IncidentSignal::Tool {
+                action_kind: WorkActionKind::Command,
+                ..
+            }
+        )
+    }) {
+        return Some("Shell command".into());
+    }
+    let checks: Vec<String> = signals
+        .iter()
+        .filter_map(|signal| match signal {
+            IncidentSignal::Check { category, .. } => {
+                let category = clean_label(category);
+                (!category.is_empty()).then_some(category)
+            }
+            _ => None,
+        })
+        .collect();
+    if !checks.is_empty() {
+        if checks.len() == 1 {
+            return Some(format!("Check '{}'", checks[0]));
+        }
+        let listed = checks
+            .iter()
+            .map(|category| format!("'{category}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("Checks {listed}"));
+    }
+    if signals
+        .iter()
+        .any(|signal| matches!(signal, IncidentSignal::McpCall { .. }))
+    {
+        return Some("MCP call".into());
+    }
+    if signals.iter().any(|signal| {
+        matches!(
+            signal,
+            IncidentSignal::Tool {
+                action_kind: WorkActionKind::FileOperation,
+                ..
+            }
+        )
+    }) {
+        return Some("File tool".into());
+    }
+    None
 }
 
 fn association_for(
@@ -3865,7 +4598,8 @@ mod tests {
         ObservationArtifactRevisionOrigin,
     };
     use agenturm_kernel::work_summary::{
-        ChangeEvidence, ReportedChangeFact, ReportedChangesSummary, SourceSessionKey,
+        ActionResult, ActionSummary, ChangeEvidence, PendingRequestReason, PendingRequestSummary,
+        ReportedChangeFact, ReportedChangesSummary, SourceSessionKey,
         WORK_SUMMARY_CONTRACT_VERSION, WorkSummaryScope,
     };
     use agenturm_kernel::{ExtensionId, FileEdit, ObservationIdentity, ObservationKind};
@@ -4375,6 +5109,14 @@ mod tests {
             tied.missing_cause.as_ref().map(|cause| cause.kind),
             Some(BriefMissingCauseKind::OrderingUnknown)
         );
+        let overview = tied.overview();
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::StaleChecks);
+        assert_eq!(
+            overview.rows[0].value,
+            "Check 'test' and a recorded change cannot be ordered; the pass is not established."
+        );
+        assert!(overview.rows[1].value.contains("Record distinct times"));
+        assert_no_checklist_rows(&overview);
     }
 
     #[test]
@@ -4439,6 +5181,21 @@ mod tests {
                 .any(|conflict| conflict.kind == BriefConflictKind::FailedCheck)
         );
         assert!(brief.mismatch_summary.is_some());
+        let overview = brief.overview();
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::FailedOperation);
+        assert_eq!(
+            overview.rows[0].value,
+            "Check 'test' failed. Recovery unknown."
+        );
+        assert!(
+            overview
+                .rows
+                .iter()
+                .all(|row| !row.value.contains("recovered") && !row.value.contains("verified")),
+            "{:?}",
+            overview.rows
+        );
+        assert_no_checklist_rows(&overview);
 
         // Owner with only unrelated sibling evidence has no evidence and no
         // invented checks or green result.
@@ -4842,6 +5599,30 @@ mod tests {
             .unwrap_or_else(|| panic!("missing overview row {label}: {:?}", overview.rows))
     }
 
+    fn assert_no_checklist_rows(overview: &BriefOverview) {
+        for removed in [
+            "Outstanding risk",
+            "Recorded checks",
+            "Relevant checks",
+            "Recovery",
+            "Freshness",
+            "Next inspection",
+            "Intent",
+            "Reported edits",
+            "Coverage",
+            "Latest step",
+        ] {
+            assert!(
+                overview.rows.iter().all(|row| row.label != removed),
+                "{removed} must not return as a fixed checklist row: {:?}",
+                overview.rows
+            );
+        }
+        assert!(overview.rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
+        assert_eq!(overview.rows.len(), 2, "{:?}", overview.rows);
+        assert_eq!(overview.rows[1].label, "Next action");
+    }
+
     #[test]
     fn overview_completed_without_checks_stays_unconfirmed_and_points_to_recording_a_check() {
         let owner = default_scope();
@@ -4858,27 +5639,15 @@ mod tests {
         assert!(!brief.is_clean_recorded_pass());
         assert!(!brief.current_worktree_verified());
         let overview = brief.overview();
-        let risk = overview_row(&overview, "Outstanding risk");
-        assert!(risk.starts_with("Unconfirmed"), "{risk}");
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
+        assert_eq!(overview.rows[0].label, "Outcome");
+        assert_eq!(overview.rows[0].value, "Completed · no recorded check.");
+        let next = overview_row(&overview, "Next action");
         assert!(
-            risk.contains("completed without a recorded check"),
-            "{risk}"
+            next.contains("Record an applicable check"),
+            "next action should say to record a check: {next}"
         );
-        let checks = overview_row(&overview, "Recorded checks");
-        assert!(checks.contains("None recorded"), "{checks}");
-        let next = overview_row(&overview, "Next inspection");
-        assert!(
-            next.contains("record an applicable check"),
-            "next inspection should say to record a check: {next}"
-        );
-        assert!(
-            overview
-                .rows
-                .iter()
-                .all(|row| row.label != "Relevant checks"),
-            "{:?}",
-            overview.rows
-        );
+        assert_no_checklist_rows(&overview);
     }
 
     #[test]
@@ -4920,42 +5689,72 @@ mod tests {
             None,
             true,
         );
-        let failed_risk = overview_row(&failed.overview(), "Outstanding risk").to_owned();
-        let interrupted_risk = overview_row(&interrupted.overview(), "Outstanding risk").to_owned();
-        let missing_risk = overview_row(&no_evidence.overview(), "Outstanding risk").to_owned();
-        let partial_risk = overview_row(&partial.overview(), "Outstanding risk").to_owned();
-        assert!(failed_risk.starts_with("Failed"), "{failed_risk}");
-        assert!(!failed_risk.contains("Missing evidence"), "{failed_risk}");
-        assert!(!failed_risk.contains("Interrupted"), "{failed_risk}");
-        assert!(
-            interrupted_risk.starts_with("Interrupted"),
-            "{interrupted_risk}"
+        let failed_overview = failed.overview();
+        let interrupted_overview = interrupted.overview();
+        let missing_overview = no_evidence.overview();
+        let partial_overview = partial.overview();
+        assert_eq!(failed_overview.lead.kind, BriefOverviewLeadKind::Outcome);
+        assert_eq!(
+            overview_row(&failed_overview, "Outcome"),
+            "Failed · recorded agent outcome failed."
         );
-        assert!(
-            !interrupted_risk.contains("Missing evidence"),
-            "{interrupted_risk}"
+        assert_eq!(
+            overview_row(&interrupted_overview, "Outcome"),
+            "Interrupted · recorded agent outcome interrupted."
         );
-        assert!(!interrupted_risk.contains("Failed"), "{interrupted_risk}");
-        assert!(
-            missing_risk.starts_with("Missing evidence"),
-            "{missing_risk}"
+        assert_eq!(
+            overview_row(&missing_overview, "Outcome"),
+            "No retained evidence for this scope."
         );
-        assert!(!missing_risk.contains("Failed"), "{missing_risk}");
-        assert!(!missing_risk.contains("Interrupted"), "{missing_risk}");
-        assert!(
-            partial_risk.starts_with("Missing evidence"),
-            "{partial_risk}"
+        assert_eq!(
+            overview_row(&partial_overview, "Outcome"),
+            "Partial history · no run outcome is recorded for this scope."
         );
-        assert!(!partial_risk.contains("Failed"), "{partial_risk}");
-        assert!(!partial_risk.contains("Interrupted"), "{partial_risk}");
-        assert_ne!(failed_risk, interrupted_risk);
-        assert_ne!(failed_risk, missing_risk);
-        assert_ne!(interrupted_risk, missing_risk);
-        assert!(failed.overview().rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
+        assert_eq!(
+            overview_row(&failed_overview, "Next action"),
+            "Inspect the recorded failure and its cause."
+        );
+        assert_eq!(
+            overview_row(&missing_overview, "Next action"),
+            "Load retained evidence for this exact scope before relying on completion."
+        );
+        assert_eq!(
+            overview_row(&partial_overview, "Next action"),
+            "Load the remaining evidence for this exact scope."
+        );
+        assert_ne!(
+            overview_row(&failed_overview, "Outcome"),
+            overview_row(&interrupted_overview, "Outcome")
+        );
+        assert_ne!(
+            overview_row(&failed_overview, "Outcome"),
+            overview_row(&missing_overview, "Outcome")
+        );
+        assert_ne!(
+            overview_row(&interrupted_overview, "Outcome"),
+            overview_row(&missing_overview, "Outcome")
+        );
+        for overview in [
+            &failed_overview,
+            &interrupted_overview,
+            &missing_overview,
+            &partial_overview,
+        ] {
+            assert_no_checklist_rows(overview);
+            assert!(
+                overview.rows.iter().all(|row| {
+                    !row.value.contains("Freshness")
+                        && !row.value.contains("No later recorded change")
+                        && !row.value.contains("None recorded")
+                }),
+                "{:?}",
+                overview.rows
+            );
+        }
     }
 
     #[test]
-    fn overview_shows_recovered_incident_separately_from_revision_freshness() {
+    fn overview_stale_check_lead_replaces_recovery_and_freshness_boilerplate() {
         let owner = default_scope();
         let rows = vec![
             check("fail-check", 100, "test", "failed"),
@@ -4980,24 +5779,43 @@ mod tests {
                 .any(|incident| incident.state == IncidentState::Recovered)
         );
         let overview = brief.overview();
-        let recovery = overview_row(&overview, "Recovery");
-        let freshness = overview_row(&overview, "Freshness");
-        assert!(
-            recovery.to_ascii_lowercase().contains("recovered"),
-            "{recovery}"
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::StaleChecks);
+        assert_eq!(overview.rows[0].label, "Stale checks");
+        assert_eq!(
+            overview.rows[0].value,
+            "Check 'test' passed before a later recorded change; the pass does not cover it."
         );
-        assert!(!recovery.contains("Latest change"), "{recovery}");
-        assert!(!recovery.contains("not cover"), "{recovery}");
-        assert!(freshness.contains("Latest change"), "{freshness}");
-        assert!(
-            freshness.contains("not cover") || freshness.contains("does not cover"),
-            "{freshness}"
+        assert_eq!(
+            overview_row(&overview, "Next action"),
+            "Re-run check 'test' after the latest change."
         );
-        assert_ne!(recovery, freshness);
-        let risk = overview_row(&overview, "Outstanding risk");
-        assert!(risk.starts_with("Stale check"), "{risk}");
-        let next = overview_row(&overview, "Next inspection");
-        assert!(next.to_ascii_lowercase().contains("re-run"), "{next}");
+        assert_no_checklist_rows(&overview);
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain.contains("recovered"), "{plain}");
+        assert!(!plain.contains("verified"), "{plain}");
+        assert!(plain.contains("does not cover"), "{plain}");
+        let target = overview.lead.target.as_ref().expect("stale target");
+        assert_eq!(target.kind, BriefTargetKind::Change);
+        assert_eq!(target.event_id, "late-edit");
+        assert_eq!(target.source_id, SOURCE);
+        assert_eq!(target.session_id, SESSION);
+        assert_eq!(target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(target.snapshot_id, Some(ReadSnapshot::from(SNAPSHOT)));
+        assert_eq!(target.operation_id.as_deref(), Some("op-late-edit"));
+        let references = overview
+            .references
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(references.contains("pass-check"), "{references}");
+        assert!(references.contains("late-edit"), "{references}");
     }
 
     #[test]
@@ -5027,21 +5845,23 @@ mod tests {
         assert_eq!(brief.status, CompletionBriefStatus::RecordedRevisionPass);
         assert!(!brief.current_worktree_verified());
         let overview = brief.overview();
-        let risk = overview_row(&overview, "Outstanding risk");
-        assert!(risk.contains("Recorded pass"), "{risk}");
-        assert!(risk.contains("retained recorded evidence"), "{risk}");
-        assert!(risk.contains("current worktree"), "{risk}");
-        assert!(risk.contains("not verified"), "{risk}");
-        assert!(!risk.contains("current worktree verified"), "{risk}");
-        let checks = overview_row(&overview, "Relevant checks");
-        assert!(checks.contains("test passed"), "{checks}");
-        let freshness = overview_row(&overview, "Freshness");
-        assert!(
-            freshness.contains("No later recorded change"),
-            "{freshness}"
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
+        let value = overview_row(&overview, "Outcome");
+        assert!(value.contains("retained evidence only"), "{value}");
+        assert!(!value.contains("current worktree verified"), "{value}");
+        assert_eq!(
+            overview_row(&overview, "Next action"),
+            "Review the retained evidence for the recorded revision."
         );
-        let next = overview_row(&overview, "Next inspection");
-        assert!(next.contains("retained evidence"), "{next}");
+        assert_no_checklist_rows(&overview);
+        let references = overview
+            .references
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(references.contains("exact-commit"), "{references}");
+        assert!(references.contains("exact-pass"), "{references}");
     }
 
     #[test]
@@ -5122,5 +5942,310 @@ mod tests {
         assert!(references.contains(SESSION), "{references}");
         assert!(references.contains("pass-check"), "{references}");
         assert!(references.contains("secret-artifact-event"), "{references}");
+    }
+
+    fn test_fact(event_id: &str, at: u64) -> FactRef {
+        FactRef {
+            source_id: ExtensionId::parse(SOURCE).unwrap(),
+            session_id: Some(SESSION.into()),
+            worker_id: Some(WORKER.into()),
+            turn_id: Some(TURN.into()),
+            operation_id: None,
+            event_id: event_id.into(),
+            revision: 0,
+            observed_at_unix_ns: Some(at),
+            snapshot_id: Some(ReadSnapshot::from(SNAPSHOT)),
+        }
+    }
+
+    #[test]
+    fn overview_completed_run_with_earlier_failure_stays_completed_and_uses_exact_fallback() {
+        let owner = default_scope();
+        let mut failed_tool = base(
+            "failed-operation",
+            100,
+            ObservationKind::Tool {
+                category: "other".into(),
+                result: "failed".into(),
+            },
+        );
+        failed_tool.identity.operation_id = Some("op-failed-operation".into());
+        let rows = vec![failed_tool, lifecycle("completed-run", 200, "completed")];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            true,
+        );
+        assert_eq!(brief.lifecycle.state, Some(OutcomeState::Completed));
+        assert_ne!(brief.status, CompletionBriefStatus::Failed);
+        let overview = brief.overview();
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::FailedOperation);
+        assert_eq!(overview.rows[0].label, "Failed operation");
+        assert_eq!(
+            overview.rows[0].value,
+            "An earlier operation failed. Recovery unknown."
+        );
+        assert_eq!(
+            overview_row(&overview, "Next action"),
+            "Inspect the failed operation and its cause."
+        );
+        assert_no_checklist_rows(&overview);
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "Failed ·",
+            "run failed",
+            "completion is not supported",
+            "recovered",
+            "Freshness",
+            "linked later passing attempt",
+            "None recorded",
+            "partial",
+        ] {
+            assert!(!plain.contains(forbidden), "{forbidden} leaked:\n{plain}");
+        }
+        let target = overview.lead.target.as_ref().expect("failure target");
+        assert_eq!(target.kind, BriefTargetKind::Incident);
+        assert_eq!(target.source_id, SOURCE);
+        assert_eq!(target.session_id, SESSION);
+        assert_eq!(target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(target.operation_id.as_deref(), Some("op-failed-operation"));
+        assert_eq!(target.event_id, "failed-operation");
+        assert_eq!(target.revision, 0);
+        assert_eq!(target.snapshot_id, Some(ReadSnapshot::from(SNAPSHOT)));
+        assert_eq!(target.occurrence, Some(1));
+        assert!(target.cause.is_none());
+        assert_eq!(overview.lead.operation, None);
+        let references = overview
+            .references
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(references.contains("failed-operation"), "{references}");
+        assert!(references.contains("completed-run"), "{references}");
+        assert!(references.contains("op-failed-operation"), "{references}");
+        assert!(references.contains("Snapshot"), "{references}");
+    }
+
+    #[test]
+    fn overview_known_failed_operation_states_operation_once_and_keeps_exact_target() {
+        let owner = default_scope();
+        let rows = vec![
+            check("fail-check", 100, "test", "failed"),
+            lifecycle("complete-after-fail", 200, "completed"),
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        assert_eq!(brief.lifecycle.state, Some(OutcomeState::Completed));
+        let overview = brief.overview();
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::FailedOperation);
+        assert_eq!(
+            overview.rows[0].value,
+            "Check 'test' failed. Recovery unknown."
+        );
+        assert_eq!(overview.lead.operation.as_deref(), Some("Check 'test'"));
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            plain.matches("Check 'test'").count(),
+            1,
+            "operation must be stated once: {plain}"
+        );
+        assert_eq!(plain.matches("test").count(), 1, "{plain}");
+        let target = overview.lead.target.as_ref().expect("failure target");
+        assert_eq!(target.kind, BriefTargetKind::Incident);
+        assert_eq!(target.event_id, "fail-check");
+        assert_eq!(target.revision, 0);
+        assert_eq!(target.operation_id.as_deref(), Some("op-fail-check"));
+        assert_eq!(target.snapshot_id, Some(ReadSnapshot::from(SNAPSHOT)));
+        assert_eq!(target.occurrence, Some(1));
+        assert_no_checklist_rows(&overview);
+
+        // Sibling scopes never enter plain rows or technical references.
+        let sibling_rows = vec![
+            check("fail-check", 100, "test", "failed"),
+            with_scope(
+                check("sibling-failure", 110, "lint", "failed"),
+                SOURCE,
+                SESSION,
+                Some(OTHER_WORKER),
+                Some(TURN),
+            ),
+            lifecycle("complete-after-fail", 200, "completed"),
+        ];
+        let sibling_brief = reduce_completion_brief(
+            &sibling_rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let sibling_overview = sibling_brief.overview();
+        let sibling_references = sibling_overview
+            .references
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sibling_references.contains("sibling-failure"),
+            "{sibling_references}"
+        );
+        assert!(
+            !sibling_references.contains(OTHER_WORKER),
+            "{sibling_references}"
+        );
+    }
+
+    #[test]
+    fn overview_waiting_and_current_work_lead_before_higher_cost_checklist() {
+        let owner = default_scope();
+        let rows = vec![
+            check("fail-check", 100, "test", "failed"),
+            lifecycle("complete", 200, "completed"),
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let mut summary = new_summary(&owner);
+        summary.pending_request = SummaryValue::Known(PendingRequestSummary {
+            kind: Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            reason: PendingRequestReason::Approval,
+            seen: Some(false),
+            fact: test_fact("pending-request", 150),
+        });
+        let waiting = brief.overview_for(Some(&summary));
+        assert_eq!(waiting.lead.kind, BriefOverviewLeadKind::Waiting);
+        assert_eq!(waiting.rows[0].label, "Waiting");
+        assert_eq!(
+            waiting.rows[0].value,
+            "Approval requested · unseen · waiting for your decision"
+        );
+        assert_eq!(waiting.rows[1].value, "Respond to the pending request.");
+        let request_target = waiting.lead.target.as_ref().expect("request target");
+        assert_eq!(request_target.kind, BriefTargetKind::Request);
+        assert_eq!(request_target.event_id, "pending-request");
+        assert_eq!(request_target.source_id, SOURCE);
+        assert_eq!(request_target.session_id, SESSION);
+        assert_eq!(request_target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(request_target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(
+            request_target.snapshot_id,
+            Some(ReadSnapshot::from(SNAPSHOT))
+        );
+        assert_no_checklist_rows(&waiting);
+
+        summary.pending_request = SummaryValue::Unknown;
+        summary.latest_action = SummaryValue::Known(ActionSummary {
+            kind: WorkActionKind::Command,
+            result: ActionResult::Started,
+            label: "Command".into(),
+            fact: test_fact("active-command", 160),
+        });
+        summary.outcome = SummaryValue::Known(agenturm_kernel::work_summary::OutcomeSummary {
+            state: OutcomeState::Running,
+            reason_code: None,
+            fact: test_fact("running-outcome", 170),
+        });
+        let current_brief = reduce_completion_brief(
+            &[lifecycle("running-run", 200, "running")],
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let current = current_brief.overview_for(Some(&summary));
+        assert_eq!(current.lead.kind, BriefOverviewLeadKind::CurrentWork);
+        assert_eq!(current.rows[0].label, "Current work");
+        assert_eq!(current.rows[0].value, "Command started · run is active");
+        assert_eq!(
+            current.rows[1].value,
+            "Wait for the active operation to finish or inspect it in Activity."
+        );
+        let operation_target = current.lead.target.as_ref().expect("operation target");
+        assert_eq!(operation_target.kind, BriefTargetKind::Operation);
+        assert_eq!(operation_target.event_id, "active-command");
+        assert_eq!(operation_target.source_id, SOURCE);
+        assert_eq!(operation_target.session_id, SESSION);
+        assert_eq!(operation_target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(operation_target.turn_id.as_deref(), Some(TURN));
+        assert_no_checklist_rows(&current);
+
+        summary.latest_action = SummaryValue::Unknown;
+        let running_only = current_brief.overview_for(Some(&summary));
+        assert_eq!(running_only.lead.kind, BriefOverviewLeadKind::CurrentWork);
+        assert_eq!(
+            running_only.rows[0].value,
+            "Running · no current operation recorded."
+        );
+        assert_no_checklist_rows(&running_only);
+    }
+
+    #[test]
+    fn overview_recovered_failure_never_becomes_a_current_failed_operation() {
+        let owner = default_scope();
+        let rows = vec![
+            check("fail-check", 100, "test", "failed"),
+            check("pass-check", 200, "test", "passed"),
+            lifecycle("complete", 300, "completed"),
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        assert!(
+            brief
+                .incidents
+                .iter()
+                .any(|incident| incident.state == IncidentState::Recovered)
+        );
+        let overview = brief.overview();
+        assert_ne!(overview.lead.kind, BriefOverviewLeadKind::FailedOperation);
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain.contains("Recovery"), "{plain}");
+        assert!(!plain.contains("recovered"), "{plain}");
+        assert!(!plain.contains("Freshness"), "{plain}");
+        assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
     }
 }
