@@ -197,6 +197,7 @@ pub fn execute_remote_cockpit(
                         snapshot_id: *snapshot_id,
                         request_generation: *request_generation,
                         history_identity: history_identity.clone(),
+                        access: None,
                         request: None,
                         latest_instruction: None,
                         pending_question: None,

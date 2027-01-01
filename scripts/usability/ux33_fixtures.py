@@ -73,6 +73,53 @@ REPLY_LATEST = (
     "I have reviewed the retry path and one timeout branch is still unfinished; "
     "the next step is to verify the refund flag before completion."
 )
+REQUEST_FOLLOWUP = "Check refund handling for duplicate payments"
+REPLY_FOLLOWUP_FIRST = (
+    "I found the duplicate payment path; the refund flag is dropped after a "
+    "timeout, so a retry can report a duplicate payment as settled."
+)
+REQUEST_FOLLOWUP_AGAIN = "Go ahead"
+REPLY_FOLLOWUP_FINAL = "I fixed it."
+REQUEST_COMPLETED_NO_REPLY = "Review the settlement worker after the timeout."
+REQUEST_LONG_9K = "Review the long payment report and summarize its conclusion."
+REQUEST_TOO_LONG_18K = "Review the oversized payment report and state its limit."
+
+
+def _long_reply(byte_target: int, *, unicode_at_cut: bool = False) -> str:
+    """Build a deterministic synthetic reply of roughly byte_target UTF-8 bytes.
+
+    When unicode_at_cut is true, a multibyte character starts at byte 8191 so a
+    naive 8 KiB byte slice would split it.
+    """
+    prefix = (
+        "Reviewed the payment retry path. Conclusion: restore the refund flag "
+        "before each retry.\n\n"
+    )
+    unit = "The retry loop keeps the refund marker for every duplicate payment. "
+    text = prefix
+    limit = byte_target - 128
+    if unicode_at_cut:
+        while len(text.encode("utf-8")) < 8191:
+            used = len(text.encode("utf-8"))
+            if used + len(unit.encode("utf-8")) <= 8191:
+                text += unit
+            else:
+                text += " " * (8191 - used)
+        text += "支払い確認\u0301 and retry \U0001f4b3 details. "
+    else:
+        text += "Unicode boundary: 支払い確認. "
+    while len(text.encode("utf-8")) < limit:
+        used = len(text.encode("utf-8"))
+        if used + len(unit.encode("utf-8")) <= limit:
+            text += unit
+        else:
+            text += " " * (limit - used)
+    text += "End of synthetic report."
+    return text
+
+
+REPLY_LONG_9K = _long_reply(9900, unicode_at_cut=True)
+REPLY_TOO_LONG_18K = _long_reply(18900)
 
 
 def _base(now: datetime | None, *, minutes: int = 6) -> tuple[datetime, datetime]:
@@ -1179,6 +1226,218 @@ def build_latest_reply(root, binaries, *, now: datetime | None = None, grant: bo
     return f, meta
 
 
+def build_followup(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Completed two-turn run: original assignment plus a follow-up instruction."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=5)
+    project = _workspace(f, "ux33-followup-payments")
+    source = "harness.opencode.ux33followup"
+    session = "ses_ux33followup"
+    config = _configure_opencode(f, "ux33-followup", source, f.home / "opencode.db")
+    db = _OpenCodeDb(f.home / "opencode.db", base)
+    db.session(
+        session,
+        project,
+        "Follow-up payment review",
+        started=0,
+        updated=40,
+        outcome="succeeded",
+    )
+    db.message("msg_f1_user", session, "user", 10, 0, {"text": REQUEST_FOLLOWUP})
+    db.message(
+        "msg_f1_assistant",
+        session,
+        "assistant",
+        20,
+        5,
+        {"content": [], "finish": "stop"},
+    )
+    db.text_part("msg_f1_assistant", session, 0, 6, REPLY_FOLLOWUP_FIRST)
+    db.tool_part(
+        "msg_f1_assistant",
+        session,
+        1,
+        7,
+        call_id="call_followup_read",
+        name="read",
+        path="/synthetic/not-shown/src/refund.rs",
+        output=CANARY + "-followup-read-output",
+    )
+    db.message("msg_f1_idle", session, "idle", 30, 10, {"outcome": "succeeded"})
+    db.message("msg_f2_user", session, "user", 40, 20, {"text": REQUEST_FOLLOWUP_AGAIN})
+    db.message(
+        "msg_f2_assistant",
+        session,
+        "assistant",
+        50,
+        25,
+        {"content": [], "finish": "stop"},
+    )
+    db.text_part("msg_f2_assistant", session, 0, 26, REPLY_FOLLOWUP_FINAL)
+    db.message("msg_f2_idle", session, "idle", 60, 30, {"outcome": "succeeded"})
+    db.commit()
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Follow-up payment review",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "followup",
+            "request": REQUEST_FOLLOWUP,
+            "latest_instruction": REQUEST_FOLLOWUP_AGAIN,
+            "reply": REPLY_FOLLOWUP_FINAL,
+            "original_reply": REPLY_FOLLOWUP_FIRST,
+            "excluded": [CANARY + "-followup-read-output"],
+        },
+    )
+    return f, meta
+
+
+def build_completed_no_reply(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Completed run with request and successful idle but no visible final reply."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=5)
+    project = _workspace(f, "ux33-completed-no-reply")
+    source = "harness.opencode.ux33noreply"
+    session = "ses_ux33noreply"
+    config = _configure_opencode(f, "ux33-noreply", source, f.home / "opencode.db")
+    _single_turn_db(
+        f.home / "opencode.db",
+        base,
+        session,
+        project,
+        "Completed review without reply text",
+        request=REQUEST_COMPLETED_NO_REPLY,
+        reply=None,
+        intermediate="Working through the retry path.",
+        tools=[
+            {
+                "call_id": "call_noreply_read",
+                "name": "read",
+                "path": "/synthetic/not-shown/src/settlement.rs",
+                "output": CANARY + "-noreply-tool",
+            }
+        ],
+        outcome="succeeded",
+        finished=True,
+    )
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Completed review without reply text",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "completed-no-reply",
+            "request": REQUEST_COMPLETED_NO_REPLY,
+            "no_reply_captured": True,
+            "excluded": [CANARY + "-noreply-tool"],
+        },
+    )
+    return f, meta
+
+
+def build_long_reply(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Completed reply around 9.9 KB (>8 KiB host excerpt bound, <16 KiB source bound)."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=4)
+    project = _workspace(f, "ux33-long-reply")
+    source = "harness.opencode.ux33long"
+    session = "ses_ux33long"
+    config = _configure_opencode(f, "ux33-long", source, f.home / "opencode.db")
+    _single_turn_db(
+        f.home / "opencode.db",
+        base,
+        session,
+        project,
+        "Long payment report",
+        request=REQUEST_LONG_9K,
+        reply=REPLY_LONG_9K,
+        reasoning=CANARY + "-long-reasoning",
+        tools=[
+            {
+                "call_id": "call_long_read",
+                "name": "read",
+                "path": "/synthetic/not-shown/src/checkout.rs",
+                "output": CANARY + "-long-tool-output",
+            }
+        ],
+        outcome="succeeded",
+        finished=True,
+    )
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Long payment report",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "long-reply",
+            "request": REQUEST_LONG_9K,
+            "reply": REPLY_LONG_9K,
+            "reply_bytes": len(REPLY_LONG_9K.encode("utf-8")),
+            "excerpt_prefix": "Reviewed the payment retry path. Conclusion: restore the refund flag",
+            "excluded": [CANARY + "-long-reasoning", CANARY + "-long-tool-output"],
+            "truncated": True,
+        },
+    )
+    return f, meta
+
+
+def build_too_long_reply(root, binaries, *, now: datetime | None = None, grant: bool = True):
+    """Completed reply around 18.9 KB (>16 KiB adapter proof bound)."""
+    f = Fixture(root, binaries)
+    _, base = _base(now, minutes=4)
+    project = _workspace(f, "ux33-too-long-reply")
+    source = "harness.opencode.ux33toolong"
+    session = "ses_ux33toolong"
+    config = _configure_opencode(f, "ux33-toolong", source, f.home / "opencode.db")
+    _single_turn_db(
+        f.home / "opencode.db",
+        base,
+        session,
+        project,
+        "Oversized payment report",
+        request=REQUEST_TOO_LONG_18K,
+        reply=REPLY_TOO_LONG_18K,
+        reasoning=CANARY + "-toolong-reasoning",
+        tools=[
+            {
+                "call_id": "call_toolong_read",
+                "name": "read",
+                "path": "/synthetic/not-shown/src/checkout.rs",
+                "output": CANARY + "-toolong-tool-output",
+            }
+        ],
+        outcome="succeeded",
+        finished=True,
+    )
+    meta = _finish_opencode_fixture(
+        f,
+        config,
+        source,
+        session,
+        "Oversized payment report",
+        project,
+        grant=grant,
+        expected={
+            "scenario": "too-long-reply",
+            "request": REQUEST_TOO_LONG_18K,
+            "reply_bytes": len(REPLY_TOO_LONG_18K.encode("utf-8")),
+            "over_adapter_bound": True,
+            "excluded": [CANARY + "-toolong-reasoning", CANARY + "-toolong-tool-output"],
+        },
+    )
+    return f, meta
+
+
 def build_revoked(root, binaries, *, now: datetime | None = None):
     f, meta = build_review_no_checks(root, binaries, now=now, grant=True)
     set_assistant_grant(f, Path(meta["config"]), meta["source"], enable=False)
@@ -1211,6 +1470,10 @@ BUILDERS = {
     "unsupported": build_unsupported_pi,
     "unicode-reply": build_unicode_reply,
     "latest-reply": build_latest_reply,
+    "followup": build_followup,
+    "completed-no-reply": build_completed_no_reply,
+    "long-reply": build_long_reply,
+    "too-long-reply": build_too_long_reply,
     "revoked": build_revoked,
     "unauthorized": build_unauthorized,
 }

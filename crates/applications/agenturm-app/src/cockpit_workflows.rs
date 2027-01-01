@@ -516,6 +516,7 @@ pub(super) fn is_prompt_command(command: &WorkCommand) -> bool {
             | WorkCommand::RevealPrompt(_, _)
             | WorkCommand::Conversation { .. }
             | WorkCommand::RevealReply(_, _)
+            | WorkCommand::SetAssistantReplyGrant { .. }
             | WorkCommand::RevealOperation(_, _)
             | WorkCommand::RevealReviewEdit(_, _)
             | WorkCommand::RevealChangeDiff { .. }
@@ -554,6 +555,7 @@ fn conversation_page_unavailable(
         snapshot_id,
         request_generation,
         history_identity,
+        access: None,
         request: None,
         latest_instruction: None,
         pending_question: None,
@@ -707,6 +709,26 @@ fn convert_conversation_overview(
     };
 
     let selection = &overview.selection;
+    let source_id = overview.scope.source_id.as_str().to_owned();
+    let access_info = &overview.access;
+    let grant_hint = if access_info.can_grant {
+        format!(
+            "agenturm content grant --kind {} --source-id {} --config <sources.json> --db <history.sqlite>",
+            access_info.content_kind, source_id
+        )
+    } else {
+        String::new()
+    };
+    let access = agenturm_ui::ConversationAccess {
+        source_id: source_id.clone(),
+        content_kind: access_info.content_kind.clone(),
+        source_label: access_info.source_label.clone(),
+        permits: access_info.permits.clone(),
+        revoke_hint: access_info.revoke_hint.clone(),
+        grant_hint,
+        can_grant: access_info.can_grant,
+        granted: access_info.granted,
+    };
     let request = selection.original_request.as_ref().map(|message| {
         part(
             ConversationPartKind::Request,
@@ -779,6 +801,7 @@ fn convert_conversation_overview(
         snapshot_id,
         request_generation,
         history_identity,
+        access: Some(access),
         request,
         latest_instruction,
         pending_question,
@@ -1011,16 +1034,37 @@ pub(super) fn execute_prompt_with_config(
                 let mut frame = serde_json::to_vec(&excerpt.text)
                     .map_err(|_| "Cannot encode the verified agent reply".to_owned())?;
                 frame.push(b'\n');
-                delivery
-                    .write_all(&frame)
-                    .and_then(|()| delivery.flush())
-                    .map_err(|_| "Cannot deliver the verified agent reply".to_owned())?;
+                // Delivery waits for the reader's display acknowledgement.
+                // Keep that wait off the ordered loader lane so live
+                // permission refreshes can invalidate the open reader.
+                std::thread::spawn(move || {
+                    let _ = delivery.write_all(&frame).and_then(|()| delivery.flush());
+                });
                 Ok(WorkResult::Status(String::new()))
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = (entry, delivery);
                 Err("Agent replies require Linux or macOS".into())
+            }
+        }
+        WorkCommand::SetAssistantReplyGrant { source_id, grant } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let config = config()?;
+                super::content_preview::set_assistant_reply_grant(
+                    db, config, &source_id, grant, writer,
+                )?;
+                Ok(WorkResult::Status(if grant {
+                    "Agent reply access approved for this exact source".into()
+                } else {
+                    "Agent reply access revoked for this exact source".into()
+                }))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (db, config, source_id, grant, writer);
+                Err("Agent reply approval requires Linux or macOS".into())
             }
         }
         WorkCommand::RevealOperation(operation, mut delivery) => {

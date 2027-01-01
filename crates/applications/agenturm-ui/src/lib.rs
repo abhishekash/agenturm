@@ -79,13 +79,13 @@ pub use permission_timeline::{
     PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionRoute, PermissionTimeline,
 };
 pub use workbench::{
-    ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState,
-    CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
-    PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
-    ReplyEntry, ReplyFinality, RequestActions, RequestEntry, RequestLiveStatus, RequestProof,
-    ReviewDocumentRequest, ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry,
-    TaskDecisionEntry, TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand,
-    WorkResult, WorkflowAlertInbox,
+    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
+    ConversationPartState, CurrentHostSample, HandoffEntry, OperationDetailEntry,
+    OperationDetailKind, PinnedReviewQuery, PromptAvailability, PromptDelivery, PromptEntry,
+    PromptHistoryCursor, PromptHistoryPage, ReplyEntry, ReplyFinality, RequestActions,
+    RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest, ReviewEditSelection,
+    ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry, TaskEntry, TelemetryLogEntry,
+    TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult, WorkflowAlertInbox,
 };
 
 pub use overview_action::{

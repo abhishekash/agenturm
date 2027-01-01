@@ -48,6 +48,7 @@ fn page(
         snapshot_id: 9.into(),
         request_generation: generation,
         history_identity: None,
+        access: None,
         request: Some(part(
             ConversationPartKind::Request,
             "request-1",
@@ -160,7 +161,8 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
         text.contains("Third: is the settlement ledger updated?"),
         "{text}"
     );
-    assert!(text.contains("Waiting for a reply"), "{text}");
+    assert!(text.contains("No reply captured"), "{text}");
+    assert!(!text.contains("Waiting for a reply"), "{text}");
     assert!(!text.contains("OLD_REPLY_MUST_NOT_APPEAR"), "{text}");
     assert!(!text.contains("Agent reported"), "{text}");
     assert!(workspace.current_reply_entry().is_none());

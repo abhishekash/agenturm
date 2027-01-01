@@ -8,13 +8,14 @@ use crate::decision_refresh::{
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{
-    ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState, PromptKind,
-    PromptReceiver, ReplyEntry, ReplyFinality, WorkInput, Workbench, prompt_channel,
+    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
+    ConversationPartState, PromptKind, PromptReceiver, ReplyEntry, ReplyFinality, WorkInput,
+    Workbench, prompt_channel,
 };
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
 use agenturm_kernel::{
-    BackfillPhase, BackfillProgress, BackfillState, ReadSnapshot, RelationshipKind,
+    BackfillPhase, BackfillProgress, BackfillState, ObservationKind, ReadSnapshot, RelationshipKind,
 };
 use ratatui::buffer::CellWidth;
 use ratatui::widgets::{Row, Table, TableState};
@@ -27,6 +28,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
+mod assistant_access;
 #[cfg(test)]
 mod attention_ux32_tests;
 pub mod changes;
@@ -44,6 +46,8 @@ pub(crate) mod prompt;
 mod reader;
 #[cfg(test)]
 mod reader_interaction_tests;
+#[cfg(test)]
+mod repair739_tests;
 pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
@@ -1212,6 +1216,8 @@ fn plain_code(code: KeyCode) -> event::KeyEvent {
 
 const CACHE_LIMIT: usize = 4;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const CONVERSATION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const CONVERSATION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// A durable change is coalesced until the active roster can read it.
 #[derive(Default)]
 pub struct RosterWakeSignal(Mutex<Option<Instant>>);
@@ -1266,6 +1272,8 @@ const REVIEW_CONTROLS: &[(&str, char)] = &[
 struct HistoryView {
     selection: HistorySelection,
     page: PageView,
+    lifecycle_events: Vec<(u64, String)>,
+    tool_started_at: Vec<u64>,
     newer: VecDeque<PageView>,
     analytics: Option<analytics::HistoryAnalytics>,
     permissions: Option<permissions::Browser>,
@@ -1274,6 +1282,19 @@ struct HistoryView {
 
 impl HistoryView {
     fn new(selection: HistorySelection, mut page: HistoryPage) -> Self {
+        let mut lifecycle_events = Vec::new();
+        let mut tool_started_at = Vec::new();
+        for observation in &page.snapshot.observations {
+            match &observation.kind {
+                ObservationKind::Lifecycle { state, .. } => {
+                    lifecycle_events.push((observation.observed_at_unix_ns, state.clone()))
+                }
+                ObservationKind::Tool { result, .. } if result == "started" => {
+                    tool_started_at.push(observation.observed_at_unix_ns);
+                }
+                _ => {}
+            }
+        }
         let analytics = analytics::HistoryAnalytics::take(&selection, &mut page);
         let permissions = page
             .features
@@ -1294,6 +1315,8 @@ impl HistoryView {
         Self {
             selection,
             page,
+            lifecycle_events,
+            tool_started_at,
             newer: VecDeque::new(),
             analytics,
             permissions,
@@ -1347,6 +1370,10 @@ enum Change {
     DecisionHome,
     DecisionVisit,
     MarkReviewed(RecordedSession),
+    AssistantAccess {
+        grant: bool,
+    },
+    ReplyReveal,
     Work(Option<WorkAnchor>),
     ReviewCopy,
     ReviewExport(String),
@@ -1406,6 +1433,8 @@ impl Change {
         matches!(
             self,
             Self::Work(_)
+                | Self::AssistantAccess { .. }
+                | Self::ReplyReveal
                 | Self::ReviewCopy
                 | Self::ReviewExport(_)
                 | Self::PromptPage(_)
@@ -1559,7 +1588,9 @@ struct Workspace {
     conversation_key: Option<(WorkAnchor, ReadSnapshot, Option<String>)>,
     conversation_generation: u64,
     conversation_pending: Option<u64>,
+    conversation_refresh_after: Instant,
     pending_reply: Option<ReplyEntry>,
+    assistant_access: assistant_access::AssistantAccess,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1634,7 +1665,9 @@ impl Workspace {
             conversation_key: None,
             conversation_generation: 0,
             conversation_pending: None,
+            conversation_refresh_after: Instant::now(),
             pending_reply: None,
+            assistant_access: assistant_access::AssistantAccess::default(),
             generation: 0,
             pending_generation: None,
         }
@@ -2273,13 +2306,27 @@ impl Workspace {
                 self.message = Some(public_diagnostic(error, "Could not load decision history"));
                 self.finish_decision_refresh(true);
             }
-            (_, Err(error)) => {
+            (change, Err(error)) => {
                 let error = public_diagnostic(
                     error,
                     "Could not load the selected history or complete the action",
                 );
-                self.prompt_receiver = None;
-                self.pending_reply = None;
+                if matches!(change, Change::AssistantAccess { .. }) {
+                    self.assistant_access.close();
+                }
+                let failed_reply_read = self.pending_reply.is_some()
+                    || self
+                        .prompt_receiver
+                        .as_ref()
+                        .is_some_and(|receiver| receiver.kind == PromptKind::AgentReply);
+                if failed_reply_read {
+                    // A denied or stale fresh read must clear the cached
+                    // excerpt and reader immediately, never leave old text.
+                    self.drop_conversation_cache(Some(&error));
+                } else {
+                    self.prompt_receiver = None;
+                    self.pending_reply = None;
+                }
                 if let Some(form) = &mut self.view_io.review_form {
                     form.message = Some(error.clone());
                 }
@@ -2466,6 +2513,26 @@ impl Workspace {
                     row.review_status_known = true;
                 }
                 self.message = Some("Review saved for this evidence".into());
+            }
+            (Change::ReplyReveal, Ok(WorkspaceResponse::Work(WorkResult::Status(_)))) => {
+                // The frame is delivered asynchronously through the existing
+                // reader channel; keep the receiver and exact pending reply
+                // until poll_prompt_delivery accepts or discards it.
+            }
+            (
+                Change::AssistantAccess { grant },
+                Ok(WorkspaceResponse::Work(WorkResult::Status(status))),
+            ) => {
+                self.message = Some(if status.is_empty() {
+                    if grant {
+                        "Agent reply access approved for this exact source".into()
+                    } else {
+                        "Agent reply access revoked for this exact source".into()
+                    }
+                } else {
+                    status
+                });
+                self.drop_conversation_cache(None);
             }
             (
                 Change::Work(_)
@@ -2703,7 +2770,10 @@ impl Workspace {
                 source: session.harness_id.clone(),
                 session: session.session_id.clone(),
                 worker: session.worker_id.clone(),
-                turn: session.turn_id.clone(),
+                // Overview preserves the earliest assignment across the
+                // selected session/worker; exact turn inspection carries an
+                // explicit turn only in its own scoped request.
+                turn: None,
             },
             view.page.snapshot_id,
             view.page.history_identity.clone(),
@@ -2716,31 +2786,47 @@ impl Workspace {
         }
     }
 
+    fn close_agent_reply_display(&mut self, reason: Option<&str>) {
+        if self.prompt.is_some() && self.pending_reply.is_some() {
+            self.dismiss_prompt();
+        }
+        self.prompt_receiver = None;
+        self.pending_reply = None;
+        if let Some(reason) = reason {
+            self.message = Some(reason.into());
+        }
+    }
+
+    fn drop_conversation_cache(&mut self, reason: Option<&str>) {
+        self.close_agent_reply_display(reason);
+        self.clear_conversation_ui();
+        self.conversation = None;
+        self.conversation_key = None;
+        self.conversation_pending = None;
+        self.assistant_access.close();
+        self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
+        self.conversation_refresh_after = Instant::now();
+    }
+
     fn reset_conversation(&mut self) {
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
         self.pending_reply = None;
+        self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
+        self.conversation_refresh_after = Instant::now();
         self.clear_conversation_ui();
     }
 
-    /// Request bounded excerpts for the exact selected Overview page through
-    /// the ordered loader lane so navigation and upstream reads stay free.
-    fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
-        let current = self.current_overview_conversation();
-        if current.as_ref() == self.conversation_key.as_ref() {
-            return false;
-        }
+    fn send_conversation_request(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        anchor: WorkAnchor,
+        snapshot_id: ReadSnapshot,
+        history_identity: Option<String>,
+    ) -> bool {
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
-        self.conversation = None;
-        self.conversation_pending = None;
-        self.pending_reply = None;
-        self.clear_conversation_ui();
-        self.conversation_key = current.clone();
-        let Some((anchor, snapshot_id, history_identity)) = current else {
-            return true;
-        };
         let generation = self.conversation_generation;
         let request = WorkspaceRequest::Work(WorkCommand::Conversation {
             anchor,
@@ -2750,10 +2836,40 @@ impl Workspace {
         });
         if sender.send(request).is_err() {
             self.conversation_key = None;
+            self.conversation_pending = None;
             return false;
         }
         self.conversation_pending = Some(generation);
+        self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
         true
+    }
+
+    /// Request bounded excerpts for the exact selected Overview page through
+    /// the ordered loader lane so navigation and upstream reads stay free.
+    /// While Overview is visible, a lightweight metadata refresh detects
+    /// external revocation without a per-frame database read.
+    fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        let current = self.current_overview_conversation();
+        if current.as_ref() != self.conversation_key.as_ref() {
+            self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
+            self.conversation = None;
+            self.conversation_pending = None;
+            self.assistant_access.close();
+            self.close_agent_reply_display(None);
+            self.clear_conversation_ui();
+            self.conversation_key = current.clone();
+            let Some((anchor, snapshot_id, history_identity)) = current else {
+                return true;
+            };
+            return self.send_conversation_request(sender, anchor, snapshot_id, history_identity);
+        }
+        let Some((anchor, snapshot_id, history_identity)) = current else {
+            return false;
+        };
+        if self.conversation_pending.is_some() || Instant::now() < self.conversation_refresh_after {
+            return false;
+        }
+        self.send_conversation_request(sender, anchor, snapshot_id, history_identity)
     }
 
     fn finish_conversation_result(&mut self, result: Result<WorkspaceResponse, String>) -> bool {
@@ -2764,10 +2880,21 @@ impl Workspace {
             Ok(_) => false,
             Err(_) => {
                 // Conversation requests are unsolicited on the ordered lane.
-                // Drop the failure without attributing it to a newer selection.
+                // Drop the failure without attributing it to a newer selection,
+                // and never keep a stale excerpt behind it.
                 if self.conversation_pending.take().is_some() {
-                    self.clear_conversation_ui();
-                    self.conversation = None;
+                    let had_content = self.conversation.is_some()
+                        || self
+                            .history
+                            .last()
+                            .is_some_and(|view| view.page.ui.overview_reply_available());
+                    self.drop_conversation_cache(None);
+                    self.conversation_refresh_after = Instant::now() + CONVERSATION_RETRY_INTERVAL;
+                    self.message = Some(
+                        "Conversation excerpts could not be refreshed · prior excerpt cleared"
+                            .into(),
+                    );
+                    return had_content;
                 }
                 false
             }
@@ -2788,13 +2915,62 @@ impl Workspace {
             return false;
         }
         self.conversation_pending = None;
-        let (rows, reply_available) = compose_conversation_rows(&page);
+        self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+        let old = self.conversation.take();
+        let old_reply_available = old.as_ref().is_some_and(page_reply_available);
+        let new_reply_available = page_reply_available(&page);
+        let old_granted = old
+            .as_ref()
+            .and_then(|previous| previous.access.as_ref())
+            .is_some_and(|access| access.granted);
+        let new_granted = page.access.as_ref().is_some_and(|access| access.granted);
+        let access_changed = old
+            .as_ref()
+            .is_some_and(|previous| previous.access != page.access);
+        let grant_changed = old.is_some() && old_granted != new_granted;
+        let reply_changed = old.as_ref().is_some_and(|previous| {
+            previous.reply != page.reply || previous.reply_entry != page.reply_entry
+        });
+        let display_changed = old.as_ref().is_none_or(|previous| {
+            previous.access != page.access
+                || previous.request != page.request
+                || previous.latest_instruction != page.latest_instruction
+                || previous.pending_question != page.pending_question
+                || previous.reply != page.reply
+                || previous.reply_entry != page.reply_entry
+                || previous.truncated != page.truncated
+                || previous.notice != page.notice
+        });
+        if old.is_some()
+            && (grant_changed || reply_changed || (old_reply_available && !new_reply_available))
+        {
+            // A permission change or failed fresh proof clears the visible
+            // answer, reader, pending delivery and cached prefix immediately.
+            let reason = if !new_reply_available && old_reply_available {
+                Some("Agent reply is no longer available · cleared the prior answer")
+            } else if grant_changed {
+                Some("Agent reply access changed · refreshed from the current source")
+            } else {
+                None
+            };
+            self.close_agent_reply_display(reason);
+            self.clear_conversation_ui();
+        }
+        if old.is_some() && access_changed {
+            self.assistant_access.close();
+        }
+        let pending_display = self
+            .history
+            .last()
+            .map(|view| pending_reply_display(view, &page))
+            .unwrap_or(PendingReplyDisplay::NoReplyCaptured);
+        let (rows, reply_available) = compose_conversation_rows(&page, pending_display);
         let reply_key = reply_available && page.reply_entry.is_some();
         if let Some(view) = self.history.last_mut() {
             view.page.ui.set_overview_conversation(rows, reply_key);
         }
         self.conversation = Some(page);
-        true
+        old.is_none() || display_changed
     }
 
     fn current_reply_entry(&self) -> Option<ReplyEntry> {
@@ -2813,6 +2989,34 @@ impl Workspace {
         page.reply_entry.clone()
     }
 
+    fn current_overview_access(&self) -> Option<ConversationAccess> {
+        let page = self.conversation.as_ref()?;
+        let current = self.current_overview_conversation()?;
+        if current.0 != page.anchor
+            || current.1 != page.snapshot_id
+            || current.2 != page.history_identity
+        {
+            return None;
+        }
+        page.access.clone()
+    }
+
+    fn request_assistant_access(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        source_id: String,
+        grant: bool,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.request(
+            sender,
+            WorkspaceRequest::Work(WorkCommand::SetAssistantReplyGrant { source_id, grant }),
+            Change::AssistantAccess { grant },
+        );
+    }
+
     fn open_reply(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, entry: ReplyEntry) {
         if self.pending.is_some() {
             return;
@@ -2823,7 +3027,7 @@ impl Workspace {
         self.request(
             sender,
             WorkspaceRequest::Work(WorkCommand::RevealReply(Box::new(entry), delivery)),
-            Change::Work(None),
+            Change::ReplyReveal,
         );
     }
 
@@ -4046,6 +4250,12 @@ impl Workspace {
                     self.open_reply(sender, entry);
                 }
             }
+            KeyCode::Char('a') if self.inspector_tab() == inspector::Tab::Overview => {
+                let Some(access) = self.current_overview_access() else {
+                    return false;
+                };
+                self.assistant_access.open_review(access);
+            }
             KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
             KeyCode::Char('u') => self.open_inspector_usage(sender),
             KeyCode::Char('c') => self.open_inspector_changes(sender),
@@ -4308,6 +4518,10 @@ impl Workspace {
                 || current.as_ref() != self.pending_reply.as_ref()
             {
                 self.pending_reply = None;
+                self.clear_conversation_ui();
+                self.conversation = None;
+                self.conversation_key = None;
+                self.conversation_refresh_after = Instant::now();
                 self.message = Some("Discarded a late reply for a previous selection".into());
                 return true;
             }
@@ -4608,6 +4822,26 @@ impl Workspace {
                 return false;
             }
             return true;
+        }
+        if self.assistant_access.is_open() {
+            match self
+                .assistant_access
+                .key(keymap::plain(key).unwrap_or(KeyCode::Null))
+            {
+                assistant_access::AccessKey::None => {}
+                assistant_access::AccessKey::Close => {
+                    self.assistant_access.close();
+                }
+                assistant_access::AccessKey::Request { action, access } => {
+                    self.assistant_access.close();
+                    self.request_assistant_access(
+                        sender,
+                        access.source_id,
+                        action == assistant_access::AccessAction::Approve,
+                    );
+                }
+            }
+            return false;
         }
         if self.prompt.is_none()
             && self
@@ -8607,6 +8841,9 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         workspace.pointer.clear_frame();
         workspace.inspect_picker.draw(frame, &mut workspace.pointer);
     }
+    if workspace.assistant_access.is_open() {
+        workspace.assistant_access.draw(frame);
+    }
     if workspace.candidate_home {
         workspace.privacy.draw(frame);
     }
@@ -8655,6 +8892,71 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
     );
 }
 
+fn page_reply_available(page: &ConversationPage) -> bool {
+    page.reply.as_ref().is_some_and(|reply| {
+        reply.state == ConversationPartState::Available && reply.excerpt.is_some()
+    }) && page.reply_entry.is_some()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingReplyDisplay {
+    Waiting,
+    NoReplyCaptured,
+}
+
+/// Require active evidence before calling an unanswered request "Waiting".
+/// A completed run (or a merely running control without an active operation
+/// after the request) is reported as "No reply captured", never as waiting.
+fn pending_reply_display(view: &HistoryView, page: &ConversationPage) -> PendingReplyDisplay {
+    let Some(pending) = page.pending_question.as_ref() else {
+        return PendingReplyDisplay::NoReplyCaptured;
+    };
+    let active_state = match &view.selection {
+        HistorySelection::Session(session, _) => matches!(
+            session.state.as_deref(),
+            Some("running" | "working" | "active" | "in_progress")
+        ),
+        _ => false,
+    };
+    let mut latest_lifecycle: Option<&str> = None;
+    let mut active_tool = false;
+    let mut timeline: Vec<(u64, Option<&str>)> = Vec::new();
+    for (at, state) in &view.lifecycle_events {
+        if *at >= pending.timestamp {
+            timeline.push((*at, Some(state.as_str())));
+        }
+    }
+    for at in &view.tool_started_at {
+        if *at >= pending.timestamp {
+            timeline.push((*at, None));
+        }
+    }
+    timeline.sort_by_key(|(at, _)| *at);
+    for (_, event) in timeline {
+        match event {
+            Some(state) => {
+                latest_lifecycle = Some(state);
+                if matches!(state, "running" | "working" | "active" | "in_progress") {
+                    active_tool = false;
+                }
+            }
+            None => active_tool = true,
+        }
+    }
+    if let Some(state) = latest_lifecycle {
+        return if matches!(state, "running" | "working" | "active" | "in_progress") {
+            PendingReplyDisplay::Waiting
+        } else {
+            PendingReplyDisplay::NoReplyCaptured
+        };
+    }
+    if active_tool && active_state {
+        PendingReplyDisplay::Waiting
+    } else {
+        PendingReplyDisplay::NoReplyCaptured
+    }
+}
+
 fn clean_conversation_excerpt(text: &str, limit: usize) -> Option<String> {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
@@ -8682,9 +8984,14 @@ fn clean_conversation_status(reason: &str) -> String {
 
 fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> Option<MetricRow> {
     let value = match &part.state {
-        ConversationPartState::Available => {
-            clean_conversation_excerpt(part.excerpt.as_deref()?, limit)?
-        }
+        ConversationPartState::Available => match part
+            .excerpt
+            .as_deref()
+            .and_then(|text| clean_conversation_excerpt(text, limit))
+        {
+            Some(value) => value,
+            None => "Unavailable · no verified excerpt".into(),
+        },
         ConversationPartState::PermissionRequired(reason) => {
             format!(
                 "Permission required · {}",
@@ -8694,7 +9001,12 @@ fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> 
         ConversationPartState::Denied(reason) => {
             format!("Denied · {}", clean_conversation_status(reason))
         }
-        ConversationPartState::Unavailable(_) | ConversationPartState::Stale(_) => return None,
+        ConversationPartState::Unavailable(reason) => {
+            format!("Unavailable · {}", clean_conversation_status(reason))
+        }
+        ConversationPartState::Stale(reason) => {
+            format!("Stale · {}", clean_conversation_status(reason))
+        }
     };
     Some(MetricRow {
         label: label.into(),
@@ -8702,36 +9014,96 @@ fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> 
     })
 }
 
-/// Compose the compact Overview's transient conversation rows above C's
-/// observed-work rows. The agent reply is attributed and the largest section;
-/// pending questions never display a previous reply; permission or denial
-/// states carry no private body.
-fn compose_conversation_rows(page: &ConversationPage) -> (Vec<MetricRow>, bool) {
-    let mut rows = Vec::new();
-    if let Some(pending) = &page.pending_question {
-        if let Some(row) = conversation_part_row(pending, "You asked", 180) {
-            rows.push(row);
-        }
-        rows.push(MetricRow {
-            label: "Agent reply".into(),
-            value: "Waiting for a reply · this question is not paired with an earlier answer"
-                .into(),
-        });
-        return (rows, false);
+fn same_conversation_part(left: &ConversationPart, right: &ConversationPart) -> bool {
+    left.event_id == right.event_id
+        && left.revision == right.revision
+        && left.turn_id == right.turn_id
+        && left.kind == right.kind
+}
+
+fn access_row(access: &ConversationAccess) -> MetricRow {
+    let value = if access.granted {
+        format!(
+            "Shared for {} · a inspect or revoke",
+            visible_text(&access.source_id)
+        )
+    } else if access.can_grant {
+        format!(
+            "Not shared for {} · a inspect and approve",
+            visible_text(&access.source_id)
+        )
+    } else {
+        let limit = if access.grant_hint.trim().is_empty() {
+            access.revoke_hint.as_str()
+        } else {
+            access.grant_hint.as_str()
+        };
+        format!(
+            "Unavailable for {} · {}",
+            visible_text(&access.source_id),
+            visible_text(limit)
+        )
+    };
+    MetricRow {
+        label: "Reply access".into(),
+        value,
     }
+}
+
+/// Compose the compact Overview's transient conversation rows above observed
+/// work. The agent reply is attributed and the largest section; pending
+/// questions never display a previous reply; permission, denial and limit
+/// states carry no private body and are never silently hidden.
+fn compose_conversation_rows(
+    page: &ConversationPage,
+    pending_display: PendingReplyDisplay,
+) -> (Vec<MetricRow>, bool) {
+    let mut rows = Vec::new();
     if let Some(request) = &page.request
         && let Some(row) = conversation_part_row(request, "You asked", 180)
     {
         rows.push(row);
     }
+    if let Some(pending) = &page.pending_question {
+        let shown_as_request = page
+            .request
+            .as_ref()
+            .is_some_and(|request| same_conversation_part(request, pending));
+        let shown_as_instruction = page
+            .latest_instruction
+            .as_ref()
+            .is_some_and(|instruction| same_conversation_part(instruction, pending));
+        if !shown_as_request
+            && !shown_as_instruction
+            && let Some(row) = conversation_part_row(pending, "Latest request", 180)
+        {
+            rows.push(row);
+        }
+    }
     if let Some(instruction) = &page.latest_instruction
         && page
             .request
             .as_ref()
-            .is_none_or(|request| request.event_id != instruction.event_id)
+            .is_none_or(|request| !same_conversation_part(request, instruction))
         && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
     {
         rows.push(row);
+    }
+    if page.pending_question.is_some() {
+        rows.push(MetricRow {
+            label: "Agent reply".into(),
+            value: match pending_display {
+                PendingReplyDisplay::Waiting => {
+                    "Waiting for a reply · this question is not paired with an earlier answer"
+                        .into()
+                }
+                PendingReplyDisplay::NoReplyCaptured => "No reply captured for this turn".into(),
+            },
+        });
+        if let Some(access) = &page.access {
+            rows.push(access_row(access));
+        }
+        return (rows, false);
     }
     let mut reply_available = false;
     if let Some(reply) = &page.reply {
@@ -8751,6 +9123,31 @@ fn compose_conversation_rows(page: &ConversationPage) -> (Vec<MetricRow>, bool) 
             }
             rows.push(row);
         }
+    } else {
+        let value = match &page.access {
+            Some(access) if !access.granted && access.can_grant => {
+                "Not shared · see Reply access for approval".into()
+            }
+            Some(access) if !access.granted && !access.can_grant => {
+                "Unavailable · assistant reply capability is not supported for this source".into()
+            }
+            _ => "No reply captured for this turn".into(),
+        };
+        rows.push(MetricRow {
+            label: "Agent reply".into(),
+            value,
+        });
+    }
+    if let Some(access) = &page.access {
+        rows.push(access_row(access));
+    }
+    if let Some(notice) = &page.notice
+        && !notice.trim().is_empty()
+    {
+        rows.push(MetricRow {
+            label: "Conversation".into(),
+            value: clean_conversation_status(notice),
+        });
     }
     (rows, reply_available)
 }

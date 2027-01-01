@@ -837,6 +837,7 @@ fn execute_private_cockpit(
                 snapshot_id,
                 request_generation,
                 history_identity,
+                access: None,
                 request: None,
                 latest_instruction: None,
                 pending_question: None,
@@ -848,6 +849,9 @@ fn execute_private_cockpit(
         ))),
         WorkCommand::RevealReply(_, _) => {
             Err("Agent replies are unavailable from the remote broker".into())
+        }
+        WorkCommand::SetAssistantReplyGrant { .. } => {
+            Err("Assistant reply approval requires a local source config".into())
         }
         WorkCommand::RevealPrompt(prompt, mut output) => {
             let selection = PrivateEvidenceSelection {

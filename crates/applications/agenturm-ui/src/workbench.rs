@@ -186,6 +186,21 @@ pub struct ConversationPart {
     pub state: ConversationPartState,
 }
 
+/// Exact source-scoped authority that makes one separately authorized assistant
+/// reply readable, what that approval permits, and how to revoke it. The UI
+/// never infers this from prompt access or a provider name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversationAccess {
+    pub source_id: String,
+    pub content_kind: String,
+    pub source_label: String,
+    pub permits: String,
+    pub revoke_hint: String,
+    pub grant_hint: String,
+    pub can_grant: bool,
+    pub granted: bool,
+}
+
 /// Bounded selected-turn excerpt delivered asynchronously for the Overview.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversationPage {
@@ -193,6 +208,7 @@ pub struct ConversationPage {
     pub snapshot_id: ReadSnapshot,
     pub request_generation: u64,
     pub history_identity: Option<String>,
+    pub access: Option<ConversationAccess>,
     pub request: Option<ConversationPart>,
     pub latest_instruction: Option<ConversationPart>,
     pub pending_question: Option<ConversationPart>,
@@ -664,6 +680,12 @@ pub enum WorkCommand {
     },
     /// Read one selected visible assistant reply after separate approval.
     RevealReply(Box<ReplyEntry>, PromptDelivery),
+    /// Explicitly approve or revoke the separate assistant-reply grant for one
+    /// exact configured source. Never inferred from prompt access.
+    SetAssistantReplyGrant {
+        source_id: String,
+        grant: bool,
+    },
     RevealOperation(OperationDetailEntry, PromptDelivery),
     RevealReviewEdit(Box<ReviewEditSelection>, PromptDelivery),
     RevealChangeDiff {

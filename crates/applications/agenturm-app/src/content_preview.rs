@@ -934,7 +934,9 @@ pub(crate) fn load_conversation_overview(
     // or a denial), absence of a reply is not evidence of a pending answer;
     // keep observed work and the user request without claiming the agent is
     // still waiting.
-    if reply_list_failure.is_some() && selection.reply.is_none() {
+    let reply_metadata_unavailable = selection.reply.is_none()
+        && selection.reply_absence == conversation::ReplyAbsence::ReplyUnavailable;
+    if (reply_list_failure.is_some() || reply_metadata_unavailable) && selection.reply.is_none() {
         selection.pending_question = None;
     }
     let truncated = selection.truncated;
