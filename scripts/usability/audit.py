@@ -394,6 +394,20 @@ def negative_controls():
         source="harness.pi.a", session="sess-1", worker="worker-b",
         operation="op-1", turn="turn-1",
     )
+    for screen_line, expected_key in [
+        ("Next action  Inspect failed operation · e", "e"),
+        ("Enter  Open failed operation", "\r"),
+        ("Next action  Press Enter to inspect failure", "\r"),
+        ("Failed operation  Inspect failed operation (o)", "o"),
+    ]:
+        require(
+            _displayed_action_key(screen_line) == expected_key,
+            f"failed to parse displayed action key from {screen_line!r}",
+        )
+    require(
+        _displayed_action_key("Next action  Inspect the failed operation and its cause.") is None,
+        "parsed a sentence word as a contextual key",
+    )
     results.append(
         {"control": "accept equivalent grouped successes and exact destination", "rejected": False, "reason": "accepted"}
     )
