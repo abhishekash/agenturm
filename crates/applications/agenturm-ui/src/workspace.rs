@@ -8719,20 +8719,19 @@ fn compose_conversation_rows(page: &ConversationPage) -> (Vec<MetricRow>, bool) 
         });
         return (rows, false);
     }
-    if let Some(request) = &page.request {
-        if let Some(row) = conversation_part_row(request, "You asked", 180) {
-            rows.push(row);
-        }
+    if let Some(request) = &page.request
+        && let Some(row) = conversation_part_row(request, "You asked", 180)
+    {
+        rows.push(row);
     }
-    if let Some(instruction) = &page.latest_instruction {
-        if page
+    if let Some(instruction) = &page.latest_instruction
+        && page
             .request
             .as_ref()
             .is_none_or(|request| request.event_id != instruction.event_id)
-            && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
-        {
-            rows.push(row);
-        }
+        && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
+    {
+        rows.push(row);
     }
     let mut reply_available = false;
     if let Some(reply) = &page.reply {
