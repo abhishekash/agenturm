@@ -370,6 +370,7 @@ pub(super) enum PromptKind {
     Investigation,
     LegacyReview,
     LegacyFinding,
+    AgentReply,
 }
 
 impl PromptKind {
@@ -386,6 +387,7 @@ impl PromptKind {
             Self::Investigation => "Verified source evidence",
             Self::LegacyReview => "Python receiver · verified Review",
             Self::LegacyFinding => "Python receiver · verified finding source",
+            Self::AgentReply => "Agent reply",
         }
     }
 }
