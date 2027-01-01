@@ -3918,7 +3918,7 @@ fn load_workspace_history_with_sources(
                     retained.snapshot_id,
                     retained.has_more,
                 );
-                let mut work_table = session_evidence::work_log::evidence_table(&work_page, true);
+                let work_table = session_evidence::work_log::evidence_table(&work_page, true);
                 if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
                     pane.rows = session_evidence::work_log_rows(&work_page, true);
                 }
