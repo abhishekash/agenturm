@@ -510,9 +510,10 @@ impl ContentProviderRegistry {
 /// reply proof. Until the native OpenCode assistant provider is linked here,
 /// bundled descriptors carry no assistant-text capability and fail closed.
 fn bundled_assistant_text_provider(
-    _plugin_id: &ExtensionId,
+    plugin_id: &ExtensionId,
 ) -> Option<Arc<dyn AssistantTextProvider>> {
-    None
+    (plugin_id.as_str() == OPENCODE_PLUGIN_ID)
+        .then(|| Arc::new(crate::OpenCodeAssistantText) as Arc<dyn AssistantTextProvider>)
 }
 
 const MAX_PREFIX: u64 = 64 * 1024 * 1024;
