@@ -176,6 +176,7 @@ def build_overview(root, binaries, *, now: datetime | None = None):
                 1 + index / 100,
                 f"ux32-filler-{index:03d}",
                 "assistant",
+                stopReason="toolUse",
                 content=[],
             )
         )
