@@ -847,6 +847,7 @@ fn v2_h01_leak_private_sentinels_stay_out_of_cli_and_tui() {
             kind: ObservationKind::Tool {
                 category: "other".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         }],
     );

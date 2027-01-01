@@ -1014,6 +1014,7 @@ fn v2_c09_sparse() {
                 StoredKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             ),
             stored_row(
@@ -1131,6 +1132,7 @@ fn v2_c09_access() {
         kind: StoredKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         },
     };
     fixture.commit_source_with_cursor(HARNESS_A, cursor.clone(), vec![command]);
@@ -1899,6 +1901,7 @@ fn v2_c09_projection_parity() {
                 StoredKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             ),
             stored_row(
@@ -5798,6 +5801,7 @@ fn v2_c09_unrelated_tool_rows_do_not_consume_activity_log_scan_budget() {
                     StoredKind::Tool {
                         category: "shell".into(),
                         result: "succeeded".into(),
+                        operation: None,
                     },
                 )
             })

@@ -861,6 +861,7 @@ fn v2_c08_missing() {
                 StoredKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             ),
             lifecycle(
@@ -1479,6 +1480,7 @@ fn v2_c08_request() {
                 StoredKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             ),
             stored_row(
@@ -3014,6 +3016,7 @@ fn v2_c08_rebuild() {
                 StoredKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             ),
             native_request(

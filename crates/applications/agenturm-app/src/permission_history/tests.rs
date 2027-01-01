@@ -209,6 +209,7 @@ fn permission_history_agrees_from_request_and_review_and_keeps_exact_events_pinn
     let outcome = || ObservationKind::Tool {
         category: "shell".into(),
         result: "succeeded".into(),
+        operation: None,
     };
     let unrelated = [
         (
@@ -291,6 +292,7 @@ fn permission_history_agrees_from_request_and_review_and_keeps_exact_events_pinn
         ObservationKind::Tool {
             category: "shell".into(),
             result: "denied".into(),
+            operation: None,
         },
     );
     correction.revision = 1;
@@ -410,6 +412,7 @@ fn session_permissions_find_an_older_decision_behind_execution_activity() {
                     ObservationKind::Tool {
                         category: "shell".into(),
                         result: "succeeded".into(),
+                        operation: None,
                     }
                 };
                 fact(&owner(), &format!("noise-{at}"), at, kind)

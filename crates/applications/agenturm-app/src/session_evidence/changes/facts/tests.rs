@@ -69,6 +69,7 @@ fn registered_inventory(source: &str) -> (EditFactInventory, Vec<Observation>) {
             kind: ObservationKind::Tool {
                 category: "file".into(),
                 result: "started".into(),
+                operation: None,
             },
         },
         RawObservation {
@@ -79,6 +80,7 @@ fn registered_inventory(source: &str) -> (EditFactInventory, Vec<Observation>) {
             kind: ObservationKind::Tool {
                 category: "file".into(),
                 result: "started".into(),
+                operation: None,
             },
         },
         RawObservation {
@@ -95,6 +97,7 @@ fn registered_inventory(source: &str) -> (EditFactInventory, Vec<Observation>) {
             kind: ObservationKind::Tool {
                 category: "other".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         },
     ];
@@ -293,6 +296,7 @@ fn facts_latest_revision_wins_and_tool_result_pairs_by_exact_operation() {
             kind: ObservationKind::Tool {
                 category: "other".into(),
                 result: "failed".into(),
+                operation: None,
             },
         },
         Observation {

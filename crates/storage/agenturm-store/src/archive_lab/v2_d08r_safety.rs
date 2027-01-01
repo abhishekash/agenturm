@@ -115,6 +115,7 @@ fn tool_row(
         kind: ObservationKind::Tool {
             category: "other".into(),
             result: result.to_owned(),
+            operation: None,
         },
     }
 }

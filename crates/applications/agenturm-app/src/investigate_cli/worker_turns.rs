@@ -131,6 +131,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         }
     }

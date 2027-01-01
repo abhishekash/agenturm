@@ -861,6 +861,7 @@ fn tool_observation(number: usize, salt: u64) -> StoredObservation {
         kind: ObservationKind::Tool {
             category: "other".to_owned(),
             result: result.to_owned(),
+            operation: None,
         },
     }
 }

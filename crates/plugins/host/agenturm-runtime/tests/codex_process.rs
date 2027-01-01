@@ -247,6 +247,7 @@ fn codex_process_commits_metadata_usage_then_acknowledges() {
             == ObservationKind::Tool {
                 category: "file".into(),
                 result: "succeeded".into(),
+                operation: None,
             }
             && row.identity.operation_id == edit.identity.operation_id
     }));
@@ -269,6 +270,7 @@ fn codex_process_commits_metadata_usage_then_acknowledges() {
             == ObservationKind::Tool {
                 category: "mcp".into(),
                 result: "failed".into(),
+                operation: None,
             }
             && row.identity.operation_id == mcp.identity.operation_id
     }));
@@ -289,12 +291,14 @@ fn codex_process_commits_metadata_usage_then_acknowledges() {
     assert!(tools.iter().any(|(_, row)| row.kind
         == ObservationKind::Tool {
             category: "shell".into(),
-            result: "started".into()
+            result: "started".into(),
+            operation: None,
         }));
     assert!(tools.iter().any(|(_, row)| row.kind
         == ObservationKind::Tool {
             category: "other".into(),
-            result: "succeeded".into()
+            result: "succeeded".into(),
+            operation: None,
         }));
     assert!(observations.iter().any(|(_, row)| {
         row.kind

@@ -1539,10 +1539,11 @@ fn review_rows(
             }
             ObservationKind::Diagnostic { severity, .. } if severity == "error" => Some("Error"),
             ObservationKind::Lifecycle { state, .. } if state == "failed" => Some("Error"),
-            ObservationKind::Tool { category, result }
-                if category == "file"
-                    && operation_occurrence(row, result)
-                        .is_some_and(|operation| recorded_edits.contains(&operation)) =>
+            ObservationKind::Tool {
+                category, result, ..
+            } if category == "file"
+                && operation_occurrence(row, result)
+                    .is_some_and(|operation| recorded_edits.contains(&operation)) =>
             {
                 continue;
             }
@@ -1588,10 +1589,10 @@ fn mcp_rows(evidence: &[&Observation], scope: ViewScope) -> (Vec<MetricRow>, Vec
         .iter()
         .filter(|row| match &row.kind {
             ObservationKind::McpCall { .. } => true,
-            ObservationKind::Tool { category, result } if category == "mcp" => {
-                operation_occurrence(row, result)
-                    .is_none_or(|occurrence| !detailed.contains(&occurrence))
-            }
+            ObservationKind::Tool {
+                category, result, ..
+            } if category == "mcp" => operation_occurrence(row, result)
+                .is_none_or(|occurrence| !detailed.contains(&occurrence)),
             _ => false,
         })
         .map(|row| {
@@ -1947,6 +1948,7 @@ fn operation_summary(
             ObservationKind::Tool {
                 category,
                 result: state,
+                ..
             } => {
                 name.get_or_insert(match category.as_str() {
                     "file" => "File operation",
@@ -2157,7 +2159,9 @@ pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) 
             fields.push(format!("span {}", usage.span.span_id));
             ("Span token usage", fields.join(" · "))
         }
-        ObservationKind::Tool { category, result } => ("Tool", format!("{category} · {result}")),
+        ObservationKind::Tool {
+            category, result, ..
+        } => ("Tool", format!("{category} · {result}")),
         ObservationKind::FileEdit(edit) => {
             let summary = [
                 (edit.added, "added"),
@@ -2753,6 +2757,7 @@ mod tests {
             ObservationKind::Tool {
                 category: category.into(),
                 result: result.into(),
+                operation: None,
             },
             turn,
         );

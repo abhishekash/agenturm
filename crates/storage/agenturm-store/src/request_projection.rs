@@ -293,6 +293,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         );
         let mut rows = vec![success, resolved, b, other_turn, other_scope, running, a];

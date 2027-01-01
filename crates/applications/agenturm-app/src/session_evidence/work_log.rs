@@ -534,7 +534,10 @@ fn same_mapped_result(generic_raw: &str, typed_raw: &str, typed_is_check: bool) 
 fn generic_match_score(rows: &[&Observation], typed: &Observation) -> Option<u8> {
     let mut best: Option<u8> = None;
     for &row in rows {
-        let ObservationKind::Tool { category, result } = &row.kind else {
+        let ObservationKind::Tool {
+            category, result, ..
+        } = &row.kind
+        else {
             continue;
         };
         if !same_occurrence_identity_time(row, typed) {
@@ -1208,6 +1211,7 @@ mod tests {
             ObservationKind::Tool {
                 category: category.into(),
                 result: result.into(),
+                operation: None,
             },
             worker,
             turn,
@@ -1257,6 +1261,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1280,6 +1285,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1375,6 +1381,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "started".into(),
+                operation: None,
             },
             None,
             Some("turn-1"),
@@ -1388,6 +1395,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1398,6 +1406,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1426,6 +1435,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1436,6 +1446,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-2"),
@@ -1446,6 +1457,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 Some("worker-b"),
                 Some("turn-1"),
@@ -1457,6 +1469,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
                 None,
                 None,
@@ -1488,6 +1501,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1498,6 +1512,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1508,6 +1523,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1518,6 +1534,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1553,6 +1570,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "mcp".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
                 None,
                 Some("turn-1"),
@@ -1574,6 +1592,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "file".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
             None,
             Some("turn-1"),
@@ -1641,6 +1660,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
             None,
             Some("turn-1"),
@@ -2446,6 +2466,7 @@ mod tests {
         result.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         let mut typed = result.clone();
         typed.event_id = "event-check-run".into();
@@ -2513,6 +2534,7 @@ mod tests {
         result.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         let mut typed = result.clone();
         typed.event_id = "event-pr-run".into();
@@ -2586,6 +2608,7 @@ mod tests {
         result.kind = ObservationKind::Tool {
             category: "other".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         let completed = page(&[tool, edit, result]);
         assert_eq!(completed.entries.len(), 1);
@@ -2647,6 +2670,7 @@ mod tests {
         result.kind = ObservationKind::Tool {
             category: "file".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         let completed = page(&[tool, change, result]);
         assert_eq!(completed.entries.len(), 1);
@@ -3486,6 +3510,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "started".into(),
+                operation: None,
             },
             None,
             Some("turn-1"),
@@ -3500,6 +3525,7 @@ mod tests {
         first_result.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "failed".into(),
+            operation: None,
         };
         let mut second_result = second_start.clone();
         second_result.event_id = "event-2-result".into();
@@ -3507,6 +3533,7 @@ mod tests {
         second_result.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         let projected = page(&[first_start, second_start, first_result, second_result]);
         assert_eq!(projected.entries.len(), 2);
@@ -3542,6 +3569,7 @@ mod tests {
         generic.kind = ObservationKind::Tool {
             category: "mcp".into(),
             result: "failed".into(),
+            operation: None,
         };
         let mut typed = generic.clone();
         typed.event_id = "event-result-typed".into();
@@ -3638,6 +3666,7 @@ mod tests {
         invocation_failed.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "started".into(),
+            operation: None,
         };
         let mut invocation_retry = retry.clone();
         invocation_retry.event_id = "codex:gen:2:tool".into();
@@ -3645,6 +3674,7 @@ mod tests {
         invocation_retry.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "started".into(),
+            operation: None,
         };
         let projected = page(&[invocation_failed, main_failed, invocation_retry, retry]);
         assert_eq!(projected.entries.len(), 2);

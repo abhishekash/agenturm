@@ -764,6 +764,7 @@ fn make_fixture_record(
         kind: ObservationKind::Tool {
             category: "other".to_owned(),
             result: result.to_owned(),
+            operation: None,
         },
     };
     let payload = serde_json::to_vec(&observation)?;
@@ -5997,6 +5998,7 @@ mod tests {
         changed.observation.kind = ObservationKind::Tool {
             category: "other".to_owned(),
             result: "changed".to_owned(),
+            operation: None,
         };
         changed.payload = serde_json::to_vec(&changed.observation).expect("changed payload");
         changed.event_digest = sha256(&changed.payload);
@@ -7151,6 +7153,7 @@ mod tests {
         changed.observation.kind = ObservationKind::Tool {
             category: "other".to_owned(),
             result: "changed".to_owned(),
+            operation: None,
         };
         changed.payload = serde_json::to_vec(&changed.observation).expect("changed payload");
         changed.event_digest = sha256(&changed.payload);

@@ -4,16 +4,15 @@
 //! table shapes (`session_v2`, `session_message`, `session_part`, `part`):
 //!
 //! - **Permitted**: a direct `pytest ...` command with exit 0 and a completed
-//!   `edit` tool call, plus a native patch part. Current output carries only
-//!   generic categories/results (`tool shell succeeded`, `check test passed`,
-//!   `tool file succeeded`, `file_change 1`) and keeps the raw command,
-//!   arguments, workdir, edited path, edit strings, output, prompt and native
-//!   ids off the wire. UX32-02 may add only bounded safe operation metadata
-//!   derived from the permitted tool/command identity: `pytest` for the direct
-//!   test invocation and `edit` for the completed edit tool. No target path is
+//!   `edit` tool call, plus a native patch part. Output carries the generic
+//!   categories/results (`tool shell succeeded`, `check test passed`,
+//!   `tool file succeeded`, `file_change 1`) plus the bounded safe operation
+//!   labels `pytest` and `edit` derived from the permitted tool/command
+//!   identity, and keeps the raw command, arguments, workdir, edited path, edit
+//!   strings, output, prompt and native ids off the wire. No target path is
 //!   safe without an explicit `opencode.edit_detail` grant.
 //! - **Denied/private twin**: a `denied` shell call, an ambiguous chained shell
-//!   command and a `denied` write tool. These must remain generic
+//!   command and a `denied` write tool. These remain generic
 //!   (`tool shell denied`, `tool shell succeeded`, `tool file denied`), emit no
 //!   check and gain no safe operation label or target; every raw sentinel stays
 //!   in the native database and never reaches the observation wire or display.
@@ -426,13 +425,14 @@ fn facts_of_kind<'a>(records: &'a [Value], record_kind: &str) -> Vec<&'a Value> 
         .collect()
 }
 
-/// UX32-01: a permitted command/operation name becomes a generic category and
-/// check category. Raw prompt, command, arguments, workdir, edit path, edit
-/// strings, output and native ids never cross the adapter boundary. The safe
-/// operation contract for UX32-02 is the direct command identity `pytest` and
-/// the completed tool name `edit`; the targets remain withheld without a grant.
+/// UX32-02: a permitted command/operation name keeps its generic category and
+/// check category and adds only bounded safe operation metadata (`pytest` for
+/// the direct test command and `edit` for the completed built-in edit tool).
+/// Raw prompt, command, arguments, workdir, edit path, edit strings, output and
+/// native ids never cross the adapter boundary; targets remain withheld without
+/// a grant.
 #[test]
-fn permitted_fixture_generalizes_command_and_edit_and_withholds_raw_fields() {
+fn permitted_fixture_enriches_safe_operation_labels_and_withholds_raw_fields() {
     let (_scratch, path) = permitted_fixture();
     let (batch, records) = poll_records(&path);
 
@@ -452,8 +452,8 @@ fn permitted_fixture_generalizes_command_and_edit_and_withholds_raw_fields() {
         .expect("generic shell tool fact");
     assert_eq!(
         payload(shell),
-        &json!({"category":"shell","result":"succeeded"}),
-        "permitted direct pytest invocation becomes a generic shell result"
+        &json!({"category":"shell","result":"succeeded","operation":"pytest"}),
+        "permitted direct pytest invocation keeps only the safe operation name"
     );
     let file = tools
         .iter()
@@ -461,8 +461,8 @@ fn permitted_fixture_generalizes_command_and_edit_and_withholds_raw_fields() {
         .expect("generic file tool fact");
     assert_eq!(
         payload(file),
-        &json!({"category":"file","result":"succeeded"}),
-        "completed edit tool becomes a generic file operation"
+        &json!({"category":"file","result":"succeeded","operation":"edit"}),
+        "completed edit tool keeps only the safe operation name"
     );
 
     let checks = facts_of_kind(&records, "check");
@@ -495,6 +495,8 @@ fn permitted_fixture_generalizes_command_and_edit_and_withholds_raw_fields() {
     assert!(facts_of_kind(&records, "worker_launch").is_empty());
 
     let wire = batch.to_string();
+    assert!(wire.contains("\"operation\":\"pytest\""));
+    assert!(wire.contains("\"operation\":\"edit\""));
     for private in [
         PROMPT_PRIVATE,
         ARG_PRIVATE,
@@ -505,8 +507,6 @@ fn permitted_fixture_generalizes_command_and_edit_and_withholds_raw_fields() {
         EDIT_PATH_PRIVATE,
         COMMAND_PRIVATE,
         "tests/ux32_private_case.py",
-        "pytest",
-        "\"edit\"",
         "msg_ux32_permitted",
         "prt_ux32_permitted",
         "call_shell_safe",
@@ -577,6 +577,10 @@ fn denied_and_ambiguous_twin_stays_generic_and_withholds_private_fields() {
     );
 
     let wire = batch.to_string();
+    assert!(
+        !wire.contains("\"operation\":"),
+        "denied and ambiguous operations carry no safe label: {wire}"
+    );
     for private in [
         PROMPT_PRIVATE,
         ARG_PRIVATE,
@@ -738,7 +742,7 @@ fn failure_retry_and_relationship_fields_keep_only_bounded_metadata() {
     let tools = facts_of_kind(&records, "tool");
     assert_eq!(
         payload(tools[0]),
-        &json!({"category":"shell","result":"failed"})
+        &json!({"category":"shell","result":"failed","operation":"cargo clippy"})
     );
     let checks = facts_of_kind(&records, "check");
     assert_eq!(checks.len(), 1);
@@ -781,13 +785,13 @@ fn failure_retry_and_relationship_fields_keep_only_bounded_metadata() {
     assert!(facts_of_kind(&records, "worker_launch").is_empty());
 
     let wire = batch.to_string();
+    assert!(wire.contains("\"operation\":\"cargo clippy\""));
     for private in [
         PROMPT_PRIVATE,
         OUTPUT_PRIVATE,
         WORKDIR_PRIVATE,
         FAILED_COMMAND_PRIVATE,
         REASON_PRIVATE,
-        "cargo clippy",
         "\"exit\"",
         "msg_ux32_child_user",
     ] {

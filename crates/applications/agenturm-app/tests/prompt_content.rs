@@ -309,6 +309,7 @@ fn failure_projection_uses_pinned_current_revisions_in_legacy_and_compact_archiv
                 kind: ObservationKind::Tool {
                     category: "shell".into(),
                     result: result.into(),
+                    operation: None,
                 },
             }
         };

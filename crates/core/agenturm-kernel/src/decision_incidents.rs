@@ -375,7 +375,9 @@ fn parse_signal(
     fact: &FactRef,
 ) -> Option<ParsedSignal> {
     match &row.kind {
-        ObservationKind::Tool { category, result } => {
+        ObservationKind::Tool {
+            category, result, ..
+        } => {
             let action_kind = match category.as_str() {
                 "shell" => WorkActionKind::Command,
                 "file" => WorkActionKind::FileOperation,
@@ -956,6 +958,7 @@ mod tests {
             ObservationKind::Tool {
                 category: category.into(),
                 result: result.into(),
+                operation: None,
             },
         );
         row.identity.operation_id = operation.map(str::to_owned);

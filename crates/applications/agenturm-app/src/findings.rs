@@ -81,7 +81,9 @@ pub(super) fn resolve_evidence(
 ) -> FindingEvidence {
     use ObservationKind as Kind;
     match &row.kind {
-        Kind::Tool { category, result } if category == "shell" && failure(result) => {
+        Kind::Tool {
+            category, result, ..
+        } if category == "shell" && failure(result) => {
             if access != FindingCaptureAccess::Allowed {
                 return FindingEvidence::unavailable(access.denied());
             }
@@ -552,7 +554,7 @@ fn failed_span(row: &Observation) -> bool {
 }
 
 fn codex_failed_command(row: &Observation) -> bool {
-    matches!(&row.kind, ObservationKind::Tool { category, result }
+    matches!(&row.kind, ObservationKind::Tool { category, result, .. }
         if category == "shell" && failure(result))
         && row.event_id.starts_with("codex:")
         && row.event_id.ends_with(":tool")
@@ -568,7 +570,12 @@ fn companion(row: &Observation, generic: bool) -> Option<Companion<'_>> {
     let identity = anchor(row);
     let operation = row.identity.operation_id.as_deref()?;
     let (category, result) = match (&row.kind, generic) {
-        (ObservationKind::Tool { category, result }, true) => (category.as_str(), result.as_str()),
+        (
+            ObservationKind::Tool {
+                category, result, ..
+            },
+            true,
+        ) => (category.as_str(), result.as_str()),
         (ObservationKind::McpCall { result, .. }, false) => ("mcp", result.as_str()),
         (ObservationKind::Check { result, .. }, false) => ("shell", result.as_str()),
         _ => return None,
@@ -662,7 +669,9 @@ fn signal(row: &Observation) -> Option<Signal<'_>> {
                     .collect(),
             )
         }
-        ObservationKind::Tool { category, result } if failure(result) => (
+        ObservationKind::Tool {
+            category, result, ..
+        } if failure(result) => (
             "Tool",
             severity(result),
             format!("{category} · {result}"),
@@ -992,6 +1001,7 @@ mod tests {
         ObservationKind::Tool {
             category: category.into(),
             result: result.into(),
+            operation: None,
         }
     }
 

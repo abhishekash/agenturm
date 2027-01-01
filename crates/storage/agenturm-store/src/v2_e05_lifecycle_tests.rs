@@ -103,6 +103,7 @@ fn tool_observation(
         ObservationKind::Tool {
             category: "shell".to_owned(),
             result: result.to_owned(),
+            operation: None,
         },
     )
 }

@@ -1260,6 +1260,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
             ),
         ]);

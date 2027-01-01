@@ -543,6 +543,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         };
         let entry = operation_detail(&row).expect("invocation row selects command detail");

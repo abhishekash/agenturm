@@ -368,6 +368,7 @@ fn source_rows(label: &str, source_index: usize, base: u64) -> Vec<StoredObserva
         StoredKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         },
     ));
     rows.push(stored_row(

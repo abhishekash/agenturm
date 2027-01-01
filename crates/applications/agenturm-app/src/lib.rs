@@ -4488,7 +4488,7 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                 ObservationKind::Activity { category } => {
                     serde_json::json!({"kind":"activity", "category":category})
                 }
-                ObservationKind::Tool { category, result } => {
+                ObservationKind::Tool { category, result, .. } => {
                     serde_json::json!({"kind":"tool", "category":category, "result":result})
                 }
                 ObservationKind::FileEdit(edit) => serde_json::json!({
@@ -6435,6 +6435,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         let mut writer = Store::open_collector(&db).unwrap();
@@ -7242,6 +7243,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 Some("call-1"),
             ),
@@ -7251,6 +7253,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 Some("call-1"),
             ),
@@ -8393,6 +8396,7 @@ mod tests {
         tool_event.kind = StoredKind::Tool {
             category: "shell".into(),
             result: "failed".into(),
+            operation: None,
         };
         let mut message_event = make_event("event-4", 15);
         message_event.kind = StoredKind::Message {

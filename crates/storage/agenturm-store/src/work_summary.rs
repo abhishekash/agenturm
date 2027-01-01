@@ -1787,7 +1787,9 @@ fn action_from_observation(
             ActionResult::Recorded,
             "reported change recorded",
         ),
-        ObservationKind::Tool { category, result } => (
+        ObservationKind::Tool {
+            category, result, ..
+        } => (
             match category.as_str() {
                 "shell" => WorkActionKind::Command,
                 "file" => WorkActionKind::FileOperation,

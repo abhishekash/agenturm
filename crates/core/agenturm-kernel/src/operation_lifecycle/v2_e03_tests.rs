@@ -35,6 +35,7 @@ fn tool(event_id: &str, at: u64, category: &str, result: &str, operation: &str) 
         ObservationKind::Tool {
             category: category.into(),
             result: result.into(),
+            operation: None,
         },
     );
     row.identity.operation_id = Some(operation.into());

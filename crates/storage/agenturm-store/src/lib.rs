@@ -281,6 +281,8 @@ pub enum ObservationKind {
     Tool {
         category: String,
         result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<String>,
     },
     FileEdit(agenturm_kernel::FileEdit),
     FileChange(agenturm_kernel::FileChange),
@@ -459,9 +461,14 @@ impl ObservationBatch {
                     KernelObservationKind::Activity { category } => ObservationKind::Activity {
                         category: category.clone(),
                     },
-                    KernelObservationKind::Tool { category, result } => ObservationKind::Tool {
+                    KernelObservationKind::Tool {
+                        category,
+                        result,
+                        operation,
+                    } => ObservationKind::Tool {
                         category: category.clone(),
                         result: result.clone(),
+                        operation: operation.clone(),
                     },
                     KernelObservationKind::FileEdit(edit) => ObservationKind::FileEdit(*edit),
                     KernelObservationKind::FileChange(change) => {
@@ -3012,9 +3019,15 @@ impl Store {
                     ObservationKind::Activity { category } => {
                         KernelObservationKind::Activity { category }
                     }
-                    ObservationKind::Tool { category, result } => {
-                        KernelObservationKind::Tool { category, result }
-                    }
+                    ObservationKind::Tool {
+                        category,
+                        result,
+                        operation,
+                    } => KernelObservationKind::Tool {
+                        category,
+                        result,
+                        operation,
+                    },
                     ObservationKind::FileEdit(edit) => KernelObservationKind::FileEdit(edit),
                     ObservationKind::FileChange(change) => {
                         KernelObservationKind::FileChange(change.clone())
@@ -3421,12 +3434,19 @@ fn validate_batch(batch: &ObservationBatch) -> Result<()> {
                 "activity category is invalid or too long",
             ));
         }
-        if let ObservationKind::Tool { category, result } = &observation.kind
+        if let ObservationKind::Tool {
+            category,
+            result,
+            operation,
+        } = &observation.kind
             && (!(matches!(category.as_str(), "shell" | "file" | "mcp" | "other"))
                 || !(matches!(
                     result.as_str(),
                     "started" | "succeeded" | "failed" | "denied"
-                )))
+                ))
+                || operation
+                    .as_deref()
+                    .is_some_and(|operation| !agenturm_kernel::is_valid_tool_operation(operation)))
         {
             return Err(StoreError::Invalid("tool category or result is invalid"));
         }
@@ -5124,6 +5144,7 @@ mod tests {
         observation.kind = ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         };
         observation
     }
@@ -5822,6 +5843,7 @@ mod tests {
             KernelObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             }
         );
         assert_eq!(
@@ -8145,6 +8167,84 @@ mod tests {
             store.commit_batch(&retry).unwrap(),
             CommitOutcome::Committed { inserted: 1 }
         );
+    }
+
+    #[test]
+    fn tool_operation_survives_store_and_old_json_decodes_none() {
+        let old: ObservationKind =
+            serde_json::from_str(r#"{"kind":"tool","category":"shell","result":"succeeded"}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            ObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+                operation: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"kind":"tool","category":"shell","result":"succeeded"}"#
+        );
+        let encoded_old =
+            v2_kind::encode_kind_json(r#"{"kind":"tool","category":"shell","result":"succeeded"}"#)
+                .unwrap();
+        assert_eq!(
+            v2_kind::decode_kind(&encoded_old).unwrap(),
+            KernelObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+                operation: None,
+            }
+        );
+        let enriched_kernel = KernelObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+            operation: Some("pytest".into()),
+        };
+        let encoded_enriched = v2_kind::encode_kind(&enriched_kernel).unwrap();
+        assert!(
+            encoded_enriched
+                .payload_json
+                .contains(r#""operation":"pytest""#)
+        );
+        assert_eq!(
+            v2_kind::decode_kind(&encoded_enriched).unwrap(),
+            enriched_kernel
+        );
+
+        let db = TempDb::new();
+        let mut store = Store::open(&db.0).unwrap();
+        let mut observation = tool_event("tool-enriched", "session-1", 10);
+        observation.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+            operation: Some("pytest".into()),
+        };
+        store
+            .commit_batch(&batch("tool-operation", vec![observation]))
+            .unwrap();
+        let page = store.observation_page(10).unwrap();
+        let expected = KernelObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+            operation: Some("pytest".into()),
+        };
+        assert_eq!(page.observations[0].kind, expected);
+        let projected = store
+            .query_observations(&ObservationQuery::latest(10))
+            .unwrap();
+        assert_eq!(projected.observations[0].kind, expected);
+        let mut invalid = tool_event("tool-invalid", "session-1", 11);
+        invalid.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+            operation: Some("../private".into()),
+        };
+        assert!(matches!(
+            store.commit_batch(&batch("tool-invalid", vec![invalid])),
+            Err(StoreError::Invalid(_))
+        ));
     }
 }
 

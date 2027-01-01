@@ -948,6 +948,23 @@ mod reported_cost_tests {
     }
 }
 
+pub const MAX_TOOL_OPERATION_BYTES: usize = 64;
+
+/// A bounded, non-private operation name such as `pytest`, `cargo test`, or
+/// `edit`. Raw prompts, commands, arguments, paths, and output never fit.
+pub fn is_valid_tool_operation(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TOOL_OPERATION_BYTES
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && !value.contains("..")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b" ._-".contains(&byte)
+        })
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tool {
@@ -955,6 +972,9 @@ pub struct Tool {
     pub category: String,
     /// `started`, `succeeded`, `failed`, or `denied`.
     pub result: String,
+    /// Bounded safe operation name; old histories omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
 }
 
 /// Privacy-bounded details of a native MCP call, linked by the record's
@@ -1306,6 +1326,57 @@ mod artifact_revision_tests {
             roundtrip.records[0].fact,
             ObservationFact::ArtifactRevision(_)
         ));
+    }
+
+    #[test]
+    fn tool_operation_is_additive_and_bounded() {
+        let old: Tool =
+            serde_json::from_str(r#"{"category":"shell","result":"succeeded"}"#).unwrap();
+        assert_eq!(old.operation, None);
+        let enriched: Tool = serde_json::from_str(
+            r#"{"category":"shell","result":"succeeded","operation":"cargo test"}"#,
+        )
+        .unwrap();
+        assert_eq!(enriched.operation.as_deref(), Some("cargo test"));
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"category":"shell","result":"succeeded"}"#
+        );
+        for valid in [
+            "pytest",
+            "cargo test",
+            "cargo build",
+            "cargo clippy",
+            "go test",
+            "go build",
+            "ruff check",
+            "python -m pytest",
+            "python3 -m unittest",
+            "read",
+            "write",
+            "edit",
+            "patch",
+            "a.b_c-d",
+        ] {
+            assert!(is_valid_tool_operation(valid), "{valid}");
+        }
+        let longest = "a".repeat(MAX_TOOL_OPERATION_BYTES);
+        let too_long = "a".repeat(MAX_TOOL_OPERATION_BYTES + 1);
+        assert!(is_valid_tool_operation(&longest));
+        for invalid in [
+            "",
+            "Pytest",
+            "/private",
+            "../private",
+            "..",
+            "a\nb",
+            "a,b",
+            " two",
+            "a..b",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_tool_operation(invalid), "{invalid}");
+        }
     }
 
     #[test]

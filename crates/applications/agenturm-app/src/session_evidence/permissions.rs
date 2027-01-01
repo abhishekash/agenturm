@@ -501,6 +501,7 @@ mod tests {
         ObservationKind::Tool {
             category: "shell".into(),
             result: result.into(),
+            operation: None,
         }
     }
 

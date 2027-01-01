@@ -185,7 +185,8 @@ fn pi_process_uses_injected_decoder_across_commit_retry_and_restart() {
         tool.kind,
         agenturm_kernel::ObservationKind::Tool {
             category: "file".into(),
-            result: "started".into()
+            result: "started".into(),
+            operation: None,
         }
     );
     assert!(snapshot.observations.iter().any(|row| {
@@ -246,6 +247,7 @@ fn pi_process_uses_injected_decoder_across_commit_retry_and_restart() {
             == ObservationKind::Tool {
                 category: "file".into(),
                 result: "succeeded".into(),
+                operation: None,
             }
             && row.identity.operation_id.as_deref() == Some(operation_id)
     }));

@@ -924,6 +924,7 @@ fn configured_synthetic_harness_and_privacy_replay_are_deterministic() {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "PRIVATE_TOOL_RESULT_CANARY /home/operator/secret".into(),
+                operation: None,
             },
         ),
     ]);

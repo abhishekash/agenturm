@@ -1203,6 +1203,7 @@ fn tool_observation(number: usize) -> StoredObservation {
         kind: ObservationKind::Tool {
             category: "other".to_owned(),
             result: result.to_owned(),
+            operation: None,
         },
     }
 }

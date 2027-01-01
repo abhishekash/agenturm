@@ -76,9 +76,9 @@ impl FailureKind {
             ObservationKind::Lifecycle { state, .. } if crate::is_failure_outcome(state) => {
                 (Self::Lifecycle, state.as_str(), None)
             }
-            ObservationKind::Tool { category, result }
-                if matches!(result.as_str(), "failed" | "denied") =>
-            {
+            ObservationKind::Tool {
+                category, result, ..
+            } if matches!(result.as_str(), "failed" | "denied") => {
                 (Self::Tool, result.as_str(), Some(category.as_str()))
             }
             ObservationKind::McpCall { result, .. }

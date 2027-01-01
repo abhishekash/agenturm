@@ -948,6 +948,7 @@ mod tests {
             ObservationKind::Tool {
                 category: category.into(),
                 result: result.into(),
+                operation: None,
             },
         );
         row.identity.operation_id = Some(operation.into());
@@ -1036,6 +1037,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         );
         let page = group(&[shell, check, no_operation]);
