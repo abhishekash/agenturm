@@ -91,6 +91,7 @@ pub(crate) mod id {
     pub(crate) const HISTORY_FAILED_COMMAND: &str = "history.failed-command";
     pub(crate) const REVIEW: &str = "view.review";
     pub(crate) const PROMPTS: &str = "view.prompts";
+    pub(crate) const REPLY: &str = "view.reply";
     pub(crate) const TRACES: &str = "view.traces";
     pub(crate) const OLDER_PAGE: &str = "view.older-page";
     pub(crate) const NEWER_PAGE: &str = "view.newer-page";
@@ -578,6 +579,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Read recorded requests for the selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
+    ),
+    action(
+        id::REPLY,
+        "r",
+        "Read agent reply",
+        "Expand the separately authorized visible agent reply for the selected Overview session; Esc returns to the same session",
+        Group::Review,
+        &[Context::History],
     ),
     action(
         id::RECORDED_FAILURES,
