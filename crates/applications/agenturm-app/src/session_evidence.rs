@@ -3347,7 +3347,7 @@ mod tests {
             [
                 "Shell command",
                 "Opened PR owner/repo#42",
-                "lint · failed",
+                "Check · lint",
                 "Reported error",
                 "Edit · 1 added · 2 updated"
             ]
