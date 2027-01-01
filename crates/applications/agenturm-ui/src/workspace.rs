@@ -24,6 +24,8 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
+#[cfg(test)]
+mod attention_ux32_tests;
 pub mod changes;
 pub(super) mod command_center;
 #[cfg(test)]
