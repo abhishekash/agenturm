@@ -526,6 +526,20 @@ def _finish_opencode_fixture(
                 }
                 for row in assistants
             ],
+            "final_assistant_event_id": (
+                assistants[-1]["event_id"]
+                if assistants and not expected.get("pending_question")
+                else None
+            ),
+            "final_assistant_turn_id": (
+                assistants[-1]["turn"]
+                if assistants and not expected.get("pending_question")
+                else None
+            ),
+            "user_events": [
+                {"event_id": row["event_id"], "turn_id": row["turn"], "at": row["at"]}
+                for row in users
+            ],
         },
         "observations": [
             {
