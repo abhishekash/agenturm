@@ -3868,7 +3868,7 @@ fn load_workspace_history_with_sources(
                 page.initial_pane = panes.changes;
                 return Ok(page);
             }
-            let overview_action = session_display::add_context_and_action_for_view(
+            let mut overview_action = session_display::add_context_and_action_for_view(
                 &mut snapshot,
                 &panes.overview,
                 &session,
@@ -3879,15 +3879,31 @@ fn load_workspace_history_with_sources(
                         | SessionView::Activity
                         | SessionView::Tools
                 ),
-            );
+            )
+            .map(overview_action_from_brief);
+            if overview_action.as_ref().is_some_and(|action| {
+                !panes
+                    .evidence
+                    .values()
+                    .filter(|table| table.is_work_log())
+                    .any(|table| {
+                        table.work_log.iter().any(|entry| {
+                            agenturm_ui::work_log_target_match_rank(entry, &action.target).is_some()
+                        })
+                    })
+            }) {
+                overview_action = None;
+                if let Some(pane) = snapshot.panes.get_mut(&panes.overview) {
+                    pane.rows.retain(|row| row.label != "Action");
+                }
+            }
             let references =
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.session_references = references;
             page.features.overview_action = (view == SessionView::Overview)
                 .then_some(overview_action)
-                .flatten()
-                .map(overview_action_from_brief);
+                .flatten();
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
                 page.review_pane = panes.review.clone();

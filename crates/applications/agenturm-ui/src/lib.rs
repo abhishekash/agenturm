@@ -89,6 +89,7 @@ pub use workbench::{
 
 pub use overview_action::{
     OverviewAction, OverviewActionLocality, OverviewActionTarget, OverviewActionTargetKind,
+    work_log_target_match_rank,
 };
 pub use work_log::{
     WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
@@ -574,17 +575,19 @@ impl UiModel {
         let Some(table) = self.evidence.get_mut(&id) else {
             return false;
         };
-        let matching: Vec<usize> = table
+        let mut ranked: Vec<(u8, usize)> = table
             .work_log
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                work_log_entry_matches_target(entry, target).then_some(index)
+                work_log_target_match_rank(entry, target).map(|rank| (rank, index))
             })
             .collect();
-        if matching.is_empty() {
+        let Some(best_rank) = ranked.iter().map(|(rank, _)| *rank).min() else {
             return false;
-        }
+        };
+        ranked.retain(|(rank, _)| *rank == best_rank);
+        let matching: Vec<usize> = ranked.into_iter().map(|(_, index)| index).collect();
         let selected_index = if matching.len() == 1 {
             matching[0]
         } else if let Some(occurrence) = target.occurrence {
@@ -601,6 +604,42 @@ impl UiModel {
         };
         let anchor = table.work_log[selected_index].id.clone();
         table.show_references = true;
+        if table.references.len() < table.rows.len() {
+            table.references.resize(table.rows.len(), Vec::new());
+        }
+        let existing = table.reference_rows(selected_index);
+        let mut extra = Vec::new();
+        if let Some(turn) = &target.turn_id
+            && !existing.iter().any(|row| row.label == "Turn")
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Turn".into(),
+                value: turn.clone(),
+            });
+        }
+        if let Some(occurrence) = target.occurrence
+            && !existing.iter().any(|row| row.label == "Occurrence")
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Occurrence".into(),
+                value: occurrence.to_string(),
+            });
+        }
+        if !existing
+            .iter()
+            .any(|row| row.value.contains(target.event_id.as_str()))
+            && !extra
+                .iter()
+                .any(|row| row.value.contains(target.event_id.as_str()))
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Event".into(),
+                value: format!("{} · revision {}", target.event_id, target.revision),
+            });
+        }
+        if !extra.is_empty() {
+            table.references[selected_index].extend(extra);
+        }
         self.selected = pane_index;
         self.work_log_filter.remove(&id);
         self.work_log_worker.remove(&id);
@@ -1338,42 +1377,6 @@ impl PageView {
                 .and_then(|pane| pane.id.as_ref())
                 == Some(review)
         })
-    }
-}
-
-/// Match one Work log row against the exact Overview action target identity.
-pub(crate) fn work_log_entry_matches_target(
-    entry: &work_log::WorkLogEntry,
-    target: &OverviewActionTarget,
-) -> bool {
-    let id = &entry.id;
-    if id.source_id != target.source_id
-        || id.session_id != target.session_id
-        || id.worker_id != target.worker_id
-    {
-        return false;
-    }
-    let event_matches = (id.invocation.event_id == target.event_id
-        && id.invocation.revision == target.revision)
-        || id.result.as_ref().is_some_and(|result| {
-            result.event_id == target.event_id && result.revision == target.revision
-        });
-    if let Some(turn) = &target.turn_id {
-        if id.turn_id.as_deref() != Some(turn.as_str()) {
-            return false;
-        }
-    } else if id.turn_id.is_some() && !event_matches {
-        return false;
-    }
-    match (&target.operation_id, &id.operation_id) {
-        (Some(expected), Some(actual)) if expected == actual => {}
-        (None, None) => {}
-        _ => return false,
-    }
-    if target.operation_id.is_some() {
-        event_matches || id.operation_id.is_some()
-    } else {
-        event_matches
     }
 }
 

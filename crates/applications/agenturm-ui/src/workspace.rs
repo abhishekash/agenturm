@@ -3810,7 +3810,7 @@ impl Workspace {
                 table
                     .work_log
                     .iter()
-                    .any(|entry| crate::work_log_entry_matches_target(entry, target))
+                    .any(|entry| crate::work_log_target_match_rank(entry, target).is_some())
             });
         if !found {
             self.message =
@@ -4222,6 +4222,10 @@ impl Workspace {
         // Developer work-log controls. These never fire while the `/`
         // draft owns text (work_log_available checks editing state).
         if view.page.ui.work_log_available() {
+            if key == KeyCode::Esc && view.page.ui.clear_work_log_filter().is_some() {
+                self.message = Some("Work log · All · loaded actions only".into());
+                return true;
+            }
             match key {
                 KeyCode::Char('f') => {
                     if let Some(filter) = view.page.ui.cycle_work_log_filter() {

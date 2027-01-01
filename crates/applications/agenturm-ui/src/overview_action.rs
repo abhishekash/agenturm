@@ -75,3 +75,49 @@ pub struct OverviewAction {
     pub locality: OverviewActionLocality,
     pub local_reason: Option<&'static str>,
 }
+
+/// Match one Work log row against an Overview action target.
+///
+/// Rank 0 is an exact source/session/worker + event/revision match (optionally
+/// confirming operation identity); rank 1 is the conservative operation+turn
+/// fallback for evidence whose exact signal event is not stored on the row
+/// (for example a merged check fact). The exact event always wins when both
+/// rows exist on the page. Missing optional identity on an exact fact is never
+/// fabricated.
+pub fn work_log_target_match_rank(
+    entry: &crate::work_log::WorkLogEntry,
+    target: &OverviewActionTarget,
+) -> Option<u8> {
+    let id = &entry.id;
+    if id.source_id != target.source_id
+        || id.session_id != target.session_id
+        || id.worker_id != target.worker_id
+    {
+        return None;
+    }
+    let operation_matches = match (&target.operation_id, &id.operation_id) {
+        (Some(expected), Some(actual)) => expected == actual,
+        (None, None) => true,
+        _ => false,
+    };
+    if !operation_matches {
+        return None;
+    }
+    let event_matches = (id.invocation.event_id == target.event_id
+        && id.invocation.revision == target.revision)
+        || id.result.as_ref().is_some_and(|result| {
+            result.event_id == target.event_id && result.revision == target.revision
+        });
+    if event_matches {
+        if let (Some(expected), Some(actual)) = (&target.turn_id, &id.turn_id)
+            && expected != actual
+        {
+            return None;
+        }
+        return Some(0);
+    }
+    if target.operation_id.is_some() && target.turn_id == id.turn_id {
+        return Some(1);
+    }
+    None
+}
