@@ -486,7 +486,7 @@ def main() -> None:
 
         parent = Path(tempfile.mkdtemp(prefix="ux31-timing-fixture-"))
         f, meta = build_large_archive(
-            parent / "fixture", args.bin_dir, prompts=args.prompts, unrelated=args.unrelated
+            parent, args.bin_dir, prompts=args.prompts, unrelated=args.unrelated
         )
         archive = f.db
         fixture_home = f.home

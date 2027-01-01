@@ -882,8 +882,8 @@ mod tests {
     use super::*;
     use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
     use agenturm_kernel::{
-        ExtensionId, FileEdit, Observation, ObservationIdentity, ReadSnapshot, RelationshipKind,
-        WorkerSpawn,
+        ExtensionId, FileChange, FileEdit, Observation, ObservationIdentity, ReadSnapshot,
+        RelationshipKind, WorkerSpawn,
     };
     use agenturm_ui::{
         HomeEvidence, NativeSessionContext, RecordedSession, RequestEntry, RequestProof,
@@ -1349,6 +1349,108 @@ mod tests {
         assert!(row_value(rows, "Reported edits").is_some());
         assert!(row_value(rows, "Outcome").is_none());
         assert!(row_value(rows, "Checks").is_none());
+    }
+
+    #[test]
+    fn session_display_overview_combines_session_checks_with_selected_turn_and_restores_identity() {
+        let mut session = session();
+        session.turn_id = None;
+        session.task_title = Some("Checkout review".into());
+        let lifecycle = observation(
+            "turn-lifecycle",
+            10_000_000_000,
+            ObservationKind::Lifecycle {
+                state: "completed".into(),
+                reason_code: None,
+            },
+        );
+        let mut failed = observation(
+            "check-failed",
+            20_000_000_000,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "failed".into(),
+            },
+        );
+        failed.identity.turn_id = None;
+        let mut passed = observation(
+            "check-passed",
+            30_000_000_000,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "passed".into(),
+            },
+        );
+        passed.identity.turn_id = None;
+        let change = observation(
+            "reported-change",
+            40_000_000_000,
+            ObservationKind::FileChange(FileChange {
+                files: 1,
+                digest: "c".repeat(64),
+            }),
+        );
+        let mut snapshot = snapshot_with(vec![lifecycle, failed, passed, change]);
+        snapshot.history_snapshot_id = ReadSnapshot::from(7);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        add_context(&mut snapshot, &overview, &session);
+        let rows = &snapshot.panes[&overview].rows;
+        let risk = row_value(rows, "Outstanding risk").expect("risk row");
+        assert!(risk.starts_with("Stale check"), "{risk}");
+        let checks = row_value(rows, "Relevant checks").expect("checks row");
+        assert!(checks.contains("test passed"), "{checks}");
+        assert!(
+            checks.contains("later recorded change not covered") || checks.contains("not covered"),
+            "{checks}"
+        );
+        let recovery = row_value(rows, "Recovery").expect("recovery row");
+        assert!(
+            recovery.to_ascii_lowercase().contains("recovered"),
+            "{recovery}"
+        );
+        let freshness = row_value(rows, "Freshness").expect("freshness row");
+        assert!(freshness.contains("happened after") || freshness.contains("does not cover"));
+        let next = row_value(rows, "Next inspection").expect("next inspection row");
+        assert!(next.contains("re-run"), "{next}");
+        assert!(
+            rows.iter().all(|row| !row.value.contains("check-failed")
+                && !row.value.contains(TURN)
+                && !row.value.contains(SESSION)),
+            "{rows:?}"
+        );
+
+        let evidence: Vec<&Observation> = snapshot.observations.iter().collect();
+        let owner = decision_brief::session_overview_owner(&session, &evidence).unwrap();
+        let work = summary_for(&session, &evidence, false);
+        let brief = decision_brief::project_session_overview_brief(
+            &evidence,
+            &work,
+            &owner,
+            Some(ReadSnapshot::from(7)),
+            None,
+            false,
+        );
+        assert!(
+            brief
+                .checks
+                .iter()
+                .all(|check| check.fact.turn_id.is_none())
+        );
+        assert_eq!(
+            brief
+                .lifecycle
+                .fact
+                .as_ref()
+                .and_then(|fact| fact.turn_id.as_deref()),
+            Some(TURN)
+        );
+        assert_eq!(
+            brief
+                .latest_change
+                .as_ref()
+                .and_then(|change| change.fact.turn_id.as_deref()),
+            Some(TURN)
+        );
     }
 
     #[test]

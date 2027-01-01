@@ -43,7 +43,9 @@ use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{
     CheckResult, FactRef, OutcomeState, SummaryValue, VerificationStatus, WorkSummary,
 };
-use agenturm_kernel::{ExtensionId, MetricRow, Observation, ObservationScope, ReadSnapshot};
+use agenturm_kernel::{
+    ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, ReadSnapshot,
+};
 
 use crate::review_receipt::revision::{
     ArtifactPresentation, ReceiptRevisionPresentation, RecordedSequenceEntry,
@@ -1385,28 +1387,197 @@ pub(crate) fn session_overview_owner(
     })
 }
 
-/// Session Overview wiring helper: reduce one exact session-page brief using
-/// the already-filtered page evidence and summary. Inputs remain bounded to
-/// the supplied page; no receipt or capture metadata is required for the
-/// presenter's unconfirmed/no-evidence handling.
+/// Session Overview wiring helper: reduce one session-page brief while
+/// preserving exact per-fact identity. A session row has no pinned turn, so
+/// the brief anchors on the latest confirmed turn when present, includes
+/// session-scoped facts that carry no turn (for example shell checks recorded
+/// by a provider without a turn id), and excludes other turns/workers. The
+/// view scope is normalized only for reduction; every `FactRef` is restored
+/// to its exact original turn identity before returning.
 pub(crate) fn project_session_overview_brief(
     evidence: &[&Observation],
-    work: &WorkSummary,
+    _work: &WorkSummary,
     owner: &OutcomeScopeKey,
     snapshot_id: Option<ReadSnapshot>,
     receipt: Option<&ReceiptRevisionPresentation>,
     page_truncated: bool,
 ) -> CompletionBrief {
-    let owned: Vec<Observation> = evidence.iter().map(|row| (*row).clone()).collect();
-    reduce_completion_brief(
+    let owner_worker = owner
+        .worker_id
+        .as_deref()
+        .filter(|worker| !worker.is_empty());
+    let owner_turn = owner.turn_id.as_deref().filter(|turn| !turn.is_empty());
+    let mut original_turns: BTreeMap<(String, Option<String>, String, u32), Option<String>> =
+        BTreeMap::new();
+    let mut owned = Vec::new();
+    for row in evidence {
+        if row.harness_id != owner.source_id
+            || row.identity.session_id.as_deref() != Some(owner.session_id.as_str())
+            || row.identity.scope != ObservationScope::Session
+        {
+            continue;
+        }
+        let row_worker = row
+            .identity
+            .worker_id
+            .as_deref()
+            .filter(|worker| !worker.is_empty());
+        if row_worker != owner_worker {
+            continue;
+        }
+        let row_turn = row
+            .identity
+            .turn_id
+            .as_deref()
+            .filter(|turn| !turn.is_empty());
+        if row_turn.is_some() && row_turn != owner_turn {
+            continue;
+        }
+        if !matches!(
+            row.kind,
+            ObservationKind::Lifecycle { .. }
+                | ObservationKind::Check { .. }
+                | ObservationKind::FileEdit(_)
+                | ObservationKind::FileChange(_)
+                | ObservationKind::Diagnostic { .. }
+                | ObservationKind::NativeRequest(_)
+                | ObservationKind::PermissionDecision(_)
+                | ObservationKind::Tool { .. }
+                | ObservationKind::McpCall { .. }
+                | ObservationKind::WorkerSpawn(_)
+                | ObservationKind::WorkerLaunch(_)
+                | ObservationKind::Relationship { .. }
+                | ObservationKind::ArtifactRevision(_)
+        ) {
+            continue;
+        }
+        let mut normalized = (*row).clone();
+        original_turns.insert(
+            (
+                row.harness_id.as_str().to_owned(),
+                row.identity.session_id.clone(),
+                row.event_id.clone(),
+                row.revision,
+            ),
+            row_turn.map(str::to_owned),
+        );
+        normalized.identity.turn_id = None;
+        owned.push(normalized);
+    }
+    let normalized_owner = OutcomeScopeKey {
+        turn_id: None,
+        ..owner.clone()
+    };
+    let mut brief = reduce_completion_brief(
         &owned,
-        std::slice::from_ref(work),
         &[],
-        owner,
+        &[],
+        &normalized_owner,
         snapshot_id,
         receipt,
         page_truncated,
-    )
+    );
+    restore_brief_turns(&mut brief, &original_turns);
+    brief.scope = owner.clone();
+    brief
+}
+
+fn restore_fact_turn(
+    fact: &mut FactRef,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) -> bool {
+    let key = (
+        fact.source_id.as_str().to_owned(),
+        fact.session_id.clone(),
+        fact.event_id.clone(),
+        fact.revision,
+    );
+    if let Some(turn_id) = original_turns.get(&key) {
+        fact.turn_id = turn_id.clone();
+        true
+    } else {
+        false
+    }
+}
+
+fn restore_optional_artifact_turns(
+    artifact: &mut Option<BriefArtifact>,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    if let Some(artifact) = artifact {
+        restore_fact_turn(&mut artifact.fact, original_turns);
+    }
+}
+
+fn restore_reviewed_match_turns(
+    matched: &mut ReviewedArtifactMatch,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    match matched {
+        ReviewedArtifactMatch::Exact { reviewed, linked } => {
+            restore_fact_turn(&mut reviewed.fact, original_turns);
+            restore_optional_artifact_turns(linked, original_turns);
+        }
+        ReviewedArtifactMatch::DifferentRevision { reviewed, linked }
+        | ReviewedArtifactMatch::TimingOnly { reviewed, linked } => {
+            restore_optional_artifact_turns(reviewed, original_turns);
+            restore_optional_artifact_turns(linked, original_turns);
+        }
+        ReviewedArtifactMatch::Unknown { reviewed } => {
+            restore_optional_artifact_turns(reviewed, original_turns);
+        }
+        ReviewedArtifactMatch::ConflictingOrNotExact => {}
+    }
+}
+
+fn restore_brief_turns(
+    brief: &mut CompletionBrief,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    if let Some(change) = &mut brief.latest_change {
+        restore_fact_turn(&mut change.fact, original_turns);
+    }
+    restore_optional_artifact_turns(&mut brief.reviewed_artifact.selected, original_turns);
+    restore_optional_artifact_turns(&mut brief.reviewed_artifact.exact, original_turns);
+    for check in &mut brief.checks {
+        restore_fact_turn(&mut check.fact, original_turns);
+        for fact in &mut check.changes_after {
+            restore_fact_turn(fact, original_turns);
+        }
+        for fact in &mut check.failures_after {
+            restore_fact_turn(fact, original_turns);
+        }
+        restore_reviewed_match_turns(&mut check.artifact_match, original_turns);
+    }
+    for incident in &mut brief.incidents {
+        restore_fact_turn(&mut incident.original_fact, original_turns);
+        for attempt in &mut incident.later_attempts {
+            restore_fact_turn(&mut attempt.fact, original_turns);
+        }
+        for evidence in &mut incident.evidence {
+            restore_fact_turn(&mut evidence.fact, original_turns);
+        }
+    }
+    for recovered in &mut brief.recovered_attempts {
+        restore_fact_turn(&mut recovered.incident_original_fact, original_turns);
+        restore_fact_turn(&mut recovered.attempt.fact, original_turns);
+    }
+    if let Some(conflict) = &mut brief.unresolved_contradiction {
+        for fact in &mut conflict.facts {
+            restore_fact_turn(fact, original_turns);
+        }
+    }
+    for conflict in &mut brief.conflicts {
+        for fact in &mut conflict.facts {
+            restore_fact_turn(fact, original_turns);
+        }
+    }
+    if let Some(fact) = &mut brief.lifecycle.fact {
+        restore_fact_turn(fact, original_turns);
+    }
+    for entry in &mut brief.chronology {
+        restore_fact_turn(&mut entry.fact, original_turns);
+    }
 }
 
 fn build_completion_brief(
