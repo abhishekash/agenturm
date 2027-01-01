@@ -450,7 +450,7 @@ def inspect_project_context(cockpit, manifest, private):
     cockpit.wait([entry["title"]], absent=["1 shown"])
     cockpit.key("\r")
     screen = cockpit.wait(
-        ["Overview", "Outstanding risk", "Intent", entry["title"]],
+        ["Overview", "Next action", entry["title"]],
         absent=private,
     )
     assert "Overview" in screen, screen
@@ -583,7 +583,7 @@ def run_prompts101(cockpit, manifest):
     )
     assert manifest["title"] in screen, screen
     cockpit.key("\r")
-    cockpit.wait(["Overview", "Prompts", "Outstanding risk"])
+    cockpit.wait(["Overview", "Prompts", "Next action"])
     cockpit.key("\x1b[C")
     cockpit.wait(
         ["Requests", "Enter to read this prompt."],
@@ -600,7 +600,7 @@ def run_prompts101(cockpit, manifest):
     cockpit.key("\x1b")
     cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
     cockpit.key("\x1b")
-    cockpit.wait(["Outstanding risk"], absent=[manifest["oldest"]])
+    cockpit.wait(["Next action"], absent=[manifest["oldest"]])
     cockpit.key("\x1b")
     cockpit.wait(["command center"], absent=[manifest["oldest"]])
     assert_private_absent(cockpit, private, "101-prompt pagination")
