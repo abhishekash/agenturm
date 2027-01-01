@@ -19,13 +19,14 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import sys
 import tempfile
 import time
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -765,7 +766,7 @@ class Runner:
     # ------------------------------------------------------------------
     # Scenario 3: Workspace Work log
     # ------------------------------------------------------------------
-    def capture_work_log(self, sizes, inspect_key: str | None):
+    def capture_work_log(self, sizes, inspect_key: str | None, findings_key: str | None = None):
         f, meta = self.fixture("work-log")
         index = collect_observation_index(f, markers=[])
         failed_checks = [
@@ -876,6 +877,31 @@ class Runner:
                         "restored": "Workspace Work log",
                         "frame": back,
                     }
+                    # Escape leaves Work log for the Classic roster when no
+                    # inner detail layer is open.
+                    session.key("\x1b")
+                    session.wait(
+                        ["Agenturm command center"],
+                        absent=["Selected operation"],
+                        label=f"work-log {cols}x{rows} roster back",
+                    )
+                    session.settle()
+                    roster_back = self._save_frame(
+                        session, "work-log", "work-log-roster-back", cols, rows
+                    )
+                    actions[0]["back"] = {
+                        "key": "Escape",
+                        "restored": "Classic Agents roster (Checkout work log selected)",
+                        "frame": roster_back,
+                    }
+                    if (cols, rows) in SIZES_PRIMARY:
+                        session.key("2")
+                        session.wait(
+                            ["Work log"],
+                            absent=["Agenturm command center"],
+                            label=f"work-log {cols}x{rows} reopen work log",
+                        )
+                        session.settle()
                 else:
                     session.key("\x1b")
                     session.settle()
@@ -886,7 +912,8 @@ class Runner:
                     )
                     actions[0]["back"] = {
                         "key": "Escape",
-                        "restored_frame": back,
+                        "restored": "Classic Agents roster (Checkout work log selected)",
+                        "frame": back,
                     }
                 if (cols, rows) in SIZES_PRIMARY:
                     session.key("d")
@@ -919,6 +946,85 @@ class Runner:
                                 "key": "Escape",
                                 "restored": "Workspace Work log",
                                 "frame": diag_back,
+                            },
+                        }
+                    )
+                if findings_key is not None and (cols, rows) in SIZES_PRIMARY:
+                    fkey = decode_key(findings_key)
+                    session.key(fkey)
+                    session.wait(
+                        ["Findings", "Selected impact", "Impact"],
+                        absent=["Agenturm command center"],
+                        label=f"work-log {cols}x{rows} findings route",
+                    )
+                    session.settle()
+                    findings = self._save_frame(
+                        session, "work-log", "work-log-findings", cols, rows
+                    )
+                    # Move from the failure impact to the retained diagnostic impact.
+                    session.key("\x1b[B")
+                    session.wait(
+                        ["unsupported_opencode_message"],
+                        label=f"work-log {cols}x{rows} findings warning",
+                    )
+                    session.settle()
+                    warning = self._save_frame(
+                        session, "work-log", "work-log-findings-warning", cols, rows
+                    )
+                    session.key("\r")
+                    session.wait(
+                        ["Occurrences", "unsupported_opencode_message"],
+                        label=f"work-log {cols}x{rows} findings occurrences",
+                    )
+                    session.settle()
+                    occurrences = self._save_frame(
+                        session, "work-log", "work-log-findings-occurrences", cols, rows
+                    )
+                    session.key("\x1b")
+                    session.wait(
+                        ["Selected impact"],
+                        absent=["Occurrences"],
+                        label=f"work-log {cols}x{rows} findings back",
+                    )
+                    session.settle()
+                    findings_back = self._save_frame(
+                        session, "work-log", "work-log-findings-back", cols, rows
+                    )
+                    session.key("\x1b")
+                    session.wait(
+                        ["Agenturm command center"],
+                        label=f"work-log {cols}x{rows} findings roster back",
+                    )
+                    session.settle()
+                    roster_back = self._save_frame(
+                        session, "work-log", "work-log-findings-roster-back", cols, rows
+                    )
+                    actions.append(
+                        {
+                            "name": "findings-diagnostic-route",
+                            "key": display_key(findings_key),
+                            "from": "Workspace Work log",
+                            "destination": {
+                                "screen": "Findings",
+                                "retained_diagnostic": "unsupported_opencode_message",
+                                "severity": "warning",
+                            },
+                            "frame": findings,
+                            "warning_selected": warning,
+                            "occurrences": {
+                                "key": "Enter",
+                                "frame": occurrences,
+                                "title": "Occurrences · unsupported_opencode_message",
+                            },
+                            "back": {
+                                "key": "Escape",
+                                "restored": "Findings",
+                                "frame": findings_back,
+                            },
+                            "roster_back": {
+                                "key": "Escape",
+                                "restored": "Classic Agents roster (global destination)",
+                                "frame": roster_back,
                             },
                         }
                     )
@@ -960,6 +1066,213 @@ def select_sizes(names: list[str]) -> list[tuple[int, int]]:
     return out
 
 
+def _normalize_age_text(text: str) -> str:
+    """Normalize only relative-age tokens for diagnosing time-boundary drift."""
+    return re.sub(r"\b(?:<1m|\d+[smhd]) ago\b", "<age>", text)
+
+
+def _wait_safe_clock_window(base_sec: float, *, margin: float = 3.4, lead: float = 0.15):
+    """Wait until just after a classic-age rollover boundary.
+
+    The 22 staggered fixture timestamps roll the relative minute label at wall
+    seconds congruent to (base_sec + 2) mod 5. Capturing in a fresh 5-second
+    window keeps baseline and candidate pixels/text byte-comparable.
+    """
+    residue = (int(base_sec) + 2) % 5
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        now = time.time()
+        cur = int(now)
+        next_boundary = cur + ((residue - cur) % 5)
+        if next_boundary <= now:
+            next_boundary += 5
+        previous_boundary = next_boundary - 5
+        if (now - previous_boundary) >= lead and (next_boundary - now) >= margin:
+            return
+        time.sleep(max(0.0, (next_boundary + lead) - now))
+    raise TimeoutError("could not find an age-stable classic capture window")
+
+
+def _save_png_text(session: VteSession, directory: Path, label: str, cols: int, rows: int):
+    out = directory / f"{label}-{cols}x{rows}"
+    return session.save(out)
+
+
+def capture_classic_pair(
+    *,
+    arm: str,
+    baseline_bin_dir: Path,
+    candidate_bin_dir: Path,
+    fixtures_module,
+    fixture_path: Path,
+    review_root: Path,
+    sizes: list[tuple[int, int]],
+    now: datetime | None,
+):
+    """Capture baseline and candidate Classic frames in the same age window."""
+    baseline_bin_dir = baseline_bin_dir.resolve()
+    candidate_bin_dir = candidate_bin_dir.resolve()
+    anchor = now or datetime.now(UTC)
+    fixture_root = Path(
+        os.environ.get("UX32_FIXTURE_ROOT", "/tmp/opencode/ux32-review-fixtures")
+    )
+    source_root = fixture_root / "classic"
+    if source_root.exists():
+        shutil.rmtree(source_root)
+    source_root.mkdir(parents=True)
+    f, meta = fixtures_module.build_classic(source_root, baseline_bin_dir, now=anchor)
+
+    base = anchor - timedelta(minutes=30)
+    if base.astimezone().date() != anchor.astimezone().date():
+        base = anchor - timedelta(seconds=30)
+    base_sec = base.timestamp()
+
+    candidate_dir = review_root / f"{arm}-classic-pair-candidate"
+    baseline_dir = review_root / f"{arm}-classic-pair-baseline"
+    for directory in (candidate_dir, baseline_dir):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True)
+
+    canary = getattr(fixtures_module, "CANARY", "fixture-payload-not-for-display")
+    pair = {
+        "role": "H",
+        "comparison": "classic_candidate_vs_baseline_matched_clock",
+        "kind": "automated_offscreen_vte_pair_capture",
+        "is_human_result": False,
+        "created_at": datetime.now(UTC).isoformat(),
+        "anchor_now": anchor.isoformat(),
+        "baseline_binary": {
+            "path": str(baseline_bin_dir / "agenturm"),
+            "sha256": sha256_file(baseline_bin_dir / "agenturm"),
+        },
+        "candidate_binary": {
+            "path": str(candidate_bin_dir / "agenturm"),
+            "sha256": sha256_file(candidate_bin_dir / "agenturm"),
+        },
+        "fixture_module": {
+            "path": str(fixture_path),
+            "sha256": sha256_file(fixture_path),
+        },
+        "expected_counts": meta["expected"],
+        "sizes": {},
+    }
+
+    for cols, rows in sizes:
+        attempts = []
+        size_result = None
+        for attempt in range(1, 5):
+            _wait_safe_clock_window(base_sec)
+            base_sess = VteSession(
+                baseline_bin_dir / "agenturm", source_root, f.db, cols, rows
+            )
+            # Both binaries read the same synthetic fixture path so stored
+            # project paths and workspace-ledger task bindings stay identical.
+            cand_sess = VteSession(
+                candidate_bin_dir / "agenturm",
+                source_root,
+                f.db,
+                cols,
+                rows,
+            )
+            base_sess.private_sentinels = [canary]
+            cand_sess.private_sentinels = [canary]
+            try:
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(
+                        ["command center", meta["live"]["title"], "State"],
+                        label=f"classic pair {label} {cols}x{rows} roster",
+                    )
+                    sess.settle(quiet=0.18)
+                frames = {}
+
+                def snap(frame_name: str):
+                    b = _save_png_text(base_sess, baseline_dir, frame_name, cols, rows)
+                    c = _save_png_text(cand_sess, candidate_dir, frame_name, cols, rows)
+                    b_text = Path(b["text"]).read_text()
+                    c_text = Path(c["text"]).read_text()
+                    same_png = b["png_sha256"] == c["png_sha256"]
+                    same_text = b["text_sha256"] == c["text_sha256"]
+                    same_normalized = _normalize_age_text(b_text) == _normalize_age_text(
+                        c_text
+                    )
+                    frames[frame_name] = {
+                        "baseline": b,
+                        "candidate": c,
+                        "png_equal": same_png,
+                        "text_equal": same_text,
+                        "normalized_age_text_equal": same_normalized,
+                    }
+                    return same_png and same_text, same_normalized
+
+                all_raw, all_norm = snap("classic-all")
+                for sess in (base_sess, cand_sess):
+                    sess.key("E")
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(
+                        ["[E Failed/interrupted runs"],
+                        label=f"classic pair {label} {cols}x{rows} E active",
+                    )
+                    sess.settle(quiet=0.18)
+                e_raw, e_norm = snap("classic")
+                for sess in (base_sess, cand_sess):
+                    sess.key("E")
+                for label, sess in (("baseline", base_sess), ("candidate", cand_sess)):
+                    sess.wait(
+                        ["command center", meta["live"]["title"], "State"],
+                        absent=["[E Failed/interrupted runs"],
+                        label=f"classic pair {label} {cols}x{rows} E cleared",
+                    )
+                    sess.settle(quiet=0.18)
+                cleared_raw, cleared_norm = snap("classic-cleared")
+                attempt_result = {
+                    "attempt": attempt,
+                    "frames": frames,
+                    "raw_equal": all_raw and e_raw and cleared_raw,
+                    "normalized_text_equal": all_norm and e_norm and cleared_norm,
+                }
+                attempts.append(attempt_result)
+                if attempt_result["raw_equal"]:
+                    size_result = {
+                        "size": f"{cols}x{rows}",
+                        "attempts": attempts,
+                        "identical": True,
+                        "frames": frames,
+                    }
+                    break
+                if not attempt_result["normalized_text_equal"]:
+                    size_result = {
+                        "size": f"{cols}x{rows}",
+                        "attempts": attempts,
+                        "identical": False,
+                        "reason": "non_time_text_or_render_mismatch",
+                        "frames": frames,
+                    }
+                    break
+                # Only relative-age drift occurred; retry in a fresh clock window.
+                size_result = {
+                    "size": f"{cols}x{rows}",
+                    "attempts": attempts,
+                    "identical": False,
+                    "reason": "relative_age_clock_boundary",
+                    "frames": frames,
+                }
+            finally:
+                base_sess.close()
+                cand_sess.close()
+        pair["sizes"][f"{cols}x{rows}"] = size_result
+        if size_result is None:
+            raise RuntimeError(f"classic pair capture failed at {cols}x{rows}")
+    pair["all_identical"] = all(
+        item is not None and item.get("identical", False)
+        for item in pair["sizes"].values()
+    )
+    out = review_root / f"{arm}-classic-pair.json"
+    out.write_text(json.dumps(pair, indent=2, default=str))
+    print(f"[ux32-review] wrote {out} all_identical={pair['all_identical']}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", default="baseline")
@@ -991,6 +1304,17 @@ def main() -> int:
         help="primary action key in Work log (e.g. Enter)",
     )
     parser.add_argument(
+        "--worklog-findings-key",
+        default=None,
+        help="Findings navigation key from Work log (e.g. 7) to capture retained diagnostics",
+    )
+    parser.add_argument(
+        "--pair-baseline-bin-dir",
+        type=Path,
+        default=None,
+        help="capture Classic baseline+candidate pair in the same age-stable window",
+    )
+    parser.add_argument(
         "--no-save",
         action="store_true",
         help="run without writing frames (unused; kept for explicit safety)",
@@ -1006,6 +1330,19 @@ def main() -> int:
         now = now.replace(tzinfo=UTC)
     sizes = select_sizes(args.sizes)
     args.review_root.mkdir(parents=True, exist_ok=True)
+    if args.pair_baseline_bin_dir is not None:
+        if args.scenarios != ["classic"]:
+            parser.error("--pair-baseline-bin-dir requires --scenarios classic")
+        return capture_classic_pair(
+            arm=args.arm,
+            baseline_bin_dir=args.pair_baseline_bin_dir,
+            candidate_bin_dir=args.bin_dir,
+            fixtures_module=fixtures_module,
+            fixture_path=fixture_path,
+            review_root=args.review_root,
+            sizes=sizes,
+            now=now,
+        )
     runner = Runner(
         arm=args.arm,
         bin_dir=args.bin_dir,
@@ -1020,7 +1357,9 @@ def main() -> int:
             sizes, args.failure_action_key
         ),
         "classic": lambda: runner.capture_classic(sizes),
-        "work-log": lambda: runner.capture_work_log(sizes, args.worklog_inspect_key),
+        "work-log": lambda: runner.capture_work_log(
+            sizes, args.worklog_inspect_key, args.worklog_findings_key
+        ),
     }
     for scenario in args.scenarios:
         print(f"[ux32-review] capturing {args.arm} scenario {scenario} ...", flush=True)
