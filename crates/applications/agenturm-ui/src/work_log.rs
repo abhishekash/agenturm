@@ -196,7 +196,14 @@ impl WorkLogFilter {
         match self {
             Self::All => true,
             Self::Changes => entry.action.is_change(),
-            Self::Commands => entry.action == WorkLogAction::Command,
+            Self::Commands => {
+                entry.action == WorkLogAction::Command
+                    || (entry.action == WorkLogAction::Check
+                        && entry
+                            .operation
+                            .as_deref()
+                            .is_some_and(|operation| !operation.trim().is_empty()))
+            }
             Self::Failures => entry.result.is_error(),
             Self::Requests => matches!(
                 entry.action,
@@ -375,6 +382,17 @@ impl PartialEq for WorkLogEntryId {
 
 impl Eq for WorkLogEntryId {}
 
+/// A contiguous run of indistinguishable confirmed successes that share one
+/// exact source/session/worker/turn scope and no intervening boundary.
+/// Individual records are preserved exactly for expansion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkLogGroup {
+    pub count: usize,
+    pub first_observed_at_unix_ns: u64,
+    pub last_observed_at_unix_ns: u64,
+    pub records: Vec<WorkLogEntry>,
+}
+
 /// One chronological developer-facing entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkLogEntry {
@@ -385,6 +403,15 @@ pub struct WorkLogEntry {
     pub result: WorkLogResult,
     /// Developer-facing action text, e.g. `Read src/main.rs`.
     pub label: String,
+    /// Permitted bounded operation name derived from typed evidence, e.g.
+    /// `pytest`, `cargo build` or `edit`. `None` falls back to generic labels.
+    pub operation: Option<String>,
+    /// Harness-reported file count for a reported file change. Never proof of
+    /// a persisted write.
+    pub reported_files: Option<u32>,
+    /// Present only on a collapsed group row; `records` holds the exact
+    /// individual entries in chronological order.
+    pub group: Option<WorkLogGroup>,
     /// Typed metadata behind the label. `None` renders as "not captured".
     pub target: Option<String>,
     pub command: Option<String>,
@@ -403,6 +430,33 @@ pub struct WorkLogEntry {
 }
 
 impl WorkLogEntry {
+    pub fn is_grouped(&self) -> bool {
+        self.group.as_ref().is_some_and(|group| group.count > 1)
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.group.as_ref().map_or(1, |group| group.count)
+    }
+
+    /// First/last clock label for a grouped row; ordinary rows show one time.
+    pub fn time_label(&self) -> String {
+        match &self.group {
+            Some(group) if group.count > 1 => format!(
+                "{}–{}",
+                clock_label(group.first_observed_at_unix_ns),
+                clock_label(group.last_observed_at_unix_ns)
+            ),
+            _ => clock_label(self.observed_at_unix_ns),
+        }
+    }
+
+    /// Exact individual records behind a group row, in chronological order.
+    pub fn group_records(&self) -> &[WorkLogEntry] {
+        self.group
+            .as_ref()
+            .map_or(&[], |group| group.records.as_slice())
+    }
+
     /// Text matched by the `/` page filter: target, command, file, tool,
     /// actor and result, never technical references.
     pub fn filter_text(&self) -> String {
@@ -415,6 +469,7 @@ impl WorkLogEntry {
         // a local filter must never become an oracle for hidden arguments.
         parts.extend(
             [
+                self.operation.as_deref(),
                 self.target.as_deref(),
                 self.mcp_server.as_deref(),
                 self.mcp_tool.as_deref(),
@@ -425,6 +480,21 @@ impl WorkLogEntry {
             .flatten()
             .map(str::to_owned),
         );
+        if let Some(group) = &self.group {
+            parts.extend(
+                group
+                    .records
+                    .iter()
+                    .flat_map(|record| {
+                        [
+                            record.operation.clone(),
+                            Some(record.action_label()),
+                            Some(clock_label(record.observed_at_unix_ns)),
+                        ]
+                    })
+                    .flatten(),
+            );
+        }
         parts.join(" ")
     }
 
@@ -438,18 +508,40 @@ impl WorkLogEntry {
     /// Typed action label shared by the table cell, state summary and detail
     /// model so every surface names the same action.
     pub fn action_label(&self) -> String {
+        if let Some(group) = &self.group
+            && group.count > 1
+        {
+            let base = group.records.first().map_or_else(
+                || self.single_action_label(),
+                WorkLogEntry::single_action_label,
+            );
+            return format!("{}× {base}", group.count);
+        }
+        self.single_action_label()
+    }
+
+    fn single_action_label(&self) -> String {
         match self.action {
             WorkLogAction::UserRequest => "User request".into(),
-            WorkLogAction::Command => "Shell command".into(),
-            WorkLogAction::FileOperation => "File operation".into(),
-            WorkLogAction::FileEdit => self.edit_counts.map_or_else(
-                || self.label.clone(),
-                |counts| format!("Edit · {}", counts.summary()),
-            ),
-            WorkLogAction::Check => self
-                .check_category
-                .as_ref()
-                .map_or_else(|| "Check".into(), |category| format!("Check · {category}")),
+            WorkLogAction::Command => self
+                .operation
+                .clone()
+                .unwrap_or_else(|| "Shell command".into()),
+            WorkLogAction::FileOperation => self
+                .operation
+                .clone()
+                .unwrap_or_else(|| "File operation".into()),
+            WorkLogAction::FileEdit => self.operation.clone().unwrap_or_else(|| {
+                self.edit_counts.map_or_else(
+                    || self.label.clone(),
+                    |counts| format!("Edit · {}", counts.summary()),
+                )
+            }),
+            WorkLogAction::Check => self.operation.clone().unwrap_or_else(|| {
+                self.check_category
+                    .as_ref()
+                    .map_or_else(|| "Check".into(), |category| format!("Check · {category}"))
+            }),
             _ => self.label.clone(),
         }
     }
@@ -562,6 +654,37 @@ impl WorkLogEntry {
     /// Table cells (time/action/result) are not repeated.
     pub fn detail_fields(&self) -> Vec<WorkLogDetailField> {
         let mut fields = Vec::new();
+        if let Some(group) = &self.group
+            && group.count > 1
+        {
+            fields.push(WorkLogDetailField {
+                label: "First",
+                value: clock_label(group.first_observed_at_unix_ns),
+            });
+            fields.push(WorkLogDetailField {
+                label: "Last",
+                value: clock_label(group.last_observed_at_unix_ns),
+            });
+            if self.action == WorkLogAction::FileEdit {
+                fields.push(WorkLogDetailField {
+                    label: "Verification",
+                    value: "Harness-reported counts · disk contents not checked".into(),
+                });
+            }
+            for (index, record) in group.records.iter().enumerate() {
+                fields.push(WorkLogDetailField {
+                    label: "Record",
+                    value: format!(
+                        "{} · {} · {} · {}",
+                        index + 1,
+                        clock_label(record.observed_at_unix_ns),
+                        record.action_label(),
+                        record.result.label()
+                    ),
+                });
+            }
+            return fields;
+        }
         if let Some(target) = self.target_field() {
             fields.push(target);
         }
@@ -605,7 +728,7 @@ impl WorkLogEntry {
     pub fn copy_text(&self, show_references: bool) -> String {
         let mut lines = vec![format!(
             "{} {} · {} · {}",
-            clock_label(self.observed_at_unix_ns),
+            self.time_label(),
             self.actor.label(),
             self.label,
             self.result.label()
@@ -630,6 +753,19 @@ impl WorkLogEntry {
 
     /// Technical source/event/revision/operation references (`#`).
     pub fn reference_lines(&self) -> Vec<String> {
+        if let Some(group) = &self.group
+            && group.count > 1
+        {
+            return group
+                .records
+                .iter()
+                .flat_map(WorkLogEntry::single_reference_lines)
+                .collect();
+        }
+        self.single_reference_lines()
+    }
+
+    fn single_reference_lines(&self) -> Vec<String> {
         let mut lines = vec![
             format!("Source  {}", self.id.source_id),
             format!("Session  {}", self.id.session_id),
@@ -766,9 +902,13 @@ impl WorkLogPage {
     pub fn state_summary(&self) -> Option<WorkLogStateSummary> {
         let entry = self.latest_action()?;
         let mixed = self.has_mixed_scopes();
+        let time = entry.group.as_ref().map_or_else(
+            || clock_label(entry.observed_at_unix_ns),
+            |group| clock_label(group.last_observed_at_unix_ns),
+        );
         Some(WorkLogStateSummary {
             entry_id: entry.id.clone(),
-            time: clock_label(entry.observed_at_unix_ns),
+            time,
             actor: mixed.then(|| entry.actor.label().to_owned()),
             action: entry.action_label(),
             result: entry.result,
@@ -845,6 +985,9 @@ mod tests {
             action,
             result,
             label: "Edit src/main.rs".into(),
+            operation: None,
+            reported_files: None,
+            group: None,
             target: Some("src/main.rs".into()),
             command: None,
             directory: None,
@@ -862,6 +1005,41 @@ mod tests {
             result_reason: None,
             detail: None,
         }
+    }
+
+    fn check_entry(observed_at_unix_ns: u64, event: &str, operation_id: &str) -> WorkLogEntry {
+        let mut check = entry(WorkLogAction::Check, WorkLogResult::Passed);
+        check.label = "pytest · passed".into();
+        check.operation = Some("pytest".into());
+        check.check_category = Some("test".into());
+        check.target = Some("test".into());
+        check.edit_counts = None;
+        check.observed_at_unix_ns = observed_at_unix_ns;
+        check.id.operation_id = Some(operation_id.into());
+        check.id.invocation.observed_at_unix_ns = observed_at_unix_ns;
+        check.id.invocation.event_id = event.into();
+        check
+    }
+
+    fn group_records(records: Vec<WorkLogEntry>) -> WorkLogEntry {
+        let count = records.len();
+        let first = records.first().expect("group has records").clone();
+        let first_time = first.observed_at_unix_ns;
+        let last_time = records
+            .last()
+            .map_or(first_time, |record| record.observed_at_unix_ns);
+        let mut grouped = first;
+        grouped.label = format!("{count}× {}", grouped.label);
+        grouped.duration_ns = None;
+        grouped.exit_code = None;
+        grouped.detail = None;
+        grouped.group = Some(WorkLogGroup {
+            count,
+            first_observed_at_unix_ns: first_time,
+            last_observed_at_unix_ns: last_time,
+            records,
+        });
+        grouped
     }
 
     #[test]
@@ -892,6 +1070,12 @@ mod tests {
         let passed = entry(WorkLogAction::Check, WorkLogResult::Passed);
         assert!(!WorkLogFilter::Changes.matches(&passed));
         assert!(!WorkLogFilter::Failures.matches(&passed));
+        assert!(!WorkLogFilter::Commands.matches(&passed));
+        // A permitted command operation behind a shell check stays reachable
+        // through the Commands filter; an old generic check stays a check.
+        let mut command_check = passed.clone();
+        command_check.operation = Some("pytest".into());
+        assert!(WorkLogFilter::Commands.matches(&command_check));
 
         let file_op = entry(WorkLogAction::FileOperation, WorkLogResult::Succeeded);
         assert!(!WorkLogFilter::Changes.matches(&file_op));
@@ -1628,5 +1812,245 @@ mod tests {
         let selected = model.selected_evidence().unwrap();
         assert_eq!(selected.work_log[1].id.invocation.event_id, "event-1");
         let _ = ReadSnapshot::default();
+    }
+
+    #[test]
+    fn repeated_success_group_displays_count_time_range_and_expands_exact_records() {
+        let group = group_records(vec![
+            check_entry(1_000_000_000, "event-check-1", "call-1"),
+            check_entry(2_000_000_000, "event-check-2", "call-2"),
+            check_entry(3_000_000_000, "event-check-3", "call-3"),
+        ]);
+        assert!(group.is_grouped());
+        assert_eq!(group.group_count(), 3);
+        assert_eq!(group.action, WorkLogAction::Check);
+        assert_eq!(group.result, WorkLogResult::Passed);
+        assert_eq!(group.label, "3× pytest · passed");
+        assert_eq!(group.action_label(), "3× pytest");
+        assert_eq!(group.time_label(), "00:00:01–00:00:03");
+        assert_eq!(
+            group
+                .group_records()
+                .iter()
+                .map(|record| record.id.invocation.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["event-check-1", "event-check-2", "event-check-3"]
+        );
+        assert_eq!(
+            group
+                .group_records()
+                .iter()
+                .map(|record| record.observed_at_unix_ns)
+                .collect::<Vec<_>>(),
+            [1_000_000_000, 2_000_000_000, 3_000_000_000]
+        );
+        let fields = group.detail_fields();
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.label == "First" && field.value == "00:00:01")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.label == "Last" && field.value == "00:00:03")
+        );
+        let records: Vec<_> = fields
+            .iter()
+            .filter(|field| field.label == "Record")
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(
+            records,
+            [
+                "1 · 00:00:01 · pytest · Passed",
+                "2 · 00:00:02 · pytest · Passed",
+                "3 · 00:00:03 · pytest · Passed",
+            ]
+        );
+        let copied = group.copy_text(false);
+        assert!(copied.contains("3× pytest · passed"));
+        assert!(copied.contains("00:00:01–00:00:03"));
+        assert!(!copied.contains("event-check-1"));
+        let copied_refs = group.copy_text(true);
+        for event in ["event-check-1", "event-check-2", "event-check-3"] {
+            assert!(
+                copied_refs.contains(&format!("Invocation  {event} · revision 0")),
+                "missing ref {event}: {copied_refs}"
+            );
+        }
+        let references = group.reference_lines();
+        for event in ["event-check-1", "event-check-2", "event-check-3"] {
+            assert!(
+                references
+                    .iter()
+                    .any(|line| line == &format!("Invocation  {event} · revision 0")),
+                "{references:?}"
+            );
+        }
+        assert!(group.filter_text().contains("pytest"));
+        assert!(group.filter_text().contains("00:00:03"));
+        let page = WorkLogPage {
+            agent: WorkAgent::new("harness.codex", "session-a"),
+            entries: vec![group.clone()],
+            older: None,
+            newer: None,
+            coverage: WorkLogCoverage::default(),
+        };
+        let summary = page.state_summary().expect("group summary");
+        assert_eq!(summary.time, "00:00:03");
+        assert_eq!(summary.action, "3× pytest");
+        assert_eq!(summary.result, WorkLogResult::Passed);
+        assert_eq!(
+            page.latest_entry().map(|entry| entry.id.clone()),
+            Some(group.id.clone())
+        );
+
+        // The rendered row carries count and first/last time; its detail
+        // expands to the exact individual records.
+        use crate::evidence_view::{EvidenceRow, EvidenceSpec};
+        use ratatui::{Terminal, backend::TestBackend};
+        let spec = EvidenceSpec {
+            title: "Work log",
+            inspector: "Selected operation",
+            columns: &[("Time", 4), ("Action", 5), ("Result", 2)],
+            empty: "No recorded actions on this page · diagnostics in Findings (7).",
+        };
+        let mut table = spec.table(vec![EvidenceRow {
+            cells: vec![
+                group.time_label(),
+                group.action_label(),
+                group.result.label().into(),
+            ],
+            details: fields
+                .iter()
+                .map(|field| agenturm_kernel::MetricRow {
+                    label: field.label.into(),
+                    value: field.value.clone(),
+                })
+                .collect(),
+        }]);
+        table.work_log = vec![group.clone()];
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| table.draw_with_inspector(frame, frame.area(), 0, true))
+                .unwrap();
+            let text = terminal.backend().to_string();
+            assert!(text.contains("3× pytest"), "{width}×{height}: {text}");
+            assert!(
+                text.contains("00:00:01–00:00:03"),
+                "{width}×{height}: {text}"
+            );
+            assert!(
+                text.contains("Record") && text.contains("pytest"),
+                "{width}×{height}: {text}"
+            );
+            assert!(!text.contains("Check · test"), "{width}×{height}: {text}");
+            assert!(!text.contains("event-check-1"), "{width}×{height}: {text}");
+        }
+    }
+
+    #[test]
+    fn grouped_selection_expands_and_back_restores_filter_worker_scope_and_row() {
+        use agenturm_kernel::{ExtensionId, PaneModel, Snapshot};
+        use std::collections::BTreeMap;
+        let id = ExtensionId::parse("app.session-activity").unwrap();
+        let snapshot = Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                PaneModel {
+                    title: "Work log".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            ..Snapshot::default()
+        };
+        let group = group_records(vec![
+            check_entry(1_000_000_000, "event-check-1", "call-1"),
+            check_entry(2_000_000_000, "event-check-2", "call-2"),
+            check_entry(3_000_000_000, "event-check-3", "call-3"),
+        ]);
+        let mut failed = entry(WorkLogAction::Command, WorkLogResult::Failed);
+        failed.label = "Shell command".into();
+        failed.observed_at_unix_ns = 4_000_000_000;
+        failed.id.invocation.observed_at_unix_ns = 4_000_000_000;
+        failed.id.invocation.event_id = "event-fail".into();
+        failed.id.operation_id = Some("call-fail".into());
+        failed.actor = WorkActor::Worker {
+            display_name: "worker-b".into(),
+        };
+        failed.id.worker_id = Some("worker-b".into());
+        let mut user = entry(WorkLogAction::UserRequest, WorkLogResult::Recorded);
+        user.label = "User request".into();
+        user.observed_at_unix_ns = 5_000_000_000;
+        user.id.invocation.observed_at_unix_ns = 5_000_000_000;
+        user.id.invocation.event_id = "event-user".into();
+        user.id.operation_id = None;
+        let table = detail_table(vec![group.clone(), failed.clone(), user.clone()]);
+        let mut model = crate::UiModel::from_snapshot(snapshot);
+        model.evidence.insert(id, table);
+        model.set_viewport(120, 32);
+        let selected_id = |model: &crate::UiModel| {
+            model
+                .selected_evidence()
+                .and_then(|table| {
+                    table
+                        .work_log
+                        .get(model.evidence_actual_row()?)
+                        .map(|entry| entry.id.clone())
+                })
+                .expect("selected entry")
+        };
+        assert_eq!(selected_id(&model), group.id);
+
+        // f cycles filters while the grouped row keeps its identity.
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Changes));
+        assert_eq!(model.evidence_visible(), Some(&[][..]));
+        assert_eq!(model.cycle_work_log_filter(), Some(WorkLogFilter::Commands));
+        assert_eq!(model.evidence_visible(), Some(&[0, 1][..]));
+        assert_eq!(selected_id(&model), group.id);
+
+        // # references expose every exact grouped invocation without
+        // changing filter, selected row or worker scope.
+        assert!(model.evidence_key(crossterm::event::KeyCode::Char('#')));
+        assert!(model.selected_evidence().unwrap().show_references);
+        let references = model.selected_evidence_references();
+        for event in ["event-check-1", "event-check-2", "event-check-3"] {
+            assert!(
+                references.iter().any(|row| row.value.contains(event)),
+                "missing grouped ref {event}: {references:?}"
+            );
+        }
+        assert!(model.evidence_key(crossterm::event::KeyCode::Char('#')));
+        assert!(!model.selected_evidence().unwrap().show_references);
+
+        // Enter expands the selected group; Esc returns to the same filter,
+        // selected identity and row position.
+        model.scroll = 0;
+        assert!(model.evidence_key(crossterm::event::KeyCode::Enter));
+        assert!(model.evidence_inspection.is_some());
+        assert!(model.evidence_key(crossterm::event::KeyCode::Esc));
+        assert!(model.evidence_inspection.is_none());
+        assert_eq!(model.evidence_visible(), Some(&[0, 1][..]));
+        assert_eq!(model.scroll, 0);
+        assert_eq!(selected_id(&model), group.id);
+
+        // Esc on the list clears the filter and restores the same group row.
+        assert!(model.evidence_key(crossterm::event::KeyCode::Esc));
+        assert_eq!(model.evidence_visible(), None);
+        assert_eq!(model.scroll, 0);
+        assert_eq!(selected_id(&model), group.id);
+
+        // W includes the grouped worker scope exactly once and filters rows.
+        let status = model.cycle_work_log_worker().expect("worker status");
+        assert!(status.contains("main agent only"), "{status}");
+        assert_eq!(model.evidence_visible(), Some(&[0, 2][..]));
+        let status = model.cycle_work_log_worker().expect("worker status");
+        assert!(status.contains("one worker"), "{status}");
+        assert_eq!(model.evidence_visible(), Some(&[1][..]));
+        let status = model.cycle_work_log_worker().expect("worker status");
+        assert!(status.contains("all workers"), "{status}");
+        assert_eq!(model.evidence_visible(), None);
     }
 }

@@ -88,7 +88,7 @@ pub use workbench::{
 
 pub use work_log::{
     WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
-    WorkLogEntryId, WorkLogFilter, WorkLogPage, WorkLogResult,
+    WorkLogEntryId, WorkLogFilter, WorkLogGroup, WorkLogPage, WorkLogResult,
 };
 
 /// Shared human provider/runtime label: configured display names first, then

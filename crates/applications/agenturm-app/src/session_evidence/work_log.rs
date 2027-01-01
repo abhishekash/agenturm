@@ -17,11 +17,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agenturm_kernel::operation_lifecycle::{OperationKey, reduce_operations};
 use agenturm_kernel::work_summary::{ChangeEvidence, FactRef};
-use agenturm_kernel::{MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot};
+use agenturm_kernel::{
+    MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot,
+    is_valid_tool_operation,
+};
 use agenturm_ui::work_log::provider_label;
 use agenturm_ui::{
     EvidenceRow, EvidenceSpec, EvidenceTable, WorkActor, WorkAgent, WorkEditCounts, WorkLogAction,
-    WorkLogCoverage, WorkLogEntry, WorkLogEntryId, WorkLogPage, WorkLogResult,
+    WorkLogCoverage, WorkLogEntry, WorkLogEntryId, WorkLogGroup, WorkLogPage, WorkLogResult,
 };
 
 use super::{metric, observation_order};
@@ -41,14 +44,14 @@ const EMPTY_ACTIONS_OLDER: &str = "No recorded actions on this page · coverage 
 pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
-    columns: &[("Time", 2), ("Actor", 2), ("Action", 5), ("Result", 2)],
+    columns: &[("Time", 4), ("Actor", 2), ("Action", 5), ("Result", 2)],
     empty: EMPTY_ACTIONS,
 };
 
 pub(super) const WORK_LOG_SINGLE: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
-    columns: &[("Time", 2), ("Action", 6), ("Result", 2)],
+    columns: &[("Time", 4), ("Action", 5), ("Result", 2)],
     empty: EMPTY_ACTIONS,
 };
 
@@ -400,6 +403,8 @@ fn project(
             ))
     });
 
+    let entries = group_adjacent_confirmed_successes(entries, &rows);
+
     let mut known_workers: Vec<Option<String>> = Vec::new();
     for entry in &entries {
         if !known_workers.contains(&entry.id.worker_id) {
@@ -427,6 +432,160 @@ fn position(row: &Observation, snapshot_id: ReadSnapshot) -> ObservationPosition
         revision: row.revision,
         snapshot_id,
     }
+}
+
+fn entry_end_time(entry: &WorkLogEntry) -> u64 {
+    entry
+        .id
+        .result
+        .as_ref()
+        .map_or(entry.observed_at_unix_ns, |result| {
+            entry.observed_at_unix_ns.max(result.observed_at_unix_ns)
+        })
+}
+
+fn groupable_success(entry: &WorkLogEntry) -> bool {
+    let confirmed = match entry.result {
+        WorkLogResult::Succeeded | WorkLogResult::Passed | WorkLogResult::Completed => true,
+        WorkLogResult::Recorded => entry.action == WorkLogAction::FileEdit,
+        _ => false,
+    };
+    let proven_scope = !entry.id.source_id.is_empty()
+        && !entry.id.session_id.is_empty()
+        && entry
+            .id
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| !turn.is_empty());
+    confirmed
+        && proven_scope
+        && matches!(
+            entry.action,
+            WorkLogAction::Command
+                | WorkLogAction::Check
+                | WorkLogAction::FileEdit
+                | WorkLogAction::FileOperation
+        )
+}
+
+/// Two adjacent records are indistinguishable only when every visible typed
+/// field agrees and the exact source/session/worker/turn scope is identical.
+fn same_group_scope(left: &WorkLogEntry, right: &WorkLogEntry) -> bool {
+    left.id.source_id == right.id.source_id
+        && left.id.session_id == right.id.session_id
+        && left.id.worker_id == right.id.worker_id
+        && left.id.turn_id == right.id.turn_id
+        && left.action == right.action
+        && left.result == right.result
+        && left.label == right.label
+        && left.operation == right.operation
+        && left.target == right.target
+        && left.command == right.command
+        && left.directory == right.directory
+        && left.mcp_server == right.mcp_server
+        && left.mcp_tool == right.mcp_tool
+        && left.check_category == right.check_category
+        && left.edit_counts == right.edit_counts
+        && left.reported_files == right.reported_files
+        && left.result_reason == right.result_reason
+        && left.detail.is_some() == right.detail.is_some()
+}
+
+/// Explicit evidence gap/request/lifecycle boundaries break adjacency even
+/// when no work-log row is produced for the intervening observation. Routine
+/// collection diagnostics do not break a repeated-success run.
+fn evidence_gap_boundary(row: &Observation) -> bool {
+    matches!(
+        row.kind,
+        ObservationKind::SessionStarted
+            | ObservationKind::SessionEnded
+            | ObservationKind::NativeRequest(_)
+    ) || matches!(&row.kind, ObservationKind::Message { role } if role == "user")
+        || matches!(
+            &row.kind,
+            ObservationKind::Lifecycle { state, .. } if !state.eq_ignore_ascii_case("running")
+        )
+        || matches!(
+            diagnostic_policy(&row.kind),
+            Some(DiagnosticPolicy::MaterialLoss | DiagnosticPolicy::ReportedFailure)
+        )
+}
+
+fn has_evidence_boundary(rows: &[&Observation], after: u64, before: u64) -> bool {
+    rows.iter().any(|row| {
+        let observed = row.observed_at_unix_ns;
+        observed >= after && observed <= before && evidence_gap_boundary(row)
+    })
+}
+
+fn make_group_entry(members: Vec<WorkLogEntry>) -> WorkLogEntry {
+    let count = members.len();
+    let first_time = members.first().map_or(0, |entry| entry.observed_at_unix_ns);
+    let last_time = members
+        .last()
+        .map_or(first_time, |entry| entry.observed_at_unix_ns);
+    let base_label = members
+        .first()
+        .map_or_else(String::new, |entry| entry.label.clone());
+    let mut grouped = members.first().cloned().expect("group has members");
+    grouped.label = format!("{count}× {base_label}");
+    grouped.group = Some(WorkLogGroup {
+        count,
+        first_observed_at_unix_ns: first_time,
+        last_observed_at_unix_ns: last_time,
+        records: members,
+    });
+    // A group is not one operation occurrence: no single detail selector,
+    // duration or exit code is invented for the collapsed row.
+    grouped.detail = None;
+    grouped.duration_ns = None;
+    grouped.exit_code = None;
+    grouped
+}
+
+fn flush_group(members: &mut Vec<WorkLogEntry>, output: &mut Vec<WorkLogEntry>) {
+    match members.len() {
+        0 => {}
+        1 => {
+            if let Some(entry) = members.pop() {
+                output.push(entry);
+            }
+        }
+        _ => {
+            let records = std::mem::take(members);
+            output.push(make_group_entry(records));
+        }
+    }
+}
+
+fn group_adjacent_confirmed_successes(
+    entries: Vec<WorkLogEntry>,
+    rows: &[&Observation],
+) -> Vec<WorkLogEntry> {
+    let mut output = Vec::with_capacity(entries.len());
+    let mut members: Vec<WorkLogEntry> = Vec::new();
+    for entry in entries {
+        if !groupable_success(&entry) {
+            flush_group(&mut members, &mut output);
+            output.push(entry);
+            continue;
+        }
+        let mut starts_new_group = false;
+        if let Some(last) = members.last() {
+            let last_end = entry_end_time(last);
+            let consecutive = entry.observed_at_unix_ns >= last_end;
+            let boundary = has_evidence_boundary(rows, last_end, entry.observed_at_unix_ns);
+            if !consecutive || boundary || !same_group_scope(last, &entry) {
+                starts_new_group = true;
+            }
+        }
+        if starts_new_group {
+            flush_group(&mut members, &mut output);
+        }
+        members.push(entry);
+    }
+    flush_group(&mut members, &mut output);
+    output
 }
 
 /// Metrics, usage, cost, host samples, trace-internal records, session/turn
@@ -721,6 +880,42 @@ fn dedup_occurrence<'a>(rows: &[&'a Observation]) -> Vec<&'a Observation> {
         .collect()
 }
 
+/// Consume the bounded safe `Tool.operation` label from typed evidence.
+/// Denied/unknown outcomes, conflicting labels and malformed values stay
+/// generic; raw command, arguments, paths and output are never consulted.
+fn permitted_tool_operation(rows: &[&Observation], outcome: WorkLogResult) -> Option<String> {
+    if matches!(outcome, WorkLogResult::Denied | WorkLogResult::Unknown) {
+        return None;
+    }
+    let mut selected: Option<&str> = None;
+    for &row in rows {
+        let ObservationKind::Tool {
+            result,
+            operation: Some(candidate),
+            ..
+        } = &row.kind
+        else {
+            continue;
+        };
+        if matches!(
+            map_result(result, false),
+            WorkLogResult::Denied | WorkLogResult::Unknown
+        ) {
+            return None;
+        }
+        let candidate = candidate.trim();
+        if !is_valid_tool_operation(candidate) {
+            continue;
+        }
+        match selected {
+            Some(existing) if existing != candidate => return None,
+            Some(_) => {}
+            None => selected = Some(candidate),
+        }
+    }
+    selected.map(str::to_owned)
+}
+
 fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Option<WorkLogEntry> {
     let rows = dedup_occurrence(rows_in);
     let first = rows.first().copied()?;
@@ -759,6 +954,8 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
     let mut mcp_tool = None;
     let mut check_category = None;
     let mut edit_counts = None;
+    let mut reported_files = None;
+    let mut operation = None;
     let result_reason: Option<String> = None;
     let mut live_mcp_duration = None;
 
@@ -814,7 +1011,11 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
         {
             check_category = Some(category.clone());
             target = Some(category.clone());
-            label = format!("{category} · {raw}");
+            operation = permitted_tool_operation(rows_in, result);
+            label = match &operation {
+                Some(operation) => format!("{operation} · {raw}"),
+                None => format!("{category} · {raw}"),
+            };
         }
     } else if let Some(row) = edit {
         action = WorkLogAction::FileEdit;
@@ -832,6 +1033,7 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 );
             }
             ObservationKind::FileChange(change) => {
+                reported_files = Some(u32::from(change.files));
                 label = format!(
                     "Edit · {} reported target{}",
                     change.files,
@@ -839,6 +1041,10 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 );
             }
             _ => unreachable!("edit rows are FileEdit or FileChange"),
+        }
+        operation = permitted_tool_operation(rows_in, result);
+        if let Some(operation) = &operation {
+            label.clone_from(operation);
         }
     } else if let Some(row) = pull_request {
         action = WorkLogAction::PullRequest;
@@ -850,11 +1056,13 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             match category.as_str() {
                 "shell" => {
                     action = WorkLogAction::Command;
-                    label = "Shell command".into();
+                    operation = permitted_tool_operation(rows_in, result);
+                    label = operation.clone().unwrap_or_else(|| "Shell command".into());
                 }
                 "file" => {
                     action = WorkLogAction::FileOperation;
-                    label = "File operation".into();
+                    operation = permitted_tool_operation(rows_in, result);
+                    label = operation.clone().unwrap_or_else(|| "File operation".into());
                 }
                 "mcp" => {
                     action = WorkLogAction::Mcp;
@@ -963,6 +1171,9 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
         action,
         result,
         label,
+        operation,
+        reported_files,
+        group: None,
         target,
         command: None,
         directory: None,
@@ -1007,9 +1218,7 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
             .iter()
             .map(|entry| {
                 let action = action_label(entry);
-                let mut cells = vec![agenturm_ui::work_log::clock_label(
-                    entry.observed_at_unix_ns,
-                )];
+                let mut cells = vec![entry.time_label()];
                 if mixed {
                     cells.push(if exact_agent {
                         entry.actor.label().to_owned()
@@ -1056,11 +1265,73 @@ fn action_label(entry: &WorkLogEntry) -> String {
     entry.action_label()
 }
 
+fn record_summary(entry: &WorkLogEntry) -> String {
+    let mut parts = vec![
+        agenturm_ui::work_log::clock_label(entry.observed_at_unix_ns),
+        entry.action_label(),
+        entry.result.label().to_owned(),
+    ];
+    if let Some(duration) = entry.duration_label() {
+        parts.push(duration);
+    }
+    if let Some(exit) = entry.exit_code_label() {
+        parts.push(exit);
+    }
+    parts.join(" · ")
+}
+
 fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
     // Row cells already carry time, actor (when mixed), action and result.
     // Details only add conditional facts and material uncertainty; repeated
     // cells, discovery placeholders and per-row missing-target notices are
     // omitted.
+    if let Some(group) = &entry.group
+        && group.count > 1
+    {
+        let mut details = vec![
+            metric(
+                "Group",
+                format!("{} · {}", entry.action_label(), entry.result.label()),
+            ),
+            metric(
+                "First",
+                agenturm_ui::work_log::clock_label(group.first_observed_at_unix_ns),
+            ),
+            metric(
+                "Last",
+                agenturm_ui::work_log::clock_label(group.last_observed_at_unix_ns),
+            ),
+        ];
+        if entry.action == WorkLogAction::FileEdit {
+            if let Some(first) = group.records.first() {
+                if let Some(counts) = first.edit_counts {
+                    details.push(metric("Reported change", counts.summary()));
+                } else if let Some(files) = first.reported_files {
+                    details.push(metric(
+                        "Reported change",
+                        format!(
+                            "{files} reported target{}",
+                            if files == 1 { "" } else { "s" }
+                        ),
+                    ));
+                }
+            }
+            details.push(metric(
+                "Verification",
+                "Harness-reported counts · disk contents not checked",
+            ));
+        }
+        if let Some(reason) = &entry.result_reason {
+            details.push(metric("Reason", reason.clone()));
+        }
+        for (index, record) in group.records.iter().enumerate() {
+            details.push(MetricRow {
+                label: format!("Record {}", index + 1),
+                value: record_summary(record),
+            });
+        }
+        return details;
+    }
     let mut details = Vec::new();
     if let Some(reason) = &entry.result_reason {
         details.push(metric("Reason", reason.clone()));
@@ -1074,11 +1345,22 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
     match entry.action {
         WorkLogAction::UserRequest => details.push(metric("Prompt", "P opens prompt history")),
         WorkLogAction::FileOperation => {
+            if let Some(operation) = &entry.operation {
+                details.push(metric("Operation", operation.clone()));
+            }
             details.push(metric("Target", "Not recorded"));
         }
         WorkLogAction::FileEdit => {
             if let Some(counts) = entry.edit_counts {
                 details.push(metric("Reported change", counts.summary()));
+            } else if let Some(files) = entry.reported_files {
+                details.push(metric(
+                    "Reported change",
+                    format!(
+                        "{files} reported target{}",
+                        if files == 1 { "" } else { "s" }
+                    ),
+                ));
             } else {
                 details.push(metric("Paths", "Not captured · reported file count only"));
             }
@@ -1093,7 +1375,15 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             details.push(metric(output.label, output.value));
         }
         WorkLogAction::Check => {
-            if let Some(category) = &entry.check_category {
+            if let Some(operation) = &entry.operation {
+                details.push(metric(
+                    "Check",
+                    format!(
+                        "{operation} · {}",
+                        entry.result.label().to_ascii_lowercase()
+                    ),
+                ));
+            } else if let Some(category) = &entry.check_category {
                 details.push(metric("Check", category.clone()));
             }
             details.push(metric("Recorded result", entry.result.label()));
@@ -1217,6 +1507,90 @@ mod tests {
             turn,
             operation,
         )
+    }
+
+    fn tool_row_with_operation(
+        sequence: u64,
+        category: &str,
+        result: &str,
+        worker: Option<&str>,
+        turn: Option<&str>,
+        operation_id: Option<&str>,
+        safe_operation: &str,
+    ) -> Observation {
+        let mut row = tool_row(sequence, category, result, worker, turn, operation_id);
+        if let ObservationKind::Tool { operation, .. } = &mut row.kind {
+            *operation = Some(safe_operation.into());
+        }
+        row
+    }
+
+    fn workspace_page(rows: &[Observation]) -> WorkLogPage {
+        let refs: Vec<&Observation> = rows.iter().collect();
+        project_workspace(&refs, ReadSnapshot::default(), false)
+    }
+
+    fn check_success_rows(
+        sequence: u64,
+        worker: Option<&str>,
+        turn: Option<&str>,
+        session: &str,
+        operation_id: &str,
+        safe_operation: Option<&str>,
+    ) -> Vec<Observation> {
+        let mut tool = tool_row(
+            sequence,
+            "shell",
+            "succeeded",
+            worker,
+            turn,
+            Some(operation_id),
+        );
+        tool.identity.session_id = Some(session.into());
+        tool.event_id = format!("event-{sequence}-tool");
+        if let Some(operation) = safe_operation
+            && let ObservationKind::Tool {
+                operation: slot, ..
+            } = &mut tool.kind
+        {
+            *slot = Some(operation.into());
+        }
+        let mut check = tool.clone();
+        check.event_id = format!("event-{sequence}-check");
+        check.kind = ObservationKind::Check {
+            category: "test".into(),
+            result: "passed".into(),
+        };
+        vec![tool, check]
+    }
+
+    fn edit_success_rows(
+        sequence: u64,
+        worker: Option<&str>,
+        turn: Option<&str>,
+        session: &str,
+        operation_id: &str,
+        safe_operation: &str,
+        files: u16,
+    ) -> Vec<Observation> {
+        let mut tool = tool_row_with_operation(
+            sequence,
+            "file",
+            "succeeded",
+            worker,
+            turn,
+            Some(operation_id),
+            safe_operation,
+        );
+        tool.identity.session_id = Some(session.into());
+        tool.event_id = format!("event-{sequence}-tool");
+        let mut change = tool.clone();
+        change.event_id = format!("event-{sequence}-change");
+        change.kind = ObservationKind::FileChange(agenturm_kernel::FileChange {
+            files,
+            digest: "a".repeat(64),
+        });
+        vec![tool, change]
     }
 
     #[test]
@@ -3420,6 +3794,1159 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn enriched_tool_operation_labels_replace_generic_names_and_fall_back_safely() {
+        // Tool + Check merged occurrence keeps the bounded permitted name.
+        let tool = tool_row_with_operation(
+            1,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-pytest"),
+            "pytest",
+        );
+        let mut check = tool.clone();
+        check.event_id = "event-check".into();
+        check.kind = ObservationKind::Check {
+            category: "test".into(),
+            result: "passed".into(),
+        };
+        let checked = page(&[tool, check]);
+        assert_eq!(checked.entries.len(), 1);
+        let entry = &checked.entries[0];
+        assert_eq!(entry.action, WorkLogAction::Check);
+        assert_eq!(entry.label, "pytest · passed");
+        assert_eq!(entry.operation.as_deref(), Some("pytest"));
+        assert_eq!(entry.result, WorkLogResult::Passed);
+        assert_eq!(entry.check_category.as_deref(), Some("test"));
+        let table = evidence_table(&checked, true);
+        assert_eq!(table.rows[0].cells[1], "pytest");
+        assert_eq!(table.rows[0].cells[2], "Passed");
+        assert!(
+            table.rows[0]
+                .details
+                .iter()
+                .any(|row| row.label == "Check" && row.value == "pytest · passed")
+        );
+        assert!(
+            table
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter().chain(
+                    row.details
+                        .iter()
+                        .flat_map(|detail| [&detail.label, &detail.value])
+                ))
+                .all(|value| !value.contains("Check · test") && value.as_str() != "test · passed")
+        );
+
+        // Tool file succeeded + reported FileChange keeps the safe edit name
+        // and reported count without exposing the digest or a path.
+        let edit_tool = tool_row_with_operation(
+            2,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-edit"),
+            "edit",
+        );
+        let mut change = edit_tool.clone();
+        change.event_id = "event-edit-change".into();
+        change.kind = ObservationKind::FileChange(agenturm_kernel::FileChange {
+            files: 1,
+            digest: "a".repeat(64),
+        });
+        let edited = page(&[edit_tool, change]);
+        assert_eq!(edited.entries.len(), 1);
+        let edit = &edited.entries[0];
+        assert_eq!(edit.action, WorkLogAction::FileEdit);
+        assert_eq!(edit.label, "edit");
+        assert_eq!(edit.operation.as_deref(), Some("edit"));
+        assert_eq!(edit.reported_files, Some(1));
+        assert_eq!(edit.result, WorkLogResult::Succeeded);
+        let edit_table = evidence_table(&edited, true);
+        assert_eq!(edit_table.rows[0].cells[1], "edit");
+        assert!(
+            edit_table.rows[0]
+                .details
+                .iter()
+                .any(|row| row.label == "Reported change" && row.value == "1 reported target")
+        );
+        assert!(
+            edit_table
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter().chain(
+                    row.details
+                        .iter()
+                        .flat_map(|detail| [&detail.label, &detail.value])
+                ))
+                .all(|value| !value.contains(&"a".repeat(64)))
+        );
+
+        // File operation and command names are permitted labels too. An edit
+        // tool and a separate later reported patch remain distinct: the tool
+        // success carries `edit`; the reported change stays Recorded.
+        let mut edit_tool = tool_row_with_operation(
+            3,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-edit-tool"),
+            "edit",
+        );
+        edit_tool.observed_at_unix_ns = 3_000_000_000;
+        let mut reported = edit_tool.clone();
+        reported.event_id = "event-reported-change".into();
+        reported.identity.operation_id = Some("call-reported-part".into());
+        reported.observed_at_unix_ns = 4_000_000_000;
+        reported.kind = ObservationKind::FileChange(agenturm_kernel::FileChange {
+            files: 1,
+            digest: "c".repeat(64),
+        });
+        let edit_events = page(&[edit_tool, reported]);
+        let labels: Vec<_> = edit_events
+            .entries
+            .iter()
+            .map(|entry| (entry.action, entry.label.as_str(), entry.result))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (
+                    WorkLogAction::FileOperation,
+                    "edit",
+                    WorkLogResult::Succeeded
+                ),
+                (
+                    WorkLogAction::FileEdit,
+                    "Edit · 1 reported target",
+                    WorkLogResult::Recorded
+                ),
+            ]
+        );
+        assert_eq!(edit_events.entries[0].operation.as_deref(), Some("edit"));
+        assert_eq!(edit_events.entries[1].reported_files, Some(1));
+        let edit_events_table = evidence_table(&edit_events, true);
+        assert_eq!(edit_events_table.rows[0].cells[1], "edit");
+        assert_eq!(
+            edit_events_table.rows[1].cells[1],
+            "Edit · 1 reported target"
+        );
+
+        let read = page(&[tool_row_with_operation(
+            3,
+            "file",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-read"),
+            "read",
+        )]);
+        assert_eq!(read.entries[0].action, WorkLogAction::FileOperation);
+        assert_eq!(read.entries[0].label, "read");
+        assert_eq!(read.entries[0].operation.as_deref(), Some("read"));
+        assert_eq!(evidence_table(&read, true).rows[0].cells[1], "read");
+
+        let build = page(&[tool_row_with_operation(
+            4,
+            "shell",
+            "started",
+            None,
+            Some("turn-1"),
+            Some("call-build"),
+            "cargo build",
+        )]);
+        assert_eq!(build.entries[0].action, WorkLogAction::Command);
+        assert_eq!(build.entries[0].label, "cargo build");
+        assert_eq!(build.entries[0].result, WorkLogResult::Started);
+        assert_eq!(evidence_table(&build, true).rows[0].cells[1], "cargo build");
+
+        let failed = page(&[tool_row_with_operation(
+            5,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-test"),
+            "cargo test",
+        )]);
+        assert_eq!(failed.entries[0].action, WorkLogAction::Command);
+        assert_eq!(failed.entries[0].label, "cargo test");
+        assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(evidence_table(&failed, true).rows[0].cells[1], "cargo test");
+        assert_eq!(evidence_table(&failed, true).rows[0].cells[2], "Failed");
+
+        // Denied, unknown and malformed labels stay generic.
+        let denied = page(&[tool_row_with_operation(
+            6,
+            "shell",
+            "denied",
+            None,
+            Some("turn-1"),
+            Some("call-denied"),
+            "pytest",
+        )]);
+        assert_eq!(denied.entries[0].label, "Shell command");
+        assert_eq!(denied.entries[0].operation, None);
+        assert_eq!(denied.entries[0].result, WorkLogResult::Denied);
+        assert_eq!(
+            evidence_table(&denied, true).rows[0].cells[1],
+            "Shell command"
+        );
+
+        let unknown = page(&[tool_row_with_operation(
+            7,
+            "shell",
+            "mystery",
+            None,
+            Some("turn-1"),
+            Some("call-unknown"),
+            "pytest",
+        )]);
+        assert_eq!(unknown.entries[0].label, "Shell command");
+        assert_eq!(unknown.entries[0].operation, None);
+        assert_eq!(unknown.entries[0].result, WorkLogResult::Unknown);
+
+        for bad in ["/private/secret", "pytest --token SECRET", "../escape"] {
+            let malformed = page(&[tool_row_with_operation(
+                8,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-bad"),
+                bad,
+            )]);
+            assert_eq!(malformed.entries[0].label, "Shell command");
+            assert_eq!(malformed.entries[0].operation, None);
+            let table = evidence_table(&malformed, true);
+            let mut text = String::new();
+            for row in &table.rows {
+                text.push_str(&row.cells.join(" "));
+                for detail in &row.details {
+                    text.push_str(&detail.label);
+                    text.push_str(&detail.value);
+                }
+            }
+            for forbidden in ["/private/secret", "SECRET", "../escape"] {
+                assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+            }
+        }
+
+        // Conflicting operation labels in one occurrence stay generic.
+        let true_tool = tool_row_with_operation(
+            9,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-conflict"),
+            "pytest",
+        );
+        let mut false_tool = true_tool.clone();
+        false_tool.event_id = "event-conflict".into();
+        false_tool.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+            operation: Some("cargo test".into()),
+        };
+        let refs = [&true_tool, &false_tool];
+        assert_eq!(
+            permitted_tool_operation(&refs, WorkLogResult::Succeeded),
+            None
+        );
+
+        // Old histories without operation keep their existing generic labels.
+        let legacy = page(&[tool_row(
+            10,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-legacy"),
+        )]);
+        assert_eq!(legacy.entries[0].label, "Shell command");
+        assert_eq!(legacy.entries[0].operation, None);
+        assert_eq!(
+            evidence_table(&legacy, true).rows[0].cells[1],
+            "Shell command"
+        );
+    }
+
+    #[test]
+    fn repeated_confirmed_successes_group_with_count_time_range_and_exact_records() {
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(row(
+            2,
+            ObservationKind::Diagnostic {
+                code: "unsupported_opencode_message".into(),
+                severity: "warning".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        rows.push(row(
+            4,
+            ObservationKind::Diagnostic {
+                code: "unsupported_opencode_message".into(),
+                severity: "warning".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.extend(check_success_rows(
+            5,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-3",
+            Some("pytest"),
+        ));
+        let projected = page(&rows);
+        assert_eq!(projected.entries.len(), 1);
+        let group = &projected.entries[0];
+        assert!(group.is_grouped());
+        assert_eq!(group.group_count(), 3);
+        assert_eq!(group.action, WorkLogAction::Check);
+        assert_eq!(group.result, WorkLogResult::Passed);
+        assert_eq!(group.label, "3× pytest · passed");
+        assert_eq!(group.action_label(), "3× pytest");
+        assert_eq!(group.operation.as_deref(), Some("pytest"));
+        assert_eq!(group.observed_at_unix_ns, 1_000_000_000);
+        assert_eq!(group.time_label(), "00:00:01–00:00:05");
+        let records = group.group_records();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.observed_at_unix_ns)
+                .collect::<Vec<_>>(),
+            [1_000_000_000, 3_000_000_000, 5_000_000_000]
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.label == "pytest · passed"
+                    && record.result == WorkLogResult::Passed
+                    && record.action == WorkLogAction::Check
+                    && !record.is_grouped())
+        );
+        let summary = projected.state_summary().expect("latest group summary");
+        assert_eq!(summary.time, "00:00:05");
+        assert_eq!(summary.action, "3× pytest");
+        assert_eq!(summary.result, WorkLogResult::Passed);
+        assert_eq!(
+            projected.latest_entry().map(|entry| entry.id.clone()),
+            Some(group.id.clone())
+        );
+
+        let table = evidence_table(&projected, true);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].cells[0], "00:00:01–00:00:05");
+        assert_eq!(table.rows[0].cells[1], "3× pytest");
+        assert_eq!(table.rows[0].cells[2], "Passed");
+        let details = &table.rows[0].details;
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "Group" && row.value.contains("3"))
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "First" && row.value == "00:00:01")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.label == "Last" && row.value == "00:00:05")
+        );
+        for (index, expected) in [
+            "00:00:01 · pytest · Passed",
+            "00:00:03 · pytest · Passed",
+            "00:00:05 · pytest · Passed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let label = format!("Record {}", index + 1);
+            assert!(
+                details
+                    .iter()
+                    .any(|row| row.label == label && row.value == *expected),
+                "missing {label}: {details:?}"
+            );
+        }
+        let references = group.reference_lines();
+        for record in records {
+            let invocation = record.id.invocation.event_id.as_str();
+            assert!(
+                references.iter().any(|line| line.contains(invocation)),
+                "missing reference for {invocation}: {references:?}"
+            );
+        }
+        let table_text = format!("{table:?}");
+        assert!(!table_text.contains("unsupported_opencode_message"));
+        assert!(!table_text.contains("Check · test"));
+        assert!(!table_text.contains("label: \"test · passed\""));
+
+        // Enriched repeated edits group with the safe permitted label without
+        // inventing a write.
+        let mut edit_rows = Vec::new();
+        for (index, sequence) in [10_u64, 11, 12].into_iter().enumerate() {
+            let operation_id = format!("call-edit-{index}");
+            edit_rows.extend(edit_success_rows(
+                sequence,
+                None,
+                Some("turn-1"),
+                "session-a",
+                &operation_id,
+                "edit",
+                1,
+            ));
+        }
+        let edits = page(&edit_rows);
+        assert_eq!(edits.entries.len(), 1);
+        let edit_group = &edits.entries[0];
+        assert!(edit_group.is_grouped());
+        assert_eq!(edit_group.action, WorkLogAction::FileEdit);
+        assert_eq!(edit_group.label, "3× edit");
+        assert_eq!(edit_group.action_label(), "3× edit");
+        assert_eq!(edit_group.result, WorkLogResult::Succeeded);
+        assert_eq!(edit_group.group_records().len(), 3);
+        assert_eq!(edit_group.time_label(), "00:00:10–00:00:12");
+        let edit_table = evidence_table(&edits, true);
+        assert_eq!(edit_table.rows[0].cells[1], "3× edit");
+        assert_eq!(edit_table.rows[0].cells[2], "Succeeded");
+        let edit_record_lines: Vec<_> = edit_table.rows[0]
+            .details
+            .iter()
+            .filter(|row| row.label.starts_with("Record "))
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(
+            edit_record_lines,
+            [
+                "00:00:10 · edit · Succeeded",
+                "00:00:11 · edit · Succeeded",
+                "00:00:12 · edit · Succeeded",
+            ]
+        );
+        let edit_text = format!("{edit_table:?}");
+        assert!(!edit_text.contains(&"a".repeat(64)));
+
+        // Repeated OpenCode-style edit tool successes (action FileOperation
+        // with operation edit) group with the same safe permitted label.
+        let mut tool_edit_rows = Vec::new();
+        for (index, sequence) in [20_u64, 21, 22].into_iter().enumerate() {
+            let operation_id = format!("call-tool-edit-{index}");
+            tool_edit_rows.push(tool_row_with_operation(
+                sequence,
+                "file",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some(&operation_id),
+                "edit",
+            ));
+        }
+        let tool_edits = page(&tool_edit_rows);
+        assert_eq!(tool_edits.entries.len(), 1);
+        let tool_edit_group = &tool_edits.entries[0];
+        assert_eq!(tool_edit_group.action, WorkLogAction::FileOperation);
+        assert_eq!(tool_edit_group.label, "3× edit");
+        assert_eq!(tool_edit_group.action_label(), "3× edit");
+        assert_eq!(tool_edit_group.result, WorkLogResult::Succeeded);
+        assert_eq!(tool_edit_group.group_count(), 3);
+        assert_eq!(tool_edit_group.time_label(), "00:00:20–00:00:22");
+        let tool_edit_table = evidence_table(&tool_edits, true);
+        assert_eq!(tool_edit_table.rows[0].cells[1], "3× edit");
+        assert_eq!(tool_edit_table.rows[0].cells[2], "Succeeded");
+    }
+
+    #[test]
+    fn generic_histories_group_without_operation_labels_and_keep_report_honesty() {
+        // Old generic check shape: Tool without operation + Check category test.
+        let mut rows = Vec::new();
+        for (sequence, operation_id) in [(1_u64, "call-1"), (2, "call-2"), (3, "call-3")] {
+            rows.extend(check_success_rows(
+                sequence,
+                None,
+                Some("turn-1"),
+                "session-a",
+                operation_id,
+                None,
+            ));
+        }
+        let generic_checks = page(&rows);
+        assert_eq!(generic_checks.entries.len(), 1);
+        let group = &generic_checks.entries[0];
+        assert_eq!(group.label, "3× test · passed");
+        assert_eq!(group.action_label(), "3× Check · test");
+        assert_eq!(group.operation, None);
+        assert_eq!(group.group_records().len(), 3);
+        let table = evidence_table(&generic_checks, true);
+        assert_eq!(table.rows[0].cells[1], "3× Check · test");
+        assert_eq!(table.rows[0].cells[2], "Passed");
+        assert!(
+            table.rows[0]
+                .details
+                .iter()
+                .any(|row| row.label == "Record 1"
+                    && row.value == "00:00:01 · Check · test · Passed")
+        );
+
+        // Old generic reported edits (FileChange only) stay Recorded, never
+        // promoted to a verified write.
+        let mut edit_rows = Vec::new();
+        for sequence in [1_u64, 2, 3] {
+            let operation_id = format!("call-generic-edit-{sequence}");
+            edit_rows.push(row(
+                sequence,
+                ObservationKind::FileChange(agenturm_kernel::FileChange {
+                    files: 2,
+                    digest: "b".repeat(64),
+                }),
+                None,
+                Some("turn-1"),
+                Some(&operation_id),
+            ));
+        }
+        let generic_edits = page(&edit_rows);
+        assert_eq!(generic_edits.entries.len(), 1);
+        let edit_group = &generic_edits.entries[0];
+        assert_eq!(edit_group.action, WorkLogAction::FileEdit);
+        assert_eq!(edit_group.label, "3× Edit · 2 reported targets");
+        assert_eq!(edit_group.action_label(), "3× Edit · 2 reported targets");
+        assert_eq!(edit_group.result, WorkLogResult::Recorded);
+        assert_eq!(edit_group.operation, None);
+        assert_eq!(edit_group.reported_files, Some(2));
+        assert_eq!(edit_group.group_records().len(), 3);
+        let edit_table = evidence_table(&generic_edits, true);
+        assert_eq!(edit_table.rows[0].cells[1], "3× Edit · 2 reported targets");
+        assert_eq!(edit_table.rows[0].cells[2], "Recorded");
+        assert!(edit_table.rows[0].details.iter().any(|row| {
+            row.label == "Record 1"
+                && row.value == "00:00:01 · Edit · 2 reported targets · Recorded"
+        }));
+        assert!(!format!("{edit_table:?}").contains(&"b".repeat(64)));
+    }
+
+    #[test]
+    fn grouping_respects_worker_session_turn_request_failure_unknown_start_denial_and_gap_boundaries()
+     {
+        // Worker, session, turn and unrelated action differences never combine.
+        let mut rows = check_success_rows(
+            1,
+            Some("worker-a"),
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.extend(check_success_rows(
+            2,
+            Some("worker-b"),
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let worker_split = workspace_page(&rows);
+        assert_eq!(worker_split.entries.len(), 2);
+        assert!(worker_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.extend(check_success_rows(
+            2,
+            None,
+            Some("turn-1"),
+            "session-b",
+            "call-2",
+            Some("pytest"),
+        ));
+        let session_split = workspace_page(&rows);
+        assert_eq!(session_split.entries.len(), 2);
+        assert!(
+            session_split
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        let mut other_source = check_success_rows(
+            2,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        );
+        for row in &mut other_source {
+            row.harness_id = agenturm_kernel::ExtensionId::parse("harness.pi").unwrap();
+        }
+        rows.extend(other_source);
+        let source_split = workspace_page(&rows);
+        assert_eq!(source_split.entries.len(), 2);
+        assert!(source_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.extend(check_success_rows(
+            2,
+            None,
+            Some("turn-2"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let turn_split = workspace_page(&rows);
+        assert_eq!(turn_split.entries.len(), 2);
+        assert!(turn_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.extend(check_success_rows(
+            2,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("cargo test"),
+        ));
+        let unrelated = workspace_page(&rows);
+        assert_eq!(unrelated.entries.len(), 2);
+        assert!(unrelated.entries.iter().all(|entry| !entry.is_grouped()));
+
+        // Same label/operation/result but different action kind stays separate.
+        let mut rows = vec![tool_row_with_operation(
+            1,
+            "shell",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-shell-edit"),
+            "edit",
+        )];
+        rows.extend(edit_success_rows(
+            2,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-file-edit",
+            "edit",
+            1,
+        ));
+        let different_action = workspace_page(&rows);
+        assert_eq!(different_action.entries.len(), 2);
+        assert!(
+            different_action
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        // A missing turn does not prove one run: keep turnless successes
+        // separate instead of risking cross-run grouping.
+        let mut rows = check_success_rows(1, None, None, "session-a", "call-1", Some("pytest"));
+        rows.extend(check_success_rows(
+            2,
+            None,
+            None,
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let turnless = page(&rows);
+        assert_eq!(turnless.entries.len(), 2);
+        assert!(turnless.entries.iter().all(|entry| !entry.is_grouped()));
+
+        // Request, failure, unknown, unresolved start and denial boundaries.
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(row(
+            2,
+            ObservationKind::Message {
+                role: "user".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let request_split = page(&rows);
+        assert_eq!(request_split.entries.len(), 3);
+        assert_eq!(request_split.entries[1].action, WorkLogAction::UserRequest);
+        assert!(
+            request_split
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(tool_row_with_operation(
+            2,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-fail"),
+            "pytest",
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let failure_split = page(&rows);
+        assert_eq!(failure_split.entries.len(), 3);
+        assert_eq!(failure_split.entries[1].result, WorkLogResult::Failed);
+        assert_eq!(failure_split.entries[1].label, "pytest");
+        assert!(
+            failure_split
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(tool_row_with_operation(
+            2,
+            "shell",
+            "mystery",
+            None,
+            Some("turn-1"),
+            Some("call-unknown"),
+            "pytest",
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let unknown_split = page(&rows);
+        assert_eq!(unknown_split.entries.len(), 3);
+        assert_eq!(unknown_split.entries[1].result, WorkLogResult::Unknown);
+        assert_eq!(unknown_split.entries[1].label, "Shell command");
+        assert!(
+            unknown_split
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(tool_row_with_operation(
+            2,
+            "shell",
+            "started",
+            None,
+            Some("turn-1"),
+            Some("call-started"),
+            "pytest",
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let start_split = page(&rows);
+        assert_eq!(start_split.entries.len(), 3);
+        assert_eq!(start_split.entries[1].result, WorkLogResult::Started);
+        assert_eq!(start_split.entries[1].label, "pytest");
+        assert!(start_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(tool_row_with_operation(
+            2,
+            "shell",
+            "denied",
+            None,
+            Some("turn-1"),
+            Some("call-denied"),
+            "pytest",
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let denial_split = page(&rows);
+        assert_eq!(denial_split.entries.len(), 3);
+        assert_eq!(denial_split.entries[1].result, WorkLogResult::Denied);
+        assert_eq!(denial_split.entries[1].label, "Shell command");
+        assert!(denial_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        // Material coverage gap and lifecycle pause break adjacency even
+        // though neither becomes a default action row.
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(row(
+            2,
+            ObservationKind::Diagnostic {
+                code: "possible_source_gap".into(),
+                severity: "warning".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let gap_split = page(&rows);
+        assert_eq!(gap_split.entries.len(), 2);
+        assert!(gap_split.entries.iter().all(|entry| !entry.is_grouped()));
+
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(lifecycle_row(
+            2,
+            "paused",
+            Some("waiting"),
+            None,
+            Some("turn-1"),
+        ));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let lifecycle_split = page(&rows);
+        assert_eq!(lifecycle_split.entries.len(), 2);
+        assert!(
+            lifecycle_split
+                .entries
+                .iter()
+                .all(|entry| !entry.is_grouped())
+        );
+
+        // A repeated running lifecycle marker is bookkeeping, not a gap.
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.push(lifecycle_row(2, "running", None, None, Some("turn-1")));
+        rows.extend(check_success_rows(
+            3,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        let running_still_groups = page(&rows);
+        assert_eq!(running_still_groups.entries.len(), 1);
+        assert_eq!(running_still_groups.entries[0].group_count(), 2);
+
+        // Two runs separated by a request remain two ordered groups.
+        let mut rows = check_success_rows(
+            1,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-1",
+            Some("pytest"),
+        );
+        rows.extend(check_success_rows(
+            2,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-2",
+            Some("pytest"),
+        ));
+        rows.push(row(
+            3,
+            ObservationKind::Message {
+                role: "user".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.extend(check_success_rows(
+            4,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-3",
+            Some("pytest"),
+        ));
+        rows.extend(check_success_rows(
+            5,
+            None,
+            Some("turn-1"),
+            "session-a",
+            "call-4",
+            Some("pytest"),
+        ));
+        let ordered = page(&rows);
+        assert_eq!(ordered.entries.len(), 3);
+        assert_eq!(ordered.entries[0].group_count(), 2);
+        assert_eq!(ordered.entries[0].time_label(), "00:00:01–00:00:02");
+        assert_eq!(ordered.entries[1].action, WorkLogAction::UserRequest);
+        assert_eq!(ordered.entries[2].group_count(), 2);
+        assert_eq!(ordered.entries[2].time_label(), "00:00:04–00:00:05");
+    }
+
+    #[test]
+    fn workspace_scenario_interleaves_noise_repeats_request_start_and_failure() {
+        let mut rows = vec![row(
+            1,
+            ObservationKind::Message {
+                role: "user".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        )];
+        for (noise_sequence, success_sequence, op_id) in [
+            (2_u64, 3_u64, "call-repeat-1"),
+            (4, 5, "call-repeat-2"),
+            (6, 7, "call-repeat-3"),
+        ] {
+            rows.push(row(
+                noise_sequence,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_opencode_message".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ));
+            rows.extend(check_success_rows(
+                success_sequence,
+                None,
+                Some("turn-1"),
+                "session-a",
+                op_id,
+                Some("pytest"),
+            ));
+        }
+        rows.push(tool_row_with_operation(
+            8,
+            "shell",
+            "started",
+            None,
+            Some("turn-1"),
+            Some("call-build"),
+            "cargo build",
+        ));
+        rows.push(row(
+            9,
+            ObservationKind::Diagnostic {
+                code: "unsupported_opencode_message".into(),
+                severity: "warning".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        ));
+        rows.push(tool_row_with_operation(
+            10,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-fail"),
+            "cargo test",
+        ));
+
+        let projected = workspace_page(&rows);
+        let labels: Vec<_> = projected
+            .entries
+            .iter()
+            .map(|entry| (entry.action, entry.result, entry.action_label()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (
+                    WorkLogAction::UserRequest,
+                    WorkLogResult::Recorded,
+                    "User request".into()
+                ),
+                (
+                    WorkLogAction::Check,
+                    WorkLogResult::Passed,
+                    "3× pytest".into()
+                ),
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Started,
+                    "cargo build".into()
+                ),
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Failed,
+                    "cargo test".into()
+                ),
+            ]
+        );
+        assert_eq!(projected.entries[1].group_count(), 3);
+        assert_eq!(projected.entries[1].time_label(), "00:00:03–00:00:07");
+        let table = evidence_table(&projected, false);
+        assert_eq!(table.rows.len(), 4);
+        assert_eq!(table.rows[0].cells[1], "User request");
+        assert_eq!(table.rows[0].cells[2], "Recorded");
+        assert_eq!(table.rows[1].cells[1], "3× pytest");
+        assert_eq!(table.rows[1].cells[2], "Passed");
+        assert_eq!(table.rows[1].cells[0], "00:00:03–00:00:07");
+        assert_eq!(table.rows[2].cells[1], "cargo build");
+        assert_eq!(table.rows[2].cells[2], "Started");
+        assert_eq!(table.rows[3].cells[1], "cargo test");
+        assert_eq!(table.rows[3].cells[2], "Failed");
+        let mut texts: Vec<&str> = Vec::new();
+        for row in &table.rows {
+            texts.extend(row.cells.iter().map(String::as_str));
+            for detail in &row.details {
+                texts.push(detail.label.as_str());
+                texts.push(detail.value.as_str());
+            }
+        }
+        for row in &table.context {
+            texts.push(row.label.as_str());
+            texts.push(row.value.as_str());
+        }
+        for text in texts {
+            assert!(
+                !text.contains("unsupported_opencode_message"),
+                "leaked diagnostic code: {text}"
+            );
+        }
+        let refs: Vec<&Observation> = rows.iter().collect();
+        let findings = super::super::table::findings(&refs);
+        assert_eq!(findings.rows.len(), 4);
     }
 
     #[test]
