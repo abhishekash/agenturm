@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 const APP: &str = env!("CARGO_BIN_EXE_agenturm");
 // The bundled four-session release story asserts these same rendered facts,
 // independent of provider labels and native event IDs.
-const AUTHORITY_UNKNOWN: &str = "Allowed now: unknown · no authoritative snapshot";
+const NO_DECISION: &str = "No decision recorded in this view";
+const RECORDED_HISTORY: &str = "Recorded history";
 const EXECUTION_SUCCEEDED: &str = "Execution succeeded";
-const DECISION_LINK: &str = "Exact decision link recorded";
+const DECISION_LINK: &str = "Decision reference";
 const NO_HANDOFF: &[&str] = &[
     "locate terminal",
     "copy resume",
@@ -190,7 +191,7 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     cockpit.resize(112, 28);
     cockpit.key_until(
         "g",
-        &["Permission history", AUTHORITY_UNKNOWN, "Request observed"],
+        &["Permission history", NO_DECISION, "Request observed"],
         &["Decision", EXECUTION_SUCCEEDED],
         12,
     );
@@ -200,7 +201,7 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     if with_decision {
         cockpit.wait(&["Permission history", "Decision"], &[EXECUTION_SUCCEEDED]);
         cockpit.key("j");
-        let timeline = cockpit.wait(&["› Decision", AUTHORITY_UNKNOWN], &[EXECUTION_SUCCEEDED]);
+        let timeline = cockpit.wait(&["› Decision", RECORDED_HISTORY], &[EXECUTION_SUCCEEDED]);
         assert!(
             timeline.lines().any(|row| row.starts_with("› Decision")
                 && row.contains("Allowed · shell · cargo test -p billing · once")),
@@ -214,8 +215,8 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
                 "Target · cargo test -p billing",
                 "Scope · once",
                 "Origin · User",
-                "Exact request link recorded",
-                AUTHORITY_UNKNOWN,
+                "Request reference",
+                "Source reference",
             ],
             &[EXECUTION_SUCCEEDED],
         );
@@ -241,12 +242,7 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     } else {
         &["Decision", EXECUTION_SUCCEEDED]
     };
-    cockpit.key_until(
-        "g",
-        &["Permission history", "Request observed", AUTHORITY_UNKNOWN],
-        absent,
-        12,
-    );
+    cockpit.key_until("g", &["Permission history", "Request observed"], absent, 12);
 
     stage("completed", "c-139a");
     assert!(!approval_is_pending(&db, source));
@@ -284,7 +280,6 @@ fn inspect_outcome(cockpit: &mut Cockpit, with_decision: bool) {
             "Request observed",
             "Outcome",
             EXECUTION_SUCCEEDED,
-            AUTHORITY_UNKNOWN,
         ],
         if with_decision { &[] } else { &["Decision"] },
     );
@@ -294,8 +289,8 @@ fn inspect_outcome(cockpit: &mut Cockpit, with_decision: bool) {
     let mut facts = vec![
         "Permission event · pinned",
         EXECUTION_SUCCEEDED,
-        "Exact request link recorded",
-        AUTHORITY_UNKNOWN,
+        "Request reference",
+        "Source reference",
     ];
     if with_decision {
         facts.push(DECISION_LINK);

@@ -892,7 +892,7 @@ mod observability_demo {
                 "Invoice rounding",
                 "Request observed",
                 "Allowed",
-                "unknown",
+                "Recorded history",
             ],
             &["Execution succeeded"],
         );
@@ -933,7 +933,7 @@ mod observability_demo {
             "Scope · once",
             "Origin · User",
             COMMAND,
-            "Exact request link recorded",
+            "Request reference",
         ];
         let decision = cockpit.wait(&decision_fields, &["Execution succeeded"]);
         cockpit.key("\x1b");
@@ -948,8 +948,8 @@ mod observability_demo {
             "Permission event · pinned",
             "Invoice rounding",
             "Execution succeeded",
-            "Exact request link recorded",
-            "Exact decision link recorded",
+            "Request reference",
+            "Decision reference",
         ];
         let outcome = cockpit.wait(&outcome_fields, &["Tool call denied"]);
         cockpit.key("\x1b");
@@ -1070,7 +1070,7 @@ mod observability_demo {
                 "Needs you",
                 "Invoice rounding",
                 "Changelog",
-                "Collection unavailable",
+                "Showing saved history · collection unavailable",
             ],
             &[COMMAND, "No open requests"],
         );
@@ -1094,7 +1094,7 @@ mod observability_demo {
             &[
                 "Permission history",
                 "Request observed",
-                "Allowed now: unknown",
+                "No decision recorded in this view",
             ],
             &["Decision", "Outcome", COMMAND],
         );
@@ -1102,10 +1102,11 @@ mod observability_demo {
         cockpit.wait(
             &[
                 "Permission event · pinned",
-                "Recorded metadata only",
+                "Request observed",
                 "Request · Approval",
+                "Source reference",
             ],
-            &["Exact decision link recorded", COMMAND],
+            &["Decision reference", COMMAND],
         );
         cockpit.key("\x1b");
         cockpit.wait(
@@ -1184,7 +1185,7 @@ mod observability_demo {
         );
         demo.deny_retry(&mut store, &retry);
         cockpit.wait(
-            &["Permission history", "Denied", "Allowed now: unknown"],
+            &["Permission history", "Denied", "Recorded history"],
             &["Execution succeeded"],
         );
         exact_attention(&database, &[worker]);
@@ -1197,9 +1198,9 @@ mod observability_demo {
                 "Denied",
                 "Scope · once",
                 "Origin · User",
-                "Exact request link recorded",
+                "Request reference",
             ],
-            &["Execution succeeded", "Exact decision link recorded"],
+            &["Execution succeeded", "Decision reference"],
         );
         cockpit.key("q");
     }
