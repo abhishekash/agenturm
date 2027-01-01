@@ -18,6 +18,8 @@ use std::time::UNIX_EPOCH;
 
 mod recent;
 pub(crate) mod roster;
+#[cfg(test)]
+mod ux32_tests;
 
 const MAX_ROW_BYTES: i64 = 64 * 1024;
 const MAX_SCAN_ROWS: usize = 256;
