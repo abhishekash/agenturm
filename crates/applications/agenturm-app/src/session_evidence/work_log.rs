@@ -7,7 +7,11 @@
 //! worker or source stay separate; a turnless result never inherits the
 //! visible turn. Missing command, directory, exit code, target or
 //! arguments stay explicitly "not captured" — the projection invents
-//! nothing the retained evidence did not record.
+//! nothing the retained evidence did not record. Routine collection and
+//! unsupported-record diagnostics stay in Findings/Diagnostics instead of
+//! becoming default actions or latest-selection candidates; material
+//! coverage loss is stated once and genuine reported errors stay visible
+//! without exposing machine diagnostic codes in default rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,20 +27,29 @@ use agenturm_ui::{
 use super::{metric, observation_order};
 use crate::inspector_activity::operation_detail;
 
+/// Empty states for a Work log page with no developer actions. Diagnostics
+/// stay in Findings, so a diagnostics-only page still gives a concrete
+/// destination instead of a blank grid; a partial page also offers the older
+/// page action.
+const EMPTY_ACTIONS: &str = "No recorded actions on this page · diagnostics in Findings (7).";
+const EMPTY_ACTIONS_PARTIAL: &str =
+    "No recorded actions on this page · coverage is partial · diagnostics in Findings (7).";
+const EMPTY_ACTIONS_OLDER: &str = "No recorded actions on this page · coverage is partial · ] older page · diagnostics in Findings (7).";
+
 /// Mixed-scope rows carry an actor column; a single actor scope does not
 /// repeat a role marker on every row.
 pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
     columns: &[("Time", 2), ("Actor", 2), ("Action", 5), ("Result", 2)],
-    empty: "No recorded work on this page.",
+    empty: EMPTY_ACTIONS,
 };
 
 pub(super) const WORK_LOG_SINGLE: EvidenceSpec = EvidenceSpec {
     title: "Work log",
     inspector: "Selected operation",
     columns: &[("Time", 2), ("Action", 6), ("Result", 2)],
-    empty: "No recorded work on this page.",
+    empty: EMPTY_ACTIONS,
 };
 
 type StandaloneKey<'a> = (
@@ -83,6 +96,45 @@ pub(super) fn project_workspace(
     )
 }
 
+/// How one retained diagnostic participates in the default Work log. This is
+/// driven by the typed diagnostic observation fields only: no provider-name
+/// branches and no parsing of formatted labels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiagnosticPolicy {
+    /// Routine unsupported-record or collection notice. It stays available
+    /// in Findings/Diagnostics but is never a default action or latest row.
+    CollectionNotice,
+    /// The retained history may be incomplete (a source gap, oversized or
+    /// unrecoverable record, unavailable or unresolved outcome). It stays out
+    /// of default rows and the page explains the material loss once.
+    MaterialLoss,
+    /// An error-severity diagnostic is a recorded failure. It remains visible
+    /// without exposing its diagnostic code in default rows.
+    ReportedFailure,
+}
+
+fn diagnostic_policy(kind: &ObservationKind) -> Option<DiagnosticPolicy> {
+    let ObservationKind::Diagnostic { code, severity } = kind else {
+        return None;
+    };
+    let code = code.trim();
+    let severity = severity.trim().to_ascii_lowercase();
+    if matches!(severity.as_str(), "error" | "critical" | "fatal") {
+        return Some(if code.starts_with("unsupported_") {
+            DiagnosticPolicy::CollectionNotice
+        } else {
+            DiagnosticPolicy::ReportedFailure
+        });
+    }
+    let routine = code.starts_with("unsupported_")
+        || matches!(severity.as_str(), "info" | "notice" | "debug");
+    Some(if routine {
+        DiagnosticPolicy::CollectionNotice
+    } else {
+        DiagnosticPolicy::MaterialLoss
+    })
+}
+
 fn project(
     evidence: &[&Observation],
     snapshot_id: ReadSnapshot,
@@ -108,6 +160,9 @@ fn project(
         .then(|| rows.first())
         .flatten()
         .map(|row| position(row, snapshot_id));
+    let material_loss = rows
+        .iter()
+        .any(|row| diagnostic_policy(&row.kind) == Some(DiagnosticPolicy::MaterialLoss));
 
     let evidence_refs: Vec<&Observation> = rows.to_vec();
     let mut consumed: BTreeSet<(String, String, u32)> = BTreeSet::new();
@@ -279,6 +334,11 @@ fn project(
         if excluded(&row.kind) || consumed.contains(&row_key(row)) {
             continue;
         }
+        if diagnostic_policy(&row.kind)
+            .is_some_and(|policy| policy != DiagnosticPolicy::ReportedFailure)
+        {
+            continue;
+        }
         match &row.kind {
             ObservationKind::Tool { .. }
             | ObservationKind::McpCall { .. }
@@ -353,7 +413,7 @@ fn project(
         older,
         newer: None,
         coverage: WorkLogCoverage {
-            partial: truncated,
+            partial: truncated || material_loss,
             known_workers,
         },
     }
@@ -849,14 +909,21 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 label = format!("Opened PR {repository}#{number}");
                 result = WorkLogResult::Recorded;
             }
-            ObservationKind::Diagnostic { code, severity } => {
+            ObservationKind::Diagnostic { severity, .. } => {
                 action = WorkLogAction::Diagnostic;
+                let severity = severity.trim().to_ascii_lowercase();
                 result = match severity.as_str() {
-                    "error" => WorkLogResult::Failed,
+                    "error" | "critical" | "fatal" => WorkLogResult::Failed,
                     "warning" => WorkLogResult::Recorded,
                     _ => WorkLogResult::Unknown,
                 };
-                label = format!("{code} · {severity}");
+                // Default rows never expose machine diagnostic codes; the
+                // exact code stays in Findings/Diagnostics with the full record.
+                label = match severity.as_str() {
+                    "error" | "critical" | "fatal" => "Reported error".into(),
+                    "warning" => "Reported warning".into(),
+                    _ => "Reported notice".into(),
+                };
             }
             _ => return None,
         }
@@ -922,7 +989,16 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
         }
     }
     let mixed = actors.len() > 1;
-    let spec = if mixed { WORK_LOG } else { WORK_LOG_SINGLE };
+    let mut spec = if mixed { WORK_LOG } else { WORK_LOG_SINGLE };
+    if page.entries.is_empty() {
+        spec.empty = if page.older.is_some() {
+            EMPTY_ACTIONS_OLDER
+        } else if page.coverage.partial {
+            EMPTY_ACTIONS_PARTIAL
+        } else {
+            EMPTY_ACTIONS
+        };
+    }
     let mut table = spec.table(
         page.entries
             .iter()
@@ -951,6 +1027,9 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
             })
             .collect(),
     );
+    // An empty Work log keeps one pane: never show an empty detail side pane
+    // under an empty list.
+    table.plain_empty = page.entries.is_empty();
     table.work_log = page.entries.clone();
     for (index, entry) in page.entries.iter().enumerate() {
         if entry.action == WorkLogAction::Permission
@@ -1017,11 +1096,17 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             details.push(metric("Recorded result", entry.result.label()));
         }
         WorkLogAction::Mcp => {
+            let mut described = false;
             if let Some(server) = &entry.mcp_server {
                 details.push(metric("Server", server.clone()));
+                described = true;
             }
             if let Some(tool) = &entry.mcp_tool {
                 details.push(metric("Operation", tool.clone()));
+                described = true;
+            }
+            if !described && entry.detail.is_none() {
+                details.push(metric("Operation", "Not recorded"));
             }
         }
         WorkLogAction::Permission => details.push(metric(
@@ -1035,7 +1120,10 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             details.push(metric("State", "Recorded from typed evidence"));
         }
         WorkLogAction::Lifecycle => {}
-        WorkLogAction::Diagnostic => {}
+        WorkLogAction::Diagnostic => details.push(metric(
+            "Detail",
+            "Exact code and record are in Findings (7)",
+        )),
     }
     if let Some(detail) = &entry.detail
         && entry.action != WorkLogAction::Command
@@ -1681,7 +1769,8 @@ mod tests {
         assert!(turnless_page.entries.is_empty());
         let table = evidence_table(&turnless_page, true);
         assert!(table.rows.is_empty());
-        assert_eq!(table.spec.empty, "No recorded work on this page.");
+        assert_eq!(table.spec.empty, EMPTY_ACTIONS);
+        assert!(table.plain_empty);
     }
 
     #[test]
@@ -2828,7 +2917,8 @@ mod tests {
         assert!(empty.entries.is_empty());
         let table = evidence_table(&empty, true);
         assert!(table.rows.is_empty());
-        assert_eq!(table.spec.empty, "No recorded work on this page.");
+        assert_eq!(table.spec.empty, EMPTY_ACTIONS);
+        assert!(table.plain_empty);
         assert_eq!(
             crate::session_evidence::work_log_rows(&empty, true)[0].value,
             "No recorded work for this session on this page"
@@ -2846,6 +2936,465 @@ mod tests {
         assert_eq!(failed.entries.len(), 1);
         assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
         assert_eq!(failed.entries[0].label, "Shell command");
+    }
+
+    #[test]
+    fn collection_diagnostics_stay_in_findings_and_never_become_work_actions() {
+        let rows = vec![
+            row(
+                1,
+                ObservationKind::Message {
+                    role: "user".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            tool_row(2, "shell", "started", None, Some("turn-1"), Some("call-1")),
+            tool_row(
+                3,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-1"),
+            ),
+            row(
+                4,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_opencode_message".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                5,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_pi_row".into(),
+                    severity: "info".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                6,
+                ObservationKind::Diagnostic {
+                    code: "possible_source_gap".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            tool_row(
+                7,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-live"),
+            ),
+            tool_row(
+                8,
+                "shell",
+                "failed",
+                None,
+                Some("turn-1"),
+                Some("call-failed"),
+            ),
+            row(
+                9,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_opencode_message".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+        ];
+        let projected = page(&rows);
+        let labels: Vec<_> = projected
+            .entries
+            .iter()
+            .map(|entry| (entry.action, entry.result, entry.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (
+                    WorkLogAction::UserRequest,
+                    WorkLogResult::Recorded,
+                    "User request"
+                ),
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Succeeded,
+                    "Shell command"
+                ),
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Started,
+                    "Shell command"
+                ),
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Failed,
+                    "Shell command"
+                ),
+            ]
+        );
+        // The trailing unsupported-message warning is not the latest action.
+        let latest = projected.latest_entry().expect("latest action");
+        assert_eq!(latest.action, WorkLogAction::Command);
+        assert_eq!(latest.result, WorkLogResult::Failed);
+        let summary = projected.state_summary().expect("state summary");
+        assert_eq!(summary.action, "Shell command");
+        assert_eq!(summary.result, WorkLogResult::Failed);
+
+        // Material loss from a warning is explained once, not as a row or
+        // repeated coverage text. Routine unsupported-message diagnostics
+        // produce no coverage warning.
+        assert!(projected.coverage.partial);
+        let table = evidence_table(&projected, true);
+        assert!(!table.plain_empty);
+        assert_eq!(table.rows.len(), 4);
+        let coverage: Vec<_> = table
+            .context
+            .iter()
+            .filter(|row| row.label == "Coverage")
+            .collect();
+        assert_eq!(coverage.len(), 1);
+        assert!(
+            coverage[0]
+                .value
+                .contains("Earlier activity may be missing")
+        );
+        for entry in &projected.entries {
+            assert_ne!(entry.action, WorkLogAction::Diagnostic);
+        }
+        let mut texts: Vec<&str> = Vec::new();
+        for row in &table.rows {
+            texts.extend(row.cells.iter().map(String::as_str));
+            for detail in &row.details {
+                texts.push(detail.label.as_str());
+                texts.push(detail.value.as_str());
+            }
+        }
+        for row in &table.context {
+            texts.push(row.label.as_str());
+            texts.push(row.value.as_str());
+        }
+        for text in texts {
+            for forbidden in [
+                "unsupported_opencode_message",
+                "unsupported_pi_row",
+                "possible_source_gap",
+                " · warning",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "default work log leaked {forbidden}: {text}"
+                );
+            }
+        }
+
+        // The diagnostics route keeps every diagnostic record and its code.
+        let refs: Vec<&Observation> = rows.iter().collect();
+        let findings = super::super::table::findings(&refs);
+        assert_eq!(findings.rows.len(), 4);
+        assert!(findings.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .any(|cell| cell == "unsupported_opencode_message")
+        }));
+        assert!(
+            findings
+                .rows
+                .iter()
+                .any(|row| row.cells.iter().any(|cell| cell == "possible_source_gap"))
+        );
+    }
+
+    #[test]
+    fn diagnostics_only_page_offers_meaningful_empty_state_and_older_action() {
+        let routine = vec![
+            row(
+                1,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_opencode_message".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                2,
+                ObservationKind::Diagnostic {
+                    code: "unsupported_claude_row".into(),
+                    severity: "info".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+        ];
+        let complete = page(&routine);
+        assert!(complete.entries.is_empty());
+        assert!(complete.latest_entry().is_none());
+        assert!(complete.state_summary().is_none());
+        assert!(!complete.coverage.partial);
+        let complete_table = evidence_table(&complete, true);
+        assert!(complete_table.rows.is_empty());
+        assert!(complete_table.plain_empty);
+        assert_eq!(complete_table.spec.empty, EMPTY_ACTIONS);
+        assert!(complete_table.spec.empty.contains("diagnostics"));
+        assert!(complete_table.spec.empty.contains("Findings"));
+        assert!(
+            complete_table
+                .context
+                .iter()
+                .all(|row| row.label != "Coverage"),
+            "routine diagnostics must not repeat coverage text: {:?}",
+            complete_table.context
+        );
+
+        let workspace = project_workspace(
+            &routine.iter().collect::<Vec<_>>(),
+            ReadSnapshot::default(),
+            false,
+        );
+        let workspace_table = evidence_table(&workspace, false);
+        assert!(workspace_table.rows.is_empty());
+        assert!(workspace_table.plain_empty);
+        assert_eq!(workspace_table.spec.empty, EMPTY_ACTIONS);
+        assert!(
+            workspace_table
+                .context
+                .iter()
+                .all(|row| row.label != "Coverage")
+        );
+
+        // A truncated page keeps its older cursor and names the older-page
+        // action instead of leaving a dead-end empty log.
+        let refs: Vec<&Observation> = routine.iter().collect();
+        let partial = project_session(
+            &refs,
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::default(),
+            true,
+        );
+        assert!(partial.entries.is_empty());
+        let older = partial.older.as_ref().expect("older continuation");
+        assert_eq!(older.event_id, "event-1");
+        assert!(partial.coverage.partial);
+        let partial_table = evidence_table(&partial, true);
+        assert!(partial_table.rows.is_empty());
+        assert!(partial_table.plain_empty);
+        assert_eq!(partial_table.spec.empty, EMPTY_ACTIONS_OLDER);
+        assert!(partial_table.spec.empty.contains("] older page"));
+        assert!(partial_table.spec.empty.contains("Findings"));
+        assert_eq!(
+            partial_table
+                .context
+                .iter()
+                .filter(|row| row.label == "Coverage")
+                .count(),
+            1
+        );
+
+        // A material coverage diagnostic with no actions explains partial
+        // coverage once and still points at Findings.
+        let material = vec![row(
+            3,
+            ObservationKind::Diagnostic {
+                code: "possible_source_gap".into(),
+                severity: "warning".into(),
+            },
+            None,
+            Some("turn-1"),
+            None,
+        )];
+        let gap = page(&material);
+        assert!(gap.entries.is_empty());
+        assert!(gap.coverage.partial);
+        let gap_table = evidence_table(&gap, true);
+        assert!(gap_table.plain_empty);
+        assert_eq!(gap_table.spec.empty, EMPTY_ACTIONS_PARTIAL);
+        assert_eq!(
+            gap_table
+                .context
+                .iter()
+                .filter(|row| row.label == "Coverage")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn material_loss_once_and_reported_error_failure_stays_visible_code_free() {
+        let rows = vec![
+            tool_row(
+                1,
+                "shell",
+                "failed",
+                None,
+                Some("turn-1"),
+                Some("call-failed"),
+            ),
+            row(
+                2,
+                ObservationKind::Diagnostic {
+                    code: "possible_source_gap".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                3,
+                ObservationKind::Diagnostic {
+                    code: "possible_source_gap".into(),
+                    severity: "warning".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+            row(
+                4,
+                ObservationKind::Diagnostic {
+                    code: "provider_error_code".into(),
+                    severity: "error".into(),
+                },
+                None,
+                Some("turn-1"),
+                None,
+            ),
+        ];
+        let projected = page(&rows);
+        let labels: Vec<_> = projected
+            .entries
+            .iter()
+            .map(|entry| (entry.action, entry.result, entry.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (
+                    WorkLogAction::Command,
+                    WorkLogResult::Failed,
+                    "Shell command"
+                ),
+                (
+                    WorkLogAction::Diagnostic,
+                    WorkLogResult::Failed,
+                    "Reported error"
+                ),
+            ]
+        );
+        // A genuine error diagnostic stays visible as a failure without its
+        // machine code and without becoming a warning-only latest row.
+        assert_eq!(
+            projected.latest_entry().map(|entry| entry.label.as_str()),
+            Some("Reported error")
+        );
+        assert_eq!(
+            projected.state_summary().map(|summary| summary.result),
+            Some(WorkLogResult::Failed)
+        );
+        let table = evidence_table(&projected, true);
+        assert!(!table.plain_empty);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(
+            table
+                .context
+                .iter()
+                .filter(|row| row.label == "Coverage")
+                .count(),
+            1
+        );
+        assert_eq!(table.rows[0].cells[2], "Failed");
+        assert_eq!(table.rows[1].cells[2], "Failed");
+        let mut texts: Vec<&str> = Vec::new();
+        for row in &table.rows {
+            texts.extend(row.cells.iter().map(String::as_str));
+            for detail in &row.details {
+                texts.push(detail.label.as_str());
+                texts.push(detail.value.as_str());
+            }
+        }
+        for row in &table.context {
+            texts.push(row.label.as_str());
+            texts.push(row.value.as_str());
+        }
+        for text in texts {
+            for forbidden in ["provider_error_code", "possible_source_gap"] {
+                assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+            }
+        }
+        let detail = super::entry_details(&projected.entries[1]);
+        assert!(
+            detail
+                .iter()
+                .any(|row| row.label == "Detail" && row.value.contains("Findings"))
+        );
+        // Non-error warnings/materials are excluded, so fail filters keep
+        // only real failures from the default actions.
+        assert_eq!(
+            agenturm_ui::WorkLogFilter::Failures.visible_indices(&projected.entries),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn diagnostic_policy_is_typed_and_provider_neutral() {
+        use DiagnosticPolicy::{CollectionNotice, MaterialLoss, ReportedFailure};
+        let policy = |code: &str, severity: &str| {
+            diagnostic_policy(&ObservationKind::Diagnostic {
+                code: code.into(),
+                severity: severity.into(),
+            })
+        };
+        assert_eq!(
+            policy("unsupported_opencode_message", "warning"),
+            Some(CollectionNotice)
+        );
+        assert_eq!(policy("unsupported_pi_row", "info"), Some(CollectionNotice));
+        assert_eq!(
+            policy("unsupported_future_record", "error"),
+            Some(CollectionNotice)
+        );
+        assert_eq!(
+            policy("some_collection_note", "info"),
+            Some(CollectionNotice)
+        );
+        assert_eq!(
+            policy("oversized_opencode_row", "warning"),
+            Some(MaterialLoss)
+        );
+        assert_eq!(policy("possible_source_gap", "warning"), Some(MaterialLoss));
+        assert_eq!(
+            policy("some_outcome_unknown", "warning"),
+            Some(MaterialLoss)
+        );
+        assert_eq!(policy("kiro_display_error", "error"), Some(ReportedFailure));
+        assert_eq!(
+            policy("generic_provider_error", "error"),
+            Some(ReportedFailure)
+        );
+        assert_eq!(
+            diagnostic_policy(&ObservationKind::Tool {
+                category: "shell".into(),
+                result: "failed".into(),
+            }),
+            None
+        );
     }
 
     #[test]
