@@ -1312,15 +1312,8 @@ def build_completed_no_reply(root, binaries, *, now: datetime | None = None, gra
         "Completed review without reply text",
         request=REQUEST_COMPLETED_NO_REPLY,
         reply=None,
-        intermediate="Working through the retry path.",
-        tools=[
-            {
-                "call_id": "call_noreply_read",
-                "name": "read",
-                "path": "/synthetic/not-shown/src/settlement.rs",
-                "output": CANARY + "-noreply-tool",
-            }
-        ],
+        # Matches the reviewed case exactly: a user request and successful
+        # idle boundary with no assistant message at all.
         outcome="succeeded",
         finished=True,
     )

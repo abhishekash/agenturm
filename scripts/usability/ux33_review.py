@@ -491,6 +491,7 @@ REPLY_READER_LABEL_PATTERNS = [
     r"reply\s+reader",
 ]
 FAILURE_LABEL_PATTERNS = [
+    r"open\s+work\s+log",
     r"open\s+exact\s+evidence",
     r"open\s+failure",
     r"inspect\s+failed",
@@ -498,6 +499,7 @@ FAILURE_LABEL_PATTERNS = [
     r"open\s+failed",
 ]
 PRIMARY_LABEL_PATTERNS = [
+    r"open\s+work\s+log",
     r"open\s+exact\s+evidence",
     r"open\s+check",
     r"inspect\s+check",

@@ -2869,7 +2869,10 @@ impl Workspace {
         if self.conversation_pending.is_some() || Instant::now() < self.conversation_refresh_after {
             return false;
         }
-        self.send_conversation_request(sender, anchor, snapshot_id, history_identity)
+        // Periodic permission refresh must not force an idle redraw by itself;
+        // an actual permission/content change returns true from acceptance.
+        let _ = self.send_conversation_request(sender, anchor, snapshot_id, history_identity);
+        false
     }
 
     fn finish_conversation_result(&mut self, result: Result<WorkspaceResponse, String>) -> bool {
@@ -9018,7 +9021,6 @@ fn same_conversation_part(left: &ConversationPart, right: &ConversationPart) -> 
     left.event_id == right.event_id
         && left.revision == right.revision
         && left.turn_id == right.turn_id
-        && left.kind == right.kind
 }
 
 fn access_row(access: &ConversationAccess) -> MetricRow {

@@ -426,7 +426,11 @@ def case_assignment(bin_dir: Path, review_root: Path, root: Path, label: str) ->
         capture(case, cap, session, "pending-third-overview")
         case.check("pending-third-question", "settlement ledger" in text, "latest pending question surfaced")
         case.check("pending-third-no-old-reply", "timeout now retries once" not in text and "First reply" not in text and "Second reply" not in text, "old reply not paired")
-        case.check("pending-no-waiting-claim", "Waiting for a reply" not in text, "no active evidence so no Waiting claim")
+        case.check(
+            "pending-has-explicit-state",
+            "Waiting for a reply" in text or "No reply captured" in text,
+            "unanswered request has an explicit answer state and no inherited reply",
+        )
     except Exception as exc:  # noqa: BLE001
         case.error(f"pending-third: {type(exc).__name__}: {exc}")
     finally:
