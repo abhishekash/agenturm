@@ -393,6 +393,7 @@ fn grant_observation_kind(kind: GrantKind) -> Option<&'static str> {
             | ContentKind::ClaudeUserText
             | ContentKind::KiroUserText
             | ContentKind::OpenCodeUserText
+            | ContentKind::OpenCodeAssistantText
             | ContentKind::CodexMcpPayload
             | ContentKind::CodexEditDetail
             | ContentKind::ClaudeEditDetail

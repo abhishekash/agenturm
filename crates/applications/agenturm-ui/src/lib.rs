@@ -79,12 +79,13 @@ pub use permission_timeline::{
     PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionRoute, PermissionTimeline,
 };
 pub use workbench::{
-    CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
-    PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
-    RequestActions, RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest,
-    ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry,
-    TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult,
-    WorkflowAlertInbox,
+    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
+    ConversationPartState, CurrentHostSample, HandoffEntry, OperationDetailEntry,
+    OperationDetailKind, PinnedReviewQuery, PromptAvailability, PromptDelivery, PromptEntry,
+    PromptHistoryCursor, PromptHistoryPage, ReplyEntry, ReplyFinality, RequestActions,
+    RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest, ReviewEditSelection,
+    ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry, TaskEntry, TelemetryLogEntry,
+    TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult, WorkflowAlertInbox,
 };
 
 pub use overview_action::{
@@ -125,6 +126,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use std::collections::BTreeMap;
 use std::io;
 use theme::wrap_cells as wrap_display_width;
+use theme::wrap_words as wrap_display_words;
 
 const VERSION_BADGE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MIN_WIDTH: u16 = 38;
@@ -181,6 +183,10 @@ pub struct UiModel {
     viewport_width: u16,
     viewport_height: u16,
     wrapped_pane: Option<WrappedPane>,
+    /// Transient, exact-identity conversation rows for the overview pane.
+    /// Cleared whenever a new page replaces this model or identity changes.
+    overview_prefix: Vec<MetricRow>,
+    overview_reply_available: bool,
     observations: usize,
     truncated: bool,
     older_cursor: Option<ObservationPosition>,
@@ -260,6 +266,8 @@ impl UiModel {
             viewport_width: 0,
             viewport_height: 0,
             wrapped_pane: None,
+            overview_prefix: Vec::new(),
+            overview_reply_available: false,
             observations: snapshot.observations.len(),
             truncated: snapshot.observations_truncated,
             older_cursor,
@@ -267,6 +275,34 @@ impl UiModel {
             turn_available: false,
             in_turn: false,
         }
+    }
+
+    /// Replace the transient conversation prefix above the observed-work
+    /// rows of the Session overview pane. The observed rows are preserved.
+    pub(crate) fn set_overview_conversation(
+        &mut self,
+        rows: Vec<MetricRow>,
+        reply_available: bool,
+    ) {
+        self.overview_prefix = rows;
+        self.overview_reply_available = reply_available;
+        self.wrapped_pane = None;
+        self.scroll = 0;
+        self.update_scroll_limit();
+    }
+
+    pub(crate) fn clear_overview_conversation(&mut self) {
+        if self.overview_prefix.is_empty() && !self.overview_reply_available {
+            return;
+        }
+        self.overview_prefix.clear();
+        self.overview_reply_available = false;
+        self.wrapped_pane = None;
+        self.scroll = self.scroll.min(self.scroll_limit);
+    }
+
+    pub(crate) fn overview_reply_available(&self) -> bool {
+        self.overview_reply_available
     }
 
     pub fn older_cursor(&self) -> Option<&ObservationPosition> {
@@ -1047,7 +1083,7 @@ impl UiModel {
             *wrapped = Some(WrappedPane {
                 pane: self.selected,
                 width,
-                lines: pane_lines(pane, width),
+                lines: pane_lines(pane, width, &self.overview_prefix),
             });
         }
         let visible_lines = usize::from(self.viewport_height.saturating_sub(8).max(1));
@@ -1872,7 +1908,7 @@ fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_
     {
         &cache.lines
     } else {
-        uncached = pane_lines(pane, width);
+        uncached = pane_lines(pane, width, &model.overview_prefix);
         &uncached
     };
     let lines = lines
@@ -1893,22 +1929,56 @@ fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn pane_lines(pane: &Pane, width: u16) -> Vec<WrappedLine> {
-    if pane.rows.is_empty() {
+fn overview_lead_row(label: &str) -> bool {
+    matches!(
+        label,
+        "Waiting"
+            | "Failed operation"
+            | "Current work"
+            | "Stale checks"
+            | "Outcome"
+            | "Needs action"
+            | "Failure"
+            | "Active"
+    )
+}
+
+fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine> {
+    let width = usize::from(width);
+    let mut output = Vec::new();
+    let mut push_row = |row: &MetricRow| {
+        let label = visible_text(&row.label);
+        let text = format!("{label}  {}", visible_text(&row.value));
+        for (index, text) in wrap_display_words(&text, width).into_iter().enumerate() {
+            let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
+            output.push(WrappedLine { text, label_end });
+        }
+    };
+    if pane.title == "Session overview" && !prefix.is_empty() {
+        let mut rows = pane.rows.as_slice();
+        if rows
+            .first()
+            .is_some_and(|row| overview_lead_row(&row.label))
+        {
+            push_row(&rows[0]);
+            rows = &rows[1..];
+        }
+        for row in prefix {
+            push_row(row);
+        }
+        for row in rows {
+            push_row(row);
+        }
+    } else {
+        for row in &pane.rows {
+            push_row(row);
+        }
+    }
+    if output.is_empty() {
         return vec![WrappedLine {
             text: "No data in this view yet".into(),
             label_end: None,
         }];
-    }
-    let width = usize::from(width);
-    let mut output = Vec::new();
-    for row in &pane.rows {
-        let label = visible_text(&row.label);
-        let text = format!("{label}  {}", visible_text(&row.value));
-        for (index, text) in wrap_display_width(&text, width).into_iter().enumerate() {
-            let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
-            output.push(WrappedLine { text, label_end });
-        }
     }
     output
 }
@@ -2119,6 +2189,53 @@ mod tests {
     }
 
     #[test]
+    fn overview_rows_wrap_words_at_eighty_columns_and_preserve_unicode() {
+        use ratatui::buffer::CellWidth;
+        let pane = Pane {
+            id: None,
+            title: "Session overview".into(),
+            rows: vec![
+                MetricRow {
+                    label: "Agent reported".into(),
+                    value: "The refund flag stays intact after reviewing café e\u{301} 界 👩🏽‍💻 and the remaining checks completed without any further changes."
+                        .into(),
+                },
+                MetricRow {
+                    label: "You asked".into(),
+                    value: "Check refund handling for duplicate payments".into(),
+                },
+            ],
+        };
+        let lines = pane_lines(&pane, 80, &[]);
+        assert!(
+            lines
+                .iter()
+                .all(|line| usize::from(line.text.as_str().cell_width()) <= 80),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.text.contains("flag")),
+            "flag must stay whole at 80 columns: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.text.trim_end().ends_with("fl")
+                || line.text.trim_start().starts_with("ag")),
+            "{lines:?}"
+        );
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains('\u{FFFD}'), "{joined}");
+        assert!(
+            joined.contains("café") && joined.contains('界') && joined.contains('👩'),
+            "{joined}"
+        );
+        assert!(joined.contains("You asked") && joined.contains("duplicate payments"));
+    }
+
+    #[test]
     fn wrapped_pane_matches_full_paragraph_at_each_width() {
         let mut snapshot = snapshot_with_panes();
         snapshot
@@ -2156,7 +2273,7 @@ mod tests {
                         .iter()
                         .flat_map(|row| {
                             let label = visible_text(&row.label);
-                            wrap_display_width(
+                            wrap_display_words(
                                 &format!("{label}  {}", visible_text(&row.value)),
                                 usize::from(width - 2),
                             )

@@ -52,7 +52,7 @@ const CONTINUOUS_LOCATOR_LIMIT: usize = 136;
 const VM_STEP_LIMIT: u64 = 65_536;
 const SPARSE_PAGER_ACQUISITION_LIMIT: u64 = 4_096;
 const CONTINUOUS_PAGER_ACQUISITION_LIMIT: u64 = 2_048;
-const CONTENT_KINDS: [ContentKind; 16] = [
+const CONTENT_KINDS: [ContentKind; 17] = [
     ContentKind::PiUserText,
     ContentKind::PiEditDetail,
     ContentKind::PiMcpDetail,
@@ -61,6 +61,7 @@ const CONTENT_KINDS: [ContentKind; 16] = [
     ContentKind::ClaudeUserText,
     ContentKind::KiroUserText,
     ContentKind::OpenCodeUserText,
+    ContentKind::OpenCodeAssistantText,
     ContentKind::CodexMcpPayload,
     ContentKind::CodexEditDetail,
     ContentKind::ClaudeEditDetail,

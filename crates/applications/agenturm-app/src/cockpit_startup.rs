@@ -285,6 +285,9 @@ impl CockpitStartup {
                 .map_err(|_| "Embedded collector is busy or stopped")?;
             return result.recv().map_err(|_| "Embedded collector stopped")?;
         }
+        // Conversation metadata is read through the content writer fence when
+        // no embedded owner holds it, and Reply reveals always require that
+        // fence for the separate assistant grant. Neither is a plain prompt.
         let plain_prompt = matches!(
             command,
             WorkCommand::Prompts(_)

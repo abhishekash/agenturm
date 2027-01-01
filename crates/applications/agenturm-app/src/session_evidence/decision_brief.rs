@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::session_evidence::incidents::{self, IncidentPage, IncidentTarget, RecoveryBlocker};
 use crate::session_evidence::summary::priority::{self, PriorityKind};
+use crate::session_evidence::work_log;
 use agenturm_kernel::decision_incidents::{
     DecisionIncident, DecisionIncidentReduction, IncidentAttempt, IncidentResult, IncidentSignal,
     IncidentState,
@@ -43,12 +44,14 @@ use agenturm_kernel::revision_verification::{
 use agenturm_kernel::turn_lifecycle::reduce_turn_lifecycles;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{
-    CheckResult, FactRef, OutcomeState, SummaryValue, VerificationStatus, WorkActionKind,
-    WorkSummary,
+    ActionResult, ActionSummary, ChangeEvidence, CheckResult, FactRef, OutcomeState,
+    ReportedChangesSummary, SummaryValue, UsageSummary, VerificationStatus, VerificationSummary,
+    WorkActionKind, WorkSummary,
 };
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, ReadSnapshot,
 };
+use agenturm_ui::work_log::{WorkAgent, WorkLogAction, WorkLogEntry, WorkLogResult};
 
 use crate::review_receipt::revision::{
     ArtifactPresentation, ReceiptRevisionPresentation, RecordedSequenceEntry,
@@ -812,6 +815,83 @@ pub(crate) struct CompletionBrief {
     pub receipt: BriefReceiptCheck,
     pub coverage: BriefCoverage,
     pub limitations: Vec<&'static str>,
+    /// Observed work facts projected from admitted observations only, never
+    /// private content, and kept separate from agent completion claims.
+    pub observed: ObservedWork,
+}
+
+/// One named check observed from admitted evidence. Staleness is a
+/// qualification, never a clean pass.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ObservedCheck {
+    pub name: String,
+    pub operation: Option<String>,
+    pub result: CheckResult,
+    pub stale: bool,
+    pub ordering_unknown: bool,
+    pub event_id: String,
+    pub revision: u32,
+    pub operation_id: Option<String>,
+}
+
+impl ObservedCheck {
+    fn text(&self) -> String {
+        let base = match self.result {
+            CheckResult::Passed => format!("{} passed", self.name),
+            CheckResult::Failed => format!("{} failed", self.name),
+            CheckResult::Unknown => format!("{} result unknown", self.name),
+        };
+        if self.stale {
+            format!("{base} before a later change · stale")
+        } else if self.ordering_unknown {
+            format!("{base} · order with later change unknown")
+        } else {
+            base
+        }
+    }
+}
+
+/// One named observed action with exact identity, used to keep names on
+/// failures and stale checks without exposing private content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ObservedNamedAction {
+    pub name: String,
+    pub operation: Option<String>,
+    pub action: WorkLogAction,
+    pub result: WorkLogResult,
+    pub event_id: String,
+    pub revision: u32,
+    pub operation_id: Option<String>,
+}
+
+impl ObservedNamedAction {
+    fn matches_fact(&self, event_id: &str, revision: u32, operation_id: Option<&str>) -> bool {
+        (self.event_id == event_id && self.revision == revision)
+            || (operation_id.is_some() && self.operation_id.as_deref() == operation_id)
+    }
+}
+
+/// Exact route for the fallback contextual action when no stronger concern
+/// owns the lead target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ObservedRoute {
+    pub kind: BriefTargetKind,
+    pub fact: FactRef,
+}
+
+/// Small observed-work projection independent of private content reads.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ObservedWork {
+    pub last_action: Option<String>,
+    pub last_action_started: bool,
+    pub last_command: Option<String>,
+    pub changes: Option<String>,
+    pub checks: Vec<ObservedCheck>,
+    pub linked_workers: usize,
+    pub duration_ns: Option<u64>,
+    pub request_fact: Option<FactRef>,
+    pub route: Option<ObservedRoute>,
+    pub named_actions: Vec<ObservedNamedAction>,
 }
 
 impl CompletionBrief {
@@ -830,9 +910,9 @@ impl CompletionBrief {
     }
 }
 
-/// Maximum plain Overview rows emitted for one exact brief: one lead concern,
-/// one strongest supported next action and at most one contextual action.
-pub(crate) const MAX_BRIEF_OVERVIEW_ROWS: usize = 3;
+/// Maximum plain Overview rows emitted for one exact brief: bounded observed
+/// work plus an optional contextual action row.
+pub(crate) const MAX_BRIEF_OVERVIEW_ROWS: usize = 8;
 /// Retained for compatibility with callers that still bound check summaries.
 pub(crate) const MAX_BRIEF_OVERVIEW_CHECKS: usize = 3;
 /// Maximum exact technical references kept separately from plain rows.
@@ -968,7 +1048,19 @@ pub(crate) struct BriefAction {
 
 impl BriefAction {
     pub(crate) const KEY: &'static str = "Enter";
-    pub(crate) const LABEL: &'static str = "Open exact evidence";
+
+    /// Name the actual destination (Work log) and the exact selected target
+    /// kind instead of generic "Open exact evidence" filler.
+    pub(crate) fn label_for(target: &BriefTarget) -> &'static str {
+        match target.kind {
+            BriefTargetKind::Incident => "Open Work log · failed operation",
+            BriefTargetKind::Request => "Open Work log · request",
+            BriefTargetKind::Operation => "Open Work log · operation",
+            BriefTargetKind::Check => "Open Work log · check",
+            BriefTargetKind::Change => "Open Work log · change",
+            BriefTargetKind::Outcome => "Open Work log · outcome",
+        }
+    }
 
     pub(crate) fn row_value(&self) -> String {
         format!("{} · {}", self.key, self.label)
@@ -991,6 +1083,189 @@ fn overview_metric(label: &str, value: impl Into<String>) -> MetricRow {
         label: label.to_owned(),
         value: value.into(),
     }
+}
+
+fn push_unique_row(rows: &mut Vec<MetricRow>, seen: &mut Vec<String>, label: &str, value: String) {
+    let value = clean_text(&value).trim().to_owned();
+    if value.is_empty()
+        || seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&value))
+    {
+        return;
+    }
+    seen.push(value.clone());
+    rows.push(overview_metric(label, value));
+}
+
+fn fallback_observed_checks(verification: &VerificationSummary) -> Vec<ObservedCheck> {
+    let mut latest: BTreeMap<&str, CheckResult> = BTreeMap::new();
+    for check in &verification.checks {
+        latest.insert(check.category.as_str(), check.result);
+    }
+    latest
+        .into_iter()
+        .map(|(category, result)| ObservedCheck {
+            name: format!("{category} check"),
+            operation: None,
+            result,
+            stale: verification.status == VerificationStatus::Stale
+                && result == CheckResult::Passed,
+            ordering_unknown: verification.status == VerificationStatus::Stale
+                && result == CheckResult::Passed,
+            event_id: String::new(),
+            revision: 0,
+            operation_id: None,
+        })
+        .collect()
+}
+
+fn reported_changes_text(changes: &ReportedChangesSummary) -> Option<String> {
+    let mut parts = Vec::new();
+    let present = |value: &SummaryValue<u64>| {
+        matches!(value, SummaryValue::Known(_) | SummaryValue::Partial(_))
+    };
+    let count = |value: &SummaryValue<u64>| match value {
+        SummaryValue::Known(value) => value.to_string(),
+        SummaryValue::Partial(value) => format!("at least {value}"),
+        _ => "unknown".into(),
+    };
+    if [
+        &changes.added,
+        &changes.updated,
+        &changes.deleted,
+        &changes.moved,
+    ]
+    .into_iter()
+    .any(present)
+    {
+        parts.push(format!(
+            "added {} · updated {} · deleted {} · moved {}",
+            count(&changes.added),
+            count(&changes.updated),
+            count(&changes.deleted),
+            count(&changes.moved)
+        ));
+    }
+    if present(&changes.reported_targets) {
+        let targets = count(&changes.reported_targets);
+        let singular = matches!(
+            &changes.reported_targets,
+            SummaryValue::Known(1) | SummaryValue::Partial(1)
+        );
+        parts.push(format!("{targets} file{}", if singular { "" } else { "s" }));
+    }
+    if parts.is_empty() {
+        if changes.records.iter().any(|record| {
+            matches!(
+                record.evidence,
+                ChangeEvidence::ReportedEdit | ChangeEvidence::ReportedTarget
+            )
+        }) {
+            Some("Edited files (reported)".into())
+        } else {
+            None
+        }
+    } else {
+        Some(format!("Edited files · {} (reported)", parts.join(" · ")))
+    }
+}
+
+fn summary_action_text(action: &ActionSummary) -> String {
+    let result = match action.result {
+        ActionResult::Started => "started",
+        ActionResult::Succeeded => "succeeded",
+        ActionResult::Passed => "passed",
+        ActionResult::Failed => "failed",
+        ActionResult::Interrupted => "interrupted",
+        ActionResult::Completed => "completed",
+        ActionResult::Recorded => "recorded",
+        ActionResult::Denied => "denied",
+        ActionResult::Unknown => "result unknown",
+    };
+    let label = clean_text(&action.label);
+    let lower = label.to_ascii_lowercase();
+    if lower.ends_with("reported")
+        || lower.ends_with("requested")
+        || lower.ends_with("recorded")
+        || lower.ends_with("completed")
+        || lower.ends_with("failed")
+        || label.is_empty()
+    {
+        label
+    } else {
+        format!("{label} {result}")
+    }
+}
+
+fn duration_label(nanos: u64, ongoing: bool) -> String {
+    let seconds = nanos / 1_000_000_000;
+    let base = if seconds < 60 {
+        if seconds == 0 {
+            "<1s".to_owned()
+        } else {
+            format!("{seconds}s")
+        }
+    } else if seconds < 3_600 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60)
+    };
+    if ongoing {
+        format!("{base} so far")
+    } else {
+        base
+    }
+}
+
+fn reported_usage_text(usage: &UsageSummary) -> Option<String> {
+    let token_value = |total: &agenturm_kernel::work_summary::SummaryTotal| match &total.value {
+        SummaryValue::Known(value) => Some((*value, false)),
+        SummaryValue::Partial(value) => Some((*value, true)),
+        _ => None,
+    };
+    if let Some((total, partial)) = token_value(&usage.total_tokens) {
+        return Some(if partial {
+            format!("at least {total} tokens")
+        } else {
+            format!("{total} tokens")
+        });
+    }
+    let input = token_value(&usage.input_tokens);
+    let output = token_value(&usage.output_tokens);
+    if input.is_some() || output.is_some() {
+        let mut parts = Vec::new();
+        if let Some((value, partial)) = input {
+            parts.push(format!(
+                "input {}{}",
+                if partial { "at least " } else { "" },
+                value
+            ));
+        }
+        if let Some((value, partial)) = output {
+            parts.push(format!(
+                "output {}{}",
+                if partial { "at least " } else { "" },
+                value
+            ));
+        }
+        parts.push("tokens".into());
+        return Some(parts.join(" · "));
+    }
+    let cache_read = token_value(&usage.cache_read_tokens);
+    let cache_write = token_value(&usage.cache_write_tokens);
+    if cache_read.is_some() || cache_write.is_some() {
+        let mut parts = Vec::new();
+        if let Some((value, _)) = cache_read {
+            parts.push(format!("cache read {value}"));
+        }
+        if let Some((value, _)) = cache_write {
+            parts.push(format!("cache write {value}"));
+        }
+        parts.push("tokens".into());
+        return Some(parts.join(" · "));
+    }
+    None
 }
 
 fn fact_reference_line(fact: &FactRef) -> String {
@@ -1107,22 +1382,20 @@ impl CompletionBrief {
 
     /// Same selection with the projected work summary available so waiting
     /// requests and current operations join the same five lead classes.
+    /// Always builds a bounded observed-work projection; completed no-check
+    /// reviews and research still show meaningful recorded activity.
     pub(crate) fn overview_for(&self, work: Option<&WorkSummary>) -> BriefOverview {
         let lead = self.select_overview_lead(work);
         let (action, action_block) = self.overview_action(&lead);
-        let mut rows = Vec::with_capacity(MAX_BRIEF_OVERVIEW_ROWS);
-        rows.push(overview_metric(
-            lead.kind.label(),
-            clean_text(&lead.concern),
-        ));
-        rows.push(overview_metric(
-            "Next action",
-            clean_text(&lead.next_action),
-        ));
+        let mut rows = self.observed_overview_rows(work, &lead);
         if let Some(action) = &action {
+            if rows.len() >= MAX_BRIEF_OVERVIEW_ROWS {
+                rows.truncate(MAX_BRIEF_OVERVIEW_ROWS - 1);
+            }
             rows.push(overview_metric("Action", action.row_value()));
+        } else {
+            rows.truncate(MAX_BRIEF_OVERVIEW_ROWS);
         }
-        rows.truncate(MAX_BRIEF_OVERVIEW_ROWS);
         let references = self.overview_reference_rows(&lead);
         BriefOverview {
             lead,
@@ -1131,6 +1404,206 @@ impl CompletionBrief {
             action_block,
             references,
         }
+    }
+
+    fn observed_overview_rows(
+        &self,
+        work: Option<&WorkSummary>,
+        lead: &BriefLead,
+    ) -> Vec<MetricRow> {
+        let mut rows: Vec<MetricRow> = Vec::new();
+        let mut seen_values: Vec<String> = Vec::new();
+        let outcome_state = work
+            .and_then(|work| work.outcome.known().map(|outcome| outcome.state))
+            .or(self.lifecycle.state);
+
+        let render_lead = match lead.kind {
+            BriefOverviewLeadKind::Waiting
+            | BriefOverviewLeadKind::FailedOperation
+            | BriefOverviewLeadKind::CurrentWork
+            | BriefOverviewLeadKind::StaleChecks => true,
+            BriefOverviewLeadKind::Outcome => {
+                matches!(
+                    outcome_state,
+                    Some(OutcomeState::Failed | OutcomeState::Interrupted)
+                ) || lead.concern.starts_with("Failed")
+                    || lead.concern.starts_with("Interrupted")
+            }
+        };
+        if render_lead {
+            push_unique_row(
+                &mut rows,
+                &mut seen_values,
+                lead.kind.label(),
+                clean_text(&lead.concern),
+            );
+        }
+
+        // Observed checks: latest per category, named where evidence supplies a
+        // safe operation label, with stale/unknown ordering kept visible.
+        let mut observed_checks = self.observed.checks.clone();
+        if observed_checks.is_empty()
+            && let Some(verification) = work.and_then(|work| work.verification.known())
+        {
+            observed_checks = fallback_observed_checks(verification);
+        }
+        let check_suppressed_by_lead = |check: &ObservedCheck| match lead.kind {
+            BriefOverviewLeadKind::StaleChecks => check.stale || check.ordering_unknown,
+            BriefOverviewLeadKind::FailedOperation => {
+                check.result == CheckResult::Failed
+                    && lead.target.as_ref().is_some_and(|target| {
+                        (check.event_id == target.event_id && check.revision == target.revision)
+                            || (check.operation_id.is_some()
+                                && check.operation_id == target.operation_id)
+                    })
+            }
+            _ => false,
+        };
+        let all_check_texts: Vec<String> =
+            observed_checks.iter().map(ObservedCheck::text).collect();
+        let mut remaining_checks: Vec<&ObservedCheck> = observed_checks
+            .iter()
+            .filter(|check| !check_suppressed_by_lead(check))
+            .collect();
+        remaining_checks.sort_by_key(|check| {
+            (
+                !(check.result == CheckResult::Failed
+                    || check.result == CheckResult::Unknown
+                    || check.stale
+                    || check.ordering_unknown),
+                check.event_id.as_str(),
+                check.revision,
+            )
+        });
+        let checks_value = (!remaining_checks.is_empty()).then(|| {
+            remaining_checks
+                .iter()
+                .take(3)
+                .map(|check| check.text())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+
+        let changes_value = self.observed.changes.clone().or_else(|| {
+            work.and_then(|work| work.reported_changes.known())
+                .and_then(reported_changes_text)
+        });
+        let latest_action_entry =
+            work.and_then(|work| work.latest_action.known())
+                .filter(|action| {
+                    !matches!(
+                        action.kind,
+                        WorkActionKind::Lifecycle
+                            | WorkActionKind::Session
+                            | WorkActionKind::UserRequest
+                            | WorkActionKind::Permission
+                    )
+                });
+        let last_action_value = self
+            .observed
+            .last_action
+            .clone()
+            .or_else(|| latest_action_entry.map(summary_action_text));
+        let last_command_value = self.observed.last_command.clone();
+
+        if let Some(checks) = &checks_value {
+            push_unique_row(&mut rows, &mut seen_values, "Checks", checks.clone());
+        }
+        if let Some(changes) = &changes_value {
+            push_unique_row(&mut rows, &mut seen_values, "Changes", changes.clone());
+        }
+
+        let represented = |text: &str, rows: &mut Vec<MetricRow>, seen: &mut Vec<String>| {
+            let lower = text.to_ascii_lowercase();
+            let in_seen = seen
+                .iter()
+                .any(|value| value.to_ascii_lowercase().contains(&lower));
+            let in_lead = render_lead
+                && lead
+                    .concern
+                    .to_ascii_lowercase()
+                    .contains(lower.trim_end_matches('.'));
+            let in_checks = all_check_texts
+                .iter()
+                .any(|check| check.to_ascii_lowercase() == lower);
+            let in_existing = rows.iter().any(|row| {
+                row.value
+                    .to_ascii_lowercase()
+                    .contains(lower.trim_end_matches('.'))
+            });
+            in_seen || in_lead || in_checks || in_existing
+        };
+        if let Some(last_action) = &last_action_value
+            && !represented(last_action, &mut rows, &mut seen_values)
+        {
+            push_unique_row(
+                &mut rows,
+                &mut seen_values,
+                "Last action",
+                last_action.clone(),
+            );
+        }
+        if let Some(command) = &last_command_value
+            && last_action_value.as_deref() != Some(command.as_str())
+            && !represented(command, &mut rows, &mut seen_values)
+        {
+            push_unique_row(&mut rows, &mut seen_values, "Last command", command.clone());
+        }
+
+        // A completed header already states Completed; keep only non-success
+        // reported outcomes so they stay distinct from observed failures.
+        if let Some(OutcomeState::Failed | OutcomeState::Interrupted) = outcome_state
+            && lead.kind != BriefOverviewLeadKind::Outcome
+        {
+            let label = if outcome_state == Some(OutcomeState::Failed) {
+                "Failed"
+            } else {
+                "Interrupted"
+            };
+            push_unique_row(
+                &mut rows,
+                &mut seen_values,
+                "Reported outcome",
+                label.to_owned(),
+            );
+        }
+
+        if let Some(duration_ns) = self.observed.duration_ns
+            && duration_ns > 0
+        {
+            let ongoing = matches!(
+                outcome_state,
+                Some(OutcomeState::Running | OutcomeState::Paused)
+            );
+            let value = duration_label(duration_ns, ongoing);
+            push_unique_row(&mut rows, &mut seen_values, "Duration", value);
+        }
+        if self.observed.linked_workers > 0 {
+            let count = self.observed.linked_workers;
+            let value = format!(
+                "{count} child worker{} linked",
+                if count == 1 { "" } else { "s" }
+            );
+            push_unique_row(&mut rows, &mut seen_values, "Linked workers", value);
+        }
+        if let Some(usage) = work.and_then(|work| work.usage.known())
+            && let Some(value) = reported_usage_text(usage)
+        {
+            push_unique_row(&mut rows, &mut seen_values, "Reported usage", value);
+        }
+
+        // "Request Recorded" is redundant whenever the authorized request is
+        // already visible; the action row and Work log keep the exact route.
+        let _ = &self.observed.request_fact;
+        if rows.is_empty() {
+            push_unique_row(
+                &mut rows,
+                &mut seen_values,
+                "Activity",
+                "No recorded activity for this session".to_owned(),
+            );
+        }
+        rows
     }
 
     pub(crate) fn overview_rows(&self) -> Vec<MetricRow> {
@@ -1186,7 +1659,7 @@ impl CompletionBrief {
         (
             Some(BriefAction {
                 key: BriefAction::KEY,
-                label: BriefAction::LABEL,
+                label: BriefAction::label_for(target),
                 lead: lead.kind,
                 target: target.clone(),
                 locality,
@@ -1234,6 +1707,63 @@ impl CompletionBrief {
             return lead;
         }
         self.outcome_lead()
+    }
+
+    fn observed_operation_name(
+        &self,
+        event_id: &str,
+        revision: u32,
+        operation_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(check) = self.observed.checks.iter().find(|check| {
+            (check.event_id == event_id && check.revision == revision)
+                || (operation_id.is_some() && check.operation_id.as_deref() == operation_id)
+        }) && let Some(operation) = check
+            .operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|operation| !operation.is_empty())
+        {
+            return Some(operation.to_owned());
+        }
+        self.observed
+            .named_actions
+            .iter()
+            .find(|action| action.matches_fact(event_id, revision, operation_id))
+            .and_then(|action| {
+                action
+                    .operation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|operation| !operation.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    fn outcome_route_target(&self, existing: Option<BriefTarget>) -> Option<BriefTarget> {
+        if let Some(route) = &self.observed.route {
+            return Some(lead_target(
+                &self.scope,
+                route.kind,
+                &route.fact,
+                route.fact.operation_id.clone(),
+                Some(1),
+                None,
+                None,
+            ));
+        }
+        if let Some(request) = &self.observed.request_fact {
+            return Some(lead_target(
+                &self.scope,
+                BriefTargetKind::Request,
+                request,
+                None,
+                Some(1),
+                None,
+                None,
+            ));
+        }
+        existing
     }
 
     fn failed_operation_lead(&self) -> Option<BriefLead> {
@@ -1310,26 +1840,45 @@ impl CompletionBrief {
                     right.event_id.as_str(),
                 ))
         })?;
-        let concern = match (&candidate.operation, &candidate.cause) {
-            (Some(operation), Some(cause)) => {
-                let noun = operation
-                    .split('·')
-                    .next()
-                    .map(str::trim)
-                    .filter(|noun| !noun.is_empty());
-                let states_operation = noun.is_some_and(|noun| {
-                    cause
-                        .to_ascii_lowercase()
-                        .contains(&noun.to_ascii_lowercase())
-                });
-                if states_operation {
-                    format!("{cause}. Recovery unknown.")
-                } else {
-                    format!("{operation} failed: {cause}. Recovery unknown.")
-                }
+        let named_operation = self.observed_operation_name(
+            &candidate.target.event_id,
+            candidate.target.revision,
+            candidate.target.operation_id.as_deref(),
+        );
+        let denied = candidate
+            .cause
+            .as_deref()
+            .is_some_and(|cause| cause.to_ascii_lowercase().contains("denied"));
+        let concern = if let Some(operation) = named_operation {
+            if denied {
+                format!("{operation} denied.")
+            } else {
+                format!("{operation} failed.")
             }
-            (Some(operation), None) => format!("{operation} failed. Recovery unknown."),
-            (None, _) => "An earlier operation failed. Recovery unknown.".into(),
+        } else {
+            match (&candidate.operation, &candidate.cause) {
+                (Some(operation), Some(cause)) => {
+                    let noun = operation
+                        .split('·')
+                        .next()
+                        .map(str::trim)
+                        .filter(|noun| !noun.is_empty());
+                    let states_operation = noun.is_some_and(|noun| {
+                        cause
+                            .to_ascii_lowercase()
+                            .contains(&noun.to_ascii_lowercase())
+                    });
+                    if states_operation {
+                        format!("{cause}. Recovery unknown.")
+                    } else {
+                        format!("{operation} failed: {cause}. Recovery unknown.")
+                    }
+                }
+                (Some(operation), None) => {
+                    format!("{operation} failed. Recovery unknown.")
+                }
+                (None, _) => "An earlier operation failed. Recovery unknown.".into(),
+            }
         };
         Some(BriefLead {
             kind: BriefOverviewLeadKind::FailedOperation,
@@ -1401,9 +1950,21 @@ impl CompletionBrief {
                 .into_iter()
                 .find(|lead| lead.kind == PriorityKind::ActiveOperation)
         {
+            let concern = if self.observed.last_action_started
+                && let Some(last_action) = &self.observed.last_action
+            {
+                let impact = match work.outcome.known().map(|outcome| outcome.state) {
+                    Some(OutcomeState::Paused) => "run is paused",
+                    Some(OutcomeState::Running) => "run is active",
+                    _ => "no result recorded in this scope",
+                };
+                format!("{last_action} · {impact}")
+            } else {
+                clean_text(&active.row_value())
+            };
             return Some(BriefLead {
                 kind: BriefOverviewLeadKind::CurrentWork,
-                concern: clean_text(&active.row_value()),
+                concern,
                 next_action: "Wait for the active operation to finish or inspect it in Activity."
                     .into(),
                 operation: None,
@@ -1428,42 +1989,46 @@ impl CompletionBrief {
         let outcome_fact = self.lifecycle.fact.clone().or_else(|| {
             work.and_then(|work| work.outcome.known().map(|outcome| outcome.fact.clone()))
         });
+        let named_active = self
+            .observed
+            .last_action_started
+            .then(|| self.observed.last_action.clone())
+            .flatten();
+        let outcome_target = |fact: Option<FactRef>| {
+            self.outcome_route_target(fact.map(|fact| {
+                lead_target(
+                    &self.scope,
+                    BriefTargetKind::Outcome,
+                    &fact,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                )
+            }))
+        };
         match outcome_state {
             Some(OutcomeState::Running) => Some(BriefLead {
                 kind: BriefOverviewLeadKind::CurrentWork,
-                concern: "Running · no current operation recorded.".into(),
+                concern: named_active.map_or_else(
+                    || "Running · no current operation recorded.".into(),
+                    |action| format!("{action} · run is active"),
+                ),
                 next_action: "Wait for the run to finish or follow it in Activity.".into(),
                 operation: None,
                 cause: None,
-                target: outcome_fact.map(|fact| {
-                    lead_target(
-                        &self.scope,
-                        BriefTargetKind::Outcome,
-                        &fact,
-                        None,
-                        Some(1),
-                        None,
-                        None,
-                    )
-                }),
+                target: outcome_target(outcome_fact),
             }),
             Some(OutcomeState::Paused) => Some(BriefLead {
                 kind: BriefOverviewLeadKind::CurrentWork,
-                concern: "Paused · no current operation recorded.".into(),
+                concern: named_active.map_or_else(
+                    || "Paused · no current operation recorded.".into(),
+                    |action| format!("{action} · run is paused"),
+                ),
                 next_action: "Inspect the paused run before continuing.".into(),
                 operation: None,
                 cause: None,
-                target: outcome_fact.map(|fact| {
-                    lead_target(
-                        &self.scope,
-                        BriefTargetKind::Outcome,
-                        &fact,
-                        None,
-                        Some(1),
-                        None,
-                        None,
-                    )
-                }),
+                target: outcome_target(outcome_fact),
             }),
             _ => None,
         }
@@ -1527,22 +2092,35 @@ impl CompletionBrief {
                     .map(|check| clean_label(&check.category))
                     .filter(|category| !category.is_empty())
             });
+        let named_operation = stale_check.or(ordering_check).and_then(|check| {
+            self.observed_operation_name(
+                &check.fact.event_id,
+                check.fact.revision,
+                check.fact.operation_id.as_deref(),
+            )
+        });
         let concern = if stale {
-            match &category {
-                Some(category) => format!(
+            match (&named_operation, &category) {
+                (Some(operation), _) => format!(
+                    "{operation} passed before a later recorded change; the pass does not cover it."
+                ),
+                (None, Some(category)) => format!(
                     "Check '{category}' passed before a later recorded change; the pass does not cover it."
                 ),
-                None => {
+                (None, None) => {
                     "A recorded check passed before a later recorded change; the pass does not cover it."
                         .into()
                 }
             }
         } else {
-            match &category {
-                Some(category) => format!(
+            match (&named_operation, &category) {
+                (Some(operation), _) => format!(
+                    "{operation} and a recorded change cannot be ordered; the pass is not established."
+                ),
+                (None, Some(category)) => format!(
                     "Check '{category}' and a recorded change cannot be ordered; the pass is not established."
                 ),
-                None => {
+                (None, None) => {
                     "A recorded check and a later change cannot be ordered; the pass is not established."
                         .into()
                 }
@@ -1613,170 +2191,30 @@ impl CompletionBrief {
     }
 
     fn completed_outcome_lead(&self) -> BriefLead {
-        let target = |kind: BriefTargetKind, fact: &FactRef| {
-            Some(lead_target(
+        let lifecycle_target = self.lifecycle.fact.as_ref().map(|fact| {
+            lead_target(
                 &self.scope,
-                kind,
+                BriefTargetKind::Outcome,
                 fact,
                 fact.operation_id.clone(),
                 Some(1),
                 None,
                 None,
-            ))
-        };
-        let lifecycle_target = self
-            .lifecycle
-            .fact
-            .as_ref()
-            .and_then(|fact| target(BriefTargetKind::Outcome, fact));
-        let checks_unsupported = self.status == CompletionBriefStatus::ChecksUnsupported;
-        if checks_unsupported {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Completed · check results were not captured.".into(),
-                next_action:
-                    "Use a source that records check results or record an applicable check.".into(),
-                operation: None,
-                cause: None,
-                target: lifecycle_target,
-            };
-        }
-        if self.status == CompletionBriefStatus::ConflictingClaims {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Completed · conflicting completion claims are recorded.".into(),
-                next_action: "Reconcile the conflicting claims before relying on completion."
-                    .into(),
-                operation: None,
-                cause: None,
-                target: lifecycle_target,
-            };
-        }
-        if self.is_clean_recorded_pass() {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern:
-                    "Completed · recorded check passed for the reviewed revision (retained evidence only)."
-                        .into(),
-                next_action: "Review the retained evidence for the recorded revision.".into(),
-                operation: None,
-                cause: None,
-                target: lifecycle_target,
-            };
-        }
-        if self.checks.is_empty() {
-            let (concern, next_action) = if self.coverage.partial {
-                (
-                    "Completed · no check recorded in retained evidence.",
-                    "Load the remaining evidence or record an applicable check before relying on completion.",
-                )
-            } else {
-                (
-                    "Completed · no recorded check.",
-                    "Record an applicable check for this change before relying on completion.",
-                )
-            };
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: concern.into(),
-                next_action: next_action.into(),
-                operation: None,
-                cause: None,
-                target: lifecycle_target,
-            };
-        }
-        if self.status == CompletionBriefStatus::PartialCapture {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern:
-                    "Completed · recorded evidence is partial; no check result is established."
-                        .into(),
-                next_action: "Load the remaining evidence for this exact scope.".into(),
-                operation: None,
-                cause: None,
-                target: lifecycle_target,
-            };
-        }
-        let latest_checks: Vec<&BriefCheck> =
-            self.checks.iter().filter(|check| check.latest).collect();
-        let target_check = latest_checks
-            .first()
-            .and_then(|check| target(BriefTargetKind::Check, &check.fact));
-        if latest_checks
-            .iter()
-            .any(|check| check.result == CheckResult::Passed)
-        {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Completed · recorded check passed without an exact artifact link.".into(),
-                next_action: "Record an exact link to the reviewed revision or re-run the check."
-                    .into(),
-                operation: None,
-                cause: None,
-                target: target_check.or(lifecycle_target),
-            };
-        }
-        if latest_checks
-            .iter()
-            .any(|check| check.result == CheckResult::Unknown)
-        {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Completed · recorded check result is unknown.".into(),
-                next_action: "Record the check result or re-run the check.".into(),
-                operation: None,
-                cause: None,
-                target: target_check.or(lifecycle_target),
-            };
-        }
-        if latest_checks
-            .iter()
-            .any(|check| check.result == CheckResult::Failed)
-        {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Completed · a recorded check failed.".into(),
-                next_action: "Inspect the failed check before relying on completion.".into(),
-                operation: None,
-                cause: None,
-                target: target_check.or(lifecycle_target),
-            };
-        }
+            )
+        });
         BriefLead {
             kind: BriefOverviewLeadKind::Outcome,
-            concern: "Completed · no exact recorded check result covers this revision.".into(),
-            next_action: "Review the recorded check evidence before relying on completion.".into(),
+            concern: "Completed".into(),
+            next_action: String::new(),
             operation: None,
             cause: None,
-            target: target_check.or(lifecycle_target),
+            target: self.outcome_route_target(lifecycle_target),
         }
     }
 
     fn missing_outcome_lead(&self) -> BriefLead {
-        if self.status == CompletionBriefStatus::NoEvidence {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "No retained evidence for this scope.".into(),
-                next_action:
-                    "Load retained evidence for this exact scope before relying on completion."
-                        .into(),
-                operation: None,
-                cause: None,
-                target: None,
-            };
-        }
-        if self.status == CompletionBriefStatus::PartialCapture || self.coverage.partial {
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Partial history · no run outcome is recorded for this scope.".into(),
-                next_action: "Load the remaining evidence for this exact scope.".into(),
-                operation: None,
-                cause: None,
-                target: None,
-            };
-        }
-        if self.status == CompletionBriefStatus::RecordedRevisionPass {
-            let target = self.reviewed_artifact.exact.as_ref().map(|artifact| {
+        let existing = if self.status == CompletionBriefStatus::RecordedRevisionPass {
+            self.reviewed_artifact.exact.as_ref().map(|artifact| {
                 lead_target(
                     &self.scope,
                     BriefTargetKind::Check,
@@ -1786,70 +2224,9 @@ impl CompletionBrief {
                     None,
                     None,
                 )
-            });
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern:
-                    "Recorded check passed for the reviewed revision (retained evidence only)."
-                        .into(),
-                next_action: "Review the retained evidence for the recorded revision.".into(),
-                operation: None,
-                cause: None,
-                target,
-            };
-        }
-        if self.lifecycle.state == Some(OutcomeState::Unknown) {
-            let target = self.lifecycle.fact.as_ref().map(|fact| {
-                lead_target(
-                    &self.scope,
-                    BriefTargetKind::Outcome,
-                    fact,
-                    None,
-                    Some(1),
-                    None,
-                    None,
-                )
-            });
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern: "Outcome unknown · the recorded run outcome is unknown.".into(),
-                next_action: "Review the recorded evidence before relying on completion.".into(),
-                operation: None,
-                cause: None,
-                target,
-            };
-        }
-        if let Some(check) =
-            latest_lead_check(&self.checks, |check| check.result == CheckResult::Failed)
-        {
-            let category = clean_label(&check.category);
-            let concern = if category.is_empty() {
-                "A recorded check failed; completion is not supported.".to_owned()
-            } else {
-                format!("Check '{category}' failed; completion is not supported.")
-            };
-            return BriefLead {
-                kind: BriefOverviewLeadKind::Outcome,
-                concern,
-                next_action: "Inspect the failed check before relying on completion.".into(),
-                operation: None,
-                cause: None,
-                target: Some(lead_target(
-                    &self.scope,
-                    BriefTargetKind::Check,
-                    &check.fact,
-                    check.fact.operation_id.clone(),
-                    Some(1),
-                    None,
-                    None,
-                )),
-            };
-        }
-        let target = self
-            .lifecycle
-            .fact
-            .as_ref()
-            .map(|fact| {
+            })
+        } else if self.lifecycle.state == Some(OutcomeState::Unknown) {
+            self.lifecycle.fact.as_ref().map(|fact| {
                 lead_target(
                     &self.scope,
                     BriefTargetKind::Outcome,
@@ -1860,26 +2237,58 @@ impl CompletionBrief {
                     None,
                 )
             })
-            .or_else(|| {
-                self.latest_change.as_ref().map(|change| {
+        } else if let Some(check) =
+            latest_lead_check(&self.checks, |check| check.result == CheckResult::Failed)
+        {
+            Some(lead_target(
+                &self.scope,
+                BriefTargetKind::Check,
+                &check.fact,
+                check.fact.operation_id.clone(),
+                Some(1),
+                None,
+                None,
+            ))
+        } else {
+            self.lifecycle
+                .fact
+                .as_ref()
+                .map(|fact| {
                     lead_target(
                         &self.scope,
-                        BriefTargetKind::Change,
-                        &change.fact,
+                        BriefTargetKind::Outcome,
+                        fact,
                         None,
                         Some(1),
                         None,
                         None,
                     )
                 })
-            });
+                .or_else(|| {
+                    self.latest_change.as_ref().map(|change| {
+                        lead_target(
+                            &self.scope,
+                            BriefTargetKind::Change,
+                            &change.fact,
+                            None,
+                            Some(1),
+                            None,
+                            None,
+                        )
+                    })
+                })
+        };
         BriefLead {
             kind: BriefOverviewLeadKind::Outcome,
-            concern: "Outcome unknown · retained evidence does not establish completion.".into(),
-            next_action: "Review the recorded evidence before relying on completion.".into(),
+            concern: if self.lifecycle.state == Some(OutcomeState::Unknown) {
+                "Outcome unknown".into()
+            } else {
+                "Outcome not recorded".into()
+            },
+            next_action: String::new(),
             operation: None,
             cause: None,
-            target,
+            target: self.outcome_route_target(existing),
         }
     }
 
@@ -2211,6 +2620,7 @@ pub(crate) fn reduce_completion_brief(
         Some(&page),
     );
     enrich_brief_from_evidence(&mut brief, &refs);
+    brief.observed = project_observed_work(&brief, &refs, owner, snapshot_id, page_truncated);
     brief
 }
 
@@ -2252,11 +2662,31 @@ pub(crate) fn session_overview_owner(
     if let Some(turn) = selected {
         return Some(OutcomeScopeKey::from_turn_key(&turn.key));
     }
+    // An unfinished turn may have message/tool facts without a terminal
+    // lifecycle. Keep that exact turn as the observed-work scope instead of
+    // dropping every turn-tagged row from Overview.
+    let latest_turn = rows
+        .iter()
+        .filter(|row| {
+            session
+                .worker_id
+                .as_deref()
+                .is_none_or(|worker| row.identity.worker_id.as_deref() == Some(worker))
+        })
+        .filter_map(|row| {
+            row.identity
+                .turn_id
+                .as_deref()
+                .filter(|turn| !turn.is_empty())
+                .map(|turn| (row.observed_at_unix_ns, turn))
+        })
+        .max()
+        .map(|(_, turn)| turn.to_owned());
     Some(OutcomeScopeKey {
         source_id,
         session_id: session.session_id.clone(),
         worker_id: session.worker_id.clone(),
-        turn_id: session.turn_id.clone(),
+        turn_id: latest_turn.or_else(|| session.turn_id.clone()),
     })
 }
 
@@ -2352,8 +2782,435 @@ pub(crate) fn project_session_overview_brief(
     );
     restore_brief_turns(&mut brief, &original_turns);
     enrich_brief_from_evidence(&mut brief, evidence);
+    brief.observed = project_observed_work(&brief, evidence, owner, snapshot_id, page_truncated);
     brief.scope = owner.clone();
     brief
+}
+
+fn owner_scope_rows<'a>(
+    owner: &OutcomeScopeKey,
+    evidence: &[&'a Observation],
+) -> Vec<&'a Observation> {
+    let owner_worker = owner
+        .worker_id
+        .as_deref()
+        .filter(|worker| !worker.is_empty());
+    let owner_turn = owner.turn_id.as_deref().filter(|turn| !turn.is_empty());
+    let mut latest: BTreeMap<(&str, &str), &'a Observation> = BTreeMap::new();
+    for &row in evidence {
+        if row.harness_id != owner.source_id
+            || row.identity.scope != ObservationScope::Session
+            || row.identity.session_id.as_deref() != Some(owner.session_id.as_str())
+        {
+            continue;
+        }
+        let row_worker = row
+            .identity
+            .worker_id
+            .as_deref()
+            .filter(|worker| !worker.is_empty());
+        if row_worker != owner_worker {
+            continue;
+        }
+        let row_turn = row
+            .identity
+            .turn_id
+            .as_deref()
+            .filter(|turn| !turn.is_empty());
+        if row_turn.is_some() && row_turn != owner_turn {
+            continue;
+        }
+        let slot = latest
+            .entry((row.harness_id.as_str(), row.event_id.as_str()))
+            .or_insert(row);
+        if row.revision > slot.revision {
+            *slot = row;
+        }
+    }
+    let mut rows: Vec<&Observation> = latest.into_values().collect();
+    rows.sort_unstable_by_key(|row| super::observation_order(row));
+    rows
+}
+
+fn entry_matches_positions(
+    entry: &WorkLogEntry,
+    event_id: &str,
+    revision: u32,
+    operation_id: Option<&str>,
+) -> bool {
+    let invocation_match =
+        entry.id.invocation.event_id == event_id && entry.id.invocation.revision == revision;
+    let result_match = entry
+        .id
+        .result
+        .as_ref()
+        .is_some_and(|result| result.event_id == event_id && result.revision == revision);
+    let operation_match =
+        operation_id.is_some() && entry.id.operation_id.as_deref() == operation_id;
+    invocation_match || result_match || operation_match
+}
+
+fn worklog_entry_matches_fact(entry: &WorkLogEntry, fact: &FactRef) -> bool {
+    if entry.id.source_id != fact.source_id.as_str()
+        || fact.session_id.as_deref() != Some(entry.id.session_id.as_str())
+        || entry.id.worker_id != fact.worker_id
+    {
+        return false;
+    }
+    entry_matches_positions(
+        entry,
+        &fact.event_id,
+        fact.revision,
+        fact.operation_id.as_deref(),
+    )
+}
+
+fn entry_route_fact(
+    entry: &WorkLogEntry,
+    rows: &[&Observation],
+    snapshot_id: Option<ReadSnapshot>,
+) -> Option<FactRef> {
+    let find = |event_id: &str, revision: u32| {
+        rows.iter().rev().copied().find(|row| {
+            row.harness_id.as_str() == entry.id.source_id
+                && row.identity.session_id.as_deref() == Some(entry.id.session_id.as_str())
+                && row.identity.worker_id.as_deref() == entry.id.worker_id.as_deref()
+                && row.event_id == event_id
+                && row.revision == revision
+        })
+    };
+    let row = find(&entry.id.invocation.event_id, entry.id.invocation.revision)
+        .or_else(|| {
+            entry
+                .id
+                .result
+                .as_ref()
+                .and_then(|result| find(&result.event_id, result.revision))
+        })
+        .or_else(|| {
+            entry.id.operation_id.as_ref().and_then(|operation| {
+                rows.iter().rev().copied().find(|row| {
+                    row.harness_id.as_str() == entry.id.source_id
+                        && row.identity.session_id.as_deref() == Some(entry.id.session_id.as_str())
+                        && row.identity.worker_id.as_deref() == entry.id.worker_id.as_deref()
+                        && row.identity.operation_id.as_deref() == Some(operation.as_str())
+                })
+            })
+        })?;
+    Some(FactRef::from_observation(row, snapshot_id))
+}
+
+fn entry_safe_operation(entry: &WorkLogEntry) -> Option<String> {
+    entry
+        .operation
+        .as_deref()
+        .map(str::trim)
+        .filter(|operation| {
+            !operation.is_empty() && agenturm_kernel::is_valid_tool_operation(operation)
+        })
+        .map(str::to_owned)
+}
+
+fn observed_action_name(entry: &WorkLogEntry) -> String {
+    match entry.action {
+        WorkLogAction::Check => entry_safe_operation(entry).unwrap_or_else(|| {
+            entry
+                .check_category
+                .as_deref()
+                .map(|category| format!("{category} check"))
+                .unwrap_or_else(|| "check".into())
+        }),
+        WorkLogAction::Command => {
+            entry_safe_operation(entry).unwrap_or_else(|| "shell command".into())
+        }
+        WorkLogAction::FileOperation => {
+            entry_safe_operation(entry).unwrap_or_else(|| "file operation".into())
+        }
+        WorkLogAction::FileEdit => {
+            let verb = match entry_safe_operation(entry).as_deref() {
+                Some("edit") => "edited".to_owned(),
+                Some("write") => "wrote".to_owned(),
+                Some("patch") => "patched".to_owned(),
+                Some(other) => other.to_owned(),
+                None => "edited".into(),
+            };
+            if let Some(counts) = entry.edit_counts {
+                format!("{verb} file · {} (reported)", counts.summary())
+            } else if let Some(files) = entry.reported_files {
+                format!(
+                    "{verb} {files} file{} (reported)",
+                    if files == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{verb} file (reported)")
+            }
+        }
+        WorkLogAction::Mcp
+        | WorkLogAction::Delegation
+        | WorkLogAction::Permission
+        | WorkLogAction::PullRequest
+        | WorkLogAction::Diagnostic
+        | WorkLogAction::UserRequest
+        | WorkLogAction::Lifecycle => clean_label(&entry.label),
+    }
+}
+
+fn worklog_result_word(result: WorkLogResult) -> &'static str {
+    match result {
+        WorkLogResult::Started => "started",
+        WorkLogResult::Recorded => "recorded",
+        WorkLogResult::Succeeded => "succeeded",
+        WorkLogResult::Passed => "passed",
+        WorkLogResult::Failed => "failed",
+        WorkLogResult::Interrupted => "interrupted",
+        WorkLogResult::Completed => "completed",
+        WorkLogResult::Denied => "denied",
+        WorkLogResult::Unknown => "result unknown",
+    }
+}
+
+fn observed_action_text(entry: &WorkLogEntry) -> String {
+    let name = observed_action_name(entry);
+    match entry.action {
+        WorkLogAction::FileEdit => name,
+        WorkLogAction::Check => {
+            let result = match entry.result {
+                WorkLogResult::Passed => "passed",
+                WorkLogResult::Failed => "failed",
+                _ => worklog_result_word(entry.result),
+            };
+            format!("{name} {result}")
+        }
+        WorkLogAction::Diagnostic => match entry.result {
+            WorkLogResult::Failed | WorkLogResult::Interrupted | WorkLogResult::Denied => {
+                format!("{name} {}", worklog_result_word(entry.result))
+            }
+            _ => name,
+        },
+        WorkLogAction::Delegation
+        | WorkLogAction::PullRequest
+        | WorkLogAction::Permission
+        | WorkLogAction::UserRequest => name,
+        _ => format!("{name} {}", worklog_result_word(entry.result)),
+    }
+}
+
+fn is_meaningful_work_action(action: WorkLogAction) -> bool {
+    matches!(
+        action,
+        WorkLogAction::Command
+            | WorkLogAction::Check
+            | WorkLogAction::FileEdit
+            | WorkLogAction::FileOperation
+            | WorkLogAction::Mcp
+            | WorkLogAction::PullRequest
+            | WorkLogAction::Delegation
+            | WorkLogAction::Diagnostic
+    )
+}
+
+fn project_observed_work(
+    brief: &CompletionBrief,
+    evidence: &[&Observation],
+    owner: &OutcomeScopeKey,
+    snapshot_id: Option<ReadSnapshot>,
+    page_truncated: bool,
+) -> ObservedWork {
+    let rows = owner_scope_rows(owner, evidence);
+    if rows.is_empty() {
+        return ObservedWork::default();
+    }
+    let page = work_log::project_session(
+        &rows,
+        WorkAgent::new(owner.source_id.as_str(), owner.session_id.as_str()),
+        snapshot_id.unwrap_or_else(|| ReadSnapshot::from(0)),
+        page_truncated,
+    );
+
+    let mut named_actions = Vec::new();
+    for entry in &page.entries {
+        if entry.action == WorkLogAction::Lifecycle {
+            continue;
+        }
+        let operation = entry_safe_operation(entry);
+        let name = observed_action_name(entry);
+        let (event_id, revision) = entry
+            .id
+            .result
+            .as_ref()
+            .map(|result| (result.event_id.clone(), result.revision))
+            .unwrap_or_else(|| {
+                (
+                    entry.id.invocation.event_id.clone(),
+                    entry.id.invocation.revision,
+                )
+            });
+        named_actions.push(ObservedNamedAction {
+            name,
+            operation,
+            action: entry.action,
+            result: entry.result,
+            event_id,
+            revision,
+            operation_id: entry.id.operation_id.clone(),
+        });
+    }
+
+    let mut observed_checks = Vec::new();
+    let mut by_category: BTreeMap<&str, &BriefCheck> = BTreeMap::new();
+    for check in &brief.checks {
+        if check.latest {
+            by_category.insert(check.category.as_str(), check);
+        }
+    }
+    if by_category.is_empty() {
+        for check in &brief.checks {
+            by_category.insert(check.category.as_str(), check);
+        }
+    }
+    let mut selected_checks: Vec<&BriefCheck> = by_category.into_values().collect();
+    selected_checks.sort_by_key(|check| {
+        (
+            check.fact.observed_at_unix_ns.unwrap_or(0),
+            check.category.as_str(),
+            check.fact.event_id.as_str(),
+        )
+    });
+    for check in selected_checks {
+        let entry = page.entries.iter().find(|entry| {
+            entry.action == WorkLogAction::Check && worklog_entry_matches_fact(entry, &check.fact)
+        });
+        let operation = entry.and_then(entry_safe_operation);
+        let name = match &operation {
+            Some(operation) => operation.clone(),
+            None => {
+                let category = clean_label(&check.category);
+                if category.is_empty() {
+                    "check".into()
+                } else {
+                    format!("{category} check")
+                }
+            }
+        };
+        observed_checks.push(ObservedCheck {
+            name,
+            operation,
+            result: check.result,
+            stale: check.stale || check.chronology == DecisionCheckChronology::LaterReportedEdit,
+            ordering_unknown: check.ordering_unknown
+                || check.chronology == DecisionCheckChronology::UnknownOrdering,
+            event_id: check.fact.event_id.clone(),
+            revision: check.fact.revision,
+            operation_id: check.fact.operation_id.clone(),
+        });
+    }
+
+    let last_entry = page
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| is_meaningful_work_action(entry.action));
+    let last_action = last_entry.map(observed_action_text);
+    let last_action_started =
+        last_entry.is_some_and(|entry| entry.result == WorkLogResult::Started);
+    let last_command = page
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.action == WorkLogAction::Command)
+        .map(observed_action_text);
+    let changes = page
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.action == WorkLogAction::FileEdit)
+        .map(observed_action_text);
+
+    let request_fact = rows.iter().rev().find_map(|row| match &row.kind {
+        ObservationKind::Message { role } if role == "user" => {
+            Some(FactRef::from_observation(row, snapshot_id))
+        }
+        ObservationKind::NativeRequest(request)
+            if request.state == agenturm_kernel::native_review::NativeRequestState::Requested =>
+        {
+            Some(FactRef::from_observation(row, snapshot_id))
+        }
+        _ => None,
+    });
+
+    let linked_workers: BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|row| match &row.kind {
+            ObservationKind::WorkerSpawn(spawn) => Some(spawn.child_worker_id.as_str()),
+            ObservationKind::WorkerLaunch(launch) => Some(launch.child_worker_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let explicit_start = rows
+        .iter()
+        .filter(|row| matches!(row.kind, ObservationKind::SessionStarted))
+        .map(|row| row.observed_at_unix_ns)
+        .filter(|at| *at > 0)
+        .min();
+    let earliest = rows
+        .iter()
+        .map(|row| row.observed_at_unix_ns)
+        .filter(|at| *at > 0)
+        .min();
+    let latest = rows
+        .iter()
+        .map(|row| row.observed_at_unix_ns)
+        .filter(|at| *at > 0)
+        .max();
+    let start = explicit_start.or_else(|| (!page_truncated).then_some(earliest).flatten());
+    let outcome_at = brief
+        .lifecycle
+        .fact
+        .as_ref()
+        .and_then(|fact| fact.observed_at_unix_ns)
+        .filter(|at| *at > 0);
+    let end = match (latest, outcome_at) {
+        (Some(latest), Some(outcome)) => Some(latest.max(outcome)),
+        (latest, outcome) => latest.or(outcome),
+    };
+    let duration_ns = match (start, end) {
+        (Some(start), Some(end)) if end > start => Some(end - start),
+        _ => None,
+    };
+
+    let route = last_entry.and_then(|entry| {
+        let kind = match entry.action {
+            WorkLogAction::Check => BriefTargetKind::Check,
+            WorkLogAction::FileEdit => BriefTargetKind::Change,
+            WorkLogAction::UserRequest => BriefTargetKind::Request,
+            _ => BriefTargetKind::Operation,
+        };
+        let fact = if entry.action == WorkLogAction::Check {
+            brief
+                .checks
+                .iter()
+                .find(|check| worklog_entry_matches_fact(entry, &check.fact))
+                .map(|check| check.fact.clone())
+                .or_else(|| entry_route_fact(entry, &rows, snapshot_id))
+        } else {
+            entry_route_fact(entry, &rows, snapshot_id)
+        };
+        fact.map(|fact| ObservedRoute { kind, fact })
+    });
+
+    ObservedWork {
+        last_action,
+        last_action_started,
+        last_command,
+        changes,
+        checks: observed_checks,
+        linked_workers: linked_workers.len(),
+        duration_ns,
+        request_fact,
+        route,
+        named_actions,
+    }
 }
 
 fn restore_fact_turn(
@@ -3393,6 +4250,7 @@ fn build_completion_brief(
             "Artifact association is exact only for a recorded source link to the same artifact kind and known revision.",
             BRIEF_UNRECORDED_LIMITATION,
         ],
+        observed: ObservedWork::default(),
     }
 }
 
@@ -5502,7 +6360,11 @@ mod tests {
             overview.rows[0].value,
             "Check 'test' and a recorded change cannot be ordered; the pass is not established."
         );
-        assert!(overview.rows[1].value.contains("Record distinct times"));
+        assert!(
+            overview.rows.iter().all(|row| row.label != "Next action"),
+            "{:?}",
+            overview.rows
+        );
         assert_no_checklist_rows(&overview);
     }
 
@@ -6007,6 +6869,7 @@ mod tests {
             "Reported edits",
             "Coverage",
             "Latest step",
+            "Next action",
         ] {
             assert!(
                 overview.rows.iter().all(|row| row.label != removed),
@@ -6015,27 +6878,62 @@ mod tests {
             );
         }
         assert!(overview.rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
-        assert!(
-            overview.rows.len() == 2 || overview.rows.len() == 3,
-            "{:?}",
-            overview.rows
-        );
-        assert_eq!(overview.rows[1].label, "Next action");
-        match (&overview.action, overview.rows.len()) {
-            (Some(action), 3) => {
-                assert_eq!(overview.rows[2].label, "Action");
-                assert_eq!(overview.rows[2].value, "Enter · Open exact evidence");
+        for row in &overview.rows {
+            assert!(
+                !row.label.trim().is_empty(),
+                "empty heading in {:?}",
+                overview.rows
+            );
+            assert!(
+                !row.value.trim().is_empty(),
+                "empty value in {:?}",
+                overview.rows
+            );
+            let value = row.value.to_ascii_lowercase();
+            for boilerplate in [
+                "no recorded check",
+                "record an applicable check",
+                "load the remaining evidence",
+                "retained evidence",
+                "earlier activity not loaded",
+                "retained records",
+                "details unknown",
+                "unrecorded work is unknown",
+                "write unverified",
+                "freshness",
+                "standalone recovery",
+                "none recorded",
+                "missing facts",
+            ] {
+                assert!(
+                    !value.contains(boilerplate),
+                    "{boilerplate} boilerplate leaked in {row:?}"
+                );
+            }
+        }
+        match (&overview.action, overview.rows.last()) {
+            (Some(action), Some(last)) => {
+                assert_eq!(last.label, "Action");
+                assert!(
+                    last.value.starts_with("Enter · Open Work log · "),
+                    "{last:?}"
+                );
+                assert!(!last.value.contains("exact evidence"), "{last:?}");
                 assert_eq!(action.key, "Enter");
-                assert_eq!(action.row_value(), overview.rows[2].value);
+                assert_eq!(action.row_value(), last.value);
                 assert!(overview.action_block.is_none());
             }
-            (None, 2) => {}
+            (None, Some(last)) => {
+                assert_ne!(last.label, "Action");
+                assert!(overview.rows.iter().all(|row| row.label != "Action"));
+            }
+            (None, None) => {}
             other => panic!("inconsistent action rows: {other:?} {:?}", overview.rows),
         }
     }
 
     #[test]
-    fn overview_completed_without_checks_stays_unconfirmed_and_points_to_recording_a_check() {
+    fn overview_completed_without_checks_shows_recorded_outcome_without_missing_check_advice() {
         let owner = default_scope();
         let rows = vec![lifecycle("complete-only", 100, "completed")];
         let brief = reduce_completion_brief(
@@ -6051,17 +6949,12 @@ mod tests {
         assert!(!brief.current_worktree_verified());
         let overview = brief.overview();
         assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
-        assert_eq!(overview.rows[0].label, "Outcome");
-        assert_eq!(overview.rows[0].value, "Completed · no recorded check.");
-        let next = overview_row(&overview, "Next action");
-        assert!(
-            next.contains("Record an applicable check"),
-            "next action should say to record a check: {next}"
-        );
+        assert!(row_missing(&overview, "Reported outcome"));
+        assert!(row_missing(&overview, "Next action"));
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("outcome action");
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.label, "Open Work log · outcome");
         assert_eq!(action.locality, BriefActionLocality::LocalMetadata);
         assert_eq!(action.target.kind, BriefTargetKind::Outcome);
         assert_eq!(action.target.event_id, "complete-only");
@@ -6073,8 +6966,12 @@ mod tests {
         );
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · outcome"
         );
+    }
+
+    fn row_missing(overview: &BriefOverview, label: &str) -> bool {
+        overview.rows.iter().all(|row| row.label != label)
     }
 
     #[test]
@@ -6130,36 +7027,22 @@ mod tests {
             "Interrupted · recorded agent outcome interrupted."
         );
         assert_eq!(
-            overview_row(&missing_overview, "Outcome"),
-            "No retained evidence for this scope."
+            overview_row(&missing_overview, "Activity"),
+            "No recorded activity for this session"
         );
+        assert!(row_missing(&missing_overview, "Outcome"));
+        assert!(row_missing(&partial_overview, "Outcome"));
         assert_eq!(
-            overview_row(&partial_overview, "Outcome"),
-            "Partial history · no run outcome is recorded for this scope."
+            overview_row(&partial_overview, "Checks"),
+            "test check passed"
         );
-        assert_eq!(
-            overview_row(&failed_overview, "Next action"),
-            "Inspect the recorded failure and its cause."
-        );
-        assert_eq!(
-            overview_row(&missing_overview, "Next action"),
-            "Load retained evidence for this exact scope before relying on completion."
-        );
-        assert_eq!(
-            overview_row(&partial_overview, "Next action"),
-            "Load the remaining evidence for this exact scope."
-        );
+        assert!(row_missing(&failed_overview, "Next action"));
+        assert!(row_missing(&interrupted_overview, "Next action"));
+        assert!(row_missing(&missing_overview, "Next action"));
+        assert!(row_missing(&partial_overview, "Next action"));
         assert_ne!(
             overview_row(&failed_overview, "Outcome"),
             overview_row(&interrupted_overview, "Outcome")
-        );
-        assert_ne!(
-            overview_row(&failed_overview, "Outcome"),
-            overview_row(&missing_overview, "Outcome")
-        );
-        assert_ne!(
-            overview_row(&interrupted_overview, "Outcome"),
-            overview_row(&missing_overview, "Outcome")
         );
         for overview in [
             &failed_overview,
@@ -6206,10 +7089,12 @@ mod tests {
             overview.rows[0].value,
             "Check 'test' passed before a later recorded change; the pass does not cover it."
         );
+        assert!(row_missing(&overview, "Next action"));
         assert_eq!(
-            overview_row(&overview, "Next action"),
-            "Re-run check 'test' after the latest change."
+            overview_row(&overview, "Changes"),
+            "edited file · 1 added (reported)"
         );
+        assert!(row_missing(&overview, "Reported outcome"));
         assert_no_checklist_rows(&overview);
         let plain = overview
             .rows
@@ -6220,6 +7105,7 @@ mod tests {
         assert!(!plain.contains("recovered"), "{plain}");
         assert!(!plain.contains("verified"), "{plain}");
         assert!(plain.contains("does not cover"), "{plain}");
+        assert!(!plain.contains("checks passed"), "{plain}");
         let target = overview.lead.target.as_ref().expect("stale target");
         assert_eq!(target.kind, BriefTargetKind::Change);
         assert_eq!(target.event_id, "late-edit");
@@ -6232,7 +7118,10 @@ mod tests {
         let action = overview.action.as_ref().expect("stale action");
         assert_eq!(action.target, *target);
         assert_eq!(action.locality, BriefActionLocality::PrivateLocal);
-        assert_eq!(overview.rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(
+            overview_row(&overview, "Action"),
+            "Enter · Open Work log · change"
+        );
         let references = overview
             .references
             .iter()
@@ -6244,7 +7133,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_exact_recorded_pass_stays_retained_only_and_never_claims_current_worktree() {
+    fn overview_exact_recorded_pass_shows_observed_check_without_claiming_current_worktree() {
         let owner = default_scope();
         let rows = vec![
             artifact_obs(
@@ -6271,13 +7160,17 @@ mod tests {
         assert!(!brief.current_worktree_verified());
         let overview = brief.overview();
         assert_eq!(overview.lead.kind, BriefOverviewLeadKind::Outcome);
-        let value = overview_row(&overview, "Outcome");
-        assert!(value.contains("retained evidence only"), "{value}");
-        assert!(!value.contains("current worktree verified"), "{value}");
-        assert_eq!(
-            overview_row(&overview, "Next action"),
-            "Review the retained evidence for the recorded revision."
-        );
+        assert_eq!(overview_row(&overview, "Checks"), "test check passed");
+        assert!(row_missing(&overview, "Reported outcome"));
+        assert!(row_missing(&overview, "Next action"));
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain.contains("verified"), "{plain}");
+        assert!(!plain.contains("current worktree"), "{plain}");
         assert_no_checklist_rows(&overview);
         let references = overview
             .references
@@ -6421,10 +7314,8 @@ mod tests {
             overview.rows[0].value,
             "An earlier operation failed. Recovery unknown."
         );
-        assert_eq!(
-            overview_row(&overview, "Next action"),
-            "Inspect the failed operation and its cause."
-        );
+        assert!(row_missing(&overview, "Next action"));
+        assert!(row_missing(&overview, "Reported outcome"));
         assert_no_checklist_rows(&overview);
         let plain = overview
             .rows
@@ -6589,7 +7480,8 @@ mod tests {
             waiting.rows[0].value,
             "Approval requested · unseen · waiting for your decision"
         );
-        assert_eq!(waiting.rows[1].value, "Respond to the pending request.");
+        assert!(row_missing(&waiting, "Next action"));
+        assert_eq!(waiting_row_value(&waiting, "Checks"), "test check failed");
         let request_target = waiting.lead.target.as_ref().expect("request target");
         assert_eq!(request_target.kind, BriefTargetKind::Request);
         assert_eq!(request_target.event_id, "pending-request");
@@ -6610,7 +7502,7 @@ mod tests {
         );
         assert_eq!(
             waiting_row_value(&waiting, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · request"
         );
         assert_no_checklist_rows(&waiting);
 
@@ -6639,10 +7531,7 @@ mod tests {
         assert_eq!(current.lead.kind, BriefOverviewLeadKind::CurrentWork);
         assert_eq!(current.rows[0].label, "Current work");
         assert_eq!(current.rows[0].value, "Command started · run is active");
-        assert_eq!(
-            current.rows[1].value,
-            "Wait for the active operation to finish or inspect it in Activity."
-        );
+        assert!(row_missing(&current, "Next action"));
         let operation_target = current.lead.target.as_ref().expect("operation target");
         assert_eq!(operation_target.kind, BriefTargetKind::Operation);
         assert_eq!(operation_target.event_id, "active-command");
@@ -6656,7 +7545,10 @@ mod tests {
             operation_action.locality,
             BriefActionLocality::LocalMetadata
         );
-        assert_eq!(current.rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(
+            waiting_row_value(&current, "Action"),
+            "Enter · Open Work log · operation"
+        );
         assert_no_checklist_rows(&current);
 
         summary.latest_action = SummaryValue::Unknown;
@@ -6889,7 +7781,7 @@ mod tests {
         let stale = brief.overview();
         assert!(stale.action.is_none());
         assert_eq!(stale.action_block, Some(BriefActionBlock::StaleSnapshot));
-        assert_eq!(stale.rows.len(), 2);
+        assert!(!stale.rows.is_empty());
         assert!(stale.rows.iter().all(|row| row.label != "Action"));
         assert!(stale.references.iter().any(|row| row.label == "Event"));
 
@@ -6900,7 +7792,7 @@ mod tests {
         let unknown = brief.overview();
         assert!(unknown.action.is_none());
         assert_eq!(unknown.action_block, Some(BriefActionBlock::UnknownTarget));
-        assert_eq!(unknown.rows.len(), 2);
+        assert!(!unknown.rows.is_empty());
         assert!(unknown.rows.iter().all(|row| row.label != "Action"));
 
         let missing = reduce_completion_brief(
@@ -6915,7 +7807,10 @@ mod tests {
         .overview();
         assert!(missing.action.is_none());
         assert_eq!(missing.action_block, Some(BriefActionBlock::MissingTarget));
-        assert_eq!(missing.rows.len(), 2);
+        assert_eq!(
+            overview_row(&missing, "Activity"),
+            "No recorded activity for this session"
+        );
         assert!(missing.rows.iter().all(|row| row.label != "Action"));
     }
 
@@ -7062,13 +7957,10 @@ mod tests {
             overview.rows[0].value,
             "Shell command failed. Recovery unknown."
         );
-        assert_eq!(
-            overview_row(&overview, "Next action"),
-            "Inspect the failed operation and its cause."
-        );
+        assert!(row_missing(&overview, "Next action"));
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open exact evidence"
+            "Enter · Open Work log · failed operation"
         );
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("failed operation action");

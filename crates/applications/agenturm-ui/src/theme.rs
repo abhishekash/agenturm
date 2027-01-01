@@ -185,6 +185,54 @@ pub(super) fn wrap_cells(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Word-aware single-paragraph wrapping for Overview rows. Breaks at the last
+/// whitespace boundary when possible so ordinary words stay whole, while
+/// measuring graphemes (combining marks, CJK and emoji sequences) by cell
+/// width. Overlong unbroken words still wrap safely without panicking.
+pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let text = visible_text(text);
+    let span = Span::raw(text);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut columns = 0usize;
+    let mut word_break: Option<(usize, usize)> = None;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let cells = UnicodeWidthStr::width(grapheme.symbol);
+        if columns + cells > width && !line.is_empty() {
+            if let Some((byte, previous_columns)) = word_break.take() {
+                let tail = line.split_off(byte);
+                lines.push(std::mem::replace(&mut line, tail));
+                columns = columns.saturating_sub(previous_columns);
+            }
+            if columns + cells > width && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                columns = 0;
+            }
+        }
+        if line.is_empty() && !lines.is_empty() && grapheme.symbol.chars().all(char::is_whitespace)
+        {
+            continue;
+        }
+        if cells > width && line.is_empty() {
+            line.push('…');
+            columns += 1;
+            continue;
+        }
+        line.push_str(grapheme.symbol);
+        columns += cells;
+        if grapheme.symbol.chars().all(char::is_whitespace) {
+            word_break = Some((line.len(), columns));
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 pub(super) fn clip_cells(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -518,6 +566,46 @@ mod tests {
         assert_eq!(clip_cells("a\x1b[31mb", 30), "a\\u{1b}[31mb");
         assert_eq!(wrap_cells("界", 1), vec!["…"]);
         assert_eq!(wrap_cells("", 0), vec![""]);
+    }
+
+    #[test]
+    fn word_wrapping_keeps_words_whole_and_measures_unicode_graphemes() {
+        assert_eq!(wrap_words("word another", 10), ["word ", "another"]);
+        let line = format!(
+            "The refund flag stays intact across unicode 界 e\u{301} café 🚀 {} tail",
+            "words ".repeat(15)
+        );
+        for width in [60usize, 80, 120] {
+            let wrapped = wrap_words(&line, width);
+            assert_eq!(wrapped.concat(), line, "no characters lost at {width}");
+            assert!(
+                wrapped
+                    .iter()
+                    .all(|row| UnicodeWidthStr::width(row.as_str()) <= width),
+                "width {width}: {wrapped:?}"
+            );
+            assert!(
+                wrapped.iter().any(|row| row.contains("flag")),
+                "flag must not split across rows at {width}: {wrapped:?}"
+            );
+            assert!(!wrapped.iter().any(|row| row.contains('\u{FFFD}')));
+            assert!(
+                wrapped
+                    .iter()
+                    .any(|row| row.contains('界') && row.contains("café") && row.contains('🚀'))
+            );
+        }
+        // An unbroken token longer than the region still wraps safely.
+        let long = "x".repeat(17);
+        let wrapped = wrap_words(&long, 8);
+        assert_eq!(wrapped.concat(), long);
+        assert!(
+            wrapped
+                .iter()
+                .all(|row| UnicodeWidthStr::width(row.as_str()) <= 8)
+        );
+        assert_eq!(wrap_words("界", 1), ["…"]);
+        assert_eq!(wrap_words("", 0), [""]);
     }
 
     #[test]

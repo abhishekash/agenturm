@@ -10,6 +10,8 @@ use std::fmt;
 /// Bounded retained user-prompt references returned by one listing.
 /// The UI reports this as the retained cap; older history stays in Activity.
 pub const MAX_PROMPT_REFERENCES: usize = 256;
+/// Bound for one chronological assistant-message metadata listing.
+pub const MAX_ASSISTANT_REFERENCES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ContentKind {
@@ -31,6 +33,8 @@ pub enum ContentKind {
     OpenCodeUserText,
     #[serde(rename = "generic.user_text")]
     GenericUserText,
+    #[serde(rename = "opencode.assistant_text")]
+    OpenCodeAssistantText,
     #[serde(rename = "codex.mcp_payload")]
     CodexMcpPayload,
     #[serde(rename = "codex.edit_detail")]
@@ -61,6 +65,7 @@ impl ContentKind {
             Self::KiroUserText => "kiro.user_text",
             Self::OpenCodeUserText => "opencode.user_text",
             Self::GenericUserText => "generic.user_text",
+            Self::OpenCodeAssistantText => "opencode.assistant_text",
             Self::CodexMcpPayload => "codex.mcp_payload",
             Self::CodexEditDetail => "codex.edit_detail",
             Self::ClaudeEditDetail => "claude.edit_detail",
@@ -83,7 +88,8 @@ impl ContentKind {
             | Self::ClaudeUserText
             | Self::KiroUserText
             | Self::OpenCodeUserText
-            | Self::GenericUserText => Some("message"),
+            | Self::GenericUserText
+            | Self::OpenCodeAssistantText => Some("message"),
             Self::CodexMcpPayload | Self::ClaudeMcpPayload => Some("mcp_call"),
             Self::CodexEditDetail | Self::ClaudeEditDetail => Some("file_edit"),
             Self::PiEditDetail | Self::OpenCodeEditDetail => Some("file_change"),
@@ -346,6 +352,21 @@ pub struct UserTextEvidence {
     pub snapshot_id: ReadSnapshot,
 }
 
+/// Metadata from one exact retained assistant message and its admission and
+/// current source checkpoints. The host independently proves reply bytes and
+/// rechecks its source binding before disclosure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssistantTextEvidence {
+    pub cursor: String,
+    pub admitted_cursor: Option<String>,
+    pub session_id: String,
+    pub worker_id: Option<String>,
+    pub turn_id: String,
+    pub observed_at_unix_ns: u64,
+    pub revision: u32,
+    pub snapshot_id: ReadSnapshot,
+}
+
 /// The exact durable MCP occurrence to be checked against a native source.
 pub struct CodexOperationSelection<'a> {
     pub event_id: &'a str,
@@ -433,10 +454,10 @@ fn create_schema_with_archive_grants(
             "kind IN ('pi.user_text', 'pi.edit_detail', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
         }
         27..=SCHEMA_VERSION if include_archive_grants => {
-            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'opencode.assistant_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
         }
         27..=SCHEMA_VERSION => {
-            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'opencode.assistant_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
         }
         _ => return Err(StoreError::UnsupportedSchema(version)),
     };
@@ -553,7 +574,9 @@ pub(super) fn migrate_grant_schema(connection: &Connection, version: i64) -> Res
 }
 
 /// Pre-release schema-35 databases kept the schema version but were created
-/// before `generic.user_text` was admitted by the grant CHECK constraint.
+/// before later content kinds were admitted by the grant CHECK constraint.
+/// Rebuilding only widens the kind allowlist and preserves every existing row,
+/// epoch and nonce; it never upgrades one content kind into another.
 pub(super) fn legacy_grant_schema_needs_rebuild(connection: &Connection) -> Result<bool> {
     let sql: Option<String> = connection
         .query_row(
@@ -563,7 +586,9 @@ pub(super) fn legacy_grant_schema_needs_rebuild(connection: &Connection) -> Resu
             |row| row.get(0),
         )
         .optional()?;
-    Ok(sql.is_some_and(|sql| !sql.contains("generic.user_text")))
+    Ok(sql.is_some_and(|sql| {
+        !sql.contains("generic.user_text") || !sql.contains("opencode.assistant_text")
+    }))
 }
 
 pub(super) fn ensure_generic_grant_schema(connection: &Connection) -> Result<()> {
@@ -777,6 +802,37 @@ impl Store {
         self.current_user_text_candidates(scope, None, Some(session_id), worker_id, None)
     }
 
+    /// Selects one exact retained assistant message under its own grant kind.
+    /// The caller proves the native reply and rechecks this evidence before
+    /// disclosure.
+    pub fn current_assistant_text_evidence(
+        &self,
+        scope: &ContentGrantScope,
+        event_id: &str,
+        revision: u32,
+        worker_id: Option<&str>,
+    ) -> Result<Option<AssistantTextEvidence>> {
+        let mut found = self.current_assistant_text_candidates(
+            scope,
+            Some(event_id),
+            None,
+            worker_id,
+            Some(revision),
+        )?;
+        Ok(found.pop().map(|(_, evidence)| evidence))
+    }
+
+    /// Lists bounded chronological assistant-message metadata for one exact
+    /// session/worker scope. Metadata carries no message body.
+    pub fn current_assistant_text_references(
+        &self,
+        scope: &ContentGrantScope,
+        session_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<Vec<(String, AssistantTextEvidence)>> {
+        self.current_assistant_text_candidates(scope, None, Some(session_id), worker_id, None)
+    }
+
     /// Joins the selected operation to its byte proof while the disclosure
     /// caller holds the writer fence. Operation payloads use their own grant.
     pub fn current_codex_operation_evidence(
@@ -970,6 +1026,100 @@ impl Store {
         found.reverse();
         Ok(found)
     }
+
+    fn current_assistant_text_candidates(
+        &self,
+        scope: &ContentGrantScope,
+        event_id: Option<&str>,
+        session_id: Option<&str>,
+        worker_id: Option<&str>,
+        revision: Option<u32>,
+    ) -> Result<Vec<(String, AssistantTextEvidence)>> {
+        if scope.kind != ContentKind::OpenCodeAssistantText {
+            return Err(StoreError::StaleContentGrant);
+        }
+        if !self.connection.is_readonly("main")? {
+            self.verify_content_writer()?;
+        }
+        let version = self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if !(28..=SCHEMA_VERSION).contains(&version) {
+            return Err(StoreError::UnsupportedSchema(version));
+        }
+        let (snapshot_id, watermark) =
+            crate::retention::resolve_read_snapshot(&self.connection, None)?;
+        let (index, selection) = match (event_id, session_id, worker_id) {
+            (Some(_), None, _) => ("", "o.event_id = ?2 AND o.revision = ?3"),
+            (None, Some(_), worker) => (
+                "INDEXED BY agenturm_observations_by_session",
+                if worker.is_some() {
+                    "o.session_id IN (?4, ?5)"
+                } else {
+                    "o.session_id = ?4"
+                },
+            ),
+            _ => return Err(StoreError::StaleContentGrant),
+        };
+        let mut statement = self
+            .connection
+            .prepare(&assistant_text_candidates_query(index, selection))?;
+        let rows = statement.query_map(
+            params![
+                scope.source_id.as_str(),
+                event_id,
+                revision,
+                session_id,
+                worker_id,
+                MAX_ASSISTANT_REFERENCES as i64,
+                watermark,
+            ],
+            |row| {
+                let evidence = AssistantTextEvidence {
+                    cursor: row.get(1)?,
+                    session_id: row.get(2)?,
+                    worker_id: row.get(3)?,
+                    turn_id: row.get(4)?,
+                    observed_at_unix_ns: row.get(5)?,
+                    revision: row.get(6)?,
+                    admitted_cursor: row.get(7)?,
+                    snapshot_id,
+                };
+                Ok((row.get(0)?, evidence))
+            },
+        )?;
+        let mut found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        found.reverse();
+        Ok(found)
+    }
+}
+
+fn assistant_text_candidates_query(index: &str, selection: &str) -> String {
+    format!(
+        "SELECT o.event_id, state.cursor, o.session_id, o.worker_id, o.turn_id,
+                o.observed_at_unix_ns, o.revision, NULL
+         FROM agenturm_observations AS o {index}
+         JOIN agenturm_source_state AS state ON state.source_id = o.source_id
+         JOIN agenturm_history_batches AS admission ON admission.request_id = o.request_id
+         WHERE o.source_id = ?1 AND {selection}
+           AND ((?5 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?5)
+           AND o.scope = 'session' AND o.turn_id IS NOT NULL AND o.turn_id <> ''
+           AND o.operation_id IS NULL
+           AND json_extract(o.kind_json, '$.kind') = 'message'
+           AND json_extract(o.kind_json, '$.role') = 'assistant'
+           AND admission.sequence <= ?7
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_observations AS newer
+               WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
+                     AND newer.revision > o.revision
+               UNION ALL
+               SELECT 1 FROM agenturm_retired_observations AS newer
+               WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
+                     AND newer.revision > o.revision
+           )
+         ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC
+         LIMIT ?6"
+    )
 }
 
 fn user_text_candidates_query(index: &str, selection: &str) -> String {
@@ -1028,6 +1178,7 @@ mod tests {
                 ContentKind::KiroUserText => "kiro.user_text",
                 ContentKind::OpenCodeUserText => "opencode.user_text",
                 ContentKind::GenericUserText => "generic.user_text",
+                ContentKind::OpenCodeAssistantText => "opencode.assistant_text",
                 ContentKind::CodexMcpPayload => "codex.mcp_payload",
                 ContentKind::CodexEditDetail => "codex.edit_detail",
                 ContentKind::ClaudeEditDetail => "claude.edit_detail",
@@ -1648,6 +1799,271 @@ mod tests {
         ));
         drop(revoker);
         drop(authorizer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod assistant_grant_tests {
+    use super::*;
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(case: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-{case}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::canonicalize(root).unwrap()
+    }
+
+    fn assistant_scope(source: &ExtensionId, fingerprint: [u8; 32]) -> ContentGrantScope {
+        ContentGrantScope::new(
+            source.clone(),
+            ContentKind::OpenCodeAssistantText,
+            fingerprint,
+        )
+    }
+
+    fn message(
+        source: &ExtensionId,
+        event_id: String,
+        role: &str,
+        turn_id: &str,
+        observed_at_unix_ns: u64,
+    ) -> Observation {
+        let mut identity = ObservationIdentity::session("assistant-session");
+        identity.turn_id = Some(turn_id.to_owned());
+        Observation {
+            harness_id: source.clone(),
+            event_id,
+            revision: 0,
+            identity,
+            observed_at_unix_ns,
+            kind: ObservationKind::Message { role: role.into() },
+        }
+    }
+
+    #[test]
+    fn assistant_grants_are_isolated_and_metadata_listing_is_bounded_chronological() {
+        let directory = scratch("assistant-grants");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let source = ExtensionId::parse("harness.opencode").unwrap();
+        let user_scope =
+            ContentGrantScope::new(source.clone(), ContentKind::OpenCodeUserText, [3; 32]);
+        let assistant = assistant_scope(&source, [3; 32]);
+        let cursor = format!(
+            "v2:1:2:3:{}:{}:{}:opaque",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64)
+        );
+        let mut rows = vec![
+            message(&source, "user-1".into(), "user", "turn-1", 1),
+            message(&source, "assistant-1".into(), "assistant", "turn-1", 2),
+        ];
+        for index in 0..260u64 {
+            rows.push(message(
+                &source,
+                format!("assistant-{index:03}"),
+                "assistant",
+                "turn-bulk",
+                10 + index,
+            ));
+        }
+        store.commit(source.as_str(), None, &cursor, &rows).unwrap();
+
+        // A user-text grant never authorizes assistant text and the metadata
+        // queries reject the opposite grant kind.
+        store.grant_content(&user_scope).unwrap();
+        assert!(store.current_content_grant(&assistant).unwrap().is_none());
+        assert!(matches!(
+            store
+                .with_user_content_fence(|store| store.current_assistant_text_references(
+                    &user_scope,
+                    "assistant-session",
+                    None
+                ))
+                .unwrap(),
+            Err(StoreError::StaleContentGrant)
+        ));
+        assert!(matches!(
+            store
+                .with_user_content_fence(|store| store.current_user_text_references(
+                    &assistant,
+                    "assistant-session",
+                    None
+                ))
+                .unwrap(),
+            Err(StoreError::StaleContentGrant)
+        ));
+        let assistant_rows = store
+            .with_user_content_fence(|store| {
+                store
+                    .current_assistant_text_references(&assistant, "assistant-session", None)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(assistant_rows.len(), MAX_ASSISTANT_REFERENCES);
+        assert!(
+            assistant_rows
+                .iter()
+                .all(|(event, row)| event != "user-1" && row.turn_id != "turn-1")
+        );
+        let mut ordered = assistant_rows.clone();
+        ordered.sort_by_key(|(event, row)| (row.observed_at_unix_ns, event.clone()));
+        assert_eq!(assistant_rows, ordered, "chronological ascending page");
+        assert_eq!(assistant_rows.first().unwrap().0, "assistant-004");
+
+        // Separate assistant grant/revocation keeps user grants and epochs.
+        let user_grant = store.current_content_grant(&user_scope).unwrap().unwrap();
+        let assistant_grant = store.grant_content(&assistant).unwrap();
+        store
+            .verify_content_grant(&assistant, &assistant_grant)
+            .unwrap();
+        assert_eq!(
+            store.current_content_grant(&assistant).unwrap(),
+            Some(assistant_grant.clone())
+        );
+        assert_eq!(
+            store.current_content_grant(&user_scope).unwrap().unwrap(),
+            user_grant
+        );
+        assert!(
+            store
+                .revoke_content(&source, ContentKind::OpenCodeAssistantText)
+                .unwrap()
+        );
+        assert!(store.current_content_grant(&assistant).unwrap().is_none());
+        assert_eq!(
+            store.current_content_grant(&user_scope).unwrap().unwrap(),
+            user_grant
+        );
+        let renewed = store.grant_content(&assistant).unwrap();
+        assert_eq!(renewed.epoch(), assistant_grant.epoch() + 1);
+        store.verify_content_grant(&assistant, &renewed).unwrap();
+        // A changed source fingerprint invalidates the prior binding.
+        let changed_scope = assistant_scope(&source, [4; 32]);
+        assert!(
+            store
+                .current_content_grant(&changed_scope)
+                .unwrap()
+                .is_none()
+        );
+        let changed_grant = store.grant_content(&changed_scope).unwrap();
+        assert_eq!(changed_grant.epoch(), renewed.epoch() + 1);
+        assert!(store.current_content_grant(&assistant).unwrap().is_none());
+        assert!(matches!(
+            store.verify_content_grant(&assistant, &renewed),
+            Err(StoreError::StaleContentGrant)
+        ));
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pre_assistant_schema35_grants_upgrade_in_place_and_preserve_rows() {
+        let directory = scratch("assistant-legacy");
+        let db = directory.join("history.sqlite");
+        let source = ExtensionId::parse("harness.opencode").unwrap();
+        let user = ContentGrantScope::new(source.clone(), ContentKind::OpenCodeUserText, [1; 32]);
+        let assistant = assistant_scope(&source, [2; 32]);
+        let mut store = Store::open(&db).unwrap();
+        let grant = store.grant_content(&user).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "ALTER TABLE agenturm_content_grants RENAME TO agenturm_prior_content_grants;
+                 CREATE TABLE agenturm_content_grants (
+                    source_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')),
+                    source_fingerprint BLOB NOT NULL CHECK (length(source_fingerprint) = 32),
+                    epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch > 0),
+                    nonce BLOB NOT NULL CHECK (length(nonce) = 16),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    PRIMARY KEY (source_id, kind)
+                 );
+                 INSERT INTO agenturm_content_grants
+                    SELECT * FROM agenturm_prior_content_grants;
+                 DROP TABLE agenturm_prior_content_grants;",
+            )
+            .unwrap();
+        assert!(store.grant_content(&assistant).is_err());
+        drop(store);
+
+        let before = fs::read(&db).unwrap();
+        let mut read_only = Store::open_read_only(&db).unwrap();
+        let sql: String = read_only
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'agenturm_content_grants'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!sql.contains("opencode.assistant_text"));
+        assert_eq!(
+            read_only.current_content_grant(&user).unwrap(),
+            Some(grant.clone())
+        );
+        assert!(
+            read_only
+                .current_content_grant(&assistant)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_only.grant_content(&assistant).is_err());
+        drop(read_only);
+        assert_eq!(
+            fs::read(&db).unwrap(),
+            before,
+            "read-only open never mutates"
+        );
+
+        let mut upgraded = Store::open(&db).unwrap();
+        let sql: String = upgraded
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'agenturm_content_grants'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("opencode.assistant_text"));
+        upgraded.verify_content_grant(&user, &grant).unwrap();
+        let renewed = upgraded.grant_content(&assistant).unwrap();
+        upgraded.verify_content_grant(&assistant, &renewed).unwrap();
+        assert_eq!(
+            upgraded
+                .current_content_grant(&user)
+                .unwrap()
+                .unwrap()
+                .epoch(),
+            grant.epoch()
+        );
+        assert!(
+            upgraded
+                .revoke_content(&source, ContentKind::OpenCodeAssistantText)
+                .unwrap()
+        );
+        assert!(upgraded.current_content_grant(&user).unwrap().is_some());
+        assert!(
+            upgraded
+                .current_content_grant(&assistant)
+                .unwrap()
+                .is_none()
+        );
+        drop(upgraded);
         fs::remove_dir_all(directory).unwrap();
     }
 }

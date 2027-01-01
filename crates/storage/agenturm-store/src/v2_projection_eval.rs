@@ -64,6 +64,7 @@ fn kind_str(kind: ContentKind) -> &'static str {
         ContentKind::KiroUserText => "kiro.user_text",
         ContentKind::OpenCodeUserText => "opencode.user_text",
         ContentKind::GenericUserText => "generic.user_text",
+        ContentKind::OpenCodeAssistantText => "opencode.assistant_text",
         ContentKind::CodexMcpPayload => "codex.mcp_payload",
         ContentKind::CodexEditDetail => "codex.edit_detail",
         ContentKind::ClaudeEditDetail => "claude.edit_detail",

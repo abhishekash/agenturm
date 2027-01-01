@@ -3933,9 +3933,17 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     pty.key("\x1b");
     pty.wait(&["Enter to read this prompt."], &[oldest]);
     pty.key("\x1b");
+    // The repaired Overview preserves the earliest assignment, so the oldest
+    // request text may legitimately remain visible as the assignment excerpt;
+    // assert the prompt navigator closed and Overview restored instead.
     pty.wait(
-        &["Overview"],
-        &[oldest, "Requests", "Enter to read this prompt."],
+        &["Overview", "You asked", oldest],
+        &[
+            "Requests",
+            "Enter to read this prompt.",
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
     );
     pty.key("\x1b");
     pty.wait(&["command center"], &[oldest]);

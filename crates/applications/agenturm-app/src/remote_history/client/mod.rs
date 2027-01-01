@@ -185,6 +185,35 @@ pub fn execute_remote_cockpit(
     let loader_stop = std::sync::Arc::clone(&ui_stop);
     let exit = agenturm_ui::run_workspace_with_stop(move |request| {
         match &request {
+            WorkspaceRequest::Work(WorkCommand::Conversation {
+                anchor,
+                snapshot_id,
+                history_identity,
+                request_generation,
+            }) => {
+                return Ok(agenturm_ui::WorkspaceResponse::Work(agenturm_ui::WorkResult::Conversation(Box::new(
+                    agenturm_ui::ConversationPage {
+                        anchor: anchor.clone(),
+                        snapshot_id: *snapshot_id,
+                        request_generation: *request_generation,
+                        history_identity: history_identity.clone(),
+                        access: None,
+                        request: None,
+                        latest_instruction: None,
+                        pending_question: None,
+                        reply: None,
+                        reply_entry: None,
+                        truncated: false,
+                        notice: Some(
+                            "Conversation excerpts are unavailable from the remote receiver"
+                                .into(),
+                        ),
+                    },
+                ))));
+            }
+            WorkspaceRequest::Work(WorkCommand::RevealReply(_, _)) => {
+                return Err("Agent replies are unavailable from the remote receiver".into());
+            }
             WorkspaceRequest::Work(command) if cockpit_workflows::is_prompt_command(command) => {
                 return Err("This receiver supplies metadata only. Use a local or broker content reader for protected evidence.".into());
             }

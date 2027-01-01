@@ -1278,7 +1278,10 @@ def ux32_overview_failure_scenario(f, meta, width, height):
             if (
                 "Overview" in current
                 and "Prompts" in current
-                and "Work log" not in current
+                # The Overview Action row now names its "Open Work log"
+                # destination, so check for the Work log panel header rather
+                # than the words in the footer/Action row.
+                and not re.search(r"(?m)^\s*Work log\s+─", current)
                 and "Selected operation" not in current
             ):
                 restored = current

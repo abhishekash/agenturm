@@ -1,20 +1,23 @@
 //! Session presentation for the inspector Overview, Details and identity.
 //!
-//! Overview leads with the strongest recorded concern, keeps a compact intent
-//! line (admitted title or project plus runtime and start) and labels reported
-//! edits without claiming verified writes. Details keeps ordinary environment
-//! context (project, runtime, known model, start, duration, meaningful
-//! delegation and review state) and moves exact identifiers and collection
-//! limits behind the explicit technical references toggle. Missing values are
-//! omitted rather than rendered as "Unreported" filler.
+//! Overview is a small observed-work projection: waiting or failure first,
+//! then named actions, changes, relevant checks, duration, linked workers and
+//! reported usage where recorded. Completed no-check reviews and research keep
+//! useful observed activity without missing-check advice or retention jargon.
+//! Details keeps ordinary environment context (project, runtime, known model,
+//! start, duration, meaningful delegation and review state) and moves exact
+//! identifiers and collection limits behind the explicit technical references
+//! toggle. Missing values are omitted rather than rendered as "Unreported"
+//! filler.
 
-use crate::session_evidence::decision_brief::{self, CompletionBrief};
+use crate::session_evidence::decision_brief;
 use crate::session_evidence::summary::{
     self,
     priority::{self, PriorityKind},
 };
 use agenturm_kernel::work_summary::{
-    CheckResult, ReportedChangesSummary, SummaryValue, VerificationStatus, WorkSummary,
+    CheckResult, OutcomeState, ReportedChangesSummary, SummaryValue, VerificationStatus,
+    WorkSummary,
 };
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, Snapshot,
@@ -61,6 +64,7 @@ impl SessionIdentity {
     }
 
     /// Short recognizable label: admitted title or project, runtime and start.
+    #[allow(dead_code)] // Shared identity fallback used by integration and tests.
     pub(super) fn headline(&self) -> String {
         let (mut value, has_subject) = match (&self.title, &self.project) {
             (Some(title), _) => (title.clone(), true),
@@ -83,6 +87,7 @@ impl SessionIdentity {
 
 /// Build the recognizable identity for a run at this page. The exact source,
 /// session and worker identity remains separate from the display label.
+#[allow(dead_code)] // Used by identity wiring and tests.
 pub(super) fn session_identity(
     session: &RecordedSession,
     evidence: &[&Observation],
@@ -107,6 +112,7 @@ pub(super) fn session_identity(
 
 /// Return a one-line request excerpt only on explicit authorization. A
 /// revoked or ungranted request never becomes a preview or fallback title.
+#[allow(dead_code)] // Used by request disclosure wiring and tests.
 pub(super) fn request_excerpt(text: Option<&str>, disclosure: RequestDisclosure) -> Option<String> {
     if disclosure != RequestDisclosure::Authorized {
         return None;
@@ -145,23 +151,20 @@ pub(super) fn add_context_for_view(
     let _ = add_context_and_action_for_view(snapshot, pane, session, include_brief);
 }
 
-/// Same projection as [`add_context_for_view`], also returning the optional
-/// contextual action bound to the selected lead's exact target. The host
-/// stores this on the inspected page for the shared Enter key.
-#[allow(dead_code)] // O wires this at the lib.rs Overview call site.
-pub(super) fn add_context_and_action_for_view(
-    snapshot: &mut Snapshot,
-    pane: &ExtensionId,
+/// Observed-work Overview rows plus the optional contextual action bound to
+/// the selected lead's or observed item's exact target. Always built from the
+/// same admitted observations; no private content read is needed. Integration
+/// can prepend conversation excerpt rows to these rows and keep `action` for
+/// the shared Enter key.
+pub(crate) fn observed_work_overview(
+    snapshot: &Snapshot,
     session: &RecordedSession,
-    include_brief: bool,
-) -> Option<decision_brief::BriefAction> {
-    let (rows, action) = {
-        let evidence = scoped_evidence(snapshot, session);
-        let summary = summary_for(session, &evidence, snapshot.observations_truncated);
-        let latest = latest_rows(&evidence);
-        if include_brief
-            && let Some(owner) = decision_brief::session_overview_owner(session, &evidence)
-        {
+) -> (Vec<MetricRow>, Option<decision_brief::BriefAction>) {
+    let evidence = scoped_evidence(snapshot, session);
+    let summary = summary_for(session, &evidence, snapshot.observations_truncated);
+    let latest = latest_rows(&evidence);
+    let (mut rows, action) =
+        if let Some(owner) = decision_brief::session_overview_owner(session, &evidence) {
             let brief = decision_brief::project_session_overview_brief(
                 &evidence,
                 &summary,
@@ -174,21 +177,77 @@ pub(super) fn add_context_and_action_for_view(
             (overview.rows, overview.action)
         } else {
             (
-                overview_rows(
-                    session,
-                    &summary,
-                    &latest,
-                    snapshot.observations_truncated,
-                    None,
-                ),
+                overview_rows(session, &summary, &latest, snapshot.observations_truncated),
                 None,
             )
-        }
-    };
+        };
+    ensure_session_duration_row(
+        &mut rows,
+        session,
+        &summary,
+        &latest,
+        snapshot.observations_truncated,
+    );
+    (rows, action)
+}
+
+/// Same projection as [`add_context_for_view`], also returning the optional
+/// contextual action bound to the selected lead's exact target. The host
+/// stores this on the inspected page for the shared Enter key.
+#[allow(dead_code)] // O wires this at the lib.rs Overview call site.
+pub(super) fn add_context_and_action_for_view(
+    snapshot: &mut Snapshot,
+    pane: &ExtensionId,
+    session: &RecordedSession,
+    _include_brief: bool,
+) -> Option<decision_brief::BriefAction> {
+    let (rows, action) = observed_work_overview(snapshot, session);
     if let Some(pane) = snapshot.panes.get_mut(pane) {
         pane.rows = rows;
     }
     action
+}
+
+fn ensure_session_duration_row(
+    metric_rows: &mut Vec<MetricRow>,
+    session: &RecordedSession,
+    summary: &WorkSummary,
+    latest_observations: &[&Observation],
+    truncated: bool,
+) {
+    let ongoing = matches!(
+        summary.outcome.known().map(|outcome| outcome.state),
+        Some(OutcomeState::Running | OutcomeState::Paused)
+    ) || matches!(session.state.as_deref(), Some("running" | "paused"));
+    if let Some(row) = metric_rows.iter_mut().find(|row| row.label == "Duration") {
+        if ongoing && !row.value.ends_with(" so far") {
+            row.value.push_str(" so far");
+        }
+        return;
+    }
+    let (Some(start), Some(end)) = session_span(session, summary, latest_observations, truncated)
+    else {
+        return;
+    };
+    if end <= start {
+        return;
+    }
+    let duration = duration_text(end - start);
+    let value = if ongoing {
+        format!("{duration} so far")
+    } else {
+        duration
+    };
+    let row = MetricRow {
+        label: "Duration".into(),
+        value,
+    };
+    if metric_rows.last().is_some_and(|row| row.label == "Action") {
+        let index = metric_rows.len().saturating_sub(1);
+        metric_rows.insert(index, row);
+    } else {
+        metric_rows.push(row);
+    }
 }
 
 /// Replace Details pane rows with ordinary environment context and return the
@@ -270,119 +329,186 @@ fn overview_rows(
     session: &RecordedSession,
     summary: &WorkSummary,
     rows: &[&Observation],
-    truncated: bool,
-    brief: Option<&CompletionBrief>,
+    _truncated: bool,
 ) -> Vec<MetricRow> {
-    if let Some(brief) = brief {
-        // One lead and its strongest supported next action; the session header
-        // already carries identity, so no duplicate intent, unknown edit detail
-        // or page bookkeeping is repeated here.
-        return brief.overview_for(Some(summary)).rows;
-    }
     let mut output = Vec::new();
-    let leads = priority::rank(summary);
-    for lead in &leads {
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |label: &str, value: String| {
+        let value = clean_display_line(&value);
+        if value.is_empty()
+            || seen
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            return;
+        }
+        seen.push(value.clone());
         output.push(MetricRow {
-            label: lead.kind.label().into(),
-            value: lead.row_value(),
-        });
-    }
-
-    // Intent keeps one recognizable line even when the title is anonymous:
-    // admitted title or project, runtime and recorded start.
-    let identity = session_identity(
-        session,
-        rows,
-        truncated,
-        RequestDisclosure::NotAuthorized,
-        None,
-    );
-    output.push(MetricRow {
-        label: "Intent".into(),
-        value: identity.headline(),
-    });
-
-    // Conditional: latest meaningful step while an operation is active. Do
-    // not repeat an identical lead or fill a quiet run.
-    if leads
-        .iter()
-        .any(|lead| lead.kind == PriorityKind::ActiveOperation)
-        && let Some(activity) = native_last_activity(session)
-        && !output.iter().any(|row| row.value.contains(&activity))
-    {
-        output.push(MetricRow {
-            label: "Latest step".into(),
-            value: activity,
-        });
-    }
-
-    if let Some(changes) = summary.reported_changes.known() {
-        output.push(MetricRow {
-            label: "Reported edits".into(),
-            value: reported_changes_overview(changes),
-        });
-    }
-
-    // Show current passing verification only where no ranked lead already
-    // carries it. Failed/stale checks and completed-outcome verification are
-    // already in the lead rows.
-    if let Some(verification) = summary.verification.known()
-        && verification.status == VerificationStatus::Passed
-        && !leads.iter().any(|lead| {
-            matches!(
-                lead.kind,
-                PriorityKind::Outcome | PriorityKind::StaleCheck | PriorityKind::OpenFailure
-            )
-        })
-    {
-        let categories =
-            categories_with_result(verification, |result| result == CheckResult::Passed);
-        let value = if categories.is_empty() {
-            "Passed".to_owned()
-        } else {
-            format!("Passed · {}", categories.join(", "))
-        };
-        output.push(MetricRow {
-            label: "Checks".into(),
+            label: label.into(),
             value,
         });
+    };
+    let leads = priority::rank(summary);
+    let outcome_state = summary.outcome.known().map(|outcome| outcome.state);
+    for lead in &leads {
+        if lead.kind == PriorityKind::Outcome
+            && !matches!(
+                outcome_state,
+                Some(OutcomeState::Failed | OutcomeState::Interrupted)
+            )
+        {
+            continue;
+        }
+        push(lead.kind.label(), lead.row_value());
     }
-
-    if let Some(coverage) = coverage_note(session, summary, truncated) {
+    if let Some(verification) = summary.verification.known() {
+        let mut latest: BTreeMap<&str, CheckResult> = BTreeMap::new();
+        for check in &verification.checks {
+            latest.insert(check.category.as_str(), check.result);
+        }
+        let checks: Vec<String> = latest
+            .into_iter()
+            .map(|(category, result)| {
+                let base = match result {
+                    CheckResult::Passed => format!("{category} check passed"),
+                    CheckResult::Failed => format!("{category} check failed"),
+                    CheckResult::Unknown => format!("{category} check result unknown"),
+                };
+                if verification.status == VerificationStatus::Stale && result == CheckResult::Passed
+                {
+                    format!("{base} before a later change · stale")
+                } else {
+                    base
+                }
+            })
+            .collect();
+        if !checks.is_empty() {
+            push("Checks", checks.join(" · "));
+        }
+    }
+    if let Some(changes) = summary
+        .reported_changes
+        .known()
+        .and_then(reported_changes_overview)
+    {
+        push("Changes", changes);
+    }
+    if let Some(action) = summary.latest_action.known().filter(|action| {
+        !matches!(
+            action.kind,
+            agenturm_kernel::work_summary::WorkActionKind::Lifecycle
+                | agenturm_kernel::work_summary::WorkActionKind::Session
+                | agenturm_kernel::work_summary::WorkActionKind::UserRequest
+                | agenturm_kernel::work_summary::WorkActionKind::Permission
+        )
+    }) {
+        let text = summary_action_text(action);
+        if !text.is_empty() {
+            push("Last action", text);
+        }
+    }
+    // The completed header already states Completed; do not repeat it as a
+    // redundant "Reported outcome Completed" row.
+    let children = declared_child_workers(rows);
+    if !children.is_empty() {
+        let count = children.len();
+        push(
+            "Linked workers",
+            format!(
+                "{count} child worker{} linked",
+                if count == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    if let Some(usage) = summary.usage.known()
+        && let Some(value) = reported_usage_text(usage)
+    {
+        push("Reported usage", value);
+    }
+    let _ = session;
+    if output.is_empty() {
         output.push(MetricRow {
-            label: "Coverage".into(),
-            value: coverage,
+            label: "Activity".into(),
+            value: "No recorded activity for this session".into(),
         });
     }
     output
 }
 
-fn coverage_note(
-    session: &RecordedSession,
-    summary: &WorkSummary,
-    truncated: bool,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if !session.pending_status_known {
-        parts.push("pending requests may be missing");
-    }
-    if truncated
-        && (summary.outcome.known().is_none()
-            || summary.verification.known().is_none()
-            || !session.pending_status_known)
+fn summary_action_text(action: &agenturm_kernel::work_summary::ActionSummary) -> String {
+    use agenturm_kernel::work_summary::ActionResult;
+    let result = match action.result {
+        ActionResult::Started => "started",
+        ActionResult::Succeeded => "succeeded",
+        ActionResult::Passed => "passed",
+        ActionResult::Failed => "failed",
+        ActionResult::Interrupted => "interrupted",
+        ActionResult::Completed => "completed",
+        ActionResult::Recorded => "recorded",
+        ActionResult::Denied => "denied",
+        ActionResult::Unknown => "result unknown",
+    };
+    let label = clean_display_line(&action.label);
+    let lower = label.to_ascii_lowercase();
+    if lower.ends_with("reported")
+        || lower.ends_with("requested")
+        || lower.ends_with("recorded")
+        || lower.ends_with("completed")
+        || lower.ends_with("failed")
+        || label.is_empty()
     {
-        parts.push("earlier activity not loaded");
+        label
+    } else {
+        format!("{label} {result}")
     }
-    if summary.evidence_coverage.collection_truncated {
-        parts.push("retained records are incomplete");
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn reported_changes_overview(changes: &ReportedChangesSummary) -> String {
+fn reported_usage_text(usage: &agenturm_kernel::work_summary::UsageSummary) -> Option<String> {
+    let token_value = |total: &agenturm_kernel::work_summary::SummaryTotal| match &total.value {
+        SummaryValue::Known(value) => Some((*value, false)),
+        SummaryValue::Partial(value) => Some((*value, true)),
+        _ => None,
+    };
+    if let Some((total, partial)) = token_value(&usage.total_tokens) {
+        return Some(if partial {
+            format!("at least {total} tokens")
+        } else {
+            format!("{total} tokens")
+        });
+    }
+    let input = token_value(&usage.input_tokens);
+    let output = token_value(&usage.output_tokens);
+    if input.is_some() || output.is_some() {
+        let mut parts = Vec::new();
+        if let Some((value, partial)) = input {
+            parts.push(format!(
+                "input {}{}",
+                if partial { "at least " } else { "" },
+                value
+            ));
+        }
+        if let Some((value, partial)) = output {
+            parts.push(format!(
+                "output {}{}",
+                if partial { "at least " } else { "" },
+                value
+            ));
+        }
+        parts.push("tokens".into());
+        return Some(parts.join(" · "));
+    }
+    None
+}
+
+fn reported_changes_overview(changes: &ReportedChangesSummary) -> Option<String> {
     let mut parts = Vec::new();
     let present = |value: &SummaryValue<u64>| {
         matches!(value, SummaryValue::Known(_) | SummaryValue::Partial(_))
+    };
+    let count = |value: &SummaryValue<u64>| match value {
+        SummaryValue::Known(value) => value.to_string(),
+        SummaryValue::Partial(value) => format!("at least {value}"),
+        _ => "unknown".into(),
     };
     if [
         &changes.added,
@@ -394,54 +520,35 @@ fn reported_changes_overview(changes: &ReportedChangesSummary) -> String {
     .any(present)
     {
         parts.push(format!(
-            "reported edit · added {} · updated {} · deleted {} · moved {}",
-            count_text(&changes.added),
-            count_text(&changes.updated),
-            count_text(&changes.deleted),
-            count_text(&changes.moved),
+            "added {} · updated {} · deleted {} · moved {}",
+            count(&changes.added),
+            count(&changes.updated),
+            count(&changes.deleted),
+            count(&changes.moved),
         ));
     }
     if present(&changes.reported_targets) {
-        let targets = count_text(&changes.reported_targets);
+        let targets = count(&changes.reported_targets);
         let singular = matches!(
             &changes.reported_targets,
             SummaryValue::Known(1) | SummaryValue::Partial(1)
         );
-        parts.push(format!(
-            "{targets} reported target{}",
-            if singular { "" } else { "s" }
-        ));
+        parts.push(format!("{targets} file{}", if singular { "" } else { "s" }));
     }
     if parts.is_empty() {
-        if changes.records.is_empty() {
-            return "file changes reported · details unknown".into();
-        }
-        parts.push("reported change · target and edit details unknown".into());
-    }
-    parts.push("write unverified".into());
-    parts.join(" · ")
-}
-
-fn categories_with_result(
-    verification: &agenturm_kernel::work_summary::VerificationSummary,
-    matches_result: impl Fn(CheckResult) -> bool,
-) -> Vec<String> {
-    let mut latest: BTreeMap<&str, CheckResult> = BTreeMap::new();
-    for check in &verification.checks {
-        latest.insert(check.category.as_str(), check.result);
-    }
-    latest
-        .into_iter()
-        .filter(|(_, result)| matches_result(*result))
-        .map(|(category, _)| category.to_owned())
-        .collect()
-}
-
-fn count_text(value: &SummaryValue<u64>) -> String {
-    match value {
-        SummaryValue::Known(value) => value.to_string(),
-        SummaryValue::Partial(value) => format!("at least {value}"),
-        _ => "unknown".into(),
+        changes
+            .records
+            .iter()
+            .any(|record| {
+                matches!(
+                    record.evidence,
+                    agenturm_kernel::work_summary::ChangeEvidence::ReportedEdit
+                        | agenturm_kernel::work_summary::ChangeEvidence::ReportedTarget
+                )
+            })
+            .then(|| "Edited files (reported)".into())
+    } else {
+        Some(format!("Edited files · {} (reported)", parts.join(" · ")))
     }
 }
 
@@ -788,15 +895,7 @@ fn agent_context_label(context: &agenturm_ui::NativeSessionContext) -> Option<St
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn native_last_activity(session: &RecordedSession) -> Option<String> {
-    let activity = session
-        .native_context
-        .as_deref()
-        .and_then(|context| context.last_activity.as_deref())?;
-    let activity = clean_display_line(activity);
-    (!activity.is_empty()).then_some(activity)
-}
-
+#[allow(dead_code)] // Identity fallback used by integration and tests.
 fn admitted_title(session: &RecordedSession) -> Option<String> {
     let raw = session.task_title.as_deref()?;
     let title = clean_display_line(raw);
@@ -809,6 +908,7 @@ fn admitted_title(session: &RecordedSession) -> Option<String> {
     Some(title)
 }
 
+#[allow(dead_code)] // Identity fallback used by integration and tests.
 fn project_label(session: &RecordedSession) -> Option<String> {
     session.project_origin?;
     let path = session
@@ -844,6 +944,7 @@ fn is_bidi(ch: char) -> bool {
     )
 }
 
+#[allow(dead_code)] // Shared with request excerpt/identity validation.
 fn is_identifier_shape(text: &str) -> bool {
     let uuid = text.len() == 36
         && text.bytes().enumerate().all(|(index, byte)| {
@@ -1205,14 +1306,13 @@ mod tests {
 
     fn assert_compact_overview(rows: &[MetricRow]) {
         assert!(
-            rows.len() == 2 || rows.len() == 3,
-            "Overview must show one lead, one next action and at most one action: {rows:?}"
+            !rows.is_empty(),
+            "Overview must always show observed work: {rows:?}"
         );
-        assert_eq!(rows[1].label, "Next action");
-        if rows.len() == 3 {
-            assert_eq!(rows[2].label, "Action");
-            assert_eq!(rows[2].value, "Enter · Open exact evidence");
-        }
+        assert!(
+            rows.len() <= decision_brief::MAX_BRIEF_OVERVIEW_ROWS,
+            "Overview must stay small: {rows:?}"
+        );
         for removed in [
             "Outstanding risk",
             "Recorded checks",
@@ -1225,13 +1325,16 @@ mod tests {
             "Latest step",
             "Coverage",
             "Open",
+            "Next action",
         ] {
             assert!(
                 row_value(rows, removed).is_none(),
                 "{removed} must not return as fixed Overview filler: {rows:?}"
             );
         }
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
+            assert!(!row.label.trim().is_empty(), "empty heading in {rows:?}");
+            assert!(!row.value.trim().is_empty(), "empty value in {rows:?}");
             let value = row.value.to_ascii_lowercase();
             for boilerplate in [
                 "freshness",
@@ -1240,11 +1343,25 @@ mod tests {
                 "unrecorded work is unknown",
                 "none recorded",
                 "missing facts",
+                "no recorded check",
+                "record an applicable check",
+                "earlier activity not loaded",
+                "retained records",
+                "retained evidence",
+                "load the remaining",
             ] {
                 assert!(
                     !value.contains(boilerplate),
                     "{boilerplate} boilerplate leaked in {row:?}"
                 );
+            }
+            if row.label == "Action" {
+                assert_eq!(index, rows.len() - 1, "Action must remain last: {rows:?}");
+                assert!(
+                    row.value.starts_with("Enter · Open Work log · "),
+                    "Action must name Work log and the target: {rows:?}"
+                );
+                assert!(!row.value.contains("exact evidence"), "{rows:?}");
             }
         }
     }
@@ -1311,8 +1428,18 @@ mod tests {
             rows[0].value,
             "Approval requested · unseen · waiting for your decision"
         );
-        assert_eq!(rows[1].value, "Respond to the pending request.");
-        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(
+            row_value(rows, "Changes"),
+            Some("edited file · 2 added (reported)")
+        );
+        assert_eq!(
+            row_value(rows, "Last action"),
+            Some("shell command started")
+        );
+        assert_eq!(
+            row_value(rows, "Action"),
+            Some("Enter · Open Work log · request")
+        );
         assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
         assert_eq!(action.target.source_id, SOURCE);
         assert_eq!(action.target.session_id, SESSION);
@@ -1356,15 +1483,19 @@ mod tests {
         add_context(&mut snapshot, &overview, &session);
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
-        assert_eq!(rows[0].label, "Outcome");
-        assert_eq!(rows[0].value, "Completed · no recorded check.");
-        assert!(
-            rows[1].value.contains("Record an applicable check"),
-            "{:?}",
-            rows[1]
+        assert_eq!(
+            row_value(rows, "Changes"),
+            Some("edited file · 1 added (reported)")
         );
-        assert!(row_value(rows, "Outcome").is_some());
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert_eq!(row_value(rows, "Duration"), Some("10s"));
         assert!(row_value(rows, "Checks").is_none());
+        assert!(row_value(rows, "Next action").is_none());
+        assert!(
+            rows.iter()
+                .all(|row| !row.value.to_ascii_lowercase().contains("check")),
+            "{rows:?}"
+        );
     }
 
     #[test]
@@ -1408,10 +1539,8 @@ mod tests {
             rows[0].value,
             "Check 'test' passed before a later recorded change; the pass does not cover it."
         );
-        assert_eq!(
-            rows[1].value,
-            "Re-run check 'test' after the latest change."
-        );
+        assert_eq!(row_value(rows, "Changes"), Some("edited 1 file (reported)"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert!(
             rows.iter().all(|row| !row.value.contains("check-failed")
                 && !row.value.contains(TURN)
@@ -1420,7 +1549,8 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .all(|row| !row.value.to_ascii_lowercase().contains("verified")),
+                .all(|row| !row.value.to_ascii_lowercase().contains("verified")
+                    && !row.value.to_ascii_lowercase().contains("checks passed")),
             "{rows:?}"
         );
 
@@ -1480,10 +1610,7 @@ mod tests {
         assert_eq!(rows[0].value, "Running · no current operation recorded.");
         let value = &rows[0].value;
         assert!(!value.contains("Failed") && !value.contains("Interrupted"));
-        assert_eq!(
-            rows[1].value,
-            "Wait for the run to finish or follow it in Activity."
-        );
+        assert!(row_value(rows, "Next action").is_none());
         assert_eq!(session.state.as_deref(), Some("running"));
     }
 
@@ -1532,8 +1659,15 @@ mod tests {
             rows[0].value,
             "An earlier operation failed. Recovery unknown."
         );
-        assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
-        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(
+            row_value(rows, "Changes"),
+            Some("edited file · no line counts reported (reported)")
+        );
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert_eq!(
+            row_value(rows, "Action"),
+            Some("Enter · Open Work log · failed operation")
+        );
         assert_eq!(action.key, "Enter");
         assert_eq!(action.target.source_id, SOURCE);
         assert_eq!(action.target.session_id, SESSION);
@@ -1554,7 +1688,6 @@ mod tests {
                 !value.contains("Failed ·")
                     && !value.to_ascii_lowercase().contains("run failed")
                     && !value.contains("Delegated review")
-                    && !value.contains("edit")
                     && !value.contains("target")
             }),
             "{rows:?}"
@@ -1598,10 +1731,13 @@ mod tests {
         assert_compact_overview(rows);
         assert_eq!(rows[0].label, "Failed operation");
         assert_eq!(rows[0].value, "Check test failed. Recovery unknown.");
-        assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
-        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert_eq!(
+            row_value(rows, "Action"),
+            Some("Enter · Open Work log · failed operation")
+        );
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.label, "Open Work log · failed operation");
         assert_eq!(action.target.source_id, SOURCE);
         assert_eq!(action.target.session_id, SESSION);
         assert_eq!(action.target.worker_id.as_deref(), Some(WORKER));
@@ -1680,9 +1816,11 @@ mod tests {
         let rows = &snapshot.panes[&overview].rows;
         assert!(action.is_none());
         assert_compact_overview(rows);
-        assert_eq!(rows.len(), 2);
         assert!(row_value(rows, "Action").is_none());
-        assert_eq!(rows[0].value, "No retained evidence for this scope.");
+        assert_eq!(
+            row_value(rows, "Activity"),
+            Some("No recorded activity for this session")
+        );
         assert_eq!(session.state.as_deref(), Some("completed"));
     }
 
@@ -1716,6 +1854,7 @@ mod tests {
         let rows = &snapshot.panes[&overview].rows;
         assert_compact_overview(rows);
         assert_eq!(rows[0].value, "Shell command denied. Recovery unknown.");
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             action.locality,
             decision_brief::BriefActionLocality::DeniedLocal
@@ -1884,5 +2023,372 @@ mod tests {
         assert!(row_value(rows, "Review").is_none());
         assert_eq!(row_value(rows, "Parent"), Some("Recorded parent"));
         assert_eq!(row_value(&references, "Parent session"), Some("parent-1"));
+    }
+
+    #[test]
+    fn session_display_overview_sparse_no_check_research_shows_named_observed_work() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        session.project_path = Some("/work/checkout".into());
+        session.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        session.native_context = Some(Box::new(NativeSessionContext {
+            last_activity: Some("PRIVATE CONTENT CANARY".into()),
+            ..NativeSessionContext::default()
+        }));
+        let mut snapshot = snapshot_with(vec![
+            observation("start", 1_000_000_000, ObservationKind::SessionStarted),
+            observation(
+                "read-file",
+                5_000_000_000,
+                ObservationKind::Tool {
+                    category: "file".into(),
+                    result: "succeeded".into(),
+                    operation: Some("read".into()),
+                },
+            ),
+            observation(
+                "complete",
+                30_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("observed work action");
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(row_value(rows, "Last action"), Some("read succeeded"));
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert_eq!(row_value(rows, "Duration"), Some("29s"));
+        assert!(row_value(rows, "Changes").is_none(), "{rows:?}");
+        assert!(row_value(rows, "Checks").is_none(), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| !row.value.contains("PRIVATE CONTENT CANARY")
+                    && !row.value.contains("no recorded check")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            action.target.kind,
+            decision_brief::BriefTargetKind::Operation
+        );
+        assert_eq!(action.target.event_id, "read-file");
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::LocalMetadata
+        );
+        assert_eq!(row_value(rows, "Action"), Some(action.row_value().as_str()));
+    }
+
+    #[test]
+    fn session_display_overview_sparse_request_only_has_valid_route_to_request() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "user-request",
+                5_000_000_000,
+                ObservationKind::Message {
+                    role: "user".into(),
+                },
+            ),
+            observation(
+                "complete",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("request route");
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert!(row_value(rows, "Request").is_none(), "{rows:?}");
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
+        assert_eq!(action.target.event_id, "user-request");
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::PrivateLocal
+        );
+        assert_eq!(row_value(rows, "Action"), Some(action.row_value().as_str()));
+    }
+
+    #[test]
+    fn session_display_overview_active_run_shows_named_action_and_recorded_duration() {
+        let mut session = session();
+        session.state = Some("running".into());
+        let mut rows = vec![
+            observation("start", 1_000_000_000, ObservationKind::SessionStarted),
+            observation(
+                "cargo-started",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "started".into(),
+                    operation: Some("cargo test".into()),
+                },
+            ),
+            observation(
+                "running",
+                10_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        rows[1].identity.operation_id = Some("op-cargo-test".into());
+        let mut snapshot = snapshot_with(rows);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("active operation action");
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Current work");
+        assert_eq!(rows[0].value, "cargo test started · run is active");
+        assert_eq!(row_value(rows, "Duration"), Some("9s so far"));
+        assert_eq!(row_value(rows, "Last action"), None);
+        assert_eq!(
+            action.target.kind,
+            decision_brief::BriefTargetKind::Operation
+        );
+        assert_eq!(action.target.event_id, "cargo-started");
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
+    }
+
+    #[test]
+    fn session_display_overview_named_failure_is_ranked_and_keeps_exact_target() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "cargo-clippy-failed",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "failed".into(),
+                    operation: Some("cargo clippy".into()),
+                },
+            ),
+            observation(
+                "lint-failed",
+                10_000_000_000,
+                ObservationKind::Check {
+                    category: "lint".into(),
+                    result: "failed".into(),
+                },
+            ),
+            observation(
+                "complete",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.observations[0].identity.operation_id = Some("op-clippy".into());
+        snapshot.observations[1].identity.operation_id = Some("op-clippy".into());
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("named failure action");
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Failed operation");
+        assert_eq!(rows[0].value, "cargo clippy failed.");
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert!(row_value(rows, "Checks").is_none());
+        assert_eq!(
+            action.target.kind,
+            decision_brief::BriefTargetKind::Check,
+            "{:?}",
+            action.target
+        );
+        assert_eq!(action.target.operation_id.as_deref(), Some("op-clippy"));
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
+        assert_eq!(action.target.event_id, "lint-failed");
+        assert_eq!(row_value(rows, "Action"), Some(action.row_value().as_str()));
+        let plain = rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(plain.matches("cargo clippy").count(), 1, "{plain}");
+    }
+
+    #[test]
+    fn session_display_overview_later_edit_makes_named_pass_stale_not_clean() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "pytest-run",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "succeeded".into(),
+                    operation: Some("pytest".into()),
+                },
+            ),
+            observation(
+                "pytest-passed",
+                10_000_000_000,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            ),
+            observation(
+                "late-edit",
+                20_000_000_000,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 1,
+                    ..FileEdit::default()
+                }),
+            ),
+            observation(
+                "complete",
+                30_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.observations[0].identity.operation_id = Some("op-pytest".into());
+        snapshot.observations[1].identity.operation_id = Some("op-pytest".into());
+        snapshot.observations[2].identity.operation_id = Some("op-edit".into());
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("stale check action");
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Stale checks");
+        assert_eq!(
+            rows[0].value,
+            "pytest passed before a later recorded change; the pass does not cover it."
+        );
+        assert_eq!(
+            row_value(rows, "Changes"),
+            Some("edited file · 1 added (reported)")
+        );
+        assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
+        assert!(row_value(rows, "Checks").is_none());
+        let plain = rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!plain.contains("verified"), "{plain}");
+        assert!(!plain.contains("checks passed"), "{plain}");
+        assert!(!plain.contains("stale checked"), "{plain}");
+        assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Change);
+        assert_eq!(action.target.event_id, "late-edit");
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::PrivateLocal
+        );
+    }
+
+    #[test]
+    fn session_display_overview_repeated_counts_are_named_and_usage_not_double_counted() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut rows = vec![
+            observation(
+                "check-1",
+                10_000_000_000,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            ),
+            observation(
+                "check-2",
+                11_000_000_000,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            ),
+            observation(
+                "check-3",
+                12_000_000_000,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            ),
+            observation(
+                "worker",
+                13_000_000_000,
+                ObservationKind::WorkerSpawn(WorkerSpawn {
+                    child_worker_id: "child-a".into(),
+                }),
+            ),
+            observation(
+                "usage",
+                14_000_000_000,
+                ObservationKind::Usage {
+                    input_tokens: Some(300),
+                    output_tokens: Some(200),
+                    cache_read_tokens: Some(100),
+                    cache_write_tokens: Some(50),
+                    total_tokens: Some(500),
+                },
+            ),
+            observation(
+                "complete",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        for (index, row) in rows.iter_mut().enumerate() {
+            if row.event_id.starts_with("check-") {
+                row.identity.operation_id = Some(format!("op-check-{index}"));
+            }
+            if row.event_id == "worker" {
+                row.identity.operation_id = Some("op-worker".into());
+            }
+        }
+        let mut snapshot = snapshot_with(rows);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        add_context(&mut snapshot, &overview, &session);
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(row_value(rows, "Checks"), Some("test check passed"));
+        assert_eq!(
+            row_value(rows, "Linked workers"),
+            Some("1 child worker linked")
+        );
+        assert_eq!(row_value(rows, "Reported usage"), Some("500 tokens"));
+        let plain = rows
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain.contains("3×"), "{plain}");
+        assert!(!plain.contains("3 checks"), "{plain}");
+        assert!(!plain.contains("1 edit"), "{plain}");
+        assert!(!plain.contains("550 tokens"), "{plain}");
+        assert!(!plain.contains("600 tokens"), "{plain}");
     }
 }

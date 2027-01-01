@@ -129,8 +129,9 @@ pub use bounded_retention::{
     BoundedRetentionError, BoundedRetentionOutcome, advance_bounded_retention_maintenance,
 };
 pub use content_grant::{
-    CodexOperationEvidence, CodexOperationSelection, ContentGrant, ContentGrantScope, ContentKind,
-    MAX_PROMPT_REFERENCES, MetadataGrant, MetadataGrantKind, MetadataGrantScope, UserTextEvidence,
+    AssistantTextEvidence, CodexOperationEvidence, CodexOperationSelection, ContentGrant,
+    ContentGrantScope, ContentKind, MAX_ASSISTANT_REFERENCES, MAX_PROMPT_REFERENCES, MetadataGrant,
+    MetadataGrantKind, MetadataGrantScope, UserTextEvidence,
 };
 pub use eval_detail::{
     EvalDetailRecord, EvalDetailSelection, EvalFindingSelection, EvalResultDetail, EvalScoreDetail,

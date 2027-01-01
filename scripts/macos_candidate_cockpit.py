@@ -450,10 +450,12 @@ def inspect_project_context(cockpit, manifest, private):
     cockpit.wait([entry["title"]], absent=["1 shown"])
     cockpit.key("\r")
     screen = cockpit.wait(
-        ["Overview", "Next action", entry["title"]],
+        ["Overview", "Action", entry["title"]],
         absent=private,
     )
     assert "Overview" in screen, screen
+    assert entry["title"] in screen, screen
+    assert "Action" in screen, screen
     cockpit.key("I")
     cockpit.wait(["Inspect", "Details"], absent=private)
     cockpit.key("details")
@@ -583,7 +585,12 @@ def run_prompts101(cockpit, manifest):
     )
     assert manifest["title"] in screen, screen
     cockpit.key("\r")
-    cockpit.wait(["Overview", "Prompts", "Next action"])
+    screen = cockpit.wait(
+        ["Overview", "Prompts", "Action", manifest["title"]],
+        absent=private,
+    )
+    assert manifest["title"] in screen, screen
+    assert "Action" in screen, screen
     cockpit.key("\x1b[C")
     cockpit.wait(
         ["Requests", "Enter to read this prompt."],
@@ -600,7 +607,15 @@ def run_prompts101(cockpit, manifest):
     cockpit.key("\x1b")
     cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
     cockpit.key("\x1b")
-    cockpit.wait(["Next action"], absent=[manifest["oldest"]])
+    screen = cockpit.wait(
+        ["Overview", "Prompts", "Action", manifest["title"]],
+        absent=private + ["Enter to read this prompt."],
+    )
+    assert manifest["title"] in screen, screen
+    assert "Action" in screen, screen
+    # The repaired Overview preserves the earliest assignment, so the oldest
+    # request text may legitimately appear here; the prompt navigator must be
+    # closed and the selected session identity restored.
     cockpit.key("\x1b")
     cockpit.wait(["command center"], absent=[manifest["oldest"]])
     assert_private_absent(cockpit, private, "101-prompt pagination")

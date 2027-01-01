@@ -11,6 +11,9 @@
 // navigator and reader; the anchors themselves are listed in the UI-04 lane note.
 #![allow(dead_code)]
 
+pub(crate) mod overview_presentation;
+pub(crate) mod reply_reader;
+
 use super::*;
 use crate::workbench::{PromptKind, PromptReceiver, WorkAnchor};
 use std::borrow::Cow;
@@ -74,6 +77,18 @@ impl PromptPresentation {
         }
     }
 
+    /// Presentation for one separately authorized visible agent reply. The
+    /// delivered text is already the readable reply; prose wraps once in the
+    /// shared reader while fenced code keeps its recorded line breaks.
+    pub(crate) fn agent_reply(text: String) -> Self {
+        Self {
+            original: text.clone(),
+            readable: Some(text),
+            hidden_context: 0,
+            truncated: false,
+        }
+    }
+
     pub(crate) fn original(&self) -> &str {
         &self.original
     }
@@ -109,6 +124,7 @@ impl PromptPresentation {
 fn prompt_kind_tag(kind: PromptKind) -> u8 {
     match kind {
         PromptKind::User => 0,
+        PromptKind::AgentReply => 10,
         PromptKind::Mcp => 1,
         PromptKind::Edit => 2,
         PromptKind::Command => 3,
@@ -293,7 +309,10 @@ impl PromptBody {
         kind: PromptKind,
         layout: Option<PromptLayoutContext>,
     ) -> Self {
-        let original = kind != PromptKind::User || presentation.readable_text().is_none();
+        let original = match kind {
+            PromptKind::User | PromptKind::AgentReply => presentation.readable_text().is_none(),
+            _ => true,
+        };
         Self {
             presentation,
             kind,
@@ -540,7 +559,12 @@ pub(crate) struct PromptScreen {
 
 impl PromptScreen {
     pub(crate) fn new(text: String, receiver: PromptReceiver, now: Instant) -> Self {
-        Self::new_with_presentation(PromptPresentation::legacy_envelopes(text), receiver, now)
+        let presentation = if receiver.kind == PromptKind::AgentReply {
+            PromptPresentation::agent_reply(text)
+        } else {
+            PromptPresentation::legacy_envelopes(text)
+        };
+        Self::new_with_presentation(presentation, receiver, now)
     }
 
     pub(crate) fn new_with_presentation(
@@ -549,6 +573,13 @@ impl PromptScreen {
         now: Instant,
     ) -> Self {
         Self::new_inner(presentation, receiver, now, None)
+    }
+
+    /// Reader for one separately authorized visible agent reply. The reply is
+    /// readable text; it stays open until the caller closes it, while the
+    /// existing protected guard still controls disclosure.
+    pub(crate) fn new_agent_reply(text: String, receiver: PromptReceiver, now: Instant) -> Self {
+        Self::new_inner(PromptPresentation::agent_reply(text), receiver, now, None)
     }
 
     fn new_with_layout(
@@ -575,16 +606,23 @@ impl PromptScreen {
         } = receiver;
         let protected = kind != PromptKind::User;
         let layout = layout.or_else(|| Some(PromptLayoutContext::local(&presentation, kind)));
+        let expires = match kind {
+            PromptKind::AgentReply => None,
+            _ => protected.then_some(now + DISPLAY_LIFETIME),
+        };
         Self {
             body: PromptBody::new_with_layout(presentation, kind, layout),
             acknowledge: protected.then_some(acknowledgement),
             active,
             guarded_active,
-            expires: protected.then_some(now + DISPLAY_LIFETIME),
+            expires,
         }
     }
 
     pub(crate) fn expired(&self, now: Instant) -> bool {
+        if self.body.kind == PromptKind::AgentReply {
+            return !self.guarded_active.load(Ordering::Acquire);
+        }
         self.expires
             .is_some_and(|expires| now >= expires || !self.guarded_active.load(Ordering::Acquire))
     }
@@ -627,7 +665,7 @@ impl PromptScreen {
 
     /// Draws the private screen over the whole terminal.
     pub(crate) fn draw(&mut self, frame: &mut Frame) {
-        let footer_lines = if self.body.kind == PromptKind::User {
+        let footer_lines = if matches!(self.body.kind, PromptKind::User | PromptKind::AgentReply) {
             2
         } else {
             1
@@ -640,6 +678,8 @@ impl PromptScreen {
             }
             (PromptKind::User, true) => "User prompt · original layout".to_owned(),
             (PromptKind::User, false) => "User prompt · readable".to_owned(),
+            (PromptKind::AgentReply, _) if main.width >= 51 => "Agent reply · readable".to_owned(),
+            (PromptKind::AgentReply, _) => "Agent reply".to_owned(),
             (kind, _) => kind.title().to_owned(),
         };
         self.draw_region(frame, main, title);
@@ -647,6 +687,7 @@ impl PromptScreen {
         let keys = match (self.body.kind, self.body.original) {
             (PromptKind::User, true) => "z Readable · ←→ pan · ↑↓/PgUp/PgDn scroll · Esc close",
             (PromptKind::User, false) => "z Original layout · ↑↓/PgUp/PgDn scroll · Esc close",
+            (PromptKind::AgentReply, _) => "↑↓/PgUp/PgDn scroll · Esc Back",
             _ => "↑↓/PgUp/PgDn scroll · Esc close · closes after 25s",
         };
         let status = if self.body.kind == PromptKind::User && self.body.original {
@@ -660,17 +701,19 @@ impl PromptScreen {
                 "{} runtime context blocks hidden",
                 self.body.hidden_context()
             )
-        } else if self.body.kind == PromptKind::User {
+        } else if matches!(self.body.kind, PromptKind::User | PromptKind::AgentReply) {
             "Read from this local source".into()
         } else {
             "Closes after 25s".into()
         };
         frame.render_widget(
-            Paragraph::new(if self.body.kind == PromptKind::User {
-                vec![Line::from(keys), Line::from(status)]
-            } else {
-                vec![Line::from(keys)]
-            }),
+            Paragraph::new(
+                if matches!(self.body.kind, PromptKind::User | PromptKind::AgentReply) {
+                    vec![Line::from(keys), Line::from(status)]
+                } else {
+                    vec![Line::from(keys)]
+                },
+            ),
             foot,
         );
     }
@@ -3327,6 +3370,62 @@ mod tests {
         assert_eq!(slice_line("界e\u{301}終", 1, 3), " e\u{301} ");
         assert_eq!(slice_line("界e\u{301}終", 2, 3), "e\u{301}終");
         assert_eq!(wrap_line("word another", 10), ["word ", "another"]);
+    }
+
+    #[test]
+    fn reader_word_wrap_keeps_words_and_unicode_at_eighty_columns() {
+        let prose = format!(
+            "The refund flag stays intact across café e\u{301} 界 👩🏽‍💻 and wrapped prose {} END_MARKER",
+            "segment ".repeat(20)
+        );
+        let wrapped = wrap_line(&prose, 80);
+        assert_eq!(
+            wrapped.concat(),
+            prose,
+            "reader wrap never drops characters"
+        );
+        assert!(
+            wrapped.iter().any(|row| row.contains("flag")),
+            "{wrapped:?}"
+        );
+        assert!(
+            !wrapped
+                .iter()
+                .any(|row| row.trim_end().ends_with("fl") || row.trim_start().starts_with("ag")),
+            "{wrapped:?}"
+        );
+        assert!(!wrapped.concat().contains('\u{FFFD}'));
+        assert!(wrapped.concat().contains('界'));
+        assert!(wrapped.concat().contains('🚀') || wrapped.concat().contains('👩'));
+
+        let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+        let text = format!(
+            "{prose}\n\n```rust\n    let refund_flag = \"café 界\";\n    let long = \"{}\";\n```\n\nFinal paragraph stays separate.",
+            "y".repeat(120)
+        );
+        let screen = PromptScreen::new_agent_reply(text, receiver, Instant::now());
+        let body = screen.body;
+        let lines = body
+            .build(80)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert!(
+            lines.iter().any(|line| line.trim().is_empty()),
+            "blank paragraph row preserved: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("let refund_flag = \"café 界\";")),
+            "fenced code keeps its line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Final paragraph stays separate."))
+        );
+        assert!(!lines.iter().any(|line| line.contains('\u{FFFD}')));
     }
 
     fn draw_prompt(terminal: &mut Terminal<TestBackend>, prompt: &mut PromptScreen) -> String {
