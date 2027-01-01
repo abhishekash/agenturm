@@ -2818,8 +2818,7 @@ mod conversation_ux33_tests {
             None,
             None,
         )
-        .err()
-        .expect("revoked assistant read must fail");
+        .expect_err("revoked assistant read must fail");
         assert!(
             agenturm_content::requires_content_approval(&denied),
             "fresh denied read must be classified as permission-required: {denied}"
