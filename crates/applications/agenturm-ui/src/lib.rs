@@ -1928,20 +1928,49 @@ fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn overview_lead_row(label: &str) -> bool {
+    matches!(
+        label,
+        "Waiting"
+            | "Failed operation"
+            | "Current work"
+            | "Stale checks"
+            | "Outcome"
+            | "Needs action"
+            | "Failure"
+            | "Active"
+    )
+}
+
 fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine> {
     let width = usize::from(width);
     let mut output = Vec::new();
-    let prefix = if pane.title == "Session overview" {
-        prefix
-    } else {
-        &[]
-    };
-    for row in prefix.iter().chain(pane.rows.iter()) {
+    let mut push_row = |row: &MetricRow| {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
         for (index, text) in wrap_display_width(&text, width).into_iter().enumerate() {
             let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
             output.push(WrappedLine { text, label_end });
+        }
+    };
+    if pane.title == "Session overview" && !prefix.is_empty() {
+        let mut rows = pane.rows.as_slice();
+        if rows
+            .first()
+            .is_some_and(|row| overview_lead_row(&row.label))
+        {
+            push_row(&rows[0]);
+            rows = &rows[1..];
+        }
+        for row in prefix {
+            push_row(row);
+        }
+        for row in rows {
+            push_row(row);
+        }
+    } else {
+        for row in &pane.rows {
+            push_row(row);
         }
     }
     if output.is_empty() {

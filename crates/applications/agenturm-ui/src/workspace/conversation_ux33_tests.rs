@@ -320,3 +320,68 @@ fn late_reply_body_is_dropped_after_the_exact_selection_changes() {
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(!text.contains("LATE_PRIVATE_REPLY_BODY"), "{text}");
 }
+
+#[test]
+fn relevant_failure_leads_before_assignment_report_and_observed_work() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let current = workspace.conversation_generation;
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            current,
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                "All checkout checks pass.",
+            )),
+        ),
+    );
+    // Emulate C's observed-work projection with a failure lead first.
+    {
+        let pane = workspace
+            .history
+            .last_mut()
+            .unwrap()
+            .page
+            .ui
+            .panes
+            .iter_mut()
+            .find(|pane| pane.title == "Session overview")
+            .unwrap();
+        pane.rows = vec![
+            MetricRow {
+                label: "Failed operation".into(),
+                value: "cargo test failed".into(),
+            },
+            MetricRow {
+                label: "Checks".into(),
+                value: "cargo test failed".into(),
+            },
+        ];
+        workspace
+            .history
+            .last_mut()
+            .unwrap()
+            .page
+            .ui
+            .wrapped_pane = None;
+        workspace
+            .history
+            .last_mut()
+            .unwrap()
+            .page
+            .ui
+            .scroll = 0;
+    }
+    let text = workspace_text(&mut workspace, 80, 24);
+    let failure = text.find("Failed operation").unwrap();
+    let request = text.find("You asked").unwrap();
+    let report = text.find("Agent reported").unwrap();
+    assert!(failure < request && request < report, "{text}");
+    assert!(text.contains("All checkout checks pass."), "{text}");
+    let observed = text.find("Checks  cargo test failed").unwrap();
+    assert!(report < observed, "{text}");
+}
