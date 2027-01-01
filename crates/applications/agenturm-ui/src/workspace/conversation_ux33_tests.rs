@@ -298,7 +298,10 @@ fn late_reply_body_is_dropped_after_the_exact_selection_changes() {
         ),
     );
     press(&mut workspace, &sender, KeyCode::Char('r'));
-    assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::RevealReply(..)))));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::RevealReply(..)))
+    ));
     // Simulate the body arriving after the exact selection/permission changed.
     workspace.conversation = None;
     let (frames, received) = mpsc::channel();
@@ -316,7 +319,12 @@ fn late_reply_body_is_dropped_after_the_exact_selection_changes() {
     workspace.prompt_receiver = Some(receiver);
     assert!(workspace.poll_prompt_delivery());
     assert!(workspace.prompt.is_none());
-    assert!(workspace.message.as_deref().is_some_and(|m| m.contains("Discarded")));
+    assert!(
+        workspace
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("Discarded"))
+    );
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(!text.contains("LATE_PRIVATE_REPLY_BODY"), "{text}");
 }
@@ -361,20 +369,8 @@ fn relevant_failure_leads_before_assignment_report_and_observed_work() {
                 value: "cargo test failed".into(),
             },
         ];
-        workspace
-            .history
-            .last_mut()
-            .unwrap()
-            .page
-            .ui
-            .wrapped_pane = None;
-        workspace
-            .history
-            .last_mut()
-            .unwrap()
-            .page
-            .ui
-            .scroll = 0;
+        workspace.history.last_mut().unwrap().page.ui.wrapped_pane = None;
+        workspace.history.last_mut().unwrap().page.ui.scroll = 0;
     }
     let text = workspace_text(&mut workspace, 80, 24);
     let failure = text.find("Failed operation").unwrap();

@@ -4308,8 +4308,7 @@ impl Workspace {
                 || current.as_ref() != self.pending_reply.as_ref()
             {
                 self.pending_reply = None;
-                self.message =
-                    Some("Discarded a late reply for a previous selection".into());
+                self.message = Some("Discarded a late reply for a previous selection".into());
                 return true;
             }
         }
