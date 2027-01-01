@@ -1077,10 +1077,10 @@ fn fact_matches_target(fact: &FactRef, target: &BriefTarget) -> bool {
         && fact.revision == target.revision
 }
 
-fn latest_lead_check<'a>(
-    checks: &'a [BriefCheck],
+fn latest_lead_check(
+    checks: &[BriefCheck],
     matches: impl Fn(&BriefCheck) -> bool,
-) -> Option<&'a BriefCheck> {
+) -> Option<&BriefCheck> {
     checks
         .iter()
         .filter(|check| check.latest && matches(check))
@@ -7043,7 +7043,7 @@ mod tests {
         result.identity.turn_id = None;
         let mut completed = lifecycle("pi:test:ux32-failure-complete:lifecycle", 30, "completed");
         completed.identity.turn_id = Some("ux32-failure-request".into());
-        let rows = vec![call, result, completed];
+        let rows = [call, result, completed];
         let refs: Vec<&Observation> = rows.iter().collect();
         let summary = new_summary(&owner);
         let brief = project_session_overview_brief(

@@ -338,6 +338,7 @@ pub enum WorkspaceRequest {
     },
 }
 
+#[allow(clippy::large_enum_variant)] // History pages stay inline with their typed Overview action.
 pub enum WorkspaceResponse {
     Sessions(SessionCatalog),
     SessionsUnchanged,
