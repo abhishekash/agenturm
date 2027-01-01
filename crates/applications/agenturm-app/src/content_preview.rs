@@ -785,7 +785,14 @@ pub(crate) fn load_conversation_overview(
         requests_truncated,
         replies_truncated,
     };
-    let selection = conversation::select_conversation(&scope, &references);
+    let mut selection = conversation::select_conversation(&scope, &references);
+    // When reply metadata could not be listed at all (unsupported capability
+    // or a denial), absence of a reply is not evidence of a pending answer;
+    // keep observed work and the user request without claiming the agent is
+    // still waiting.
+    if reply_list_failure.is_some() && selection.reply.is_none() {
+        selection.pending_question = None;
+    }
     let truncated = selection.truncated;
     let notice = if truncated {
         Some("Older conversation references were truncated".into())

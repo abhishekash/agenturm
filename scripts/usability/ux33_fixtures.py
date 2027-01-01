@@ -64,7 +64,7 @@ REQUEST_PENDING_3 = "Third: is the settlement ledger updated?"
 REQUEST_UNICODE = "Review how payment messages handle Unicode and long lines."
 REPLY_UNICODE = (
     "Reviewed the payment message path for 支払い notices.\n\n"
-    "The retry handler now keeps the original Cafe\u0301 encoding, the \U0001f469\u200d\U0001f4bb marker and a deliberately long explanatory line that must wrap cleanly once at narrow widths without losing any words or replacing any Unicode characters.\n\n"
+    "The retry handler now keeps the original Cafe\u0301 encoding, the \U0001f4b3 marker and a deliberately long explanatory line that must wrap cleanly once at narrow widths without losing any words or replacing any Unicode characters.\n\n"
     "```rust\nlet refund = true;\nlet retry = 1;\n```\n\n"
     "No files were modified beyond reading the handler."
 )

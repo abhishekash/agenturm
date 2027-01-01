@@ -314,6 +314,28 @@ fn category(name: &str) -> &'static str {
     }
 }
 
+/// Bounded safe file-operation label derived only from the closed Pi tool
+/// names. Paths, arguments and arbitrary tool names never cross the wire.
+fn file_operation(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "read" => Some("read"),
+        "write" => Some("write"),
+        "edit" => Some("edit"),
+        "patch" => Some("patch"),
+        _ => None,
+    }
+}
+
+fn tool_payload(category: &str, result: &str, name: &str) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("category".into(), json!(category));
+    payload.insert("result".into(), json!(result));
+    if let Some(operation) = file_operation(name) {
+        payload.insert("operation".into(), json!(operation));
+    }
+    Value::Object(payload)
+}
+
 // Only a direct check command is attributed to this row's shell exit.
 fn shell_check(command: &str) -> Option<&'static str> {
     if command.len() > 4096
@@ -579,7 +601,7 @@ pub(crate) fn translate_line(
                         "tool",
                         &time_ns,
                         &next,
-                        json!({"category":category(name),"result":"started"}),
+                        tool_payload(category(name), "started", name),
                         Some(&operation),
                     ));
                     if !next.turn_id.is_empty()
@@ -668,8 +690,11 @@ pub(crate) fn translate_line(
                 "tool",
                 &time_ns,
                 &result_context,
-                json!({"category":category(name),
-                                          "result":if failed {"failed"} else {"succeeded"}}),
+                tool_payload(
+                    category(name),
+                    if failed { "failed" } else { "succeeded" },
+                    name,
+                ),
                 Some(&operation),
             ));
             facts.push(fact(
