@@ -568,7 +568,9 @@ pub(crate) fn inventory_observations(
                     related_tool_result: related_tool_result(row, snapshot_id, &tool_results),
                 });
             }
-            ObservationKind::Tool { category, result } if category == "file" => {
+            ObservationKind::Tool {
+                category, result, ..
+            } if category == "file" => {
                 let paired = tool_result_key(row).is_some_and(|key| {
                     typed_operations.get(&key).is_some_and(|turn| {
                         turn.is_none()
@@ -714,7 +716,10 @@ fn tool_results_by_operation<'a>(
 ) -> BTreeMap<ScopedOperationKey, Vec<&'a Observation>> {
     let mut results: BTreeMap<ScopedOperationKey, Vec<&'a Observation>> = BTreeMap::new();
     for &row in rows {
-        let ObservationKind::Tool { category, result } = &row.kind else {
+        let ObservationKind::Tool {
+            category, result, ..
+        } = &row.kind
+        else {
             continue;
         };
         if result == "started" {

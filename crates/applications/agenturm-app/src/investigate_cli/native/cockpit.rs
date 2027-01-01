@@ -24,7 +24,7 @@ pub(crate) fn finding_reference(
     identity: Option<&str>,
 ) -> crate::findings::CommandReferenceOutcome {
     use crate::findings::CommandReferenceOutcome as Outcome;
-    if !matches!(&row.kind, ObservationKind::Tool { category, result }
+    if !matches!(&row.kind, ObservationKind::Tool { category, result, .. }
         if category == "shell" && matches!(result.as_str(), "failed" | "denied"))
         || !row.event_id.starts_with("codex:")
         || !row.event_id.ends_with(":tool")
@@ -404,6 +404,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         for writer in [&mut original_writer, &mut replacement_writer] {
@@ -521,6 +522,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         for writer in [&mut original_writer, &mut replacement_writer] {
@@ -630,6 +632,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         for writer in [&mut original_writer, &mut replacement_writer] {
@@ -693,6 +696,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         assert_eq!(

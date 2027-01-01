@@ -24,6 +24,8 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
+#[cfg(test)]
+mod attention_ux32_tests;
 pub mod changes;
 pub(super) mod command_center;
 #[cfg(test)]
@@ -336,6 +338,7 @@ pub enum WorkspaceRequest {
     },
 }
 
+#[allow(clippy::large_enum_variant)] // History pages stay inline with their typed Overview action.
 pub enum WorkspaceResponse {
     Sessions(SessionCatalog),
     SessionsUnchanged,
@@ -1543,6 +1546,8 @@ struct Workspace {
     first_visit: crate::first_visit::FirstVisit,
     privacy: PrivacyNotice,
     pending_task_search: bool,
+    /// Exact Overview action target waiting for its local Activity page.
+    pending_overview_jump: Option<OverviewActionTarget>,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1612,6 +1617,7 @@ impl Workspace {
             first_visit: crate::first_visit::FirstVisit::new(false),
             privacy: PrivacyNotice::first_use(),
             pending_task_search: false,
+            pending_overview_jump: None,
             generation: 0,
             pending_generation: None,
         }
@@ -2257,6 +2263,7 @@ impl Workspace {
                     form.message = Some(error.clone());
                 }
                 self.message = Some(error);
+                self.pending_overview_jump = None;
             }
             (
                 Change::ReviewVisibility,
@@ -2284,22 +2291,40 @@ impl Workspace {
                 self.browsing_older = true;
             }
             (Change::Open(selection), Ok(WorkspaceResponse::History(page))) => {
+                let overview_jump = self.pending_overview_jump.take();
                 let mut next = HistoryView::new(selection, page);
-                if matches!(
-                    next.selection,
-                    HistorySelection::Session(_, SessionView::Activity)
-                        | HistorySelection::All(WorkspaceView::Activity)
-                ) {
+                let mut jump_failed = false;
+                if let Some(target) = &overview_jump {
+                    if next.page.ui.focus_work_log_target(target) {
+                        self.message = None;
+                    } else {
+                        jump_failed = true;
+                    }
+                }
+                if overview_jump.is_none()
+                    && matches!(
+                        next.selection,
+                        HistorySelection::Session(_, SessionView::Activity)
+                            | HistorySelection::All(WorkspaceView::Activity)
+                    )
+                {
                     next.page.ui.select_latest_action();
                 }
-                if matches!(next.selection, HistorySelection::McpSearch { .. })
-                    && let Some(previous) = self.history.last()
-                {
-                    next.page
-                        .operation_table
-                        .inherit_server_filters(&previous.page.operation_table);
+                if jump_failed {
+                    self.message = Some(
+                        "Selected evidence is not on this recorded page · stayed on Overview"
+                            .into(),
+                    );
+                } else {
+                    if matches!(next.selection, HistorySelection::McpSearch { .. })
+                        && let Some(previous) = self.history.last()
+                    {
+                        next.page
+                            .operation_table
+                            .inherit_server_filters(&previous.page.operation_table);
+                    }
+                    self.history.push(next);
                 }
-                self.history.push(next);
             }
             (Change::Navigate(selection), Ok(WorkspaceResponse::History(page))) => {
                 self.history.clear();
@@ -2659,6 +2684,7 @@ impl Workspace {
         if matches!(selection, HistorySelection::All(WorkspaceView::Overview)) {
             self.overview_cursor = 0;
         }
+        self.pending_overview_jump = None;
         self.close_prompts();
         self.request(
             sender,
@@ -3753,6 +3779,56 @@ impl Workspace {
         );
     }
 
+    fn open_overview_action(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        action: OverviewAction,
+    ) {
+        let Some(view) = self.history.last() else {
+            return;
+        };
+        let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+            return;
+        };
+        let target = &action.target;
+        let same_scope = session.harness_id == target.source_id
+            && session.session_id == target.session_id
+            && session.worker_id == target.worker_id;
+        if !same_scope || !target.matches_snapshot(view.page.snapshot_id) {
+            self.message = Some(
+                "That evidence no longer matches this recorded page · stayed on Overview".into(),
+            );
+            return;
+        }
+        let found = view
+            .page
+            .ui
+            .evidence
+            .values()
+            .filter(|table| table.is_work_log())
+            .any(|table| {
+                table
+                    .work_log
+                    .iter()
+                    .any(|entry| crate::work_log_target_match_rank(entry, target).is_some())
+            });
+        if !found {
+            self.message =
+                Some("Selected evidence is not on this recorded page · stayed on Overview".into());
+            return;
+        }
+        let session = session.clone();
+        self.close_prompts();
+        self.message = action.local_reason.map(str::to_owned);
+        self.pending_overview_jump = Some(target.clone());
+        let selection = HistorySelection::Session(session, SessionView::Activity);
+        self.request(
+            sender,
+            self.history_request(selection.clone(), None),
+            Change::Open(selection),
+        );
+    }
+
     fn inspector_key(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
@@ -3794,6 +3870,18 @@ impl Workspace {
             KeyCode::BackTab | KeyCode::Left => self.move_inspector_tab(sender, false),
             KeyCode::Char('m') => {
                 self.move_inspector_tab(sender, true);
+            }
+            KeyCode::Enter if self.inspector_tab() == inspector::Tab::Overview => {
+                let action = self
+                    .history
+                    .last()
+                    .and_then(|view| view.page.overview_action.clone());
+                let Some(action) = action else {
+                    return false;
+                };
+                if self.pending.is_none() {
+                    self.open_overview_action(sender, action);
+                }
             }
             KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
             KeyCode::Char('u') => self.open_inspector_usage(sender),
@@ -4134,6 +4222,10 @@ impl Workspace {
         // Developer work-log controls. These never fire while the `/`
         // draft owns text (work_log_available checks editing state).
         if view.page.ui.work_log_available() {
+            if key == KeyCode::Esc && view.page.ui.clear_work_log_filter().is_some() {
+                self.message = Some("Work log · All · loaded actions only".into());
+                return true;
+            }
             match key {
                 KeyCode::Char('f') => {
                     if let Some(filter) = view.page.ui.cycle_work_log_filter() {

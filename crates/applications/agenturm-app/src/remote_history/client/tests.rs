@@ -360,6 +360,7 @@ fn older_history_reader_scans_failures_through_unchanged_exact_turn_requests() {
                 kind: ObservationKind::Tool {
                     category: "shell".into(),
                     result: result.into(),
+                    operation: None,
                 },
             }
         };

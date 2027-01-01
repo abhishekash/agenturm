@@ -364,6 +364,7 @@ fn v2_e01_restricted_no_private_prompt_or_command_appears_in_summary() {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         ),
     ];

@@ -498,6 +498,7 @@ fn turn_review_binds_action_sequence_result_and_verification_to_exact_worker() {
         ObservationKind::Tool {
             category: "shell".into(),
             result: "succeeded".into(),
+            operation: None,
         },
     );
     tool.identity.operation_id = Some("op-shell".into());

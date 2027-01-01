@@ -439,6 +439,7 @@ mod observability_demo {
                 ObservationKind::Tool {
                     category: "file".into(),
                     result: "started".into(),
+                    operation: None,
                 },
             );
             read.identity.operation_id = Some(opaque(4001));
@@ -595,6 +596,7 @@ mod observability_demo {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             );
             result.identity.operation_id = self.approval.identity.operation_id.clone();
@@ -745,7 +747,7 @@ mod observability_demo {
             panic!("expected tool result and turn end")
         };
         assert!(
-            matches!(&outcome.kind, ObservationKind::Tool { category, result } if category == "shell" && result == "succeeded")
+            matches!(&outcome.kind, ObservationKind::Tool { category, result, .. } if category == "shell" && result == "succeeded")
         );
         assert_eq!(outcome.identity, decision.identity);
         assert_eq!(demo.detail(outcome).unwrap()["exit_code"], 0);

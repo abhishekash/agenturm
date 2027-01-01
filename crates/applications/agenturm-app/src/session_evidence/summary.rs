@@ -588,7 +588,9 @@ fn action_for(row: &Observation) -> Option<(WorkActionKind, ActionResult, &'stat
             ActionResult::Recorded,
             "Activity recorded",
         ),
-        ObservationKind::Tool { category, result } => {
+        ObservationKind::Tool {
+            category, result, ..
+        } => {
             let (kind, label) = match category.as_str() {
                 "shell" => (WorkActionKind::Command, "Command"),
                 "file" => (WorkActionKind::FileOperation, "File operation"),

@@ -18,6 +18,8 @@ use std::time::UNIX_EPOCH;
 
 mod recent;
 pub(crate) mod roster;
+#[cfg(test)]
+mod ux32_tests;
 
 const MAX_ROW_BYTES: i64 = 64 * 1024;
 const MAX_SCAN_ROWS: usize = 256;
@@ -831,7 +833,17 @@ fn category(name: &str) -> &'static str {
     }
 }
 
-fn check_category(command: &str) -> Option<&'static str> {
+fn file_operation(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "read" => Some("read"),
+        "write" => Some("write"),
+        "edit" => Some("edit"),
+        "patch" => Some("patch"),
+        _ => None,
+    }
+}
+
+fn check_invocation(command: &str) -> Option<(&'static str, &'static str)> {
     // Recognize a bounded direct invocation. Shell quoting, expansion,
     // redirection, pipelines and chained commands can change what ran.
     if command.len() > 160
@@ -842,15 +854,25 @@ fn check_category(command: &str) -> Option<&'static str> {
         return None;
     }
     let mut words = command.split_ascii_whitespace();
-    let category = match (words.next()?, words.next()) {
-        ("pytest", _) => "test",
-        ("cargo" | "go", Some("test")) => "test",
-        ("cargo" | "go", Some("build")) => "build",
-        ("cargo", Some("clippy")) | ("ruff", Some("check")) => "lint",
-        ("python" | "python3", Some("-m"))
-            if matches!(words.next(), Some("pytest" | "unittest")) =>
-        {
-            "test"
+    let first = words.next()?;
+    let second = words.next();
+    let (category, operation) = match (first, second) {
+        ("pytest", _) => ("test", "pytest"),
+        ("cargo", Some("test")) => ("test", "cargo test"),
+        ("cargo", Some("build")) => ("build", "cargo build"),
+        ("cargo", Some("clippy")) => ("lint", "cargo clippy"),
+        ("go", Some("test")) => ("test", "go test"),
+        ("go", Some("build")) => ("build", "go build"),
+        ("ruff", Some("check")) => ("lint", "ruff check"),
+        ("python" | "python3", Some("-m")) => {
+            let label = match (first, words.next()) {
+                ("python", Some("pytest")) => "python -m pytest",
+                ("python", Some("unittest")) => "python -m unittest",
+                ("python3", Some("pytest")) => "python3 -m pytest",
+                ("python3", Some("unittest")) => "python3 -m unittest",
+                _ => return None,
+            };
+            ("test", label)
         }
         _ => return None,
     };
@@ -868,7 +890,12 @@ fn check_category(command: &str) -> Option<&'static str> {
     }) {
         return None;
     }
-    Some(category)
+    Some((category, operation))
+}
+
+#[cfg(test)]
+fn check_category(command: &str) -> Option<&'static str> {
+    check_invocation(command).map(|(category, _)| category)
 }
 
 fn part_facts(cursor: &Cursor, row: SourceRow<'_>, turn: Option<&str>) -> Result<Vec<Value>> {
@@ -909,7 +936,8 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
     let metadata = state.and_then(|v| v.get("metadata"));
     let exit = metadata.and_then(|v| v.get("exit")).and_then(Value::as_i64);
     let name = raw.get("name").and_then(Value::as_str).unwrap_or("");
-    let shell = category(name) == "shell";
+    let tool_category = category(name);
+    let shell = tool_category == "shell";
     let background = shell
         && metadata
             .and_then(|v| v.get("status"))
@@ -934,7 +962,29 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
         "completed" => "succeeded",
         _ => return Ok(vec![scope.diagnostic("opencode_tool_result_unknown")]),
     };
-    let mut facts = vec![scope.record("tool", json!({"category":category(name),"result":result}))];
+    let direct = shell
+        .then(|| {
+            raw.pointer("/state/input/command")
+                .and_then(Value::as_str)
+                .and_then(check_invocation)
+        })
+        .flatten();
+    let operation = if result == "denied" {
+        None
+    } else if shell {
+        direct.map(|(_, operation)| operation)
+    } else if tool_category == "file" && status == "completed" {
+        file_operation(name)
+    } else {
+        None
+    };
+    let tool_payload = match operation {
+        Some(operation) => {
+            json!({"category":tool_category,"result":result,"operation":operation})
+        }
+        None => json!({"category":tool_category,"result":result}),
+    };
+    let mut facts = vec![scope.record("tool", tool_payload)];
     if let Some((server, tool)) = mcp_tool_labels(name) {
         let duration_ns = raw.get("time").and_then(|time| {
             let ran = time.get("ran")?.as_u64()?;
@@ -972,10 +1022,7 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
             .get("signal")
             .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
         && let Some(exit) = exit.filter(|&code| (0..=255).contains(&code))
-        && let Some(category) = raw
-            .pointer("/state/input/command")
-            .and_then(Value::as_str)
-            .and_then(check_category)
+        && let Some((category, _)) = direct
     {
         facts.push(scope.record(
             "check",
@@ -1600,15 +1647,15 @@ mod tests {
         failed["state"]["input"]["command"] = json!("cargo clippy --workspace");
         failed["state"]["metadata"]["exit"] = json!(1);
 
-        for (raw, category, result, tool_result) in [
-            (&native, "test", "passed", "succeeded"),
-            (&failed, "lint", "failed", "failed"),
+        for (raw, category, result, tool_result, operation) in [
+            (&native, "test", "passed", "succeeded", "pytest"),
+            (&failed, "lint", "failed", "failed", "cargo clippy"),
         ] {
             let facts = fixture_part(raw);
             assert_eq!(facts.len(), 2);
             assert_eq!(
                 facts[0]["payload"],
-                json!({"category":"shell","result":tool_result})
+                json!({"category":"shell","result":tool_result,"operation":operation})
             );
             assert_eq!(facts[1]["kind"], "check");
             assert_eq!(
@@ -1708,6 +1755,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn safe_operation_labels_cover_closed_direct_commands_and_builtin_file_tools() {
+        for (command, category, operation) in [
+            ("pytest tests -q", "test", "pytest"),
+            ("cargo test --workspace", "test", "cargo test"),
+            ("cargo build --locked", "build", "cargo build"),
+            ("cargo clippy --workspace", "lint", "cargo clippy"),
+            ("go test ./...", "test", "go test"),
+            ("go build ./...", "build", "go build"),
+            ("ruff check .", "lint", "ruff check"),
+            ("python -m pytest tests", "test", "python -m pytest"),
+            ("python3 -m unittest tests", "test", "python3 -m unittest"),
+        ] {
+            assert_eq!(
+                check_invocation(command),
+                Some((category, operation)),
+                "{command}"
+            );
+            assert!(agenturm_protocol::observation::is_valid_tool_operation(
+                operation
+            ));
+        }
+        for command in [
+            "git status --short",
+            "pytest && cargo build",
+            "pytest | tee result.log",
+            "pytest --help",
+            "pytest --collect-only",
+            "cargo test --no-run",
+            "pytest tests/$(cat case)",
+            "echo pytest",
+            "go test\nwhoami",
+            "python -m unknown",
+        ] {
+            assert_eq!(check_invocation(command), None, "{command}");
+        }
+
+        for name in ["read", "write", "edit", "patch"] {
+            let facts = fixture_part(&json!({
+                "name": name,
+                "state": {
+                    "status": "completed",
+                    "input": {"path": "/private/path"},
+                    "metadata": {},
+                },
+            }));
+            assert_eq!(
+                facts[0]["payload"],
+                json!({"category":"file","result":"succeeded","operation":name})
+            );
+            assert!(
+                !serde_json::to_string(&facts)
+                    .unwrap()
+                    .contains("/private/path")
+            );
+            let denied = fixture_part(&json!({
+                "name": name,
+                "state": {"status": "denied", "input": {"path": "/private/path"}},
+            }));
+            assert_eq!(
+                denied[0]["payload"],
+                json!({"category":"file","result":"denied"})
+            );
+        }
+        let arbitrary = fixture_part(&json!({
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": "git status --short"},
+                "metadata": {"exit": 0},
+            },
+        }));
+        assert_eq!(
+            arbitrary[0]["payload"],
+            json!({"category":"shell","result":"succeeded"})
+        );
+        let denied = fixture_part(&json!({
+            "name": "shell",
+            "state": {"status": "denied", "input": {"command": "pytest tests"}},
+        }));
+        assert_eq!(
+            denied[0]["payload"],
+            json!({"category":"shell","result":"denied"})
+        );
+        let unknown = fixture_part(&json!({
+            "name": "custom_tool",
+            "state": {"status": "completed", "input": {"path": "/private/path"}},
+        }));
+        assert_eq!(
+            unknown[0]["payload"],
+            json!({"category":"other","result":"succeeded"})
+        );
     }
 
     #[test]

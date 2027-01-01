@@ -465,7 +465,7 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
 
     // Open the named owner, verify the inspector, and restore focus with Esc.
     pty.key("\r");
-    let inspector = pty.wait(&[COPY_MARKER, "Outstanding risk"], &[]);
+    let inspector = pty.wait(&[COPY_MARKER, "Overview", "Prompts"], &[]);
     assert!(!inspector.contains(TITLE_B), "{inspector}");
     pty.key("\x1b");
     pty.wait(&["command center", COPY_MARKER], &[]);
@@ -597,7 +597,7 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
     // Open the session inspector, focus the Prompts list, and verify narrow
     // compact focus returns to the wide navigator after resize.
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts", "Outstanding risk"], &[]);
+    pty.wait(&["Overview", "Prompts"], &[]);
     pty.key("\x1b[C");
     let list = pty.wait(&["Requests", "Enter to read this prompt."], &[]);
     assert!(list.contains("2026-") || list.contains("Prompt"), "{list}");

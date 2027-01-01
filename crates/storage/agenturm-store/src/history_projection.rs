@@ -1232,6 +1232,7 @@ mod tests {
             KernelObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         );
         let usage = event(

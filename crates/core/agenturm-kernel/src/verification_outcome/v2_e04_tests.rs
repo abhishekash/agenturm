@@ -176,6 +176,7 @@ fn tool_success(event_id: &str, at: u64, category: &str) -> Observation {
         ObservationKind::Tool {
             category: category.into(),
             result: "succeeded".into(),
+            operation: None,
         },
     )
 }

@@ -65,6 +65,7 @@ fn repeated_running_signals_collapse_into_one_start_and_outcome() {
     tool.kind = ObservationKind::Tool {
         category: "shell".into(),
         result: "started".into(),
+        operation: None,
     };
     let rows = [
         row("start", 0, 10, "running"),

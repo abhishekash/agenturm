@@ -525,9 +525,9 @@ fn project_observation(
         ObservationKind::Message { role } if grants.contains(&ExtensionDataGrant::MessageRole) => {
             wire.role = Some(role.clone());
         }
-        ObservationKind::Tool { category, result }
-            if grants.contains(&ExtensionDataGrant::Tool) =>
-        {
+        ObservationKind::Tool {
+            category, result, ..
+        } if grants.contains(&ExtensionDataGrant::Tool) => {
             wire.tool_category = Some(category.clone());
             wire.tool_result = Some(result.clone());
         }

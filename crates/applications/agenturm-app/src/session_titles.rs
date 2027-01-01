@@ -557,7 +557,9 @@ fn activity_caption(row: &Observation) -> Option<(u8, String)> {
             };
             (3, format!("{check} {result}"))
         }
-        ObservationKind::Tool { category, result } => {
+        ObservationKind::Tool {
+            category, result, ..
+        } => {
             let tool = match category.as_str() {
                 "file" => "File operation",
                 "shell" => "Shell command",
@@ -808,6 +810,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "read".into(),
                     result: "ok".into(),
+                    operation: None,
                 },
             ),
             event(&active, 120, check()),
@@ -831,6 +834,7 @@ mod tests {
         let tool = || ObservationKind::Tool {
             category: "file".into(),
             result: "started".into(),
+            operation: None,
         };
         let mut coarse = event(&session, 10, tool());
         coarse.event_id = "z-coarse".into();

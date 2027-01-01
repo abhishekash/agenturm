@@ -97,6 +97,7 @@ fn tool(
         ObservationKind::Tool {
             category: "shell".into(),
             result: result.into(),
+            operation: None,
         },
     );
     row.identity.turn_id = Some(turn_id.into());

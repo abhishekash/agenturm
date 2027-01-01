@@ -8,7 +8,7 @@ use agenturm_kernel::{
     BackfillState, ObservationIdentity, ObservationKind, ObservationScope, PreparedSourceBatch,
     RawObservation, is_anchored_pull_request, is_anchored_worker_launch, is_anchored_worker_spawn,
     is_file_edit_operation, is_lifecycle_state, is_mcp_operation, is_safe_diagnostic_code,
-    is_session_relationship, is_valid_mcp_metadata,
+    is_session_relationship, is_valid_mcp_metadata, is_valid_tool_operation,
 };
 use agenturm_protocol::observation::{ObservationBatch, ObservationFact, ObservationRecord};
 
@@ -169,12 +169,17 @@ fn project_record(record: ObservationRecord, source_id: &str) -> Result<Option<R
                     tool.result.as_str(),
                     "started" | "succeeded" | "failed" | "denied"
                 )
+                || tool
+                    .operation
+                    .as_deref()
+                    .is_some_and(|operation| !is_valid_tool_operation(operation))
             {
                 return Err(RuntimeError::new("source tool payload is invalid"));
             }
             ObservationKind::Tool {
                 category: tool.category,
                 result: tool.result,
+                operation: tool.operation,
             }
         }
         ObservationFact::FileEdit(edit) => {
@@ -1001,6 +1006,47 @@ mod tests {
             batch["records"][0]["identity"] = identity;
             batch["records"][0]["payload"] = payload;
             assert!(parse_source_batch(&batch.to_string(), "harness.codex").is_err());
+        }
+    }
+
+    #[test]
+    fn tool_operation_is_optional_validated_and_maps_through_admission() {
+        let mut batch = json!({
+            "type":"batch","protocol":1,"source_id":"harness.fixture","cursor":"tool",
+            "records":[{
+                "event_id":"tool-event","revision":0,"kind":"tool","time_ns":"1",
+                "identity":{"session_id":"session"},
+                "payload":{"category":"shell","result":"succeeded"}
+            }]
+        });
+        let old = parse_source_batch(&batch.to_string(), "harness.fixture").unwrap();
+        assert!(matches!(
+            &old.observations[0].kind,
+            ObservationKind::Tool {
+                category,
+                result,
+                operation: None,
+            } if category == "shell" && result == "succeeded"
+        ));
+        batch["records"][0]["payload"]["operation"] = json!("cargo test");
+        let enriched = parse_source_batch(&batch.to_string(), "harness.fixture").unwrap();
+        assert!(matches!(
+            &enriched.observations[0].kind,
+            ObservationKind::Tool { operation: Some(operation), .. } if operation == "cargo test"
+        ));
+        let good = batch["records"][0].clone();
+        for invalid in [
+            json!(""),
+            json!("Cargo test"),
+            json!("cargo  test /private"),
+            json!("../private"),
+            json!(format!("a{}", "\0")),
+            json!("a".repeat(65)),
+            json!(["cargo test"]),
+        ] {
+            batch["records"][0] = good.clone();
+            batch["records"][0]["payload"]["operation"] = invalid;
+            assert!(parse_source_batch(&batch.to_string(), "harness.fixture").is_err());
         }
     }
 }

@@ -420,8 +420,7 @@ pub(super) fn add_session_panes_for_view(
     let activity = work_log_rows(&session_work_log, true);
     let mut tables = OperationTables::new();
     let (operations, groups) = operation_rows(&evidence);
-    let mut activity_table = work_log::evidence_table(&session_work_log, true);
-    activity_table.spec.empty = "No recorded work for this session on this page.";
+    let activity_table = work_log::evidence_table(&session_work_log, true);
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
     let changes = needs(SessionView::Changes)
         .then(|| changes_presentation(&evidence, snapshot.history_snapshot_id));
@@ -1540,10 +1539,11 @@ fn review_rows(
             }
             ObservationKind::Diagnostic { severity, .. } if severity == "error" => Some("Error"),
             ObservationKind::Lifecycle { state, .. } if state == "failed" => Some("Error"),
-            ObservationKind::Tool { category, result }
-                if category == "file"
-                    && operation_occurrence(row, result)
-                        .is_some_and(|operation| recorded_edits.contains(&operation)) =>
+            ObservationKind::Tool {
+                category, result, ..
+            } if category == "file"
+                && operation_occurrence(row, result)
+                    .is_some_and(|operation| recorded_edits.contains(&operation)) =>
             {
                 continue;
             }
@@ -1589,10 +1589,10 @@ fn mcp_rows(evidence: &[&Observation], scope: ViewScope) -> (Vec<MetricRow>, Vec
         .iter()
         .filter(|row| match &row.kind {
             ObservationKind::McpCall { .. } => true,
-            ObservationKind::Tool { category, result } if category == "mcp" => {
-                operation_occurrence(row, result)
-                    .is_none_or(|occurrence| !detailed.contains(&occurrence))
-            }
+            ObservationKind::Tool {
+                category, result, ..
+            } if category == "mcp" => operation_occurrence(row, result)
+                .is_none_or(|occurrence| !detailed.contains(&occurrence)),
             _ => false,
         })
         .map(|row| {
@@ -1948,6 +1948,7 @@ fn operation_summary(
             ObservationKind::Tool {
                 category,
                 result: state,
+                ..
             } => {
                 name.get_or_insert(match category.as_str() {
                     "file" => "File operation",
@@ -2036,10 +2037,10 @@ pub(super) fn work_log_rows(page: &agenturm_ui::WorkLogPage, exact_agent: bool) 
         .iter()
         .map(|entry| {
             metric(
-                &entry.label,
+                &entry.action_label(),
                 format!(
                     "{} · {} · {}",
-                    agenturm_ui::work_log::clock_label(entry.observed_at_unix_ns),
+                    entry.time_label(),
                     entry.actor.label(),
                     entry.result.label()
                 ),
@@ -2158,7 +2159,9 @@ pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) 
             fields.push(format!("span {}", usage.span.span_id));
             ("Span token usage", fields.join(" · "))
         }
-        ObservationKind::Tool { category, result } => ("Tool", format!("{category} · {result}")),
+        ObservationKind::Tool {
+            category, result, ..
+        } => ("Tool", format!("{category} · {result}")),
         ObservationKind::FileEdit(edit) => {
             let summary = [
                 (edit.added, "added"),
@@ -2754,6 +2757,7 @@ mod tests {
             ObservationKind::Tool {
                 category: category.into(),
                 result: result.into(),
+                operation: None,
             },
             turn,
         );
@@ -3343,8 +3347,8 @@ mod tests {
             [
                 "Shell command",
                 "Opened PR owner/repo#42",
-                "lint · failed",
-                "kiro_error · error",
+                "Check · lint",
+                "Reported error",
                 "Edit · 1 added · 2 updated"
             ]
         );
@@ -4044,17 +4048,21 @@ mod tests {
             ..Snapshot::default()
         };
         let panes = add_workspace_panes(&mut snapshot);
-        // Work log: usage, credits and costs produce no rows; the three
-        // tool operations and one diagnostic remain, chronologically.
-        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 4);
+        // Work log: usage, credits and costs produce no rows; the three tool
+        // operations remain and the material-loss diagnostic stays in
+        // Findings with one coverage note.
+        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 3);
         assert!(
             panes.evidence[&panes.activity]
                 .work_log
                 .iter()
-                .all(
-                    |entry| !matches!(entry.action, agenturm_ui::WorkLogAction::Diagnostic)
-                        || entry.label.starts_with("possible_source_gap")
-                )
+                .all(|entry| !matches!(entry.action, agenturm_ui::WorkLogAction::Diagnostic))
+        );
+        assert!(
+            panes.evidence[&panes.activity]
+                .context
+                .iter()
+                .any(|row| row.label == "Coverage")
         );
         assert_eq!(snapshot.panes[&panes.mcp].rows.len(), 2);
         let findings = &snapshot.panes[&panes.findings].rows;

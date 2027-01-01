@@ -944,6 +944,7 @@ fn decode_a01_record(record: &Value) -> StoredObservation {
         "tool" => ObservationKind::Tool {
             category: required_str(payload, "category").to_owned(),
             result: required_str(payload, "result").to_owned(),
+            operation: None,
         },
         kind => panic!("unsupported kind from scoped A01 profile: {kind}"),
     };

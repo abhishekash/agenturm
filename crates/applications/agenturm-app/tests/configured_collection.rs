@@ -793,6 +793,7 @@ fn standalone_harness_admits_observability_story_with_or_without_decision() {
     let succeeded = |category: &str| ObservationKind::Tool {
         category: category.into(),
         result: "succeeded".into(),
+        operation: None,
     };
 
     let waiting = collect("c-6e1b", 8, 8);

@@ -303,6 +303,7 @@ fn generic_events(source_index: usize) -> Vec<StoredObservation> {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
             )
             .revision(0)
@@ -368,6 +369,7 @@ fn generic_events(source_index: usize) -> Vec<StoredObservation> {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         )
         .revision(0)

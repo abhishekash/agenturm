@@ -218,6 +218,10 @@ pub(super) fn draw(
                 }
                 .into(),
             ),
+            Tab::Overview if overview_action_available(ui) => Some(
+                "Enter open exact evidence · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back"
+                    .into(),
+            ),
             Tab::Overview => Some(
                 "P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".into(),
             ),
@@ -381,6 +385,20 @@ pub(super) fn draw_tabs(
     frame.render_widget(Paragraph::new(Line::from(line)), area);
 }
 
+/// Footer affordance for the single Overview contextual action. The action key
+/// is advertised only when the Overview projection emitted one exact action
+/// row, so a missing/stale target never shows a dead key.
+fn overview_action_available(ui: &crate::UiModel) -> bool {
+    ui.panes
+        .iter()
+        .find(|pane| pane.title == "Session overview")
+        .is_some_and(|pane| {
+            pane.rows
+                .iter()
+                .any(|row| row.label == "Action" && row.value.starts_with("Enter"))
+        })
+}
+
 fn project_label(session: &RecordedSession) -> String {
     if session.project_origin.is_none() {
         return "No recorded project".into();
@@ -474,6 +492,42 @@ mod tests {
         assert!(text.contains("agenturm"), "{text}");
         assert!(!text.contains("Recorded state:"), "{text}");
         assert!(!text.contains("worker-123"), "{text}");
+    }
+
+    #[test]
+    fn overview_action_footer_affordance_only_exists_with_an_action_row() {
+        use agenturm_kernel::{ExtensionId, MetricRow, PaneModel, Snapshot};
+        let overview = ExtensionId::parse("app.session-overview").unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.panes.insert(
+            overview.clone(),
+            PaneModel {
+                title: "Session overview".into(),
+                rows: vec![
+                    MetricRow {
+                        label: "Failed operation".into(),
+                        value: "An earlier operation failed. Recovery unknown.".into(),
+                    },
+                    MetricRow {
+                        label: "Next action".into(),
+                        value: "Inspect the failed operation and its cause.".into(),
+                    },
+                ],
+            },
+        );
+        let without = crate::UiModel::from_snapshot(snapshot.clone());
+        assert!(!overview_action_available(&without));
+        snapshot
+            .panes
+            .get_mut(&overview)
+            .unwrap()
+            .rows
+            .push(MetricRow {
+                label: "Action".into(),
+                value: "Enter · Open exact evidence".into(),
+            });
+        let with = crate::UiModel::from_snapshot(snapshot);
+        assert!(overview_action_available(&with));
     }
 
     #[test]

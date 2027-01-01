@@ -309,6 +309,7 @@ fn failure_projection_uses_pinned_current_revisions_in_legacy_and_compact_archiv
                 kind: ObservationKind::Tool {
                     category: "shell".into(),
                     result: result.into(),
+                    operation: None,
                 },
             }
         };
@@ -3818,7 +3819,7 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
     );
     pty.wait(&["command center", "Pi explicit title"], &[]);
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts", "Outstanding risk"], &[]);
+    pty.wait(&["Overview", "Prompts"], &[]);
 
     // Key-to-useful index frame.
     let started = Instant::now();
@@ -3828,14 +3829,14 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
     let mut index_warm = Vec::new();
     for _ in 0..5 {
         pty.key("\x1b");
-        pty.wait(&["Outstanding risk"], &[]);
+        pty.wait(&["Overview"], &["Requests"]);
         let started = Instant::now();
         pty.key("\x1b[C");
         pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
         index_warm.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     pty.key("\x1b");
-    pty.wait(&["Outstanding risk"], &[]);
+    pty.wait(&["Overview"], &["Requests"]);
 
     // Key P to verified prompt body: cold then five warm.
     let latest = "TIMING_PROMPT_255";
@@ -3847,7 +3848,7 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
     let mut body_warm = Vec::new();
     for _ in 0..5 {
         pty.key("\x1b");
-        pty.wait(&["Outstanding risk", "Overview"], &[latest]);
+        pty.wait(&["Overview"], &[latest, "Requests"]);
         let started = Instant::now();
         pty.key("P");
         pty.wait(&[latest], &[]);
@@ -3869,7 +3870,7 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
         "prompt_timing_pty viewport=120x36 prompts=256 unrelated_events=100000 driver=rust_pty_wait_poll_ms_no_fixed_quiet_interval index_cold_ms={index_cold:.3} index_warm_samples={index_warm:?} index_median_ms={index_median:.3} index_range_ms={index_min:.3}..{index_max:.3} body_cold_ms={body_cold:.3} body_warm_samples={body_warm:?} body_median_ms={warm_median:.3} body_range_ms={warm_min:.3}..{warm_max:.3} adjacent_samples={adjacent:?} adjacent_median_ms={adjacent_median:.3} adjacent_range_ms={adjacent_min:.3}..{adjacent_max:.3} pty_only=true no_body_logged=true"
     );
     pty.key("\x1b");
-    pty.wait(&["Outstanding risk"], &[]);
+    pty.wait(&["Overview"], &[latest, "Requests"]);
     pty.key("\x1b");
     pty.wait(&["command center"], &[]);
 }
@@ -3910,7 +3911,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     );
     pty.wait(&["command center", "Pi explicit title"], &[]);
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts", "Outstanding risk"], &[]);
+    pty.wait(&["Overview", "Prompts"], &[]);
     pty.key("\x1b[C");
     pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
     pty.key("\x1b[H");
@@ -3932,7 +3933,10 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     pty.key("\x1b");
     pty.wait(&["Enter to read this prompt."], &[oldest]);
     pty.key("\x1b");
-    pty.wait(&["Outstanding risk"], &[oldest]);
+    pty.wait(
+        &["Overview"],
+        &[oldest, "Requests", "Enter to read this prompt."],
+    );
     pty.key("\x1b");
     pty.wait(&["command center"], &[oldest]);
     pty.resize(80, 24);

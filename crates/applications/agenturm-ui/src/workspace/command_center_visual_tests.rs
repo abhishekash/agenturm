@@ -1034,6 +1034,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             ObservationKind::Tool {
                 category: "read".into(),
                 result: "success".into(),
+                operation: None,
             },
         ),
     ];

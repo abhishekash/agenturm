@@ -2240,6 +2240,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         let source_only_lifecycle = Observation {

@@ -107,6 +107,7 @@ fn body_free_terminal_causes_keep_exact_source_worker_and_quiet_completion() {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         ),
     ]);

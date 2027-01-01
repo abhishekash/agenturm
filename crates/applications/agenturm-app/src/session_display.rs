@@ -135,41 +135,60 @@ pub(super) fn add_context(snapshot: &mut Snapshot, pane: &ExtensionId, session: 
 
 /// Build Overview rows for a specific session view. The completion brief is
 /// reduced only when Overview is actually shown, keeping other tabs cheap.
+#[allow(dead_code)] // Used by the test helper and retained for existing callers.
 pub(super) fn add_context_for_view(
     snapshot: &mut Snapshot,
     pane: &ExtensionId,
     session: &RecordedSession,
     include_brief: bool,
 ) {
-    let rows = {
+    let _ = add_context_and_action_for_view(snapshot, pane, session, include_brief);
+}
+
+/// Same projection as [`add_context_for_view`], also returning the optional
+/// contextual action bound to the selected lead's exact target. The host
+/// stores this on the inspected page for the shared Enter key.
+#[allow(dead_code)] // O wires this at the lib.rs Overview call site.
+pub(super) fn add_context_and_action_for_view(
+    snapshot: &mut Snapshot,
+    pane: &ExtensionId,
+    session: &RecordedSession,
+    include_brief: bool,
+) -> Option<decision_brief::BriefAction> {
+    let (rows, action) = {
         let evidence = scoped_evidence(snapshot, session);
         let summary = summary_for(session, &evidence, snapshot.observations_truncated);
         let latest = latest_rows(&evidence);
-        let brief = if include_brief {
-            decision_brief::session_overview_owner(session, &evidence).map(|owner| {
-                decision_brief::project_session_overview_brief(
-                    &evidence,
-                    &summary,
-                    &owner,
-                    Some(snapshot.history_snapshot_id),
-                    None,
-                    snapshot.observations_truncated,
-                )
-            })
+        if include_brief
+            && let Some(owner) = decision_brief::session_overview_owner(session, &evidence)
+        {
+            let brief = decision_brief::project_session_overview_brief(
+                &evidence,
+                &summary,
+                &owner,
+                Some(snapshot.history_snapshot_id),
+                None,
+                snapshot.observations_truncated,
+            );
+            let overview = brief.overview_for(Some(&summary));
+            (overview.rows, overview.action)
         } else {
-            None
-        };
-        overview_rows(
-            session,
-            &summary,
-            &latest,
-            snapshot.observations_truncated,
-            brief.as_ref(),
-        )
+            (
+                overview_rows(
+                    session,
+                    &summary,
+                    &latest,
+                    snapshot.observations_truncated,
+                    None,
+                ),
+                None,
+            )
+        }
     };
     if let Some(pane) = snapshot.panes.get_mut(pane) {
         pane.rows = rows;
     }
+    action
 }
 
 /// Replace Details pane rows with ordinary environment context and return the
@@ -254,53 +273,14 @@ fn overview_rows(
     truncated: bool,
     brief: Option<&CompletionBrief>,
 ) -> Vec<MetricRow> {
+    if let Some(brief) = brief {
+        // One lead and its strongest supported next action; the session header
+        // already carries identity, so no duplicate intent, unknown edit detail
+        // or page bookkeeping is repeated here.
+        return brief.overview_for(Some(summary)).rows;
+    }
     let mut output = Vec::new();
     let leads = priority::rank(summary);
-    if let Some(brief) = brief {
-        // Keep only immediate action/activity leads; the completion brief now
-        // owns outcome risk, checks, recovery, freshness and next inspection.
-        for lead in &leads {
-            if matches!(
-                lead.kind,
-                PriorityKind::PendingInput | PriorityKind::ActiveOperation
-            ) {
-                output.push(MetricRow {
-                    label: lead.kind.label().into(),
-                    value: lead.row_value(),
-                });
-            }
-        }
-        output.extend(brief.overview_rows());
-        let identity = session_identity(
-            session,
-            rows,
-            truncated,
-            RequestDisclosure::NotAuthorized,
-            None,
-        );
-        output.push(MetricRow {
-            label: "Intent".into(),
-            value: identity.headline(),
-        });
-        if leads
-            .iter()
-            .any(|lead| lead.kind == PriorityKind::ActiveOperation)
-            && let Some(activity) = native_last_activity(session)
-            && !output.iter().any(|row| row.value.contains(&activity))
-        {
-            output.push(MetricRow {
-                label: "Latest step".into(),
-                value: activity,
-            });
-        }
-        if let Some(changes) = summary.reported_changes.known() {
-            output.push(MetricRow {
-                label: "Reported edits".into(),
-                value: reported_changes_overview(changes),
-            });
-        }
-        return output;
-    }
     for lead in &leads {
         output.push(MetricRow {
             label: lead.kind.label().into(),
@@ -1223,6 +1203,52 @@ mod tests {
         );
     }
 
+    fn assert_compact_overview(rows: &[MetricRow]) {
+        assert!(
+            rows.len() == 2 || rows.len() == 3,
+            "Overview must show one lead, one next action and at most one action: {rows:?}"
+        );
+        assert_eq!(rows[1].label, "Next action");
+        if rows.len() == 3 {
+            assert_eq!(rows[2].label, "Action");
+            assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        }
+        for removed in [
+            "Outstanding risk",
+            "Recorded checks",
+            "Relevant checks",
+            "Recovery",
+            "Freshness",
+            "Next inspection",
+            "Intent",
+            "Reported edits",
+            "Latest step",
+            "Coverage",
+            "Open",
+        ] {
+            assert!(
+                row_value(rows, removed).is_none(),
+                "{removed} must not return as fixed Overview filler: {rows:?}"
+            );
+        }
+        for row in rows {
+            let value = row.value.to_ascii_lowercase();
+            for boilerplate in [
+                "freshness",
+                "standalone recovery",
+                "details unknown",
+                "unrecorded work is unknown",
+                "none recorded",
+                "missing facts",
+            ] {
+                assert!(
+                    !value.contains(boilerplate),
+                    "{boilerplate} boilerplate leaked in {row:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn session_display_overview_leads_with_ranked_concern_and_compact_intent() {
         let mut session = session();
@@ -1256,6 +1282,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
             ),
         ]);
@@ -1274,32 +1301,29 @@ mod tests {
                 },
             ],
         );
-        add_context(&mut snapshot, &overview, &session);
+        snapshot.history_snapshot_id = session.snapshot_id;
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true)
+            .expect("waiting action");
         let rows = &snapshot.panes[&overview].rows;
-        assert_eq!(rows[0].label, "Needs action");
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Waiting");
         assert_eq!(
             rows[0].value,
             "Approval requested · unseen · waiting for your decision"
         );
+        assert_eq!(rows[1].value, "Respond to the pending request.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.snapshot_id, Some(session.snapshot_id));
         assert_eq!(
-            row_value(rows, "Active"),
-            Some("Command started · no result recorded in this scope")
+            action.locality,
+            decision_brief::BriefActionLocality::PrivateLocal
         );
-        let intent = row_value(rows, "Intent").expect("intent row");
-        assert!(
-            intent.starts_with("Checkout review · Agent · started "),
-            "{intent}"
-        );
-        let edits = row_value(rows, "Reported edits").expect("edits row");
-        assert!(
-            edits.contains("reported edit") && edits.contains("write unverified"),
-            "{edits}"
-        );
-        assert!(row_value(rows, "Open").is_none());
-        assert!(row_value(rows, "Coverage").is_none());
         assert!(
             rows.iter()
-                .all(|row| !row.value.contains("unrecorded work is unknown")),
+                .all(|row| !row.value.contains("Checkout review")),
             "{rows:?}"
         );
     }
@@ -1331,23 +1355,15 @@ mod tests {
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
         add_context(&mut snapshot, &overview, &session);
         let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Outcome");
+        assert_eq!(rows[0].value, "Completed · no recorded check.");
         assert!(
-            row_value(rows, "Outstanding risk")
-                .is_some_and(|value| value.contains("completed without a recorded check")),
-            "{rows:?}"
+            rows[1].value.contains("Record an applicable check"),
+            "{:?}",
+            rows[1]
         );
-        assert!(
-            row_value(rows, "Recorded checks").is_some_and(|value| value.contains("None recorded")),
-            "{rows:?}"
-        );
-        assert!(
-            row_value(rows, "Next inspection")
-                .is_some_and(|value| value.contains("record an applicable check")),
-            "{rows:?}"
-        );
-        assert!(row_value(rows, "Intent").is_some());
-        assert!(row_value(rows, "Reported edits").is_some());
-        assert!(row_value(rows, "Outcome").is_none());
+        assert!(row_value(rows, "Outcome").is_some());
         assert!(row_value(rows, "Checks").is_none());
     }
 
@@ -1364,15 +1380,6 @@ mod tests {
                 reason_code: None,
             },
         );
-        let mut failed = observation(
-            "check-failed",
-            20_000_000_000,
-            ObservationKind::Check {
-                category: "test".into(),
-                result: "failed".into(),
-            },
-        );
-        failed.identity.turn_id = None;
         let mut passed = observation(
             "check-passed",
             30_000_000_000,
@@ -1390,32 +1397,30 @@ mod tests {
                 digest: "c".repeat(64),
             }),
         );
-        let mut snapshot = snapshot_with(vec![lifecycle, failed, passed, change]);
+        let mut snapshot = snapshot_with(vec![lifecycle, passed, change]);
         snapshot.history_snapshot_id = ReadSnapshot::from(7);
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
         add_context(&mut snapshot, &overview, &session);
         let rows = &snapshot.panes[&overview].rows;
-        let risk = row_value(rows, "Outstanding risk").expect("risk row");
-        assert!(risk.starts_with("Stale check"), "{risk}");
-        let checks = row_value(rows, "Relevant checks").expect("checks row");
-        assert!(checks.contains("test passed"), "{checks}");
-        assert!(
-            checks.contains("later recorded change not covered") || checks.contains("not covered"),
-            "{checks}"
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Stale checks");
+        assert_eq!(
+            rows[0].value,
+            "Check 'test' passed before a later recorded change; the pass does not cover it."
         );
-        let recovery = row_value(rows, "Recovery").expect("recovery row");
-        assert!(
-            recovery.to_ascii_lowercase().contains("recovered"),
-            "{recovery}"
+        assert_eq!(
+            rows[1].value,
+            "Re-run check 'test' after the latest change."
         );
-        let freshness = row_value(rows, "Freshness").expect("freshness row");
-        assert!(freshness.contains("happened after") || freshness.contains("does not cover"));
-        let next = row_value(rows, "Next inspection").expect("next inspection row");
-        assert!(next.contains("re-run"), "{next}");
         assert!(
             rows.iter().all(|row| !row.value.contains("check-failed")
                 && !row.value.contains(TURN)
                 && !row.value.contains(SESSION)),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.value.to_ascii_lowercase().contains("verified")),
             "{rows:?}"
         );
 
@@ -1470,24 +1475,272 @@ mod tests {
         let overview = pane(&mut snapshot, "pane.overview", Vec::new());
         add_context(&mut snapshot, &overview, &session);
         let rows = &snapshot.panes[&overview].rows;
-        let risk = row_value(rows, "Outstanding risk").expect("risk row");
-        assert!(risk.starts_with("Unconfirmed"), "{risk}");
-        assert!(!risk.contains("Failed") && !risk.contains("Interrupted"));
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Current work");
+        assert_eq!(rows[0].value, "Running · no current operation recorded.");
+        let value = &rows[0].value;
+        assert!(!value.contains("Failed") && !value.contains("Interrupted"));
+        assert_eq!(
+            rows[1].value,
+            "Wait for the run to finish or follow it in Activity."
+        );
+        assert_eq!(session.state.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn session_display_overview_completed_run_with_history_keeps_completed_header_and_one_lead() {
+        let mut session = session();
+        session.task_title = Some("Delegated review".into());
+        session.project_path = Some("/work/payments-api".into());
+        session.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        session.state = Some("completed".into());
+        session.parent_session_id = Some("parent-session".into());
+        session.relationship_kind = Some(RelationshipKind::Delegated);
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "failed-attempt",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "other".into(),
+                    result: "failed".into(),
+                    operation: None,
+                },
+            ),
+            observation(
+                "edit-report",
+                15_000_000_000,
+                ObservationKind::FileEdit(FileEdit::default()),
+            ),
+            observation(
+                "completed-review",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.observations_truncated = true;
+        snapshot.history_snapshot_id = ReadSnapshot::from(7);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Failed operation");
+        assert_eq!(
+            rows[0].value,
+            "An earlier operation failed. Recovery unknown."
+        );
+        assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.key, "Enter");
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.worker_id, None);
+        assert_eq!(action.target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(action.target.event_id, "failed-attempt");
+        assert_eq!(action.target.revision, 0);
+        assert_eq!(action.target.snapshot_id, Some(ReadSnapshot::from(7)));
+        assert_eq!(action.target.occurrence, Some(1));
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::LocalMetadata
+        );
+        assert_eq!(session.state.as_deref(), Some("completed"));
         assert!(
-            row_value(rows, "Recorded checks").is_some_and(|value| value.contains("None recorded"))
+            rows.iter().all(|row| {
+                let value = &row.value;
+                !value.contains("Failed ·")
+                    && !value.to_ascii_lowercase().contains("run failed")
+                    && !value.contains("Delegated review")
+                    && !value.contains("edit")
+                    && !value.contains("target")
+            }),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn session_display_overview_known_failure_states_operation_once_and_keeps_scoped_references() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        session.worker_id = Some(WORKER.into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "failed-check-event",
+                10_000_000_000,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "failed".into(),
+                },
+            ),
+            observation(
+                "complete-after-failure",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        for row in &mut snapshot.observations {
+            row.identity.worker_id = Some(WORKER.into());
+            if row.event_id == "failed-check-event" {
+                row.identity.operation_id = Some("op-failed-check-event".into());
+            }
+        }
+        snapshot.history_snapshot_id = ReadSnapshot::from(9);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].label, "Failed operation");
+        assert_eq!(rows[0].value, "Check test failed. Recovery unknown.");
+        assert_eq!(rows[1].value, "Inspect the failed operation and its cause.");
+        assert_eq!(rows[2].value, "Enter · Open exact evidence");
+        assert_eq!(action.key, "Enter");
+        assert_eq!(action.label, "Open exact evidence");
+        assert_eq!(action.target.source_id, SOURCE);
+        assert_eq!(action.target.session_id, SESSION);
+        assert_eq!(action.target.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(action.target.turn_id.as_deref(), Some(TURN));
+        assert_eq!(
+            action.target.operation_id.as_deref(),
+            Some("op-failed-check-event")
+        );
+        assert_eq!(action.target.event_id, "failed-check-event");
+        assert_eq!(action.target.revision, 0);
+        assert_eq!(action.target.snapshot_id, Some(ReadSnapshot::from(9)));
+        assert_eq!(action.target.occurrence, Some(1));
+        assert_eq!(
+            action.target.operation_label.as_deref(),
+            Some("Check · test")
+        );
+        assert_eq!(
+            action.target.cause_label.as_deref(),
+            Some("Check test failed")
+        );
+        let plain = rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(plain.matches("test").count(), 1, "{plain}");
+        assert_eq!(session.state.as_deref(), Some("completed"));
+        let brief = decision_brief::session_overview_owner(
+            &session,
+            &snapshot.observations.iter().collect::<Vec<_>>(),
+        )
+        .map(|owner| {
+            let evidence: Vec<&Observation> = snapshot.observations.iter().collect();
+            let work = summary_for(&session, &evidence, false);
+            decision_brief::project_session_overview_brief(
+                &evidence,
+                &work,
+                &owner,
+                Some(ReadSnapshot::from(9)),
+                None,
+                false,
+            )
+        })
+        .unwrap();
+        let rendered = brief.overview_for(Some(&summary_for(
+            &session,
+            &snapshot.observations.iter().collect::<Vec<_>>(),
+            false,
+        )));
+        let references = rendered
+            .references
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(references.contains("failed-check-event"), "{references}");
+        assert!(references.contains("Snapshot"), "{references}");
+        assert!(references.contains("Revision"), "{references}");
+        assert!(
+            references.contains("Source")
+                && references.contains("Session")
+                && references.contains("Worker")
+                && references.contains("Turn"),
+            "{references}"
+        );
+    }
+
+    #[test]
+    fn session_display_overview_missing_evidence_has_no_action_or_dead_key() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(Vec::new());
+        snapshot.history_snapshot_id = ReadSnapshot::from(9);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action = add_context_and_action_for_view(&mut snapshot, &overview, &session, true);
+        let rows = &snapshot.panes[&overview].rows;
+        assert!(action.is_none());
+        assert_compact_overview(rows);
+        assert_eq!(rows.len(), 2);
+        assert!(row_value(rows, "Action").is_none());
+        assert_eq!(rows[0].value, "No retained evidence for this scope.");
+        assert_eq!(session.state.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn session_display_overview_denied_failure_keeps_action_local_without_private_text() {
+        let mut session = session();
+        session.state = Some("completed".into());
+        let mut snapshot = snapshot_with(vec![
+            observation(
+                "denied-attempt",
+                10_000_000_000,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "denied".into(),
+                    operation: Some("private-command-name".into()),
+                },
+            ),
+            observation(
+                "complete-after-denial",
+                20_000_000_000,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ]);
+        snapshot.history_snapshot_id = ReadSnapshot::from(7);
+        let overview = pane(&mut snapshot, "pane.overview", Vec::new());
+        let action =
+            add_context_and_action_for_view(&mut snapshot, &overview, &session, true).unwrap();
+        let rows = &snapshot.panes[&overview].rows;
+        assert_compact_overview(rows);
+        assert_eq!(rows[0].value, "Shell command denied. Recovery unknown.");
+        assert_eq!(
+            action.locality,
+            decision_brief::BriefActionLocality::DeniedLocal
+        );
+        assert_eq!(action.local_reason, Some("denied result stays local"));
+        assert_eq!(action.target.event_id, "denied-attempt");
+        for row in rows {
+            assert!(!row.value.contains("private-command-name"), "{row:?}");
+        }
+        assert!(
+            !action
+                .target
+                .operation_label
+                .as_deref()
+                .unwrap_or("")
+                .contains("private-command-name")
         );
         assert!(
-            row_value(rows, "Next inspection")
-                .is_some_and(|value| value.contains("record an applicable check"))
+            !action
+                .target
+                .cause_label
+                .as_deref()
+                .unwrap_or("")
+                .contains("private-command-name")
         );
-        assert!(
-            row_value(rows, "Intent")
-                .is_some_and(|value| value.starts_with("alpha · Agent · started "))
-        );
-        assert!(row_value(rows, "Needs action").is_none());
-        assert!(row_value(rows, "Failure").is_none());
-        assert!(row_value(rows, "Active").is_none());
-        assert!(row_value(rows, "Stale checks").is_none());
     }
 
     #[test]

@@ -852,6 +852,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             }
         );
         assert_eq!(

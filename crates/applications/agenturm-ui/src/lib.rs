@@ -23,6 +23,7 @@ mod live_receiver;
 mod loaded_view;
 pub mod metric_history;
 mod operation_table;
+mod overview_action;
 mod palette;
 mod pane_filter;
 mod permission_timeline;
@@ -86,9 +87,13 @@ pub use workbench::{
     WorkflowAlertInbox,
 };
 
+pub use overview_action::{
+    OverviewAction, OverviewActionLocality, OverviewActionTarget, OverviewActionTargetKind,
+    work_log_target_match_rank,
+};
 pub use work_log::{
     WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
-    WorkLogEntryId, WorkLogFilter, WorkLogPage, WorkLogResult,
+    WorkLogEntryId, WorkLogFilter, WorkLogGroup, WorkLogPage, WorkLogResult,
 };
 
 /// Shared human provider/runtime label: configured display names first, then
@@ -549,6 +554,106 @@ impl UiModel {
         });
         self.scroll = position.unwrap_or_else(|| self.scroll.min(visible_len.saturating_sub(1)));
         self.update_scroll_limit();
+    }
+
+    /// Select the exact local Work log row behind an Overview action target.
+    /// Exact technical references are shown for the selected row; private
+    /// payload detail is never revealed by this navigation.
+    pub(crate) fn focus_work_log_target(&mut self, target: &OverviewActionTarget) -> bool {
+        let Some(pane_index) = self.panes.iter().position(|pane| {
+            pane.id.as_ref().is_some_and(|id| {
+                self.evidence
+                    .get(id)
+                    .is_some_and(EvidenceTable::is_work_log)
+            })
+        }) else {
+            return false;
+        };
+        let Some(id) = self.panes[pane_index].id.clone() else {
+            return false;
+        };
+        let Some(table) = self.evidence.get_mut(&id) else {
+            return false;
+        };
+        let mut ranked: Vec<(u8, usize)> = table
+            .work_log
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                work_log_target_match_rank(entry, target).map(|rank| (rank, index))
+            })
+            .collect();
+        let Some(best_rank) = ranked.iter().map(|(rank, _)| *rank).min() else {
+            return false;
+        };
+        ranked.retain(|(rank, _)| *rank == best_rank);
+        let matching: Vec<usize> = ranked.into_iter().map(|(_, index)| index).collect();
+        let selected_index = if matching.len() == 1 {
+            matching[0]
+        } else if let Some(occurrence) = target.occurrence {
+            let position = usize::try_from(occurrence)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .unwrap_or(usize::MAX);
+            let Some(index) = matching.get(position).copied() else {
+                return false;
+            };
+            index
+        } else {
+            matching[0]
+        };
+        let anchor = table.work_log[selected_index].id.clone();
+        table.show_references = true;
+        if table.references.len() < table.rows.len() {
+            table.references.resize(table.rows.len(), Vec::new());
+        }
+        let existing = table.reference_rows(selected_index);
+        let mut extra = Vec::new();
+        if let Some(turn) = &target.turn_id
+            && !existing.iter().any(|row| row.label == "Turn")
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Turn".into(),
+                value: turn.clone(),
+            });
+        }
+        if let Some(occurrence) = target.occurrence
+            && !existing.iter().any(|row| row.label == "Occurrence")
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Occurrence".into(),
+                value: occurrence.to_string(),
+            });
+        }
+        if !existing
+            .iter()
+            .any(|row| row.value.contains(target.event_id.as_str()))
+            && !extra
+                .iter()
+                .any(|row| row.value.contains(target.event_id.as_str()))
+        {
+            extra.push(agenturm_kernel::MetricRow {
+                label: "Event".into(),
+                value: format!("{} · revision {}", target.event_id, target.revision),
+            });
+        }
+        if !extra.is_empty() {
+            table.references[selected_index].extend(extra);
+        }
+        self.selected = pane_index;
+        self.work_log_filter.remove(&id);
+        self.work_log_worker.remove(&id);
+        self.evidence_filter.remove(&id);
+        self.activity_requests_only = false;
+        self.evidence_inspection = None;
+        self.work_log_anchor.insert(id.clone(), anchor);
+        self.refresh_evidence_projection(&id);
+        self.scroll = match self.evidence_visible() {
+            Some(visible) => visible.binary_search(&selected_index).unwrap_or(0),
+            None => selected_index,
+        };
+        self.update_scroll_limit();
+        true
     }
 
     fn clear_work_log_filter(&mut self) -> Option<WorkLogFilter> {
@@ -1069,6 +1174,8 @@ pub struct TurnReviewTargets {
 pub struct HistoryFeatures {
     /// Full provenance for the Details tab, disclosed with `#`.
     pub session_references: Option<Vec<MetricRow>>,
+    /// One contextual Overview action bound to the selected lead's exact target.
+    pub overview_action: Option<OverviewAction>,
     /// Exact inspector panes built from the same unprojected session page.
     pub inspector_panes: Box<[(SessionView, ExtensionId)]>,
     /// Ordered continuation of the unfiltered history page.
@@ -1098,6 +1205,7 @@ pub struct HistoryPage {
 struct PageView {
     session_references: Option<Vec<MetricRow>>,
     showing_session_references: bool,
+    overview_action: Option<OverviewAction>,
     inspector_panes: Box<[(SessionView, ExtensionId)]>,
     snapshot_id: ReadSnapshot,
     review_before: Option<ObservationPosition>,
@@ -1192,6 +1300,7 @@ impl PageView {
             snapshot_id,
             session_references: page.features.session_references,
             showing_session_references: false,
+            overview_action: page.features.overview_action,
             inspector_panes: page.features.inspector_panes,
             review_before: None,
             review_events,

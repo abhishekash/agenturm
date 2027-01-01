@@ -1267,6 +1267,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "succeeded".into(),
+                operation: None,
             },
         };
         store

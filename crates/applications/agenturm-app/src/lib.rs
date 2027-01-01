@@ -3868,7 +3868,7 @@ fn load_workspace_history_with_sources(
                 page.initial_pane = panes.changes;
                 return Ok(page);
             }
-            session_display::add_context_for_view(
+            let mut overview_action = session_display::add_context_and_action_for_view(
                 &mut snapshot,
                 &panes.overview,
                 &session,
@@ -3879,11 +3879,31 @@ fn load_workspace_history_with_sources(
                         | SessionView::Activity
                         | SessionView::Tools
                 ),
-            );
+            )
+            .map(overview_action_from_brief);
+            if overview_action.as_ref().is_some_and(|action| {
+                !panes
+                    .evidence
+                    .values()
+                    .filter(|table| table.is_work_log())
+                    .any(|table| {
+                        table.work_log.iter().any(|entry| {
+                            agenturm_ui::work_log_target_match_rank(entry, &action.target).is_some()
+                        })
+                    })
+            }) {
+                overview_action = None;
+                if let Some(pane) = snapshot.panes.get_mut(&panes.overview) {
+                    pane.rows.retain(|row| row.label != "Action");
+                }
+            }
             let references =
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.session_references = references;
+            page.features.overview_action = (view == SessionView::Overview)
+                .then_some(overview_action)
+                .flatten();
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
                 page.review_pane = panes.review.clone();
@@ -3918,8 +3938,7 @@ fn load_workspace_history_with_sources(
                     retained.snapshot_id,
                     retained.has_more,
                 );
-                let mut work_table = session_evidence::work_log::evidence_table(&work_page, true);
-                work_table.spec.empty = "No recorded work for this session on this page.";
+                let work_table = session_evidence::work_log::evidence_table(&work_page, true);
                 if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
                     pane.rows = session_evidence::work_log_rows(&work_page, true);
                 }
@@ -4489,7 +4508,7 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                 ObservationKind::Activity { category } => {
                     serde_json::json!({"kind":"activity", "category":category})
                 }
-                ObservationKind::Tool { category, result } => {
+                ObservationKind::Tool { category, result, .. } => {
                     serde_json::json!({"kind":"tool", "category":category, "result":result})
                 }
                 ObservationKind::FileEdit(edit) => serde_json::json!({
@@ -6035,6 +6054,49 @@ fn content_provider_registry_for_plugins<'a>(
     registry
 }
 
+fn overview_action_from_brief(
+    action: crate::session_evidence::decision_brief::BriefAction,
+) -> agenturm_ui::OverviewAction {
+    use crate::session_evidence::decision_brief::{BriefActionLocality, BriefTargetKind};
+    use agenturm_ui::{
+        OverviewAction, OverviewActionLocality, OverviewActionTarget, OverviewActionTargetKind,
+    };
+    let kind = match action.target.kind {
+        BriefTargetKind::Incident => OverviewActionTargetKind::Incident,
+        BriefTargetKind::Request => OverviewActionTargetKind::Request,
+        BriefTargetKind::Operation => OverviewActionTargetKind::Operation,
+        BriefTargetKind::Check => OverviewActionTargetKind::Check,
+        BriefTargetKind::Change => OverviewActionTargetKind::Change,
+        BriefTargetKind::Outcome => OverviewActionTargetKind::Outcome,
+    };
+    let locality = match action.locality {
+        BriefActionLocality::LocalMetadata => OverviewActionLocality::LocalMetadata,
+        BriefActionLocality::PrivateLocal => OverviewActionLocality::PrivateLocal,
+        BriefActionLocality::DeniedLocal => OverviewActionLocality::DeniedLocal,
+    };
+    OverviewAction {
+        key: action.key,
+        label: action.label,
+        target: OverviewActionTarget {
+            kind,
+            source_id: action.target.source_id,
+            session_id: action.target.session_id,
+            worker_id: action.target.worker_id,
+            turn_id: action.target.turn_id,
+            operation_id: action.target.operation_id,
+            event_id: action.target.event_id,
+            revision: action.target.revision,
+            snapshot_id: action.target.snapshot_id,
+            observed_at_unix_ns: action.target.observed_at_unix_ns,
+            occurrence: action.target.occurrence,
+            operation_label: action.target.operation_label,
+            cause_label: action.target.cause_label,
+        },
+        locality,
+        local_reason: action.local_reason,
+    }
+}
+
 impl ValidatedCollectionConfig {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
@@ -6436,6 +6498,7 @@ mod tests {
             kind: ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             },
         };
         let mut writer = Store::open_collector(&db).unwrap();
@@ -7243,6 +7306,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "started".into(),
+                    operation: None,
                 },
                 Some("call-1"),
             ),
@@ -7252,6 +7316,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "shell".into(),
                     result: "succeeded".into(),
+                    operation: None,
                 },
                 Some("call-1"),
             ),
@@ -8394,6 +8459,7 @@ mod tests {
         tool_event.kind = StoredKind::Tool {
             category: "shell".into(),
             result: "failed".into(),
+            operation: None,
         };
         let mut message_event = make_event("event-4", 15);
         message_event.kind = StoredKind::Message {

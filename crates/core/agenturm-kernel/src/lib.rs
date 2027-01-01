@@ -241,6 +241,8 @@ pub enum ObservationKind {
     Tool {
         category: String,
         result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<String>,
     },
     FileEdit(FileEdit),
     FileChange(FileChange),
@@ -334,8 +336,8 @@ pub use agenturm_protocol::observation::{
     FileEdit, McpMethod, NANOCREDITS_PER_CREDIT, NANOUNITS_PER_CURRENCY_UNIT, NativeCostBasis,
     RelationshipKind, ReportedCost, SpanTokenUsage, TraceProgress, TraceSpan, TraceSpanIdentity,
     TraceStatus, WorkerLaunch, WorkerSpawn, claude_file_edit_summary, is_github_pull_request,
-    is_valid_mcp_metadata, mcp_tool_labels, opencode_patch_change, parse_currency_nanounits,
-    pi_file_change,
+    is_valid_mcp_metadata, is_valid_tool_operation, mcp_tool_labels, opencode_patch_change,
+    parse_currency_nanounits, pi_file_change,
 };
 
 pub fn is_mcp_operation(identity: &ObservationIdentity) -> bool {
@@ -1706,7 +1708,11 @@ fn validate_raw_observation_slice(
         {
             return Err("activity category is invalid or exceeds limit".into());
         }
-        if let ObservationKind::Tool { category, result } = &row.kind
+        if let ObservationKind::Tool {
+            category,
+            result,
+            operation,
+        } = &row.kind
             && (category.is_empty()
                 || category.len() > MAX_CATEGORY_BYTES
                 || category.chars().any(char::is_control)
@@ -1714,7 +1720,10 @@ fn validate_raw_observation_slice(
                 || !matches!(
                     result.as_str(),
                     "started" | "succeeded" | "failed" | "denied"
-                ))
+                )
+                || operation
+                    .as_deref()
+                    .is_some_and(|operation| !is_valid_tool_operation(operation)))
         {
             return Err("tool observation is invalid or exceeds limit".into());
         }
