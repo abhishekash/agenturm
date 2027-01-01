@@ -37,6 +37,7 @@ fn recorded_failures_cancel_closed_owner_and_reject_a_late_page() {
                 unavailable: 0,
                 next_cursor: None,
                 failure_mode: None,
+                failure_incidents: Vec::new(),
             })))
         };
         let mut workspace = with_readers(
@@ -156,7 +157,7 @@ fn section_navigation_cancels_pending_prompt_text_and_rejects_late_delivery() {
                     }
                     WorkspaceRequest::History { .. } => {
                         Ok(WorkspaceResponse::History(session_history_page(&[
-                            "Session details",
+                            "Changes",
                         ])))
                     }
                     _ => panic!("unexpected read"),
@@ -180,7 +181,7 @@ fn section_navigation_cancels_pending_prompt_text_and_rejects_late_delivery() {
                     &mut workspace,
                     &sender,
                     &screen,
-                    "Details",
+                    "Changes",
                     event::MouseEventKind::Down(event::MouseButton::Left),
                 ));
             } else {
@@ -192,7 +193,7 @@ fn section_navigation_cancels_pending_prompt_text_and_rejects_late_delivery() {
             assert!(!delivered.recv_timeout(Duration::from_secs(5)).unwrap());
             finish_read(&mut workspace, &sender);
             let screen = workspace_text(&mut workspace, 80, 24);
-            assert!(screen.contains("Session details value"));
+            assert!(screen.contains("Changes value"));
             assert!(!screen.contains("LATE PROMPT"));
         });
     }

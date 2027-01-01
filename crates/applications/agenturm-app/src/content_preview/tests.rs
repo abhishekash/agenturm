@@ -153,6 +153,32 @@ fn local_prompt_listing_needs_no_grant_even_after_a_prior_revocation() {
 }
 
 #[test]
+fn mixed_grants_between_sources_do_not_cross_authorize_selected_run() {
+    let fixture = Fixture::new();
+    let db = fixture.root.join("history.sqlite");
+    let mut store = Store::open_collector(&db).unwrap();
+    let selected = fixture.scope();
+    store.grant_content(&selected).unwrap();
+    let other_source_fingerprint = agenturm_store::ContentGrantScope::new(
+        selected.source_id().clone(),
+        selected.kind(),
+        [9u8; 32],
+    );
+    assert!(
+        store
+            .current_content_grant(&other_source_fingerprint)
+            .unwrap()
+            .is_none(),
+        "a grant for one source fingerprint must not authorize another source"
+    );
+    assert!(store.current_content_grant(&selected).unwrap().is_some());
+    store
+        .revoke_content(selected.source_id(), selected.kind())
+        .unwrap();
+    assert!(store.current_content_grant(&selected).unwrap().is_none());
+}
+
+#[test]
 fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
     let (Some(host), Some(adapter)) = (
         std::env::var_os("AGENTURM_RUNTIME_PLUGIN_HOST"),
@@ -724,6 +750,133 @@ fn prompt_history_pages_101_prompts_with_a_timestamp_tie_and_exact_turns() {
     )
     .unwrap();
     assert!(wrong_turn.requests.is_empty());
+}
+
+#[test]
+fn prompt_page_cursor_window_mismatch_is_stale_and_foreign_pages_never_return_rows() {
+    let mut fixture = PromptFixture::new(FixtureRoot::build().prompts_101());
+    let _ = seed_101_prompts(&mut fixture);
+    let anchor = agenturm_ui::WorkAnchor {
+        source: "harness.pi".into(),
+        session: PI_SESSION.into(),
+        worker: None,
+        turn: None,
+    };
+    let first = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::Prompts(anchor.clone()),
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(first) = first else {
+        panic!("prompt history page");
+    };
+    assert_eq!(
+        first.availability,
+        agenturm_ui::PromptAvailability::Available
+    );
+    assert_eq!(first.entries.len(), 100);
+    let cursor = first.older.clone().expect("101st request cursor");
+    let mut wrong_snapshot = cursor.clone();
+    wrong_snapshot.snapshot_id = 999.into();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(wrong_snapshot),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(stale) = result else {
+        panic!("stale prompt page");
+    };
+    assert!(matches!(
+        &stale.availability,
+        agenturm_ui::PromptAvailability::Stale(reason) if reason.contains("window changed")
+    ));
+    assert!(stale.entries.is_empty());
+
+    let mut wrong_history = cursor.clone();
+    wrong_history.history_identity = "different-history".into();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(wrong_history),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(stale) = result else {
+        panic!("stale prompt page");
+    };
+    assert!(matches!(
+        stale.availability,
+        agenturm_ui::PromptAvailability::Stale(_)
+    ));
+    assert!(stale.entries.is_empty());
+
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor: anchor.clone(),
+            before: Some(cursor.clone()),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(second) = result else {
+        panic!("second prompt page");
+    };
+    assert_eq!(
+        second.availability,
+        agenturm_ui::PromptAvailability::Available
+    );
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.entries[0].anchor.turn.as_deref(), Some("prompt-000"));
+    assert!(
+        second.entries.iter().all(|entry| first
+            .entries
+            .iter()
+            .all(|row| row.event_id != entry.event_id)),
+        "no request may repeat across pages"
+    );
+    assert!(second.older.is_none());
+
+    // Replacing the pinned source invalidates an in-flight cursor page and
+    // never returns a body or a foreign row.
+    let path = fixture.root.source_root("pi");
+    let bytes = fs::read(&path).unwrap();
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let result = crate::cockpit_workflows::execute_prompt_with_config(
+        &fixture.db,
+        None,
+        agenturm_ui::WorkCommand::PromptPage {
+            anchor,
+            before: Some(cursor),
+        },
+        Some(&fixture),
+    )
+    .unwrap();
+    let agenturm_ui::WorkResult::PromptHistory(changed) = result else {
+        panic!("changed prompt page");
+    };
+    assert!(
+        matches!(
+            changed.availability,
+            agenturm_ui::PromptAvailability::Denied(_) | agenturm_ui::PromptAvailability::Stale(_)
+        ),
+        "{:?}",
+        changed.availability
+    );
+    assert!(changed.entries.is_empty());
 }
 
 #[test]
@@ -1437,4 +1590,479 @@ fn configured_generic_source_previews_binds_grants_and_revokes() {
     let error = list_user_prompts(&db, &config, &source, session_id, None, None).unwrap_err();
     assert!(!error.contains(sentinel));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancelled_prompt_reads_never_write_or_paint_a_superseded_body() {
+    let prompt = "CANCELLED_SENTINEL must stay private";
+    let mut fixture = PromptFixture::new(FixtureRoot::build());
+    let reference = seed_single_pi_prompt(
+        &mut fixture,
+        "harness.pi",
+        PI_SESSION,
+        None,
+        PI_TURN,
+        prompt,
+    );
+    let source = fixture.source("harness.pi");
+    let selection = || PromptSelection {
+        session_id: PI_SESSION,
+        worker_id: None,
+        event_id: &reference.event_id,
+        revision: reference.revision,
+        snapshot_id: reference.snapshot_id,
+        history_identity: reference.history_identity.as_deref(),
+    };
+    let cancelled = AtomicBool::new(true);
+    let mut output = Vec::new();
+    let error = reveal_user_prompt_cancellable(
+        &fixture.db,
+        &fixture,
+        &source,
+        selection(),
+        &mut output,
+        None,
+        Some(&cancelled),
+    )
+    .unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(output.is_empty());
+    let error = list_user_prompts_cancellable(
+        &fixture.db,
+        &fixture,
+        &source,
+        PI_SESSION,
+        None,
+        None,
+        Some(&cancelled),
+    )
+    .unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+
+    // A blocked source resolution observes the cancellation after it returns
+    // and still emits no body bytes.
+    struct BlockingSource {
+        resolved: ResolvedSource,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl ContentSourceConfig for BlockingSource {
+        fn resolve_content_source(
+            &self,
+            id: &ExtensionId,
+        ) -> Result<agenturm_content::ResolvedSource, String> {
+            self.entered.send(()).unwrap();
+            self.release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            if id.as_str() != self.resolved.source_id {
+                return Err("Source is not configured".into());
+            }
+            Ok(self.resolved.clone())
+        }
+    }
+    let resolved = fixture.resolve_content_source(&source).unwrap();
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let config = BlockingSource {
+        resolved,
+        entered,
+        release: blocked,
+    };
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (result, output) = std::thread::scope(|scope| {
+        let cancel_for_read = std::sync::Arc::clone(&cancel);
+        let db = fixture.db.clone();
+        let event_id = reference.event_id.clone();
+        let snapshot_id = reference.snapshot_id;
+        let history_identity = reference.history_identity.clone();
+        let revision = reference.revision;
+        let read = scope.spawn(move || {
+            let mut output = Vec::new();
+            let selection = PromptSelection {
+                session_id: PI_SESSION,
+                worker_id: None,
+                event_id: &event_id,
+                revision,
+                snapshot_id,
+                history_identity: history_identity.as_deref(),
+            };
+            let result = reveal_user_prompt_cancellable(
+                &db,
+                &config,
+                &source,
+                selection,
+                &mut output,
+                None,
+                Some(&cancel_for_read),
+            );
+            (result, output)
+        });
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // Back/leave responds before the blocked read returns: the caller can
+        // cancel and continue while the resolver is still parked.
+        cancel.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        read.join().unwrap()
+    });
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(output.is_empty());
+}
+
+#[test]
+fn temporary_preview_results_are_keyed_to_revision_scope_grant_and_generation() {
+    let mut fixture = PromptFixture::new(FixtureRoot::build());
+    let reference = seed_single_pi_prompt(
+        &mut fixture,
+        "harness.pi",
+        PI_SESSION,
+        None,
+        PI_TURN,
+        "A_BODY_SENTINEL",
+    );
+    let source = fixture.source("harness.pi");
+    let selection = PromptSelection {
+        session_id: PI_SESSION,
+        worker_id: None,
+        event_id: &reference.event_id,
+        revision: reference.revision,
+        snapshot_id: reference.snapshot_id,
+        history_identity: reference.history_identity.as_deref(),
+    };
+    let identity_a = PreviewIdentity::of(&source, &selection);
+    let mut results = PreviewResults::default();
+    let generation = results.generation();
+    let grant = [7u8; 32];
+    assert_eq!(
+        results.insert(identity_a.clone(), grant, "A_BODY_SENTINEL".into()),
+        generation
+    );
+    assert_eq!(
+        results.get(&identity_a, grant, generation),
+        Some("A_BODY_SENTINEL")
+    );
+    // Wrong grant, generation, revision, snapshot or scope never returns it.
+    assert!(results.get(&identity_a, [8u8; 32], generation).is_none());
+    let stale_generation = PreviewGeneration(generation.0.wrapping_sub(1));
+    assert!(results.get(&identity_a, grant, stale_generation).is_none());
+    let mut wrong_revision = identity_a.clone();
+    wrong_revision.revision = wrong_revision.revision.wrapping_add(1);
+    assert!(results.get(&wrong_revision, grant, generation).is_none());
+    let mut wrong_scope = identity_a.clone();
+    wrong_scope.session = Some("other-session".into());
+    assert!(results.get(&wrong_scope, grant, generation).is_none());
+    let mut wrong_worker = identity_a.clone();
+    wrong_worker.worker = Some("worker-b".into());
+    assert!(results.get(&wrong_worker, grant, generation).is_none());
+    let mut wrong_snapshot = identity_a.clone();
+    wrong_snapshot.snapshot_id = Some(999.into());
+    assert!(results.get(&wrong_snapshot, grant, generation).is_none());
+    let mut wrong_history = identity_a.clone();
+    wrong_history.history_identity = Some("other-history".into());
+    assert!(results.get(&wrong_history, grant, generation).is_none());
+
+    // A -> B -> A with revocation cannot paint the old A body.
+    let mut selection_b = selection;
+    selection_b.event_id = "pi:other:event:message";
+    let identity_b = PreviewIdentity::of(&source, &selection_b);
+    results.insert(identity_b.clone(), grant, "B_BODY".into());
+    let revoked = results.revoke_source(&source);
+    assert!(revoked.0 > generation.0);
+    assert!(results.get(&identity_a, grant, generation).is_none());
+    assert!(results.get(&identity_b, grant, generation).is_none());
+    assert!(
+        results
+            .get(&identity_a, grant, results.generation())
+            .is_none()
+    );
+    let newer = results.generation();
+    results.insert(identity_a.clone(), grant, "A_REAUTHORIZED".into());
+    assert_eq!(results.get(&identity_a, grant, generation), None);
+    assert_eq!(results.get(&identity_a, grant, stale_generation), None);
+    assert_eq!(
+        results.get(&identity_a, grant, newer),
+        Some("A_REAUTHORIZED")
+    );
+    assert_eq!(
+        results.get(&identity_a, grant, revoked),
+        Some("A_REAUTHORIZED")
+    );
+    let after_invalidate = results.invalidate();
+    assert!(results.get(&identity_a, grant, newer).is_none());
+    assert_eq!(results.generation(), after_invalidate);
+}
+
+const TIMING_PROMPTS: usize = 256;
+const TIMING_UNRELATED_EVENTS: usize = 100_000;
+
+struct TimingSamples(Vec<f64>);
+
+impl TimingSamples {
+    fn collect(mut sample: impl FnMut() -> f64) -> Self {
+        Self((0..5).map(|_| sample()).collect())
+    }
+
+    fn median(&self) -> f64 {
+        let mut values = self.0.clone();
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+
+    fn range(&self) -> (f64, f64) {
+        let min = self.0.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = self.0.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (min, max)
+    }
+
+    fn report(&self, phase: &str, cold_ms: f64, source_bytes: usize) {
+        let (min, max) = self.range();
+        println!(
+            "prompt_timing phase={phase} prompts={TIMING_PROMPTS} unrelated_events={TIMING_UNRELATED_EVENTS} source_bytes={source_bytes} cold_ms={cold_ms:.3} warm_samples={:?} warm_median_ms={:.3} warm_range_ms={:.3}..{:.3} sql_only={}",
+            self.0
+                .iter()
+                .map(|value| (value * 1000.0).round() / 1000.0)
+                .collect::<Vec<_>>(),
+            self.median(),
+            min,
+            max,
+            phase.starts_with("sql_"),
+        );
+    }
+}
+
+fn evict_clean_caches(paths: &[&Path]) {
+    for path in paths {
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+        use std::os::fd::AsRawFd;
+        // SAFETY: the file descriptor is owned by `file` for this call.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+fn elapsed_ms(start: std::time::Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore = "timing fixture: run with --ignored --nocapture"]
+fn prompt_timing_archive_has_cold_and_five_warm_phase_samples() {
+    use agenturm_kernel::ObservationStore;
+
+    let mut fixture = PromptFixture::new(FixtureRoot::build());
+    fixture.add_provider("pi");
+    let path = fixture.root.source_root("pi");
+    let turn_ids = (0..TIMING_PROMPTS)
+        .map(|index| format!("timing-{index:03}"))
+        .collect::<Vec<_>>();
+    let timestamps = (0..TIMING_PROMPTS)
+        .map(|index| format!("2026-11-20T12:{:02}:{:02}Z", index / 60, index % 60))
+        .collect::<Vec<_>>();
+    let bodies = (0..TIMING_PROMPTS)
+        .map(|index| {
+            format!(
+                "synthetic timing request {index:03} with a line of prose that is long enough to wrap in the reader at eighty columns without printing this body anywhere"
+            )
+        })
+        .collect::<Vec<_>>();
+    let rows = (0..TIMING_PROMPTS)
+        .map(|index| {
+            (
+                turn_ids[index].as_str(),
+                timestamps[index].as_str(),
+                bodies[index].as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (cursor, prompts) = write_pi_transcript(&fixture, &path, "timing-session", None, &rows);
+    {
+        let mut store = fixture.open_store();
+        commit_pi_prompts(
+            &mut store,
+            "harness.pi",
+            "timing-session",
+            None,
+            &cursor,
+            &prompts,
+        );
+        let noise_source = "harness.timing-noise";
+        let mut previous: Option<String> = None;
+        let mut batch = 0usize;
+        while batch * 2_000 < TIMING_UNRELATED_EVENTS {
+            let start = batch * 2_000;
+            let end = (start + 2_000).min(TIMING_UNRELATED_EVENTS);
+            let observations = (start..end)
+                .map(|index| Observation {
+                    harness_id: ExtensionId::parse(noise_source).unwrap(),
+                    event_id: format!("noise-event-{index:06}"),
+                    revision: 0,
+                    identity: ObservationIdentity::session("noise-session"),
+                    observed_at_unix_ns: u64::try_from(index).unwrap() + 1,
+                    kind: ObservationKind::Message {
+                        role: "assistant".into(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            let next = format!("timing-noise-cursor-{batch}");
+            ObservationStore::commit(
+                &mut store,
+                noise_source,
+                previous.as_deref(),
+                &next,
+                &observations,
+            )
+            .unwrap();
+            previous = Some(next);
+            batch += 1;
+        }
+    }
+    let source_bytes = usize::try_from(fs::metadata(&path).unwrap().len()).unwrap();
+    let db = fixture.db.clone();
+    let wal = db.with_extension("sqlite-wal");
+    let shm = db.with_extension("sqlite-shm");
+    let cache_paths = [db.as_path(), wal.as_path(), shm.as_path(), path.as_path()];
+    let source = fixture.source("harness.pi");
+    let scope = agenturm_content::bind(&super::source_resolver(&fixture), &source, None)
+        .unwrap()
+        .scope()
+        .clone();
+    let references =
+        list_user_prompts(&db, &fixture, &source, "timing-session", None, None).unwrap();
+    assert_eq!(references.len(), TIMING_PROMPTS);
+    let target = references.last().unwrap().clone();
+
+    // SQL-only index window.
+    evict_clean_caches(&cache_paths);
+    let cold_store = Store::open_read_only(&db).unwrap();
+    let start = std::time::Instant::now();
+    let indexed = cold_store
+        .current_user_text_references(&scope, "timing-session", None)
+        .unwrap();
+    let cold_sql = elapsed_ms(start);
+    assert_eq!(indexed.len(), TIMING_PROMPTS);
+    let sql_samples = TimingSamples::collect(|| {
+        let start = std::time::Instant::now();
+        let rows = cold_store
+            .current_user_text_references(&scope, "timing-session", None)
+            .unwrap();
+        assert_eq!(rows.len(), TIMING_PROMPTS);
+        elapsed_ms(start)
+    });
+    sql_samples.report("sql_index", cold_sql, source_bytes);
+
+    // SQL-only exact-row evidence lookup.
+    let cold_reader = Store::open_read_only(&db).unwrap();
+    let start = std::time::Instant::now();
+    let exact = cold_reader
+        .with_local_prompt_snapshot(|store| {
+            store.current_user_text_evidence(&scope, &target.event_id, target.revision, None)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let cold_exact = elapsed_ms(start);
+    assert_eq!(exact.session_id, "timing-session");
+    let exact_samples = TimingSamples::collect(|| {
+        let start = std::time::Instant::now();
+        let evidence = cold_reader
+            .with_local_prompt_snapshot(|store| {
+                store.current_user_text_evidence(&scope, &target.event_id, target.revision, None)
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.revision, target.revision);
+        elapsed_ms(start)
+    });
+    exact_samples.report("sql_exact", cold_exact, source_bytes);
+
+    // Source bytes read + SHA-256 floor (verification lower bound).
+    evict_clean_caches(&cache_paths);
+    let start = std::time::Instant::now();
+    let bytes = fs::read(&path).unwrap();
+    let digest = Sha256::digest(&bytes);
+    let cold_source = elapsed_ms(start);
+    assert_eq!(digest.len(), 32);
+    let source_samples = TimingSamples::collect(|| {
+        let start = std::time::Instant::now();
+        let bytes = fs::read(&path).unwrap();
+        let digest = Sha256::digest(&bytes);
+        assert_eq!(digest.len(), 32);
+        elapsed_ms(start)
+    });
+    source_samples.report("source_read_hash_floor", cold_source, source_bytes);
+
+    // Full listing path: SQL + source verification + extraction of all rows.
+    evict_clean_caches(&cache_paths);
+    let cold_list_store = Store::open_read_only(&db).unwrap();
+    let start = std::time::Instant::now();
+    let listed = list_user_prompts(
+        &db,
+        &fixture,
+        &source,
+        "timing-session",
+        None,
+        Some(&cold_list_store),
+    )
+    .unwrap();
+    let cold_list = elapsed_ms(start);
+    assert_eq!(listed.len(), TIMING_PROMPTS);
+    let list_samples = TimingSamples::collect(|| {
+        let start = std::time::Instant::now();
+        let listed = list_user_prompts(
+            &db,
+            &fixture,
+            &source,
+            "timing-session",
+            None,
+            Some(&cold_list_store),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), TIMING_PROMPTS);
+        elapsed_ms(start)
+    });
+    list_samples.report("list_verify_extract_256", cold_list, source_bytes);
+
+    // Exact body path: SQL evidence + source verification + extraction +
+    // JSON encode into a sink (no body captured or logged).
+    evict_clean_caches(&cache_paths);
+    let cold_body_store = Store::open_read_only(&db).unwrap();
+    let selection = || PromptSelection {
+        session_id: "timing-session",
+        worker_id: None,
+        event_id: &target.event_id,
+        revision: target.revision,
+        snapshot_id: target.snapshot_id,
+        history_identity: target.history_identity.as_deref(),
+    };
+    let start = std::time::Instant::now();
+    reveal_user_prompt(
+        &db,
+        &fixture,
+        &source,
+        selection(),
+        &mut std::io::sink(),
+        Some(&cold_body_store),
+    )
+    .unwrap();
+    let cold_body = elapsed_ms(start);
+    let body_samples = TimingSamples::collect(|| {
+        let start = std::time::Instant::now();
+        reveal_user_prompt(
+            &db,
+            &fixture,
+            &source,
+            selection(),
+            &mut std::io::sink(),
+            Some(&cold_body_store),
+        )
+        .unwrap();
+        elapsed_ms(start)
+    });
+    body_samples.report("body_verify_extract", cold_body, source_bytes);
 }

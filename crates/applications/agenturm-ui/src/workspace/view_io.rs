@@ -92,6 +92,7 @@ impl ClipboardSubject {
 pub(super) struct ExportForm {
     document: LoadedView,
     directory: String,
+    message: Option<String>,
 }
 
 /// Destination form for the bounded Review receipt. It stays open on a
@@ -99,15 +100,18 @@ pub(super) struct ExportForm {
 /// selected review scope.
 pub(super) struct ReviewExportForm {
     pub(super) query: crate::workbench::PinnedReviewQuery,
+    /// Readable run scope; exact source/session keys stay in receipt metadata.
+    pub(super) owner: String,
     pub(super) format: ReviewFormat,
     pub(super) directory: String,
     pub(super) message: Option<String>,
 }
 
 impl ReviewExportForm {
-    pub(super) fn new(query: crate::workbench::PinnedReviewQuery) -> Self {
+    pub(super) fn new(query: crate::workbench::PinnedReviewQuery, owner: String) -> Self {
         Self {
             query,
+            owner,
             format: ReviewFormat::Markdown,
             directory: String::new(),
             message: None,
@@ -292,7 +296,25 @@ impl Workspace {
             }
             KeyCode::Char('x') => {
                 if let Some(query) = self.pinned_review_query() {
-                    self.view_io.review_form = Some(ReviewExportForm::new(query));
+                    let owner = self
+                        .selected_session()
+                        .map(|session| {
+                            let mut label = self
+                                .agents
+                                .catalog_labels
+                                .session_name(session)
+                                .into_owned();
+                            let runtime = session.provider_label();
+                            if !label.split(" · ").any(|part| part == runtime) {
+                                if !label.is_empty() {
+                                    label.push_str(" · ");
+                                }
+                                label.push_str(runtime);
+                            }
+                            label
+                        })
+                        .unwrap_or_else(|| "Selected review scope".into());
+                    self.view_io.review_form = Some(ReviewExportForm::new(query, owner));
                     self.privacy.show_export();
                 } else {
                     self.message = Some(
@@ -376,6 +398,10 @@ impl Workspace {
     pub(super) fn loaded_view(&self) -> Option<LoadedView> {
         if self.prompt.is_some()
             || self.prompt_receiver.is_some()
+            || self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.reader_open())
             || self.work.is_some()
             || self.view_io.review_form.is_some()
             || self.agents.editing
@@ -517,7 +543,14 @@ impl Workspace {
         sender: &mpsc::Sender<WorkspaceRequest>,
         key: event::KeyEvent,
     ) -> Option<bool> {
-        if self.prompt.is_some() || self.prompt_receiver.is_some() || self.work.is_some() {
+        if self.prompt.is_some()
+            || self.prompt_receiver.is_some()
+            || self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.reader_open())
+            || self.work.is_some()
+        {
             return None;
         }
         if let Some(form) = &mut self.view_io.form {
@@ -525,23 +558,29 @@ impl Workspace {
                 KeyCode::Esc => self.view_io.form = None,
                 KeyCode::Backspace => {
                     form.directory.pop();
+                    form.message = None;
                 }
                 KeyCode::Enter if self.pending.is_some() => {
-                    self.message = Some("Wait for the current read before exporting".into());
-                }
-                KeyCode::Enter if form.directory.trim().is_empty() => {
-                    self.message = Some("Enter a new export directory".into());
+                    form.message = Some("Wait for the current read before exporting".into());
                 }
                 KeyCode::Enter => {
-                    let form = self.view_io.form.take().expect("export form is open");
-                    self.request(
-                        sender,
-                        WorkspaceRequest::Work(WorkCommand::ExportView {
-                            document: form.document,
-                            directory: form.directory,
-                        }),
-                        Change::Work(None),
-                    );
+                    if let Err(reason) =
+                        crate::workbench::validate_export_directory(&form.directory)
+                    {
+                        form.message = Some(reason.into());
+                    } else {
+                        form.message = None;
+                        let directory = form.directory.trim().to_owned();
+                        let document = form.document.clone();
+                        self.request(
+                            sender,
+                            WorkspaceRequest::Work(WorkCommand::ExportView {
+                                document,
+                                directory,
+                            }),
+                            Change::Work(None),
+                        );
+                    }
                 }
                 KeyCode::Char(c)
                     if !c.is_control()
@@ -551,6 +590,7 @@ impl Workspace {
                         && form.directory.len() + c.len_utf8() <= 4096 =>
                 {
                     form.directory.push(c);
+                    form.message = None;
                 }
                 _ => {}
             }
@@ -560,6 +600,16 @@ impl Workspace {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             || !matches!(key.code, KeyCode::Char('c' | 'x'))
+        {
+            return None;
+        }
+        // In a selected session inspector, lowercase `c` opens the Changes
+        // section; Ctrl+C (handled above) and other views keep copy.
+        if key.code == KeyCode::Char('c')
+            && self.history.last().is_some_and(|view| {
+                matches!(&view.selection, HistorySelection::Session(_, session_view)
+                    if inspector::Tab::from_view(*session_view).is_some())
+            })
         {
             return None;
         }
@@ -579,6 +629,7 @@ impl Workspace {
                 self.view_io.form = Some(ExportForm {
                     document,
                     directory: String::new(),
+                    message: None,
                 });
                 self.privacy.show_export();
                 self.message = None;
@@ -596,13 +647,25 @@ pub(super) fn draw_review_export(
 ) {
     let [body, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(frame.area());
+    let coverage = format!(
+        "{} · {}",
+        if form.query.all_workers {
+            "All recorded workers".to_owned()
+        } else if form.query.anchor.worker.is_some() {
+            "One recorded worker".to_owned()
+        } else {
+            "Main agent only".to_owned()
+        },
+        if form.query.anchor.turn.is_some() {
+            "Exact recorded turn".to_owned()
+        } else {
+            "Whole recorded session".to_owned()
+        }
+    );
     let lines = vec![
         Line::styled("Export review receipt", heading_style()),
-        Line::from(format!(
-            "Scope  {} / {}",
-            visible_text(&form.query.anchor.source),
-            visible_text(&form.query.anchor.session)
-        )),
+        Line::from(format!("Scope  {}", visible_text(&form.owner))),
+        Line::from(format!("Coverage  {coverage}")),
         Line::from(format!(
             "Format {} · Tab / Ctrl+F cycle",
             form.format.as_str()
@@ -617,21 +680,11 @@ pub(super) fn draw_review_export(
         ),
         Line::from(""),
         Line::from("Saves review.md, review.html and review.json."),
+        Line::from(
+            "Omissions  Private prompts, transcripts and unselected excerpts are excluded unless explicitly retained.",
+        ),
         Line::from("Bounded to this exact history scope · partial pages stay labelled."),
-        Line::from(format!(
-            "Snapshot {} · worker {} · turn {}",
-            form.query.snapshot_id,
-            form.query
-                .anchor
-                .worker
-                .as_deref()
-                .unwrap_or(if form.query.all_workers {
-                    "all recorded"
-                } else {
-                    "workerless"
-                }),
-            form.query.anchor.turn.as_deref().unwrap_or("all recorded")
-        )),
+        Line::from("Exact history references are kept in the receipt metadata."),
         Line::from(
             form.message
                 .as_deref()
@@ -655,10 +708,20 @@ pub(super) fn draw_review_export(
 pub(super) fn draw(frame: &mut Frame, form: &ExportForm, message: Option<&str>) {
     let [body, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(frame.area());
+    let loaded = format!(
+        "{} loaded row(s){}",
+        form.document.rows.len(),
+        if form.document.truncated {
+            " · truncated page"
+        } else {
+            ""
+        }
+    );
     let lines = vec![
         Line::styled("Export loaded view", heading_style()),
         Line::from(visible_text(&form.document.title)),
         Line::from(visible_text(&form.document.scope)),
+        Line::from(format!("Loaded: {loaded}")),
         Line::from(""),
         crate::components::field(
             "New directory:",
@@ -668,9 +731,18 @@ pub(super) fn draw(frame: &mut Frame, form: &ExportForm, message: Option<&str>) 
             body.width.saturating_sub(2),
         ),
         Line::from(""),
-        Line::from("Saves view.md, view.html and view.json."),
-        Line::from("Only loaded metadata · not a verified evidence receipt."),
-        Line::from(message.map(visible_text).unwrap_or_default()),
+        Line::from("Format: view.md, view.html and view.json in a new directory."),
+        Line::from(
+            "Includes loaded rows and scope only; private prompts, message bodies and transcripts are omitted.",
+        ),
+        Line::from("Existing destination is refused · files are created private."),
+        Line::from(
+            form.message
+                .as_deref()
+                .or(message)
+                .map(visible_text)
+                .unwrap_or_default(),
+        ),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -679,7 +751,7 @@ pub(super) fn draw(frame: &mut Frame, form: &ExportForm, message: Option<&str>) 
         body,
     );
     frame.render_widget(
-        Paragraph::new("Type a new directory · Enter save · Esc cancel"),
+        Paragraph::new("Type a new directory · Enter save · Esc cancel").block(panel("")),
         footer,
     );
 }
@@ -687,6 +759,7 @@ pub(super) fn draw(frame: &mut Frame, form: &ExportForm, message: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
     fn export_form_owns_printable_keys_and_cancel_keeps_selection() {
@@ -835,5 +908,175 @@ mod tests {
         let pending = workspace.view_io.clipboard.take().unwrap();
         assert_eq!(pending.delivery, ClipboardDelivery::Terminal { request });
         assert_eq!(workspace.view_io.queued_clipboard.len(), 0);
+    }
+
+    #[test]
+    fn forms_export_form_previews_omissions_and_preserves_input_on_invalid_or_existing_path() {
+        let mut workspace = clipboard_workspace();
+        let (sender, receiver) = mpsc::channel();
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Char('x'))),
+            Some(false)
+        );
+        let form = workspace.view_io.form.as_ref().unwrap();
+        assert_eq!(form.directory, "");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, form, None)).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(
+            screen.contains("view.md, view.html and view.json"),
+            "{screen}"
+        );
+        assert!(screen.contains("private prompts"), "{screen}");
+        assert!(
+            screen.contains("Existing destination is refused"),
+            "{screen}"
+        );
+
+        // Empty destination: no request, form stays for input.
+        workspace.view_io_key(&sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        let form = workspace.view_io.form.as_ref().unwrap();
+        assert_eq!(form.directory, "");
+        assert!(
+            form.message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Enter a new")
+        );
+
+        // Non-existent parent: rejected locally with the typed path preserved.
+        for ch in "/ux31-no-such-parent-987654/destination".chars() {
+            workspace.view_io_key(&sender, key(KeyCode::Char(ch)));
+        }
+        workspace.view_io_key(&sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        let form = workspace.view_io.form.as_ref().unwrap();
+        assert_eq!(form.directory, "/ux31-no-such-parent-987654/destination");
+        assert!(
+            form.message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Parent")
+        );
+
+        // Existing destination: overwrite is refused before any write request.
+        let existing = std::env::temp_dir();
+        workspace.view_io.form.as_mut().unwrap().directory =
+            existing.to_string_lossy().into_owned();
+        workspace.view_io_key(&sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        let form = workspace.view_io.form.as_ref().unwrap();
+        assert_eq!(form.directory, existing.to_string_lossy());
+        assert!(
+            form.message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already exists")
+        );
+
+        // Invalid trailing separator is rejected and stays editable.
+        workspace.view_io.form.as_mut().unwrap().directory = "/".into();
+        workspace.view_io_key(&sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(workspace.view_io.form.as_ref().unwrap().directory, "/");
+
+        // A valid new destination submits one explicit command and keeps the
+        // typed directory visible until the user cancels or leaves.
+        let destination = std::env::temp_dir().join(format!(
+            "agenturm-ux31-view-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let destination_text = destination.to_string_lossy().into_owned();
+        workspace.view_io.form.as_mut().unwrap().directory = destination_text.clone();
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Enter)),
+            Some(false)
+        );
+        let Ok(WorkspaceRequest::Work(crate::workbench::WorkCommand::ExportView {
+            directory, ..
+        })) = receiver.try_recv()
+        else {
+            panic!("expected exact export request");
+        };
+        assert_eq!(directory, destination_text);
+        assert_eq!(
+            workspace.view_io.form.as_ref().unwrap().directory,
+            destination_text
+        );
+        assert!(!destination.exists(), "UI submit alone never writes files");
+
+        // Cancel closes without a second write.
+        workspace.view_io_key(&sender, key(KeyCode::Esc));
+        assert!(workspace.view_io.form.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn forms_review_export_shows_human_scope_coverage_and_omissions_without_raw_ids() {
+        let query = crate::workbench::PinnedReviewQuery {
+            anchor: crate::workbench::WorkAnchor {
+                source: "harness.pi.secret-source".into(),
+                session: "secret-session-uuid".into(),
+                worker: Some("secret-worker-id".into()),
+                turn: Some("secret-turn-id".into()),
+            },
+            snapshot_id: 7.into(),
+            history_identity: "secret-history".into(),
+            version: None,
+            before: None,
+            include_reviews: false,
+            all_workers: false,
+            events: Vec::new(),
+        };
+        let form = ReviewExportForm {
+            query,
+            owner: "Checkout review · Pi".into(),
+            format: ReviewFormat::Markdown,
+            directory: String::new(),
+            message: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal
+            .draw(|frame| draw_review_export(frame, &form, None))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Scope  Checkout review · Pi"), "{screen}");
+        assert!(
+            screen.contains("Coverage  One recorded worker · Exact recorded turn"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Saves review.md, review.html and review.json."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(
+                "Omissions  Private prompts, transcripts and unselected excerpts are excluded"
+            ),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Exact history references are kept in the receipt metadata."),
+            "{screen}"
+        );
+        for raw in [
+            "secret-source",
+            "secret-session-uuid",
+            "secret-worker-id",
+            "secret-turn-id",
+            "secret-history",
+            "Snapshot 7",
+        ] {
+            assert!(
+                !screen.contains(raw),
+                "raw reference '{raw}' shown on default form: {screen}"
+            );
+        }
     }
 }

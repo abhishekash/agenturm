@@ -224,6 +224,29 @@ mod linux {
     use std::path::Path;
     use std::time::Instant;
 
+    /// Free/total bytes on the sampled root filesystem. Returns None when the
+    /// platform cannot read the filesystem statistics.
+    #[allow(clippy::useless_conversion)] // statvfs field widths vary by libc/target.
+    pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+        use std::ffi::CString;
+        let path = CString::new("/").ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: path is a valid NUL-terminated string and stats is a valid
+        // out pointer for statvfs.
+        let result = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
+        if result != 0 {
+            return None;
+        }
+        // SAFETY: statvfs succeeded and initialized stats.
+        let stats = unsafe { stats.assume_init() };
+        let block = u64::try_from(stats.f_frsize)
+            .ok()
+            .filter(|size| *size > 0)?;
+        let total = u64::try_from(stats.f_blocks).ok()?.checked_mul(block)?;
+        let free = u64::try_from(stats.f_bavail).ok()?.checked_mul(block)?;
+        (total > 0 && free <= total).then_some((free, total))
+    }
+
     pub(crate) fn capture() -> Result<HostSample, String> {
         // SAFETY: these calls take no pointers and cannot mutate application state.
         let (uid, effective, hz) = unsafe {
@@ -243,6 +266,9 @@ mod linux {
         let mut load = load.as_deref().unwrap_or_default().split_whitespace();
         let memory = read_proc(root.join("meminfo"));
         let (processes, processes_partial) = processes(root, uid)?;
+        let (disk_free_bytes, disk_total_bytes) = disk_usage()
+            .map(|(free, total)| (Some(free), Some(total)))
+            .unwrap_or((None, None));
         let sample = HostSample {
             boot_id: boot_id.trim().into(),
             hostname: hostname(),
@@ -256,6 +282,8 @@ mod linux {
             memory_available_bytes: memory
                 .as_deref()
                 .and_then(|text| bytes(text, "MemAvailable")),
+            disk_free_bytes,
+            disk_total_bytes,
             processes,
             processes_partial,
         };
@@ -572,13 +600,20 @@ mod linux {
             let invalid_utf8 = Path::new(OsStr::from_bytes(b"/root/\xff"));
             assert_eq!(working_directory_name(invalid_utf8), None);
         }
+
+        #[test]
+        fn disk_usage_reports_consistent_free_and_total_for_root() {
+            let (free, total) = disk_usage().expect("root filesystem statistics");
+            assert!(total > 0);
+            assert!(free <= total);
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{capture, hostname};
+pub(crate) use linux::{capture, disk_usage, hostname};
 
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "macos")]
-pub(crate) use darwin::capture;
+pub(crate) use darwin::{capture, disk_usage};

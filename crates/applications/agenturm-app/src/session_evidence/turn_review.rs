@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
+use agenturm_kernel::work_summary::{CheckResult, FactRef, VerificationStatus};
 use agenturm_kernel::{MetricRow, Observation, ObservationKind};
 
 use crate::review_receipt::revision::{self, RevisionScopePresentation};
 
+use super::verification;
 use super::{describe_observation, lifecycle, metric, observation_order, timestamp, turn_end};
 
 pub(crate) struct Review {
@@ -13,6 +15,61 @@ pub(crate) struct Review {
     pub selected: Option<usize>,
     pub reported_state: Option<String>,
     pub revision: Option<RevisionScopePresentation>,
+    #[allow(dead_code)] // Read by the turn-review UI projection request.
+    pub verification: TurnVerification,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TurnVerification {
+    pub status: VerificationStatus,
+    pub checks: Vec<TurnCheckState>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TurnCheckState {
+    pub category: String,
+    pub result: CheckResult,
+    pub stale: bool,
+    pub ordering_unknown: bool,
+    pub requires_rerun: bool,
+    pub changes_after: Vec<FactRef>,
+}
+
+#[allow(dead_code)] // Read by the turn-review UI projection request.
+impl TurnCheckState {
+    pub(crate) fn state_label(&self) -> &'static str {
+        match self.result {
+            CheckResult::Failed => "failed",
+            CheckResult::Unknown => "result unknown",
+            CheckResult::Passed if self.stale => "stale · rerun required",
+            CheckResult::Passed if self.ordering_unknown => "ordering unknown · cannot verify",
+            CheckResult::Passed => "current pass",
+        }
+    }
+}
+
+#[allow(dead_code)] // Read by the turn-review UI projection request.
+impl TurnVerification {
+    pub(crate) fn status_label(&self) -> &'static str {
+        verification::status_label(self.status)
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        if self.checks.is_empty() {
+            return "Unverified · no check recorded for this turn".into();
+        }
+        let checks = self
+            .checks
+            .iter()
+            .map(|check| format!("{} {}", check.category, check.state_label()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        format!("{} · {checks}", self.status_label())
+    }
+
+    pub(crate) fn requires_rerun(&self) -> bool {
+        self.checks.iter().any(|check| check.requires_rerun)
+    }
 }
 
 pub(crate) struct ReviewEntry {
@@ -82,11 +139,21 @@ pub(crate) fn project_with_scope(
     coverage: Coverage,
 ) -> Review {
     let partial = !coverage.is_complete();
+    // A selected turn review only considers rows in its exact scope; a
+    // sibling worker or turn pass can never enter or verify this summary.
+    let filtered: Vec<&Observation> = match scope {
+        Some(scope) => evidence
+            .iter()
+            .copied()
+            .filter(|row| OutcomeScopeKey::from_observation(row).as_ref() == Some(scope))
+            .collect(),
+        None => evidence.to_vec(),
+    };
     let mut entries = Vec::new();
     let mut failures = BTreeMap::<_, Vec<&Observation>>::new();
     let mut chronology = CheckChronology::default();
     let (mut latest_check, mut latest_edit, mut terminal) = (None, None, None);
-    for row in chronological(evidence) {
+    for row in chronological(&filtered) {
         let index = entries.len();
         match &row.kind {
             ObservationKind::Check { category, result } => {
@@ -190,12 +257,35 @@ pub(crate) fn project_with_scope(
         .or(terminal.map(|(index, ..)| index))
         .or_else(|| entries.len().checked_sub(1));
 
-    let owned: Vec<Observation> = evidence.iter().map(|row| (*row).clone()).collect();
+    let owned: Vec<Observation> = filtered.iter().map(|row| (**row).clone()).collect();
     let derived_scope = scope
         .cloned()
         .or_else(|| owned.iter().find_map(OutcomeScopeKey::from_observation));
     let revision = derived_scope
-        .map(|scope| revision::present_for_scope(&owned, &scope, None, !coverage.is_complete()));
+        .as_ref()
+        .map(|scope| revision::present_for_scope(&owned, scope, None, !coverage.is_complete()));
+    let turn_verification = derived_scope
+        .as_ref()
+        .and_then(|scope| verification::for_scope(&filtered, scope, None, !coverage.is_complete()))
+        .map(|scoped| TurnVerification {
+            status: scoped.verification_status,
+            checks: scoped
+                .latest_checks
+                .into_iter()
+                .map(|check| TurnCheckState {
+                    category: check.key.check.clone(),
+                    result: check.result,
+                    stale: check.stale,
+                    ordering_unknown: check.ordering_unknown,
+                    requires_rerun: verification::requires_rerun(&check),
+                    changes_after: check.changes_after,
+                })
+                .collect(),
+        })
+        .unwrap_or(TurnVerification {
+            status: VerificationStatus::Unknown,
+            checks: Vec::new(),
+        });
     let has_artifact_evidence = owned
         .iter()
         .any(|row| matches!(row.kind, ObservationKind::ArtifactRevision(_)));
@@ -205,6 +295,7 @@ pub(crate) fn project_with_scope(
         selected,
         reported_state: terminal.map(|(_, state, reason)| lifecycle(state, reason)),
         revision,
+        verification: turn_verification,
     };
     if has_artifact_evidence && let Some(revision) = &review.revision {
         if !review.summary.is_empty() {
@@ -213,6 +304,49 @@ pub(crate) fn project_with_scope(
         review.summary.push_str(revision.verdict);
     }
     review
+}
+
+impl Review {
+    /// UI-ready rows for exact-turn verification.
+    #[allow(dead_code)] // Wired by the turn-review UI projection request. Turn completion remains a
+    /// separate reported state and never becomes a passing check.
+    pub(crate) fn verification_rows(&self) -> Vec<MetricRow> {
+        let mut rows = Vec::new();
+        if self.verification.checks.is_empty() {
+            rows.push(metric(
+                "Check currency",
+                "Unverified · no check recorded for this turn",
+            ));
+            return rows;
+        }
+        rows.push(metric("Check currency", self.verification.status_label()));
+        for check in &self.verification.checks {
+            rows.push(metric(
+                "Check",
+                format!("{} · {}", check.category, check.state_label()),
+            ));
+        }
+        if let Some(check) = self
+            .verification
+            .checks
+            .iter()
+            .find(|check| !check.changes_after.is_empty())
+        {
+            rows.push(metric(
+                "After latest check",
+                format!(
+                    "{} later edit(s) in this turn · {}",
+                    check.changes_after.len(),
+                    if check.requires_rerun {
+                        "rerun required"
+                    } else {
+                        "ordering recorded"
+                    }
+                ),
+            ));
+        }
+        rows
+    }
 }
 
 #[derive(Default)]

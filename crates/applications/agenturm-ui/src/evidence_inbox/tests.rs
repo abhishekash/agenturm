@@ -1164,9 +1164,9 @@ fn fixture_catalog(journey: &Value) -> InboxCatalog {
                     && source["session_id"].as_str() == Some(session_id)
             });
             let (task, project, runtime) =
-                source.map_or(("Untitled task", None, "Unknown runtime"), |source| {
+                source.map_or(("Recorded run", None, "Unknown runtime"), |source| {
                     (
-                        source["task_title"].as_str().unwrap_or("Untitled task"),
+                        source["task_title"].as_str().unwrap_or("Recorded run"),
                         source["project"].as_str(),
                         source["provider_label"]
                             .as_str()

@@ -35,6 +35,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const APPROVAL_REQUIRED_SUFFIX: &str = " preview requires approval for the current source";
 
@@ -484,28 +485,48 @@ pub fn list_for_worker_with_registry(
     session_id: &str,
     worker_id: Option<&str>,
 ) -> Result<Vec<PromptReference>, String> {
+    list_for_worker_with_registry_cancellable(
+        registry, store, resolver, source_id, session_id, worker_id, None,
+    )
+}
+
+pub fn list_for_worker_with_registry_cancellable(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    worker_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PromptReference>, String> {
     if !valid_id(session_id) {
         return Err("invalid selected session ID".into());
     }
     if worker_id.is_some_and(|id| !valid_id(id)) {
         return Err("invalid selected worker ID".into());
     }
+    check_cancel(cancel)?;
     store
         .with_local_prompt_snapshot(|store| {
+            check_cancel(cancel)?;
             let mut source = BoundSource::open(registry, resolver, source_id)?;
+            check_cancel(cancel)?;
             let evidence = store
                 .current_user_text_references(&source.scope, session_id, worker_id)
                 .map_err(|error| error.to_string())?;
+            check_cancel(cancel)?;
             let Some((_, first)) = evidence.first() else {
                 return Ok(Vec::new());
             };
-            let texts = source.prove(&evidence, false)?;
+            let texts = source.prove_cancellable(&evidence, false, cancel)?;
+            check_cancel(cancel)?;
             let identity = store
                 .history_identity()
                 .map_err(|error| error.to_string())?;
 
             let mut references = Vec::new();
             for (event_id, evidence) in &evidence {
+                check_cancel(cancel)?;
                 if evidence.cursor != first.cursor {
                     return Err(SOURCE_CHANGED.into());
                 }
@@ -522,14 +543,24 @@ pub fn list_for_worker_with_registry(
                     });
                 }
             }
+            check_cancel(cancel)?;
             let fresh = source.recheck(registry, resolver, source_id)?;
             if fresh.scope != source.scope {
                 return Err(SOURCE_CHANGED.into());
             }
             source.verify_additional_checkpoint()?;
+            check_cancel(cancel)?;
             Ok(references)
         })
         .map_err(|error| error.to_string())?
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        Err("Prompt read cancelled".into())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn reveal_fenced(
@@ -594,14 +625,30 @@ pub fn reveal_selected_prompt_with_registry(
     selection: PromptSelection<'_>,
     output: &mut dyn Write,
 ) -> Result<(), String> {
+    reveal_selected_prompt_with_registry_cancellable(
+        registry, writer, resolver, source_id, selection, output, None,
+    )
+}
+
+pub fn reveal_selected_prompt_with_registry_cancellable(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: PromptSelection<'_>,
+    output: &mut dyn Write,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
     // Prove the exact retained row in one committed snapshot. Release it
     // before invoking a potentially blocking output sink.
     let text = writer
         .with_local_prompt_snapshot(|store| {
-            verified_prompt(registry, store, resolver, source_id, selection)
+            verified_prompt(registry, store, resolver, source_id, selection, cancel)
                 .map(|prompt| prompt.text)
         })
         .map_err(|error| error.to_string())??;
+    check_cancel(cancel)?;
     // JSON escaping keeps controls out of terminal output. The source
     // validator has already removed C1 and Unicode direction controls.
     let mut line = serde_json::to_vec(&text).map_err(|_| "cannot encode user-text preview")?;
@@ -673,9 +720,23 @@ pub fn with_selected_prompt_with_registry<T>(
     selection: PromptSelection<'_>,
     consume: impl FnOnce(&VerifiedPrompt) -> T,
 ) -> Result<T, String> {
+    with_selected_prompt_with_registry_cancellable(
+        registry, writer, resolver, source_id, selection, None, consume,
+    )
+}
+
+pub fn with_selected_prompt_with_registry_cancellable<T>(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: PromptSelection<'_>,
+    cancel: Option<&AtomicBool>,
+    consume: impl FnOnce(&VerifiedPrompt) -> T,
+) -> Result<T, String> {
     writer
         .with_user_content_fence(|store| {
-            let prompt = verified_prompt(registry, store, resolver, source_id, selection)?;
+            let prompt = verified_prompt(registry, store, resolver, source_id, selection, cancel)?;
             Ok(consume(&prompt))
         })
         .map_err(|error| error.to_string())?
@@ -995,7 +1056,7 @@ fn with_verified_operation_with_registry<T>(
             let payload = if source.harness == Harness::OpenCode {
                 source.opencode_edit_payload(&operation, selection, &evidence)?
             } else {
-                let prefix = source.verified_prefix(&evidence.cursor)?;
+                let prefix = source.verified_prefix_cancellable(&evidence.cursor, None)?;
                 prefix.operation_payload(kind, &operation, selection, &evidence)?
             };
             let fresh = source.recheck(registry, resolver, source_id)?;
@@ -1016,6 +1077,7 @@ fn verified_prompt(
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
     selection: PromptSelection<'_>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<VerifiedPrompt, String> {
     let PromptSelection {
         session_id,
@@ -1025,6 +1087,7 @@ fn verified_prompt(
         snapshot_id,
         history_identity,
     } = selection;
+    check_cancel(cancel)?;
     if event_id.is_empty() || event_id.len() > 256 {
         return Err("invalid prompt preview event ID".into());
     }
@@ -1035,6 +1098,7 @@ fn verified_prompt(
         return Err("invalid selected worker ID".into());
     }
     let mut source = BoundSource::open(registry, resolver, source_id)?;
+    check_cancel(cancel)?;
     match (snapshot_id, history_identity) {
         (None, None) => {}
         (Some(snapshot), Some(identity)) => {
@@ -1045,6 +1109,7 @@ fn verified_prompt(
             {
                 return Err("The prompt reference belongs to different history".into());
             }
+            check_cancel(cancel)?;
             if !store
                 .contains_observation_at_snapshot(source_id, event_id, revision, snapshot)
                 .map_err(|error| error.to_string())?
@@ -1054,6 +1119,7 @@ fn verified_prompt(
         }
         _ => return Err("The selected prompt reference is incomplete".into()),
     }
+    check_cancel(cancel)?;
     let evidence = store
         .current_user_text_evidence(&source.scope, event_id, revision, worker_id)
         .map_err(|error| error.to_string())?
@@ -1064,12 +1130,15 @@ fn verified_prompt(
             })
         })
         .ok_or(NO_EVIDENCE)?;
+    check_cancel(cancel)?;
     let wanted = [(event_id.to_owned(), evidence.clone())];
     let text = source
-        .prove(&wanted, true)?
+        .prove_cancellable(&wanted, true, cancel)?
         .remove(event_id)
         .ok_or(NO_EVIDENCE)?;
+    check_cancel(cancel)?;
     let fresh = source.recheck(registry, resolver, source_id)?;
+    check_cancel(cancel)?;
     if store
         .current_user_text_evidence(&fresh.scope, event_id, revision, worker_id)
         .map_err(|error| error.to_string())?
@@ -1082,6 +1151,7 @@ fn verified_prompt(
         return Err(SOURCE_CHANGED.into());
     }
     source.verify_additional_checkpoint()?;
+    check_cancel(cancel)?;
     Ok(VerifiedPrompt {
         text,
         session_id: evidence.session_id,
@@ -1241,11 +1311,13 @@ impl BoundSource {
         })
     }
 
-    fn prove(
+    fn prove_cancellable(
         &mut self,
         evidence: &[(String, UserTextEvidence)],
         exact: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<BTreeMap<String, String>, String> {
+        check_cancel(cancel)?;
         let Some((_, first)) = evidence.first() else {
             return Ok(BTreeMap::new());
         };
@@ -1263,10 +1335,20 @@ impl BoundSource {
                 return Err(SOURCE_CHANGED.into());
             }
             let mut bytes = Vec::new();
-            (&mut self.file)
-                .take((MAX_TEXT_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|_| SOURCE_CHANGED)?;
+            let mut chunk = [0u8; 4096];
+            let limit = MAX_TEXT_BYTES + 1;
+            while bytes.len() < limit {
+                check_cancel(cancel)?;
+                let want = (limit - bytes.len()).min(chunk.len());
+                let read = self
+                    .file
+                    .read(&mut chunk[..want])
+                    .map_err(|_| SOURCE_CHANGED)?;
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
             if bytes.len() > MAX_TEXT_BYTES || !self.stamp.matches(&self.file) {
                 return Err("Content is unavailable within the preview text limit".into());
             }
@@ -1276,6 +1358,7 @@ impl BoundSource {
             return Ok(BTreeMap::from([(evidence[0].0.clone(), preview)]));
         }
         if self.harness == Harness::OpenCode {
+            check_cancel(cancel)?;
             let candidates = evidence
                 .iter()
                 .filter(|(_, row)| row.worker_id.is_none())
@@ -1296,6 +1379,7 @@ impl BoundSource {
                 &candidates,
             )
             .map_err(|error| error.to_string())?;
+            check_cancel(cancel)?;
             self.opencode_stamp = Some(proven.stamp);
             let texts = proven
                 .texts
@@ -1308,12 +1392,14 @@ impl BoundSource {
                 .collect();
             return Ok(texts);
         }
-        let prefix = self.verified_prefix(&first.cursor)?;
+        let prefix = self.verified_prefix_cancellable(&first.cursor, cancel)?;
+        check_cancel(cancel)?;
         let admitted = prefix.admitted_offsets(
             evidence
                 .iter()
                 .filter_map(|(_, row)| row.admitted_cursor.as_deref()),
         );
+        check_cancel(cancel)?;
         let rows = prefix.rows(
             evidence
                 .iter()
@@ -1321,6 +1407,7 @@ impl BoundSource {
         )?;
         let mut texts = BTreeMap::new();
         for (event, row) in evidence {
+            check_cancel(cancel)?;
             let proof_end = match row.admitted_cursor.as_deref() {
                 Some(proof) => admitted.get(proof).copied(),
                 None => Some(prefix.bytes.len()),
@@ -1442,7 +1529,16 @@ impl BoundSource {
         Ok(())
     }
 
+    #[cfg(test)]
     fn verified_prefix(&mut self, committed_cursor: &str) -> Result<VerifiedPrefix, String> {
+        self.verified_prefix_cancellable(committed_cursor, None)
+    }
+
+    fn verified_prefix_cancellable(
+        &mut self,
+        committed_cursor: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<VerifiedPrefix, String> {
         let cursor = cursor_proof(committed_cursor)
             .map_err(|_| SOURCE_CHANGED)?
             .filter(|cursor| {
@@ -1468,11 +1564,22 @@ impl BoundSource {
         if cursor.generation != canonical {
             return Err("Prompt preview requires the source's initial verified generation".into());
         }
-        let mut bytes = Vec::new();
-        (&mut self.file)
-            .take(cursor.offset)
-            .read_to_end(&mut bytes)
-            .map_err(|_| SOURCE_CHANGED)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(cursor.offset).unwrap_or(0));
+        let mut chunk = [0u8; 64 * 1024];
+        while (bytes.len() as u64) < cursor.offset {
+            check_cancel(cancel)?;
+            let remaining = cursor.offset - bytes.len() as u64;
+            let want = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
+            let read = self
+                .file
+                .read(&mut chunk[..want])
+                .map_err(|_| SOURCE_CHANGED)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        check_cancel(cancel)?;
         if bytes.len() as u64 != cursor.offset
             || bytes.last() != Some(&b'\n')
             || hash(&bytes) != cursor.digest
@@ -3781,6 +3888,7 @@ mod portable_prompt_proof_tests {
     struct PromptFixture {
         root: FixtureRoot,
         store: Store,
+        cursors: BTreeMap<String, String>,
     }
 
     impl PromptFixture {
@@ -3791,7 +3899,50 @@ mod portable_prompt_proof_tests {
             Self {
                 store: Store::open_collector(&db).unwrap(),
                 root,
+                cursors: BTreeMap::new(),
             }
+        }
+
+        fn commit_foreign(
+            &mut self,
+            source_id: &str,
+            event_id: &str,
+            session_id: &str,
+            turn_id: &str,
+            observed_at_unix_ns: u64,
+        ) {
+            use agenturm_kernel::{
+                Observation, ObservationIdentity, ObservationKind, ObservationStore,
+            };
+            let previous = self.cursors.get(source_id).cloned();
+            let next = format!(
+                "v2:{source_id}:{}:{}:{}:{}:fixture-next",
+                previous.as_deref().unwrap_or("initial"),
+                "d".repeat(64),
+                "e".repeat(64),
+                "f".repeat(64),
+            );
+            let source = ExtensionId::parse(source_id).unwrap();
+            let mut identity = ObservationIdentity::session(session_id);
+            identity.turn_id = Some(turn_id.to_owned());
+            ObservationStore::commit(
+                &mut self.store,
+                source_id,
+                previous.as_deref(),
+                &next,
+                &[Observation {
+                    harness_id: source,
+                    event_id: event_id.to_owned(),
+                    revision: 0,
+                    identity,
+                    observed_at_unix_ns,
+                    kind: ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            self.cursors.insert(source_id.to_owned(), next);
         }
 
         fn resolver(&self) -> impl Fn(&ExtensionId) -> Result<ResolvedSource, String> + '_ {
@@ -3912,6 +4063,8 @@ mod portable_prompt_proof_tests {
                 }],
             )
             .unwrap();
+            self.cursors
+                .insert(entry.source_id.to_owned(), cursor.clone());
             PromptCase {
                 provider: entry.provider,
                 source_id: entry.source_id,
@@ -3973,6 +4126,8 @@ mod portable_prompt_proof_tests {
                 }],
             )
             .unwrap();
+            self.cursors
+                .insert(entry.source_id.to_owned(), cursor.clone());
             PromptCase {
                 provider: "opencode",
                 source_id: entry.source_id,
@@ -4325,6 +4480,229 @@ mod portable_prompt_proof_tests {
         assert!(output.is_empty(), "mutation must not leak private bytes");
         assert!(!error.contains(PI_SENTINEL));
         assert!(error.contains("no longer matches"), "{error}");
+    }
+
+    #[test]
+    fn registered_adapters_fail_closed_on_replaced_sources_and_foreign_event_ids() {
+        for provider in ["codex", "claude", "pi", "opencode", "kiro"] {
+            let mut fixture = PromptFixture::build();
+            let case = fixture.seed(provider);
+            let other_provider = if provider == "pi" { "claude" } else { "pi" };
+            let other = fixture.root.provider(other_provider);
+            fixture.commit_foreign(
+                other.source_id,
+                &case.event_id,
+                other.session_id,
+                &format!("{other_provider}-foreign-turn"),
+                BASE_NS,
+            );
+            let source = ExtensionId::parse(case.source_id).unwrap();
+            let other_source = ExtensionId::parse(other.source_id).unwrap();
+            let reference = {
+                let resolver = fixture.resolver();
+                let references = list_for_worker(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    case.session_id,
+                    case.worker_id,
+                )
+                .unwrap_or_else(|error| panic!("{provider} list failed: {error}"));
+                assert_eq!(references.len(), 1, "{provider}");
+                assert_eq!(references[0].event_id, case.event_id, "{provider}");
+
+                // The same recorded event ID under another provider must never
+                // become readable through that provider.
+                let foreign_list = list_for_worker(
+                    &fixture.store,
+                    &resolver,
+                    &other_source,
+                    other.session_id,
+                    None,
+                );
+                match foreign_list {
+                    Ok(rows) => assert!(
+                        rows.iter().all(|row| row.event_id != case.event_id),
+                        "{provider}: foreign event ID listed under {other_provider}"
+                    ),
+                    Err(error) => assert!(!error.contains(case.prompt), "{provider}: {error}"),
+                }
+                let mut output = Vec::new();
+                let error = reveal_selected_prompt(
+                    &fixture.store,
+                    &resolver,
+                    &other_source,
+                    PromptSelection {
+                        session_id: Some(other.session_id),
+                        worker_id: None,
+                        event_id: &case.event_id,
+                        revision: 0,
+                        snapshot_id: None,
+                        history_identity: None,
+                    },
+                    &mut output,
+                )
+                .unwrap_err();
+                assert!(output.is_empty(), "{provider}");
+                assert!(!error.contains(case.prompt), "{provider}: {error}");
+                references[0].clone()
+            };
+
+            // Replace the source with a new inode carrying identical bytes.
+            if provider == "opencode" {
+                let replaced = fixture.root.variant_replaced_db();
+                fixture.root = replaced;
+            } else {
+                let path = fixture.root.source_root(provider);
+                let bytes = fs::read(&path).unwrap();
+                let replacement = path.with_extension("replaced");
+                fs::write(&replacement, &bytes).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+            }
+            let resolver = fixture.resolver();
+            let list_after = list_for_worker(
+                &fixture.store,
+                &resolver,
+                &source,
+                case.session_id,
+                case.worker_id,
+            );
+            match list_after {
+                Ok(rows) => assert!(
+                    rows.is_empty(),
+                    "{provider}: replaced source still listed {} rows",
+                    rows.len()
+                ),
+                Err(error) => assert!(!error.contains(case.prompt), "{provider}: {error}"),
+            }
+            let mut output = Vec::new();
+            let error = reveal_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                PromptSelection {
+                    session_id: Some(case.session_id),
+                    worker_id: case.worker_id,
+                    event_id: &reference.event_id,
+                    revision: reference.revision,
+                    snapshot_id: reference.snapshot_id,
+                    history_identity: reference.history_identity.as_deref(),
+                },
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(
+                output.is_empty(),
+                "{provider}: replaced source leaked bytes"
+            );
+            assert!(!error.contains(case.prompt), "{provider}: {error}");
+        }
+    }
+
+    #[test]
+    fn changed_source_grant_scope_and_revocation_fail_closed() {
+        let mut fixture = PromptFixture::build();
+        let case = fixture.seed("pi");
+        let source = ExtensionId::parse(case.source_id).unwrap();
+        let registry = ContentProviderRegistry::bundled();
+        let scope_a = {
+            let resolver_a = fixture.resolver();
+            BoundSource::open(&registry, &resolver_a, &source)
+                .unwrap()
+                .scope()
+                .clone()
+        };
+        let grant = fixture.store.grant_content(&scope_a).unwrap();
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_a)
+                .unwrap()
+                .is_some()
+        );
+        fixture
+            .store
+            .verify_content_grant(&scope_a, &grant)
+            .unwrap();
+
+        let scope_b = {
+            let resolver_b = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+                let entry = fixture
+                    .root
+                    .providers()
+                    .into_iter()
+                    .find(|entry| entry.source_id == id.as_str())
+                    .ok_or_else(|| "source is not configured".to_owned())?;
+                Ok(ResolvedSource {
+                    source_id: entry.source_id.into(),
+                    plugin_id: entry.plugin_id.into(),
+                    plugin_host: fixture.root.root().join("plugin-host"),
+                    adapter: fixture.root.root().join("adapter"),
+                    artifact_sha256: Some("b".repeat(64)),
+                    features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                    source_root: fixture.root.source_root(entry.provider),
+                })
+            };
+            BoundSource::open(&registry, &resolver_b, &source)
+                .unwrap()
+                .scope()
+                .clone()
+        };
+        assert_ne!(scope_a, scope_b);
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_b)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            fixture.store.verify_content_grant(&scope_b, &grant),
+            Err(agenturm_store::StoreError::StaleContentGrant)
+        ));
+
+        assert!(
+            fixture
+                .store
+                .revoke_content(&source, scope_a.kind())
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope_a)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            fixture.store.verify_content_grant(&scope_a, &grant),
+            Err(agenturm_store::StoreError::StaleContentGrant)
+        ));
+        // Local prompts stay grant-free but still require exact committed bytes;
+        // revoking a source grant does not authorize cached/foreign text.
+        let resolver = fixture.resolver();
+        let mut output = Vec::new();
+        reveal_selected_prompt(
+            &fixture.store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(case.session_id),
+                worker_id: case.worker_id,
+                event_id: &format!("generation-unknown:{}", case.turn_id),
+                revision: 0,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(output.is_empty());
+        assert!(!output_contains(&output, case.prompt));
+    }
+
+    fn output_contains(output: &[u8], prompt: &str) -> bool {
+        String::from_utf8_lossy(output).contains(prompt)
     }
 
     #[test]

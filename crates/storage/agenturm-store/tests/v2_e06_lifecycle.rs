@@ -215,6 +215,8 @@ fn host_observation(event: &str, revision: u32, at: u64, load: u64) -> StoredObs
             load_15m_milli: None,
             memory_total_bytes: Some(1024),
             memory_available_bytes: Some(512),
+            disk_free_bytes: None,
+            disk_total_bytes: None,
             processes: Vec::new(),
             processes_partial: false,
         }),

@@ -24,18 +24,20 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
+pub mod changes;
 pub(super) mod command_center;
 #[cfg(test)]
 #[path = "workspace/command_center_visual_tests.rs"]
 mod command_center_visual_tests;
 mod inspector;
+mod mcp;
 pub(super) mod navigation;
 mod permissions;
 pub(crate) mod prompt;
 mod reader;
 #[cfg(test)]
 mod reader_interaction_tests;
-mod review_visibility;
+pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
 mod terminal;
@@ -282,6 +284,7 @@ pub enum SessionView {
     Metrics,
     Usage,
     Traces,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -909,6 +912,84 @@ fn session_choice_key(row: &RecordedSession) -> String {
     key
 }
 
+/// Chooser row: readable owner, project, time, and collision-only runtime or
+/// worker markers. Raw source/session/worker identifiers never appear here.
+fn session_choice_label(
+    labels: &command_center::CatalogLabels,
+    row: &RecordedSession,
+    collision: bool,
+    ordinal: Option<usize>,
+) -> String {
+    let name = visible_text(labels.session_name(row).trim());
+    let mut parts = vec![if name.is_empty() {
+        "Session".into()
+    } else {
+        name
+    }];
+    let project = row.project_origin.and_then(|_| {
+        labels
+            .project_name(row)
+            .map(str::to_owned)
+            .or_else(|| Some(command_center::project(row).to_owned()))
+    });
+    if let Some(project) = project {
+        let project = visible_text(&project);
+        if !parts.iter().any(|part| part.contains(&project)) {
+            parts.push(project);
+        }
+    }
+    if row.updated_at_unix_ns != 0 {
+        let age = age(row.updated_at_unix_ns);
+        if age != "—" {
+            parts.push(age);
+        }
+    }
+    if collision {
+        let provider = visible_text(command_center::provider(row));
+        if !parts.iter().any(|part| part == &provider) {
+            parts.push(provider);
+        }
+        if row.worker_id.is_some() {
+            parts.push("worker".into());
+        }
+        if row.updated_at_unix_ns != 0 {
+            let clock = crate::time_format::clock(row.updated_at_unix_ns);
+            let clock = clock.get(..5).unwrap_or(clock.as_str());
+            parts.push(format!("updated {clock}"));
+        }
+        if let Some(ordinal) = ordinal {
+            parts.push(format!("run {ordinal}"));
+        }
+    }
+    parts.join(" · ")
+}
+
+fn session_choice_detail(labels: &command_center::CatalogLabels, row: &RecordedSession) -> String {
+    let _ = labels;
+    let mut parts = vec![visible_text(command_center::provider(row))];
+    if row.project_origin.is_some() {
+        parts.push(visible_text(command_center::project(row)));
+    }
+    if let Some(state) = row
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|state| !state.is_empty())
+    {
+        parts.push(visible_text(state));
+    }
+    if row.worker_id.is_some() {
+        parts.push("worker".into());
+    }
+    if row.updated_at_unix_ns != 0 {
+        parts.push(format!(
+            "updated {}",
+            crate::time_format::timestamp(row.updated_at_unix_ns)
+        ));
+    }
+    parts.join(" · ")
+}
+
 // Reader failures can contain backend diagnostics instead of presentation
 // text. Keep those diagnostics out of ordinary status messages; never apply
 // this check to prompts, paths, commands or other authored evidence.
@@ -1217,6 +1298,7 @@ impl HistoryView {
         if matches!(
             selection,
             HistorySelection::Session(_, SessionView::Activity)
+                | HistorySelection::All(WorkspaceView::Activity)
         ) {
             page.ui.select_latest_action();
         }
@@ -1430,6 +1512,7 @@ struct Workspace {
     browsing_older: bool,
     include_reviews: bool,
     history: Vec<HistoryView>,
+    overview_cursor: usize,
     work: Option<Workbench>,
     investigation: Option<Investigation>,
     discard_work_result: bool,
@@ -1442,6 +1525,7 @@ struct Workspace {
     deferred_prompt_read: Option<(PromptEntry, u64)>,
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
+    pending_since: Option<Instant>,
     deferred_request: Option<(WorkspaceRequest, Change)>,
     message: Option<String>,
     refresh_after: Instant,
@@ -1497,6 +1581,7 @@ impl Workspace {
             browsing_older: false,
             include_reviews: false,
             history: Vec::new(),
+            overview_cursor: 0,
             work: None,
             investigation: None,
             discard_work_result: false,
@@ -1509,6 +1594,7 @@ impl Workspace {
             deferred_prompt_read: None,
             redact_then_acknowledge: None,
             pending: None,
+            pending_since: None,
             deferred_request: None,
             message: None,
             refresh_after: Instant::now(),
@@ -1573,6 +1659,7 @@ impl Workspace {
             self.roster_wake_at = None;
         }
         self.pending = Some(change);
+        self.pending_since = Some(Instant::now());
         self.pending_generation = Some(self.generation);
         self.message = None;
     }
@@ -1752,6 +1839,7 @@ impl Workspace {
             return false;
         }
         self.pending = None;
+        self.pending_since = None;
         self.pending_generation = None;
         self.finish_decision_refresh(false);
         true
@@ -2034,6 +2122,7 @@ impl Workspace {
         let Some(change) = self.pending.take() else {
             return;
         };
+        self.pending_since = None;
         let generation = self.pending_generation.take();
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         if matches!(change, Change::InvestigationMetadata { cancelled: true }) {
@@ -2196,6 +2285,13 @@ impl Workspace {
             }
             (Change::Open(selection), Ok(WorkspaceResponse::History(page))) => {
                 let mut next = HistoryView::new(selection, page);
+                if matches!(
+                    next.selection,
+                    HistorySelection::Session(_, SessionView::Activity)
+                        | HistorySelection::All(WorkspaceView::Activity)
+                ) {
+                    next.page.ui.select_latest_action();
+                }
                 if matches!(next.selection, HistorySelection::McpSearch { .. })
                     && let Some(previous) = self.history.last()
                 {
@@ -2217,11 +2313,33 @@ impl Workspace {
                 self.work = Some(Workbench::new(data, None));
             }
             (Change::SessionMode(selection), Ok(WorkspaceResponse::History(page))) => {
+                let requested = match &selection {
+                    HistorySelection::Session(_, view) => Some(*view),
+                    _ => None,
+                };
                 let next = HistoryView::new(selection, page);
+                let missing = next.page.ui.panes.is_empty()
+                    && next.active_analytics().is_none()
+                    && !matches!(
+                        requested,
+                        Some(SessionView::Mcp | SessionView::Permissions | SessionView::Review)
+                    );
+                let selected_title = next.page.ui.selected_title().map(str::to_owned);
                 if let Some(view) = self.history.last_mut() {
                     *view = next;
                 } else {
                     self.history.push(next);
+                }
+                if missing {
+                    let label = requested
+                        .and_then(inspector::Tab::from_view)
+                        .map_or("This section", inspector::Tab::label);
+                    self.message = Some(match selected_title {
+                        Some(title) => {
+                            format!("{label} is not available for this session · kept {title}")
+                        }
+                        None => format!("{label} is not available for this session"),
+                    });
                 }
             }
             (
@@ -2283,6 +2401,7 @@ impl Workspace {
                     && let Some(row) = catalog.sessions.iter_mut().find(|row| {
                         row.harness_id == session.harness_id
                             && row.session_id == session.session_id
+                            && row.worker_id == session.worker_id
                             && row.review_version == session.review_version
                     })
                 {
@@ -2294,6 +2413,7 @@ impl Workspace {
                     && let HistorySelection::Session(row, _) = &mut view.selection
                     && row.harness_id == session.harness_id
                     && row.session_id == session.session_id
+                    && row.worker_id == session.worker_id
                     && row.review_version == session.review_version
                 {
                     row.reviewed = true;
@@ -2310,6 +2430,15 @@ impl Workspace {
                 Ok(WorkspaceResponse::Work(WorkResult::Status(status))),
             ) => {
                 self.prompt_receiver = None;
+                if status.starts_with("Saved loaded metadata view to ") {
+                    self.view_io.form = None;
+                    self.view_io.review_form = None;
+                }
+                if status.starts_with("Saved Markdown and HTML to ")
+                    && let Some(work) = &mut self.work
+                {
+                    work.finish_export();
+                }
                 self.message = (!status.is_empty()).then_some(status);
             }
             (
@@ -2317,6 +2446,7 @@ impl Workspace {
                 Ok(WorkspaceResponse::Work(WorkResult::Investigation(page))),
             ) => {
                 if let Some(investigation) = &mut self.investigation {
+                    investigation.apply_failure_incidents(page.failure_incidents.clone());
                     investigation.apply(*page);
                 }
             }
@@ -2526,6 +2656,9 @@ impl Workspace {
     }
 
     fn open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, selection: HistorySelection) {
+        if matches!(selection, HistorySelection::All(WorkspaceView::Overview)) {
+            self.overview_cursor = 0;
+        }
         self.close_prompts();
         self.request(
             sender,
@@ -2989,6 +3122,45 @@ impl Workspace {
         }
     }
 
+    /// Build the exact history target from the Decision Home review when the
+    /// roster catalog has not loaded yet (Decision Home opens before Agents).
+    fn session_from_decision_target(
+        &self,
+        target: &evidence_inbox::decision_review::DecisionReviewWorkLogTarget,
+    ) -> Option<RecordedSession> {
+        let session_id = target.scope.session_id.clone()?;
+        let snapshot_id = target.snapshot_id?;
+        Some(RecordedSession {
+            harness_id: target.scope.source_id.as_str().to_owned(),
+            provider_display_name: None,
+            session_id,
+            worker_id: target.scope.worker_id.clone(),
+            task_title: None,
+            native_context: None,
+            project_path: None,
+            project_origin: None,
+            updated_at_unix_ns: 0,
+            snapshot_id,
+            state: None,
+            reason: None,
+            turn_id: target.scope.turn_id.clone(),
+            worker_failures: Vec::new(),
+            worker_failures_truncated: false,
+            parent_session_id: None,
+            relationship_kind: None,
+            review_version: ReviewVersion {
+                receipt_sequence: 0,
+                retained_observations: 0,
+            },
+            reviewed: false,
+            review_status_known: false,
+            pending_status_known: true,
+            history_identity: None,
+            pending_requests: Vec::new(),
+            home_evidence: HomeEvidence::default(),
+        })
+    }
+
     fn activate_decision_review(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
@@ -3004,12 +3176,54 @@ impl Workspace {
                 self.activate_inbox(sender, *request);
             }
             evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog { target } => {
-                self.decision_review = None;
-                if let Some(presenter) = self.decision_home.as_mut() {
-                    presenter.restore_origin();
+                // Keep the review presenter alive so Back from the exact
+                // session activity restores the originating alert. The review's
+                // safe subject supplies the admitted task title when the roster
+                // catalog has not loaded yet.
+                let reviewed_task = self
+                    .decision_review
+                    .as_ref()
+                    .map(|state| state.review().subject.task.trim().to_owned())
+                    .filter(|task| {
+                        !task.is_empty()
+                            && !task.starts_with('…')
+                            && task != "Untitled task"
+                            && task != "Unknown runtime"
+                    });
+                let row = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| {
+                        catalog.sessions.iter().find(|row| {
+                            row.harness_id == target.scope.source_id.as_str()
+                                && Some(row.session_id.as_str())
+                                    == target.scope.session_id.as_deref()
+                                && row.worker_id == target.scope.worker_id
+                        })
+                    })
+                    .cloned()
+                    .or_else(|| self.session_from_decision_target(&target));
+                match row {
+                    Some(mut row) => {
+                        if row.task_title.is_none()
+                            && let Some(task) = reviewed_task
+                        {
+                            row.task_title = Some(task.into());
+                        }
+                        self.message = None;
+                        self.open(
+                            sender,
+                            HistorySelection::Session(row, SessionView::Activity),
+                        );
+                    }
+                    None => {
+                        self.message = Some(
+                            "That selected run is no longer on the loaded page · kept the review"
+                                .into(),
+                        );
+                    }
                 }
-                let _ = target;
-                self.switch_view(sender, Destination::Activity);
             }
         }
     }
@@ -3265,6 +3479,76 @@ impl Workspace {
         );
     }
 
+    fn overview_summary(&self) -> loaded_view::workspace_summary::WorkspaceSummary {
+        self.agents.catalog.as_ref().map_or_else(
+            loaded_view::workspace_summary::WorkspaceSummary::default,
+            |catalog| {
+                loaded_view::workspace_summary::WorkspaceSummary::from_sessions(&catalog.sessions)
+            },
+        )
+    }
+
+    fn overview_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
+        let summary = self.overview_summary();
+        let total: usize = summary.groups.iter().map(|group| group.entries.len()).sum();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.overview_cursor = (self.overview_cursor + 1).min(total.saturating_sub(1));
+                self.message = None;
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.overview_cursor = self.overview_cursor.saturating_sub(1);
+                self.message = None;
+                true
+            }
+            KeyCode::Home => {
+                self.overview_cursor = 0;
+                self.message = None;
+                true
+            }
+            KeyCode::End => {
+                self.overview_cursor = total.saturating_sub(1);
+                self.message = None;
+                true
+            }
+            KeyCode::Enter => {
+                let selected = self.overview_cursor.min(total.saturating_sub(1));
+                let entry = summary
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.entries.iter())
+                    .nth(selected)
+                    .cloned();
+                let Some(entry) = entry else {
+                    self.message = Some("No run is listed in this workspace overview".into());
+                    return true;
+                };
+                let row = self
+                    .agents
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| entry.resolve_run(&catalog.sessions).cloned());
+                match row {
+                    Some(row) => {
+                        self.message = None;
+                        self.open(
+                            sender,
+                            HistorySelection::Session(row, SessionView::Overview),
+                        );
+                    }
+                    None => {
+                        self.message = Some(
+                            "That run is no longer on the loaded page · kept the overview".into(),
+                        );
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn inspector_session(&self) -> Option<(&RecordedSession, SessionView)> {
         match self.history.last().map(|view| &view.selection) {
             Some(HistorySelection::Session(row, view))
@@ -3274,6 +3558,31 @@ impl Workspace {
             }
             _ => None,
         }
+    }
+
+    /// Two loaded runs with the same title and project need runtime, worker
+    /// or update time to stay distinguishable on the header.
+    fn inspector_header_collision(&self) -> bool {
+        let Some(HistorySelection::Session(session, _)) =
+            self.history.last().map(|view| &view.selection)
+        else {
+            return false;
+        };
+        let Some(catalog) = self.agents.catalog.as_ref() else {
+            return false;
+        };
+        let name = self.agents.catalog_labels.session_name(session);
+        let project = command_center::project(session);
+        catalog
+            .sessions
+            .iter()
+            .filter(|row| {
+                self.agents.catalog_labels.session_name(row) == name
+                    && command_center::project(row) == project
+            })
+            .take(2)
+            .count()
+            > 1
     }
 
     fn inspector_tab(&self) -> inspector::Tab {
@@ -3406,13 +3715,22 @@ impl Workspace {
     }
 
     fn open_inspector_activity(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        let Some((session, _)) = self.inspector_session() else {
+        self.open_inspector_view(sender, SessionView::Activity);
+    }
+
+    fn open_inspector_changes(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
+        self.open_inspector_view(sender, SessionView::Changes);
+    }
+
+    fn open_inspector_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, view: SessionView) {
+        let Some(session) = self.selected_session().cloned() else {
             return;
         };
-        self.open(
-            sender,
-            HistorySelection::Session(session.clone(), SessionView::Activity),
-        );
+        if self.pending.is_some() && self.foreground_read.is_none() {
+            return;
+        }
+        self.close_prompts();
+        self.select_session_mode(sender, session, view);
     }
 
     fn open_inspector_usage(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
@@ -3479,6 +3797,7 @@ impl Workspace {
             }
             KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
             KeyCode::Char('u') => self.open_inspector_usage(sender),
+            KeyCode::Char('c') => self.open_inspector_changes(sender),
             KeyCode::Char('K') => self.open_inspector_metrics(sender),
             _ => return false,
         }
@@ -3805,9 +4124,9 @@ impl Workspace {
         if key == KeyCode::Char('F') && view.page.ui.activity_requests_available() {
             if let Some(enabled) = view.page.ui.toggle_activity_requests() {
                 self.message = Some(if enabled {
-                    "Activity filter · agent requests only".into()
+                    "Activity filter · Agent requests only".into()
                 } else {
-                    "Activity filter · all recorded events".into()
+                    "Activity filter · All recorded events".into()
                 });
             }
             return true;
@@ -3931,7 +4250,12 @@ impl Workspace {
             && !self.inspect_picker.is_open()
             && inline_prompt_supports_picker
         {
-            self.inspect_picker.open();
+            let in_session = self.inspector_session().is_some()
+                || matches!(
+                    self.history.last().map(|view| &view.selection),
+                    Some(HistorySelection::Session(_, _))
+                );
+            self.inspect_picker.open_for(in_session);
         }
     }
 
@@ -3948,6 +4272,12 @@ impl Workspace {
             }
             navigation::PickerOutcome::Open(destination) => {
                 self.switch_view(sender, destination);
+                false
+            }
+            navigation::PickerOutcome::OpenSession(view) => {
+                if let Some(session) = self.selected_session().cloned() {
+                    self.select_session_mode(sender, session, view);
+                }
                 false
             }
         }
@@ -3989,6 +4319,15 @@ impl Workspace {
                 return false;
             }
             return true;
+        }
+        if self.prompt.is_none()
+            && self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.search_editing())
+        {
+            self.prompt_nav_key(sender, key);
+            return false;
         }
         if self.help.is_open() {
             let outcome = self.help.key(key);
@@ -4527,6 +4866,15 @@ impl Workspace {
                 self.agent_key(sender, key)
             };
         }
+        if self.history.last().is_some_and(|view| {
+            matches!(
+                view.selection,
+                HistorySelection::All(WorkspaceView::Overview)
+            ) && !view.page.ui.help
+        }) && self.overview_key(sender, code)
+        {
+            return false;
+        }
         let view = self.history.last_mut().expect("history exists");
         if view.page.ui.help {
             return view.page.ui.handle_key(code);
@@ -4884,7 +5232,57 @@ impl Workspace {
         {
             return false;
         }
-        if view.page.ui.evidence_key(code) {
+        let work_log_command_enter = code == KeyCode::Enter
+            && !view.page.ui.help
+            && view.page.ui.selected_evidence().is_some_and(|table| {
+                table.is_work_log()
+                    && table
+                        .work_log
+                        .get(view.page.ui.evidence_actual_row().unwrap_or(usize::MAX))
+                        .is_some_and(|entry| {
+                            entry.action == WorkLogAction::Command && entry.detail.is_some()
+                        })
+            });
+        let change_diff_enter = code == KeyCode::Enter
+            && !view.page.ui.help
+            && matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Changes)
+            )
+            && view.page.ui.selected_title() == Some("Changes");
+        if view.page.ui.evidence_key(code) && !work_log_command_enter && !change_diff_enter {
+            return false;
+        }
+        if change_diff_enter {
+            let index = view.page.ui.evidence_actual_row().unwrap_or(0);
+            let Some(operation) = view.page.operation_details.get(index).cloned() else {
+                self.message = Some("No recorded file edit is available for this row".into());
+                return false;
+            };
+            let Some(history_identity) = view.page.history_identity.clone() else {
+                self.message = Some("File change detail needs a pinned history identity".into());
+                return false;
+            };
+            let selected_path =
+                (!operation.label.trim().is_empty()).then(|| operation.label.trim().to_owned());
+            let original_source_label = match &view.selection {
+                HistorySelection::Session(session, _) => session.provider_label().to_owned(),
+                _ => String::new(),
+            };
+            let selection = crate::workbench::ReviewEditSelection {
+                operation,
+                snapshot_id: view.page.snapshot_id,
+                history_identity,
+            };
+            self.request(
+                sender,
+                WorkspaceRequest::Work(WorkCommand::RevealChangeDiff {
+                    selection: Box::new(selection),
+                    selected_path,
+                    original_source_label,
+                }),
+                Change::Work(None),
+            );
             return false;
         }
         if code == KeyCode::Char('o') && view.page.ui.selected_title() == Some("Traces") {
@@ -5070,6 +5468,7 @@ impl Workspace {
             {
                 Some(OperationDetailKind::Command)
             }
+            KeyCode::Enter if work_log_command_enter => Some(OperationDetailKind::Command),
             _ => None,
         };
         if !view.page.ui.help
@@ -5135,6 +5534,16 @@ impl Workspace {
             view.page.operation_picker =
                 Some((kind, ListState::default().with_selected(Some(selected))));
             self.message = None;
+            return false;
+        }
+        if work_log_command_enter {
+            if let Some(actual) = view.page.ui.evidence_actual_row() {
+                view.page.ui.evidence_inspection = view
+                    .page
+                    .ui
+                    .selected_evidence()
+                    .and_then(|table| table.open_inspection(actual));
+            }
             return false;
         }
         match code {
@@ -5705,13 +6114,10 @@ impl Workspace {
                     .and_then(|catalog| catalog.notice.as_deref())
             });
             if let Some(notice) = notice {
-                sections.insert(
-                    0,
-                    (
-                        "COLLECTION STATUS",
-                        notice.lines().map(str::to_owned).collect(),
-                    ),
-                );
+                let (summaries, _) = classified_notice_lines(notice);
+                if !summaries.is_empty() {
+                    sections.insert(0, ("COLLECTION STATUS", summaries));
+                }
             }
         }
         if let Some(help) = self
@@ -5814,12 +6220,12 @@ impl Workspace {
             keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
         ) {
             current.push(
-                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics and Findings in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
+                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
             );
         }
         if self.inspect_picker.is_open() {
             current.push(
-                "Inspect picker · MCP, Traces, Host, Metrics and Findings · type to filter, Tab / Shift+Tab cycles Search, visible destinations and Back, ↑↓ moves, Enter opens the focused control, Esc or Back returns to the exact origin".into(),
+                "Inspect picker · MCP, Traces, Host, Metrics, Findings, Operations and Usage · type to filter, Tab / Shift+Tab cycles Search, visible destinations and Back, ↑↓ moves, Enter opens the focused control, Esc or Back returns to the exact origin".into(),
             );
         }
         let priority = match context {
@@ -5866,15 +6272,52 @@ impl Workspace {
             .filter(|message| catalog_notice.as_deref() != Some(*message))
             .map(str::to_owned);
         let mut collection = Vec::new();
-        match catalog_notice {
-            Some(notice) => collection.extend(notice.lines().map(str::to_owned)),
+        let mut details = Vec::new();
+        match catalog_notice.as_deref() {
+            Some(notice) => {
+                let (summaries, sanitized) = classified_notice_lines(notice);
+                collection.extend(summaries);
+                details.extend(sanitized);
+            }
             None => collection.push(
                 "No collection status was reported by this reader; saved history remains readable."
                     .into(),
             ),
         }
         if let Some(message) = transient {
-            collection.push(format!("Current notice · {message}"));
+            let lower = message.to_ascii_lowercase();
+            let collection_like = [
+                "unavailable",
+                "error",
+                "failed",
+                "failure",
+                "denied",
+                "permission",
+                "collection",
+                "source",
+                "saved history",
+                "partial",
+                "stale",
+                "discovery",
+                "otlp",
+                "disabled",
+                "incomplete",
+                "limit",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            if collection_like {
+                let (summaries, sanitized) = classified_notice_lines(&message);
+                for summary in summaries {
+                    collection.push(format!("Current notice · {summary}"));
+                }
+                details.extend(sanitized);
+            } else {
+                collection.push(format!(
+                    "Current notice · {}",
+                    sanitize_collection_diagnostic(&message)
+                ));
+            }
         }
         let backfill = match self.backfill {
             Some(progress) => format!(
@@ -5962,13 +6405,14 @@ impl Workspace {
         if !actions.is_empty() {
             collection.insert(0, format!("KEY ACTIONS  {}", actions.join(" · ")));
         }
-        self.help.open(
-            "Collection diagnostics",
-            vec![
-                ("COLLECTION STATUS", collection),
-                ("RECORDED AGENT FAILURES", recorded),
-            ],
-        );
+        let mut sections = vec![
+            ("COLLECTION STATUS", collection),
+            ("RECORDED AGENT FAILURES", recorded),
+        ];
+        if !details.is_empty() {
+            sections.push(("DETAILS", details));
+        }
+        self.help.open("Collection diagnostics", sections);
     }
 
     fn empty_decisions(&self) -> bool {
@@ -6451,32 +6895,53 @@ impl Workspace {
             self.message = Some("No session page is loaded".into());
             return;
         };
+        let mut groups: HashMap<(String, String), usize> = HashMap::new();
+        for row in &catalog.sessions {
+            let key = (
+                self.agents.catalog_labels.session_name(row).into_owned(),
+                command_center::project(row).to_owned(),
+            );
+            *groups.entry(key).or_default() += 1;
+        }
+        let selected_key = self.agents.session_scope.as_ref().and_then(|scope| {
+            catalog
+                .sessions
+                .iter()
+                .find(|row| session_key(row) == *scope)
+                .map(session_choice_key)
+        });
         let mut entries = vec![palette::Entry::command(
             "session|all",
             "All sessions",
             "Clear only the session filter",
             "SESSIONS",
         )];
-        entries.extend(catalog.sessions.iter().map(|row| {
-            palette::Entry::command(
-                session_choice_key(row),
+        let mut label_counts: HashMap<String, usize> = HashMap::new();
+        for row in &catalog.sessions {
+            let group = (
                 self.agents.catalog_labels.session_name(row).into_owned(),
-                format!(
-                    "{} · {}",
-                    command_center::provider(row),
-                    visible_text(command_center::project(row)),
-                ),
+                command_center::project(row).to_owned(),
+            );
+            let collision = groups.get(&group).copied().unwrap_or(0) > 1;
+            let mut label = session_choice_label(&self.agents.catalog_labels, row, collision, None);
+            if collision {
+                let count = label_counts.entry(label.clone()).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    label =
+                        session_choice_label(&self.agents.catalog_labels, row, true, Some(*count));
+                }
+            }
+            entries.push(palette::Entry::command(
+                session_choice_key(row),
+                label,
+                session_choice_detail(&self.agents.catalog_labels, row),
                 "SESSIONS",
-            )
-        }));
+            ));
+        }
         self.palette.open_sessions(entries);
-        if let Some(scope) = &self.agents.session_scope
-            && let Some(row) = catalog
-                .sessions
-                .iter()
-                .find(|row| session_key(row) == *scope)
-        {
-            self.palette.select_key(&session_choice_key(row));
+        if let Some(key) = selected_key {
+            self.palette.select_key(&key);
         }
         self.message = None;
     }
@@ -6804,6 +7269,7 @@ impl Workspace {
                     self.select_session_mode(sender, session, SessionView::Activity);
                 }
             }
+            keymap::id::SESSION_CHANGES => return self.send_key(sender, plain_key('c')),
             keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
             keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
             keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
@@ -7700,6 +8166,9 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
         }
+        HistorySelection::Session(_, SessionView::Changes) => {
+            Some(("Session inspector", "Changes"))
+        }
         HistorySelection::Session(_, SessionView::Permissions) => {
             Some(("Session inspector", "Permissions"))
         }
@@ -7840,6 +8309,15 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         nav.clear_pointer();
     }
     draw_workspace_base(frame, workspace);
+    if workspace.palette.is_open() || workspace.inspect_picker.is_open() {
+        // Modals own their own hints; never leave the global footer key strip
+        // dimmed behind them.
+        let area = frame.area();
+        if area.height > 0 {
+            let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(ratatui::widgets::Clear, footer);
+        }
+    }
     if workspace.inspect_picker.is_open() {
         workspace.pointer.clear_frame();
         workspace.inspect_picker.draw(frame, &mut workspace.pointer);
@@ -7892,6 +8370,247 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
     );
 }
 
+fn merge_status_line(base: &str, overlay: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split(" · ").chain(overlay.split(" · ")) {
+        let part = part.trim();
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join(" · ")
+}
+
+fn compose_home_status_line(overlay: &str, base: &str, width: u16) -> String {
+    let fits =
+        |text: &str| ratatui::text::Span::raw(format!(" {text}")).width() <= usize::from(width);
+    let mut base_parts: Vec<&str> = base
+        .split(" · ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let all = merge_status_line(overlay, &base_parts.join(" · "));
+    if fits(&all) {
+        return all;
+    }
+    // At narrow widths keep the material uncertainty (Partial history) ahead
+    // of counts, and do not repeat refresh instructions already in the overlay.
+    if let Some(position) = base_parts
+        .iter()
+        .position(|part| *part == "Partial history")
+    {
+        let partial = base_parts.remove(position);
+        base_parts.insert(0, partial);
+    }
+    base_parts.retain(|part| {
+        !(overlay.contains("Refresh") && part.starts_with("R refresh"))
+            && !(part.starts_with("All ") && part.contains(" runs"))
+            && !part.starts_with("Capture ")
+            && !part.starts_with("Working ·")
+            && !part.starts_with("Review ·")
+            && !part.starts_with("Needs you ·")
+    });
+    while !base_parts.is_empty() {
+        let candidate = merge_status_line(overlay, &base_parts.join(" · "));
+        if fits(&candidate) {
+            return candidate;
+        }
+        base_parts.pop();
+    }
+    merge_status_line(overlay, "")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollectionNoticeState {
+    Denied,
+    Disabled,
+    Disconnected,
+    Partial,
+    Stale,
+    SavedHistory,
+    Unavailable,
+}
+
+impl CollectionNoticeState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Denied => "Permission denied",
+            Self::Disabled => "Collection disabled",
+            Self::Disconnected => "Disconnected",
+            Self::Partial => "Partial coverage",
+            Self::Stale => "Stale",
+            Self::SavedHistory => "Saved history",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+
+    fn consequence(self) -> &'static str {
+        match self {
+            Self::Denied => "permission denied; saved history stays readable",
+            Self::Disabled => "live collection is off for this scope",
+            Self::Disconnected => "source is not reachable; saved history stays readable",
+            Self::Partial => "only part of the page is covered",
+            Self::Stale => "shown state may lag live sources",
+            Self::SavedHistory => "showing saved history; live sources are not current",
+            Self::Unavailable => "collection status is unavailable; saved history stays readable",
+        }
+    }
+
+    fn next_step(self) -> &'static str {
+        match self {
+            Self::Denied => "review source permissions, then retry",
+            Self::Disabled => "use saved history or enable the source",
+            Self::Disconnected => "check the source connection, then retry",
+            Self::Partial => "narrow the request or refresh",
+            Self::Stale => "refresh the view",
+            Self::SavedHistory => "refresh or open collection diagnostics",
+            Self::Unavailable => "reopen diagnostics after checking the source",
+        }
+    }
+}
+
+struct ClassifiedCollectionNotice {
+    source: String,
+    summary: String,
+    diagnostic: String,
+}
+
+fn sanitize_collection_diagnostic(raw: &str) -> String {
+    let mut words = Vec::new();
+    for word in raw.split_whitespace() {
+        let trimmed = word.trim_matches(|character: char| {
+            matches!(character, '"' | '\'' | '(' | ')' | ',' | ';')
+        });
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
+            words.push("<url>");
+        } else if lower.starts_with("bearer")
+            || (trimmed.contains('=')
+                && [
+                    "token",
+                    "key",
+                    "secret",
+                    "password",
+                    "authorization",
+                    "auth",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle)))
+        {
+            words.push("<redacted>");
+        } else if trimmed.starts_with('/') || trimmed.starts_with("~/") || trimmed.starts_with("./")
+        {
+            words.push("<path>");
+        } else {
+            words.push(trimmed);
+        }
+    }
+    let mut clean: String = words
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if clean.chars().count() > 160 {
+        clean = clean.chars().take(159).collect::<String>() + "…";
+    }
+    clean
+}
+
+fn classify_collection_notice(raw: &str) -> ClassifiedCollectionNotice {
+    let lower = raw.to_ascii_lowercase();
+    let state = if lower.contains("permission denied") || lower.contains("denied") {
+        CollectionNoticeState::Denied
+    } else if lower.contains("disabled")
+        || lower.contains("explicit database")
+        || lower.contains("live collection is off")
+    {
+        CollectionNoticeState::Disabled
+    } else if lower.contains("partial")
+        || lower.contains("incomplete")
+        || lower.contains("coverage")
+        || lower.contains("limit")
+        || lower.contains("omitted")
+        || lower.contains("outside")
+    {
+        CollectionNoticeState::Partial
+    } else if lower.contains("stale") || lower.contains("older than live") || lower.contains("lag")
+    {
+        CollectionNoticeState::Stale
+    } else if lower.contains("unavailable")
+        || lower.contains("disconnected")
+        || lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("error")
+    {
+        CollectionNoticeState::Disconnected
+    } else if lower.contains("showing saved history") || lower.contains("saved history") {
+        CollectionNoticeState::SavedHistory
+    } else {
+        CollectionNoticeState::Unavailable
+    };
+    let first_word = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("Collection")
+        .trim_matches(|character: char| {
+            !character.is_ascii_alphanumeric()
+                && character != '.'
+                && character != '_'
+                && character != '-'
+        });
+    let parsed = first_word.trim_end_matches(':');
+    let source = if agenturm_kernel::ExtensionId::parse(parsed).is_ok()
+        || matches!(parsed, "OTLP" | "Discovery" | "Collection" | "Embedded")
+    {
+        parsed.to_owned()
+    } else {
+        "Collection".to_owned()
+    };
+    let summary = format!(
+        "{source} · {} · {} · Next: {}",
+        state.label(),
+        state.consequence(),
+        state.next_step()
+    );
+    let detail_input = raw
+        .trim()
+        .strip_prefix(&source)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(str::trim)
+        .unwrap_or(raw);
+    ClassifiedCollectionNotice {
+        source,
+        summary,
+        diagnostic: sanitize_collection_diagnostic(detail_input),
+    }
+}
+
+fn classified_notice_lines(notice: &str) -> (Vec<String>, Vec<String>) {
+    let mut summaries = Vec::new();
+    let mut details = Vec::new();
+    for line in notice
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let classified = classify_collection_notice(line);
+        if !summaries.contains(&classified.summary) {
+            summaries.push(classified.summary.clone());
+        }
+        if !classified.diagnostic.is_empty() && classified.diagnostic != classified.source {
+            let detail = format!("{} · {}", classified.source, classified.diagnostic);
+            if !details.contains(&detail) {
+                details.push(detail);
+            }
+        }
+    }
+    (summaries, details)
+}
+
 fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
     let area = frame.area();
     if area.width < 60 || area.height < 18 {
@@ -7927,14 +8646,112 @@ fn draw_decision_home_overlays(frame: &mut Frame, workspace: &Workspace) {
     if parts.is_empty() {
         return;
     }
-    let text = format!(" {}", parts.join(" · "));
+    // Compose with the presenter's own message line instead of painting over
+    // it: one non-overlapping status line on the very first frame.
+    let base = workspace
+        .decision_home
+        .as_ref()
+        .map(|presenter| presenter.message_line())
+        .unwrap_or("");
+    let combined = compose_home_status_line(&parts.join(" · "), base, area.width);
+    let text = format!(" {combined}");
     let clipped = theme::clip_cells(&text, usize::from(area.width));
     let row = Rect::new(area.x, area.y + 1, area.width, 1);
+    frame.render_widget(ratatui::widgets::Clear, row);
     frame.render_widget(Paragraph::new(clipped).style(theme::muted()), row);
+}
+
+fn draw_workspace_overview(frame: &mut Frame, area: Rect, workspace: &mut Workspace) {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        frame.render_widget(
+            Paragraph::new("Terminal too small · widen the window to inspect Agenturm")
+                .centered()
+                .style(theme::foreground(theme::palette().primary)),
+            area,
+        );
+        return;
+    }
+    let [head, body, foot] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(" Workspace overview", heading_style())).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(theme::foreground(theme::palette().border_subtle)),
+        ),
+        head,
+    );
+    let summary = workspace.overview_summary();
+    let total: usize = summary.groups.iter().map(|group| group.entries.len()).sum();
+    let selected = workspace.overview_cursor.min(total.saturating_sub(1));
+    let width = usize::from(body.width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if summary.groups.is_empty() {
+        lines.push(Line::styled(
+            " Nothing needs action and no recent outcome is recorded on this loaded page",
+            theme::muted(),
+        ));
+    } else {
+        let mut index = 0usize;
+        for group in &summary.groups {
+            lines.push(Line::styled(
+                format!(" {}", visible_text(&group.label)),
+                heading_style(),
+            ));
+            for entry in &group.entries {
+                let marker = if index == selected { "› " } else { "  " };
+                let mut meta = format!(
+                    "{} · {} · {}",
+                    entry.kind.label(),
+                    visible_text(&entry.run_label),
+                    visible_text(&entry.runtime)
+                );
+                if !entry.detail.trim().is_empty() {
+                    meta.push_str(" · ");
+                    meta.push_str(&visible_text(entry.detail.trim()));
+                }
+                if let Some(at) = entry.when_unix_ns {
+                    let age = age(at);
+                    if age != "—" {
+                        meta.push_str(" · ");
+                        meta.push_str(&age);
+                    }
+                }
+                let text = format!("{marker}{meta}");
+                let line = if index == selected {
+                    Line::styled(theme::clip_cells(&text, width), selection_style())
+                } else {
+                    Line::from(format!(" {}", theme::clip_cells(&text, width)))
+                };
+                lines.push(line);
+                index += 1;
+            }
+        }
+    }
+    let height = usize::from(body.height);
+    let offset = selected.saturating_sub(height.saturating_sub(2));
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(offset).collect::<Vec<_>>()),
+        body,
+    );
+    let footer = workspace.message.as_deref().map_or_else(
+        || "↑↓ select · Enter open run · Esc back".to_owned(),
+        str::to_owned,
+    );
+    frame.render_widget(
+        Paragraph::new(crate::components::legend(&footer, foot)),
+        foot,
+    );
 }
 
 fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     let full = frame.area();
+    let inspector_archive = workspace.source == WorkspaceSource::Archive;
+    let inspector_collision = workspace.inspector_header_collision();
     frame.render_widget(
         Block::default().style(surface(theme::palette().canvas)),
         full,
@@ -8025,11 +8842,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             ..
         }) = workspace.history.last()
         {
-            let area = if navigator.section_navigation_available() {
-                navigation::history_bar(frame, full, Destination::Agents, &mut workspace.pointer)
-            } else {
-                full
-            };
+            // The session inspector owns its compact header; no repeated
+            // global masthead above it.
+            let area = full;
             inspector::draw_prompts(
                 frame,
                 area,
@@ -8039,18 +8854,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     labels: &workspace.agents.catalog_labels,
                     pending: workspace.pending.is_some(),
                     message: workspace.message.as_deref(),
+                    archive: inspector_archive,
+                    collision: inspector_collision,
                 },
                 &mut workspace.pointer,
             );
         } else {
-            let [body, status, keys] = Layout::vertical([
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .areas(full);
+            // The navigator renders its own status/search row; only the
+            // shared key legend is added below.
+            let [body, keys] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(full);
             navigator.draw(frame, body);
-            frame.render_widget(Paragraph::new(navigator.status_line()), status);
             frame.render_widget(
                 Paragraph::new(crate::components::legend(
                     &navigator.hints_for(full.width),
@@ -8076,7 +8890,22 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             navigation::destination(selection),
             &mut workspace.pointer,
         );
-        evidence_view::loading(frame, area, title, inspector);
+        evidence_view::loading(
+            frame,
+            area,
+            title,
+            inspector,
+            workspace.pending_since.map(|since| since.elapsed()),
+        );
+        return;
+    }
+    if workspace.history.last().is_some_and(|view| {
+        matches!(
+            view.selection,
+            HistorySelection::All(WorkspaceView::Overview)
+        ) && !view.page.ui.help
+    }) {
+        draw_workspace_overview(frame, full, workspace);
         return;
     }
     let tab = workspace.inspector_tab();
@@ -8086,23 +8915,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         Some(workspace.focus())
     };
     if let Some(view) = workspace.history.last_mut() {
-        let mut area = if matches!(
-            focus,
-            Some(
-                keymap::Focus::HistoryTable
-                    | keymap::Focus::HistorySearch
-                    | keymap::Focus::EvidenceInspection
-            )
-        ) {
-            navigation::history_bar(
-                frame,
-                full,
-                navigation::destination(&view.selection),
-                &mut workspace.pointer,
-            )
-        } else {
-            full
-        };
+        // Secondary views own their compact header: no repeated global
+        // masthead strip above history screens.
+        let mut area = full;
         if matches!(
             view.selection,
             HistorySelection::All(WorkspaceView::Activity)
@@ -8282,6 +9097,8 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     labels: &workspace.agents.catalog_labels,
                     pending: workspace.pending.is_some(),
                     message: workspace.message.as_deref(),
+                    archive: inspector_archive,
+                    collision: inspector_collision,
                 },
                 &mut workspace.pointer,
             );
@@ -8373,7 +9190,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     });
                     if area.width >= 96 {
                         format!(
-                            " Agenturm · MCP · selected {}{} · {} visible children",
+                            " MCP · {}{} · {} visible children",
                             visible_text(&selected_name),
                             parent_name.map_or_else(String::new, |parent| {
                                 format!(" · parent {}", visible_text(&parent))
@@ -8381,10 +9198,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                             child_count
                         )
                     } else {
-                        format!(
-                            " Agenturm · MCP · selected {}",
-                            visible_text(&selected_name)
-                        )
+                        format!(" MCP · {}", visible_text(&selected_name))
                     }
                 }
                 HistorySelection::Session(session, mode) => {
@@ -8397,15 +9211,13 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                         SessionView::Metrics => "metrics",
                         SessionView::Usage => "usage",
                         SessionView::Traces => "traces",
+                        SessionView::Changes => "changes",
                         SessionView::Tools => "tools",
                         SessionView::Mcp => unreachable!("MCP has its own scoped heading"),
                     };
-                    format!(
-                        " Agenturm · {view_name} · selected {}",
-                        visible_text(&session.display_name())
-                    )
+                    format!(" {view_name} · {}", visible_text(&session.display_name()))
                 }
-                _ => format!(" Agenturm   ·   {} observations", view.page.ui.observations),
+                _ => String::new(),
             };
             frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
             draw_view_bar(
@@ -8440,6 +9252,13 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 Some(&workspace.agents.catalog_labels),
                 (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
+            // The generic pane footer occupies two rows; this shell draws one
+            // status row below. Clear both rows so no stale footer line
+            // remains beside or behind the status line.
+            if area.height >= 2 {
+                let stale = Rect::new(area.x, area.bottom() - 2, area.width, 2);
+                frame.render_widget(ratatui::widgets::Clear, stale);
+            }
         }
         if area.height != 0 {
             let has_details = |kind| {
@@ -8456,7 +9275,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             let status = if let Some(error) = workspace.message.as_deref() {
                 error.to_owned()
             } else if workspace.pending.is_some() {
-                "Loading history…".to_owned()
+                if workspace
+                    .pending_since
+                    .is_none_or(|since| since.elapsed() >= crate::components::state::LOADING_DELAY)
+                {
+                    "Loading history…".to_owned()
+                } else {
+                    String::new()
+                }
             } else if draw_findings {
                 let mut actions = vec![keymap::id::BACK];
                 if !view.newer.is_empty() {
@@ -8566,7 +9392,20 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 visible_text(&status)
             };
-            frame.render_widget(Paragraph::new(status), footer);
+            if draw_findings && workspace.message.is_none() && workspace.pending.is_none() {
+                // The findings browser owns its hint row; a second back/page
+                // legend on the blank row below only repeats the same keys.
+            } else if workspace.message.is_some()
+                || workspace.pending.is_some()
+                || status.starts_with("Loading history")
+            {
+                frame.render_widget(Paragraph::new(visible_text(&status)), footer);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(crate::components::legend(&status, footer)),
+                    footer,
+                );
+            }
         }
         return;
     }
@@ -9023,7 +9862,7 @@ mod tests {
         }
     }
 
-    fn empty_history_page() -> HistoryPage {
+    pub(super) fn empty_history_page() -> HistoryPage {
         HistoryPage {
             features: Default::default(),
             history_identity: None,
@@ -9503,6 +10342,7 @@ mod tests {
                 series,
                 latest_unix_ns: 20,
                 description: None,
+                latest_value: None,
             }],
             next: None,
         }));
@@ -10081,8 +10921,7 @@ mod tests {
         assert!(!redacted.contains(body));
         assert!(!redacted.contains(reference));
         assert!(redacted.contains("Exact retained occurrence"));
-        assert!(redacted.contains("companion command"));
-        assert!(redacted.contains("capture unverified"));
+        assert!(redacted.contains("Available · press s to inspect"));
         assert!(!redacted.contains("selected-check"));
         workspace.acknowledge_redaction();
         assert!(send.join().unwrap().is_ok());
@@ -10327,6 +11166,7 @@ mod tests {
                 unavailable: 1,
                 next_cursor: Some("older-page".into()),
                 failure_mode: None,
+                failure_incidents: Vec::new(),
             }),
         ))));
         for (width, height) in [(120, 32), (60, 18)] {
@@ -10471,7 +11311,7 @@ mod tests {
                 }
                 press(&mut workspace, &sender, KeyCode::Char('s'));
                 let screen = workspace_text(&mut workspace, 80, 24);
-                assert!(screen.contains("Investigate retained history"), "{screen}");
+                assert!(screen.contains("Recorded failures"), "{screen}");
                 assert!(!screen.contains("s scope"), "{screen}");
                 assert!(!screen.contains("All authorized sources"), "{screen}");
                 press(&mut workspace, &sender, KeyCode::Enter);
@@ -11110,20 +11950,18 @@ mod tests {
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Prompts(Vec::new()))));
         assert!(workspace.prompt_nav.is_some());
         assert!(workspace.work.is_none());
-        // The prompt list is a section and Tab advances to Details without Back.
+        // The prompt list is a section and Tab advances to Changes without Back.
         assert!(!press(&mut workspace, &sender, KeyCode::Tab));
         assert!(workspace.prompt_nav.is_none());
         assert!(
-            matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Details), .. }) if row.session_id == "selected")
+            matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Changes), .. }) if row.session_id == "selected")
         );
-        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
         for mode in [
             SessionView::Activity,
-            SessionView::Mcp,
-            SessionView::Tools,
-            SessionView::Permissions,
+            SessionView::Usage,
             SessionView::Overview,
         ] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
@@ -11146,11 +11984,7 @@ mod tests {
                 "app.session-overview",
                 "Session overview",
             ),
-            (
-                SessionView::Details,
-                "app.session-details.1",
-                "Session details",
-            ),
+            (SessionView::Changes, "app.session-changes", "Changes"),
             (SessionView::Activity, "app.session-activity", "Activity"),
         ] {
             let id = agenturm_kernel::ExtensionId::parse(id).unwrap();
@@ -11171,7 +12005,7 @@ mod tests {
         let (sender, requests) = mpsc::channel();
         for tab in [
             inspector::Tab::Prompts,
-            inspector::Tab::Details,
+            inspector::Tab::Changes,
             inspector::Tab::Activity,
         ] {
             press(&mut workspace, &sender, KeyCode::Tab);
@@ -11192,8 +12026,8 @@ mod tests {
                     HistorySelection::Session(selected, view) if selected == &row && *view == mode));
                 assert_eq!(
                     workspace.history[0].page.ui.selected_title(),
-                    Some(if mode == SessionView::Details {
-                        "Session details"
+                    Some(if mode == SessionView::Changes {
+                        "Changes"
                     } else {
                         "Activity"
                     })
@@ -11204,7 +12038,7 @@ mod tests {
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Mcp),
+                selection: HistorySelection::Session(_, SessionView::Usage),
                 ..
             })
         ));
@@ -11669,7 +12503,7 @@ mod tests {
                 workspace.pending = Some(Change::Open(selection.clone()));
                 let loading = draw(&mut workspace).join("\n");
                 assert!(loading.contains("Loading history…"));
-                assert!(loading.contains(inspector));
+                assert!(!loading.contains("Waiting for recorded evidence"));
                 assert!(!loading.contains("No recorded evidence"));
 
                 workspace.finish(Ok(WorkspaceResponse::History(build_page(
@@ -11701,8 +12535,8 @@ mod tests {
                     .iter()
                     .position(|line| line.contains(inspector))
                     .unwrap();
-                assert_eq!(detail_top == 3, width >= 96);
-                assert!(initial[1].contains("partial page"));
+                assert_eq!(detail_top == 2, width >= 96);
+                assert!(initial[0].contains("partial page"));
                 let model = &mut workspace.history.last_mut().unwrap().page.ui;
                 for _ in 0..28 {
                     model.scroll_down();
@@ -12818,21 +13652,14 @@ mod tests {
             ]))));
 
             let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "Details", click));
+            assert!(mouse_at(&mut workspace, &sender, &screen, "Changes", click));
             assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(row, SessionView::Details), ..
+                selection: HistorySelection::Session(row, SessionView::Changes), ..
             }) if row == target));
             workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
-                "Session details",
+                "Changes",
             ]))));
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(
-                &mut workspace,
-                &sender,
-                &screen,
-                "2 Work log",
-                click
-            ));
+            assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
             assert!(matches!(
                 receiver.try_recv(),
                 Ok(WorkspaceRequest::History {
@@ -12841,14 +13668,7 @@ mod tests {
                 })
             ));
             workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(
-                &mut workspace,
-                &sender,
-                &screen,
-                "1 Agents",
-                click
-            ));
+            assert!(!press(&mut workspace, &sender, KeyCode::Char('1')));
             assert!(workspace.history.is_empty());
             assert_eq!(workspace.agents.current(), Some(&target));
         }
@@ -12880,11 +13700,19 @@ mod tests {
         ));
         // The click must visibly select Traces and show its loading panes
         // instead of leaving the roster in place for the whole read.
+        let fresh = workspace_text(&mut workspace, 120, 32);
+        assert!(!fresh.contains("command center"), "{fresh}");
+        assert!(fresh.contains("Agenturm / Traces"), "{fresh}");
+        assert!(!fresh.contains("Loading history"), "{fresh}");
+        workspace.pending_since = Some(
+            Instant::now() - crate::components::state::LOADING_DELAY - Duration::from_millis(10),
+        );
         let pending = workspace_text(&mut workspace, 120, 32);
-        assert!(!pending.contains("command center"), "{pending}");
-        assert!(pending.contains("Agenturm / Traces"), "{pending}");
         assert!(pending.contains("Loading history"), "{pending}");
-        assert!(pending.contains("Execution tree"), "{pending}");
+        assert!(
+            !pending.contains("Waiting for recorded evidence"),
+            "{pending}"
+        );
     }
 
     #[test]
@@ -13916,6 +14744,109 @@ mod tests {
     }
 
     #[test]
+    fn session_info_primary_tabs_and_specialists_via_inspect_picker() {
+        let row = session("harness.codex", "selected", "completed", None);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let (sender, requests) = mpsc::channel();
+        let page = session_history_page(&["Session overview"]);
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row.clone(), SessionView::Overview),
+            page,
+        ));
+        let screen = workspace_text(&mut workspace, 120, 36);
+        for expected in ["Overview", "Prompts", "Changes", "Activity", "Usage"] {
+            assert!(screen.contains(expected), "missing {expected}: {screen}");
+        }
+        let early: String = screen.lines().take(8).collect::<Vec<_>>().join("\n");
+        for specialist in ["Details", "MCP", "Tools", "Permissions"] {
+            assert!(
+                !early.contains(specialist),
+                "{specialist} in primary strip:\n{early}"
+            );
+        }
+        // Inspect picker keeps specialists reachable with exact session scope.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
+        let picker = workspace_text(&mut workspace, 120, 36);
+        for expected in [
+            "Details",
+            "MCP",
+            "Operations",
+            "Permissions",
+            "Review",
+            "Metrics",
+            "Traces",
+        ] {
+            assert!(
+                picker.contains(expected),
+                "picker missing {expected}: {picker}"
+            );
+        }
+        for ch in "details".chars() {
+            assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(selected, SessionView::Details),
+                ..
+            }) if selected.session_id == row.session_id
+        ));
+        // `c` opens Changes from the selected run in one key.
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row, SessionView::Overview),
+            session_history_page(&["Session overview"]),
+        ));
+        let (sender, requests) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('c')));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(_, SessionView::Changes),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn session_info_details_has_no_repeated_title_and_references_toggle_round_trip() {
+        let row = session("harness.codex", "selected", "completed", None);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        let mut page = session_history_page(&["Session details"]);
+        let references = vec![MetricRow {
+            label: "Source".into(),
+            value: "harness.codex.selected".into(),
+        }];
+        page.features.session_references = Some(references);
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row, SessionView::Details),
+            page,
+        ));
+        let (sender, _requests) = mpsc::channel();
+        let details = workspace_text(&mut workspace, 120, 36);
+        assert!(details.contains("Session details field"), "{details}");
+        assert!(
+            details
+                .lines()
+                .all(|line| !line.trim_start().starts_with("Session details ")),
+            "inner pane repeated the section title:\n{details}"
+        );
+        assert!(details.contains("Session details value"), "{details}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        let refs = workspace_text(&mut workspace, 120, 36);
+        assert!(refs.contains("harness.codex.selected"), "{refs}");
+        assert!(!refs.contains("Session details field"), "{refs}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('#')));
+        let back = workspace_text(&mut workspace, 120, 36);
+        assert!(back.contains("Session details field"), "{back}");
+        assert!(!back.contains("harness.codex.selected"), "{back}");
+    }
+
+    #[test]
     fn inspector_sections_navigate_enter_and_return_with_the_same_roster_state() {
         let mut selected = session("harness.codex", "selected", "running", None);
         selected.updated_at_unix_ns = SystemTime::now()
@@ -13961,10 +14892,9 @@ mod tests {
         for expected in [
             "Overview",
             "Prompts",
-            "Details",
-            "Work log",
-            "MCP",
-            "Tools",
+            "Changes",
+            "Activity",
+            "Usage",
             "Codex session",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
@@ -13984,14 +14914,14 @@ mod tests {
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Details),
+                selection: HistorySelection::Session(_, SessionView::Changes),
                 ..
             })
         ));
         workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
-            "Session details",
+            "Changes",
         ]))));
-        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         terminal
             .draw(|frame| draw_workspace(frame, &mut workspace))
             .unwrap();
@@ -14002,15 +14932,13 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Session details value"), "{text}");
+        assert!(text.contains("Changes value"), "{text}");
 
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
             (SessionView::Activity, "Work log"),
-            (SessionView::Mcp, "MCP"),
-            (SessionView::Tools, "Operations"),
-            (SessionView::Permissions, "Permissions"),
+            (SessionView::Usage, "Usage"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));
@@ -14479,7 +15407,7 @@ mod tests {
             },
         ))));
         let navigator = workspace.prompt_nav.as_ref().unwrap();
-        assert_eq!(navigator.status_line(), "1 loaded · oldest first");
+        assert_eq!(navigator.status_line(), "");
         assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
         workspace.start_deferred_prompt_read(&sender);
         assert!(matches!(
@@ -14805,9 +15733,10 @@ mod tests {
             turn: None,
         };
         let mut page = prompt_page(anchor.clone());
+        page.entries[0].timestamp = 1_700_000_060_000_000_000;
         let mut older = page.entries[0].clone();
         older.event_id = "older-prompt".into();
-        older.timestamp = 0;
+        older.timestamp = 1_700_000_000_000_000_000;
         page.entries.push(older);
         let mut nav = prompt::PromptNavigator::new(prompt::PromptScope::session(
             &anchor,
@@ -14927,7 +15856,7 @@ mod tests {
     #[test]
     fn prompt_reader_keeps_keyboard_and_pointer_section_navigation_available() {
         for (width, height) in [(60, 24), (80, 24), (120, 32)] {
-            for action in 0..6 {
+            for action in 0..5 {
                 let (mut workspace, _, _) = inline_private_fixture();
                 workspace.history.push(HistoryView::new(
                     HistorySelection::Session(
@@ -14955,12 +15884,12 @@ mod tests {
                     3 => {
                         press(&mut workspace, &sender, KeyCode::Char('1'));
                     }
-                    4 | 5 => {
+                    4 => {
                         assert!(mouse_at(
                             &mut workspace,
                             &sender,
                             &screen,
-                            if action == 4 { "Details" } else { "1 Ag" },
+                            "Changes",
                             event::MouseEventKind::Down(event::MouseButton::Left)
                         ));
                     }
@@ -14974,7 +15903,7 @@ mod tests {
                     !workspace_text(&mut workspace, width, height)
                         .contains("PRIVATE_FIRST_LINE_MARKER")
                 );
-                if matches!(action, 3 | 5) {
+                if matches!(action, 3) {
                     assert!(workspace.history.is_empty());
                 } else {
                     assert!(
@@ -14996,7 +15925,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "Request 2 of 2",
+            "Request · 2023-11-14 22:14:20Z",
             click
         ));
         assert!(workspace.prompt_nav.as_ref().unwrap().chooser_open());
@@ -15005,7 +15934,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "01 Time unavailable",
+            "2023-11-14 22:13:20Z",
             click
         ));
         assert!(!workspace.prompt_nav.as_ref().unwrap().chooser_open());
@@ -15015,7 +15944,13 @@ mod tests {
         let (mut workspace, _, _) = inline_private_fixture();
         let screen = workspace_text(&mut workspace, 120, 32);
         workspace.open_help();
-        assert!(!mouse_at(&mut workspace, &sender, &screen, "02 ", click));
+        assert!(!mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "2023-11-14 22:14:20Z",
+            click
+        ));
         assert!(requests.try_recv().is_err());
     }
 
@@ -15035,7 +15970,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "02 ",
+            "2023-11-14 22:14:20Z",
             event::MouseEventKind::Down(event::MouseButton::Left)
         ));
         assert!(matches!(requests.try_recv(),
@@ -15197,8 +16132,8 @@ mod tests {
             history_identity: "history".into(),
         });
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))));
-        // Close the selected prompt to access the request-list actions.
-        press(&mut workspace, &sender, KeyCode::Esc);
+        // Prompt pages load without auto-reading; request-list paging works
+        // from the navigator focus.
         workspace.run_action(&sender, keymap::id::PROMPT_EARLIER_PAGE);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)
@@ -15430,7 +16365,7 @@ mod tests {
         let ready = session("harness.pi", "ready-run", "completed", None);
         let mut page = catalog(vec![failed, ready]);
         page.notice = Some(
-            "1 source failure(s) · showing saved history\n2 sources checked; 1 source failure\nharness.pi.broken: AdmissionPoll: source header invalid\nSource errors are separate from recorded agent failures."
+            "1 source unavailable · showing saved history · open diagnostics for collection status\nharness.pi.broken: AdmissionPoll: source header invalid /home/private/config.json token=SECRET123"
                 .into(),
         );
         workspace.agents.update(page);
@@ -15440,7 +16375,7 @@ mod tests {
             selected_sessions: 2,
         });
         let before = workspace_text(&mut workspace, 80, 24);
-        assert!(before.contains("1 source failure(s)"), "{before}");
+        assert!(before.contains("1 source unavailable"), "{before}");
         assert!(before.contains("Provider failure fixture"), "{before}");
         workspace.message = Some("Auto-refresh paused · p resume".into());
         let paused = workspace_text(&mut workspace, 80, 24);
@@ -15453,10 +16388,9 @@ mod tests {
         for marker in [
             "Collection diagnostics",
             "COLLECTION STATUS",
-            "1 source failure(s) · showing saved history",
-            "harness.pi.broken: AdmissionPoll: source header invalid",
-            "2 sources checked; 1 source failure",
-            "Current notice · Auto-refresh paused",
+            "Disconnected",
+            "Next: check the source connection, then retry",
+            "Current notice · Auto-refresh paused · p resume",
             "RECORDED AGENT FAILURES",
             "Provider failure fixture · Pi · failed",
             "Recorded findings are separate from collection health",
@@ -15468,13 +16402,28 @@ mod tests {
         ] {
             assert!(diagnostics.contains(marker), "{marker}\n{diagnostics}");
         }
+        assert!(!diagnostics.contains("SECRET123"), "{diagnostics}");
+        assert!(!diagnostics.contains("/home/private"), "{diagnostics}");
         assert!(
-            diagnostics
-                .find("1 source failure(s) · showing saved history")
-                .unwrap()
+            diagnostics.find("COLLECTION STATUS").unwrap()
                 < diagnostics.find("Auto-refresh paused").unwrap(),
             "transient notice displaced collection status:\n{diagnostics}"
         );
+        let full_help = workspace
+            .help
+            .lines()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "DETAILS",
+            "harness.pi.broken · AdmissionPoll: source header invalid <path> <redacted>",
+        ] {
+            assert!(full_help.contains(marker), "{marker}\n{full_help}");
+        }
+        assert!(!full_help.contains("SECRET123"), "{full_help}");
+        assert!(!full_help.contains("/home/private"), "{full_help}");
         assert!(!diagnostics.contains("ready-run"), "{diagnostics}");
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert_eq!(workspace_text(&mut workspace, 80, 24), paused);
@@ -15575,10 +16524,7 @@ mod tests {
             Some(crate::FINDING_PERMISSION_REQUIRED)
         );
         let screen = workspace_text(&mut workspace, 120, 24);
-        assert!(
-            screen.contains("Source route  Permission required"),
-            "{screen}"
-        );
+        assert!(screen.contains("Evidence  Permission required"), "{screen}");
         assert!(!screen.contains("s · command source"), "{screen}");
     }
 }
@@ -15657,5 +16603,511 @@ mod inbox_route_tests {
         let rendered = screen(&mut workspace, 60, 18);
         assert!(rendered.contains("Agenturm · Review"), "{rendered}");
         assert!(rendered.contains("Needs you"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+
+    #[test]
+    fn session_chooser_distinguishes_duplicate_titles_and_keeps_unicode() {
+        let mut first = tests::session("harness.pi", "same-session-id", "working", None);
+        first.task_title = Some("Checkout review · 支払い".into());
+        first.project_path = Some("/work/payments-web".into());
+        first.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        first.updated_at_unix_ns = 1_800_000_000_000_000_000;
+        let mut second = first.clone();
+        second.harness_id = "harness.claude".into();
+        second.worker_id = Some("worker-opaque-id".into());
+        second.state = Some("completed".into());
+        second.updated_at_unix_ns = 1_800_000_060_000_000_000;
+        let mut labels = CatalogLabels::default();
+        labels.update(&[first.clone(), second.clone()]);
+        let a = session_choice_label(&labels, &first, true, None);
+        let b = session_choice_label(&labels, &second, true, None);
+        assert_ne!(a, b);
+        assert!(a.contains("支払い"), "{a}");
+        assert!(a.contains("payments-web"), "{a}");
+        for text in [&a, &b] {
+            assert!(!text.contains("same-session-id"), "{text}");
+            assert!(!text.contains("worker-opaque-id"), "{text}");
+            assert!(!text.contains("harness."), "{text}");
+        }
+        assert!(b.contains("worker"), "{b}");
+        assert!(b.contains("Claude Code"), "{b}");
+        let detail = session_choice_detail(&labels, &second);
+        assert!(detail.contains("completed"), "{detail}");
+        assert!(!detail.contains("worker-opaque-id"), "{detail}");
+    }
+
+    #[test]
+    fn session_chooser_breaks_identical_metadata_ties_without_raw_ids() {
+        let mut first = tests::session("harness.pi", "session-one", "completed", None);
+        first.task_title = Some("Same title".into());
+        first.updated_at_unix_ns = 1_800_000_000_000_000_000;
+        let mut second = first.clone();
+        second.session_id = "session-two".into();
+        let mut labels = CatalogLabels::default();
+        labels.update(&[first.clone(), second.clone()]);
+        let base = session_choice_label(&labels, &first, true, None);
+        let tied = session_choice_label(&labels, &second, true, Some(2));
+        assert_ne!(base, tied);
+        assert!(tied.contains("run 2"), "{tied}");
+        assert!(!tied.contains("session-one") && !tied.contains("session-two"));
+    }
+}
+
+#[cfg(test)]
+mod collision_fixture_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn collision_fixture() -> (Vec<RecordedSession>, CatalogLabels) {
+        let mut main = tests::session("harness.pi", "shared-session", "working", None);
+        main.worker_id = Some("worker-a".into());
+        main.task_title = Some("Checkout review".into());
+        main.turn_id = Some("shared-turn".into());
+        main.project_path = Some("/work/payments-web".into());
+        main.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        main.snapshot_id = 11.into();
+        main.history_identity = Some("history-pi".into());
+        main.updated_at_unix_ns = 1_800_000_000_000_000_000;
+        let mut second = main.clone();
+        second.harness_id = "harness.claude".into();
+        second.worker_id = Some("worker-a".into());
+        second.history_identity = Some("history-claude".into());
+        second.updated_at_unix_ns = 1_800_000_060_000_000_000;
+        let mut sibling = main.clone();
+        sibling.worker_id = Some("worker-b".into());
+        sibling.snapshot_id = 12.into();
+        let mut labels = CatalogLabels::default();
+        labels.update(&[main.clone(), second.clone(), sibling.clone()]);
+        (vec![main, second, sibling], labels)
+    }
+
+    #[test]
+    fn collision_fixture_keeps_source_worker_turn_and_review_identity_separate() {
+        let (sessions, labels) = collision_fixture();
+        let pi = &sessions[0];
+        let claude = &sessions[1];
+        let sibling = &sessions[2];
+        assert_eq!(pi.session_id, claude.session_id);
+        assert_eq!(pi.worker_id, claude.worker_id);
+        assert_ne!(pi.worker_id, sibling.worker_id);
+        assert_ne!(session_choice_key(pi), session_choice_key(claude));
+        assert_ne!(session_choice_key(pi), session_choice_key(sibling));
+        assert_ne!(
+            session_choice_label(&labels, pi, true, None),
+            session_choice_label(&labels, claude, true, None)
+        );
+        let anchor_owner = |row: &RecordedSession, turn: Option<&str>| WorkAnchor {
+            source: row.harness_id.clone(),
+            session: row.session_id.clone(),
+            worker: row.worker_id.clone(),
+            turn: turn.map(str::to_owned),
+        };
+        assert_ne!(
+            labels.owner_context(&anchor_owner(pi, Some("shared-turn"))),
+            labels.owner_context(&anchor_owner(claude, Some("shared-turn")))
+        );
+
+        // A MarkReviewed success for worker-b must not mark selected worker-a.
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(tests::catalog(sessions.clone()));
+        workspace.agents.catalog_labels = labels;
+        let mut page = tests::session_history_page(&["Review"]);
+        page.snapshot.history_snapshot_id = pi.snapshot_id;
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(pi.clone(), SessionView::Review),
+            page,
+        ));
+        // Directly drive the typed response for the sibling session.
+        workspace.pending = Some(Change::MarkReviewed(sibling.clone()));
+        workspace.finish(Ok(WorkspaceResponse::ReviewSaved));
+        let catalog = workspace.agents.catalog.as_ref().unwrap();
+        assert!(
+            catalog
+                .sessions
+                .iter()
+                .find(|row| row.worker_id.as_deref() == Some("worker-b"))
+                .unwrap()
+                .reviewed
+        );
+        assert!(
+            !catalog
+                .sessions
+                .iter()
+                .find(|row| row.worker_id.as_deref() == Some("worker-a"))
+                .unwrap()
+                .reviewed
+        );
+        assert!(!matches!(
+            &workspace.history[0].selection,
+            HistorySelection::Session(row, _) if row.reviewed
+        ));
+    }
+
+    #[test]
+    fn equal_turn_ids_select_the_exact_worker_and_back_restores_origin() {
+        let (sessions, labels) = collision_fixture();
+        let pi = sessions[0].clone();
+        let claude = sessions[1].clone();
+        let turn_for = |row: &RecordedSession| RecordedTurn {
+            harness_id: row.harness_id.clone(),
+            session_id: row.session_id.clone(),
+            worker_id: row.worker_id.clone(),
+            turn_id: "shared-turn".into(),
+            snapshot_id: row.snapshot_id,
+            observed_at_unix_ns: row.updated_at_unix_ns,
+            lifecycle: Some(("completed".into(), None)),
+        };
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog_labels = labels;
+        let page = tests::session_history_page(&["Session overview"]);
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(pi.clone(), SessionView::Overview),
+            page,
+        ));
+        let (sender, _requests) = mpsc::channel();
+        workspace.open(&sender, HistorySelection::Turn(turn_for(&claude)));
+        let mut turn_page = tests::session_history_page(&["Turn detail"]);
+        turn_page.snapshot.history_snapshot_id = claude.snapshot_id;
+        workspace.finish(Ok(WorkspaceResponse::History(turn_page)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Turn(turn))
+                if turn.harness_id == claude.harness_id
+                    && turn.worker_id == claude.worker_id
+                    && turn.turn_id == "shared-turn"
+        ));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Session(row, SessionView::Overview))
+                if row.harness_id == pi.harness_id
+                    && row.worker_id == pi.worker_id
+                    && row.turn_id == pi.turn_id
+        ));
+    }
+}
+
+#[cfg(test)]
+mod status_line_tests {
+    use super::*;
+
+    #[test]
+    fn home_status_line_merges_without_overlap_or_duplicate_sections() {
+        let merged = merge_status_line(
+            "Saved history only · R Refresh saved history",
+            "All 2 runs · Partial history",
+        );
+        assert_eq!(
+            merged,
+            "Saved history only · R Refresh saved history · All 2 runs · Partial history"
+        );
+        let deduped = merge_status_line(
+            "Saved history only · Partial history",
+            "All 2 runs · Partial history · Saved history only",
+        );
+        assert_eq!(deduped, "Saved history only · Partial history · All 2 runs");
+        assert!(ratatui::text::Span::raw(&merged).width() <= 80, "{merged}");
+        let narrow = compose_home_status_line(
+            "Saved history only · R Refresh saved history",
+            "New items · R refresh · All 2 runs · Partial history",
+            80,
+        );
+        assert!(narrow.contains("Partial history"), "{narrow}");
+        assert!(
+            ratatui::text::Span::raw(format!(" {narrow}")).width() <= 80,
+            "{narrow}"
+        );
+        assert!(!narrow.contains("All 2 runs"), "{narrow}");
+    }
+}
+
+#[cfg(test)]
+mod decision_route_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+    use agenturm_kernel::exception_candidates::ExceptionScope;
+
+    fn route_fixture() -> (
+        Workspace,
+        RecordedSession,
+        RecordedSession,
+        mpsc::Sender<WorkspaceRequest>,
+        mpsc::Receiver<WorkspaceRequest>,
+    ) {
+        let mut pi = tests::session("harness.pi", "shared-session", "completed", None);
+        pi.worker_id = Some("worker-pi".into());
+        pi.task_title = Some("Checkout review".into());
+        pi.project_path = Some("/work/payments-web".into());
+        pi.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut codex = pi.clone();
+        codex.harness_id = "harness.codex".into();
+        codex.worker_id = Some("worker-codex".into());
+        let mut labels = CatalogLabels::default();
+        labels.update(&[pi.clone(), codex.clone()]);
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(tests::catalog(vec![pi.clone(), codex.clone()]));
+        workspace.agents.catalog_labels = labels;
+        workspace.home.active = true;
+        let (sender, receiver) = mpsc::channel();
+        (workspace, pi, codex, sender, receiver)
+    }
+
+    #[test]
+    fn decision_review_work_log_opens_exact_worker_and_back_restores_review_state() {
+        let (mut workspace, pi, codex, sender, receiver) = route_fixture();
+        // Give Decision Review state that must survive the trip to Work log.
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
+        let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
+            scope: ExceptionScope {
+                source_id: ExtensionId::parse(&codex.harness_id).unwrap(),
+                session_id: Some(codex.session_id.clone()),
+                worker_id: codex.worker_id.clone(),
+                turn_id: None,
+            },
+            evidence: Vec::new(),
+            snapshot_id: None,
+        };
+        workspace.activate_decision_review(
+            &sender,
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog {
+                target: Box::new(target),
+            },
+        );
+        let request = receiver.try_recv().expect("exact work-log request");
+        assert!(matches!(
+            request,
+            WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Activity),
+                ..
+            } if row.harness_id == codex.harness_id
+                && row.session_id == codex.session_id
+                && row.worker_id == codex.worker_id
+        ));
+        let mut page = tests::session_history_page(&["Activity"]);
+        page.initial_pane = Some(ExtensionId::parse("app.session-0").unwrap());
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Session(row, SessionView::Activity))
+                if row.worker_id == codex.worker_id
+        ));
+        assert!(workspace.decision_review.is_some());
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Esc, event::KeyModifiers::NONE)
+        ));
+        assert!(workspace.history.is_empty());
+        assert!(workspace.home.active);
+        assert!(workspace.decision_review.is_some());
+        assert_ne!(pi.worker_id, codex.worker_id);
+    }
+
+    #[test]
+    fn decision_review_key_2_opens_work_log_without_roster_catalog_and_back_restores_review() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.home.active = true;
+        let scope = ExceptionScope {
+            source_id: ExtensionId::parse("harness.pi").unwrap(),
+            session_id: Some("shared-session".into()),
+            worker_id: Some("worker-pi".into()),
+            turn_id: None,
+        };
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_work_log_state(
+            scope,
+            7.into(),
+        ));
+        let reduction =
+            agenturm_kernel::exception_candidates::reduce_exception_candidates(&[], &[], false);
+        let queue = evidence_inbox::InboxQueue::build(
+            &reduction,
+            &evidence_inbox::InboxCatalog::default(),
+            &evidence_inbox::InboxRouteLookup::default(),
+        );
+        let input = evidence_inbox::decision_home::DecisionHomeInput::new(
+            queue,
+            evidence_inbox::InboxAvailability::Ready,
+        );
+        workspace.decision_home = Some(evidence_inbox::decision_home::DecisionHomePresenter::new(
+            input,
+        ));
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Char('2'), event::KeyModifiers::NONE),
+        ));
+        let request = receiver.try_recv().expect("work log request");
+        assert!(matches!(
+            request,
+            WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Activity),
+                ..
+            } if row.session_id == "shared-session"
+                && row.worker_id.as_deref() == Some("worker-pi")
+                && row.snapshot_id == 7.into()
+        ));
+        let mut page = tests::session_history_page(&["Activity"]);
+        page.initial_pane =
+            Some(agenturm_kernel::ExtensionId::parse("app.session-activity").unwrap());
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        let screen = tests::workspace_text(&mut workspace, 120, 36);
+        assert!(screen.contains("Activity"), "{screen}");
+        assert!(!screen.contains("Decision review"), "{screen}");
+        assert!(!workspace.dispatch_key(
+            &sender,
+            event::KeyEvent::new(event::KeyCode::Esc, event::KeyModifiers::NONE),
+        ));
+        assert!(workspace.history.is_empty());
+        assert!(workspace.decision_review.is_some());
+        assert!(workspace.home.active);
+    }
+
+    #[test]
+    fn decision_review_work_log_stale_target_stays_local_not_global() {
+        let (mut workspace, _pi, _codex, sender, receiver) = route_fixture();
+        workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
+        let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
+            scope: ExceptionScope {
+                source_id: ExtensionId::parse("harness.pi").unwrap(),
+                session_id: Some("gone-session".into()),
+                worker_id: None,
+                turn_id: None,
+            },
+            evidence: Vec::new(),
+            snapshot_id: None,
+        };
+        workspace.activate_decision_review(
+            &sender,
+            evidence_inbox::decision_review::DecisionReviewAction::OpenWorkLog {
+                target: Box::new(target),
+            },
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(workspace.history.is_empty());
+        assert!(workspace.decision_review.is_some());
+        let message = workspace.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("no longer on the loaded page"),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod workspace_overview_tests {
+    use super::*;
+    use crate::workspace::command_center::CatalogLabels;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn overview_fixture() -> (
+        Workspace,
+        mpsc::Sender<WorkspaceRequest>,
+        mpsc::Receiver<WorkspaceRequest>,
+    ) {
+        let mut alpha = tests::session("harness.pi", "alpha-run", "waiting", None);
+        alpha.task_title = Some("Checkout review".into());
+        alpha.project_path = Some("/work/alpha/app".into());
+        alpha.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let request = tests::pending_request(&alpha);
+        alpha.pending_requests.push(request);
+        let mut beta = tests::session("harness.claude", "beta-run", "failed", None);
+        beta.task_title = Some("Checkout review".into());
+        beta.project_path = Some("/work/beta/app".into());
+        beta.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut quiet = tests::session("harness.codex", "quiet-run", "completed", None);
+        quiet.task_title = Some("Quiet run".into());
+        quiet.project_path = Some("/work/quiet/app".into());
+        quiet.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+        let mut labels = CatalogLabels::default();
+        labels.update(&[alpha.clone(), beta.clone(), quiet.clone()]);
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(tests::catalog(vec![alpha, beta, quiet]));
+        workspace.agents.catalog_labels = labels;
+        let mut page = tests::empty_history_page();
+        page.initial_pane = None;
+        workspace.history.push(HistoryView::new(
+            HistorySelection::All(WorkspaceView::Overview),
+            page,
+        ));
+        let (sender, receiver) = mpsc::channel();
+        (workspace, sender, receiver)
+    }
+
+    #[test]
+    fn workspace_overview_groups_by_project_and_links_exact_runs() {
+        let (mut workspace, sender, receiver) = overview_fixture();
+        let terminal = terminal_render(&mut workspace, 120, 36);
+        assert!(terminal.contains("Workspace overview"), "{terminal}");
+        assert!(terminal.contains("Needs you"), "{terminal}");
+        assert!(terminal.contains("Failure"), "{terminal}");
+        assert!(terminal.contains("alpha/app"), "{terminal}");
+        assert!(terminal.contains("beta/app"), "{terminal}");
+        assert!(!terminal.contains("Quiet run"), "{terminal}");
+        assert!(!terminal.contains("Totals"), "{terminal}");
+        assert!(!terminal.contains("Untitled"), "{terminal}");
+
+        // First entry is the waiting run in alpha/app.
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Overview),
+                ..
+            }) if row.session_id == "alpha-run"
+        ));
+        let mut page = tests::session_history_page(&["Session overview"]);
+        page.initial_pane = Some(ExtensionId::parse("app.session-0").unwrap());
+        workspace.finish(Ok(WorkspaceResponse::History(page)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::Session(row, SessionView::Overview))
+                if row.session_id == "alpha-run"
+        ));
+        // Back restores the overview; moving selects the other project's run.
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(
+            workspace.history.last().map(|view| &view.selection),
+            Some(HistorySelection::All(WorkspaceView::Overview))
+        ));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Overview),
+                ..
+            }) if row.session_id == "beta-run"
+        ));
+    }
+
+    #[test]
+    fn workspace_overview_stale_run_stays_local() {
+        let (mut workspace, sender, receiver) = overview_fixture();
+        workspace.agents.catalog = Some(tests::catalog(Vec::new()));
+        assert!(!workspace.key(&sender, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(receiver.try_recv().is_err());
+        let message = workspace.message.clone().unwrap_or_default();
+        assert!(message.contains("No run is listed"), "{message}");
+    }
+
+    fn terminal_render(workspace: &mut Workspace, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_workspace(frame, workspace))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 }

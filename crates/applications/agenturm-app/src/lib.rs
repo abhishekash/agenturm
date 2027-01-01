@@ -2993,7 +2993,8 @@ fn enrich_session_catalog(
     }) {
         Ok(reviewed) => Some(reviewed),
         Err(error) => {
-            append_roster_notice(catalog, format!("Review status unavailable: {error}"));
+            let _ = &error;
+            append_roster_notice(catalog, "Review status unavailable".into());
             None
         }
     };
@@ -3801,7 +3802,9 @@ fn load_workspace_history_with_sources(
                 let (pane, evidence) =
                     session_evidence::add_session_trace_pane_for_session(&mut snapshot, &session);
                 let mut page = inspector_activity::overview_page(snapshot);
-                page.evidence_tables.insert(pane.clone(), evidence);
+                if !evidence.rows.is_empty() {
+                    page.evidence_tables.insert(pane.clone(), evidence);
+                }
                 page.initial_pane = Some(pane);
                 return Ok(page);
             }
@@ -3855,7 +3858,28 @@ fn load_workspace_history_with_sources(
                 Some(view),
                 coverage,
             );
-            session_display::add_context(&mut snapshot, &panes.overview, &session);
+            if view == SessionView::Changes {
+                // Changes uses its own pane only; no shared inspector panes
+                // or session-level overview/detail summaries are displayed.
+                let mut page = inspector_activity::overview_page(snapshot);
+                page.features.continuation = continuation.map(Box::new);
+                page.operation_details = std::mem::take(&mut panes.change_targets);
+                page.evidence_tables = std::mem::take(&mut panes.evidence);
+                page.initial_pane = panes.changes;
+                return Ok(page);
+            }
+            session_display::add_context_for_view(
+                &mut snapshot,
+                &panes.overview,
+                &session,
+                matches!(
+                    view,
+                    SessionView::Overview
+                        | SessionView::Details
+                        | SessionView::Activity
+                        | SessionView::Tools
+                ),
+            );
             let references =
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);
@@ -3866,6 +3890,9 @@ fn load_workspace_history_with_sources(
             }
             page.operation_tables = std::mem::take(&mut panes.tables);
             page.evidence_tables = std::mem::take(&mut panes.evidence);
+            if view == SessionView::Changes {
+                page.operation_details = std::mem::take(&mut panes.change_targets);
+            }
             if view == SessionView::Activity
                 && let Some(work_query) = &work_query
                 && let Ok(retained) = store.query_projected_history(
@@ -3948,6 +3975,7 @@ fn load_workspace_history_with_sources(
                 SessionView::Review => panes.review,
                 SessionView::Permissions => panes.permissions,
                 SessionView::Usage => panes.usage,
+                SessionView::Changes => panes.changes,
                 SessionView::Traces => unreachable!("traces have their own projection"),
             };
             Ok(page)
@@ -4004,12 +4032,45 @@ fn load_workspace_history_with_sources(
                 )?));
             }
             if view == WorkspaceView::Usage {
-                page.features.usage_history = Some(Box::new(usage_history::load(
-                    store,
-                    None,
-                    None,
-                    page.snapshot.history_snapshot_id,
-                )?));
+                let snapshot_id = page.snapshot.history_snapshot_id;
+                let roster_page = store.query_roster_sessions(&SessionQuery {
+                    snapshot_id: Some(snapshot_id),
+                    ..SessionQuery::latest(200)
+                })?;
+                let mut catalog = basic_session_catalog(store, &roster_page);
+                let mut projects =
+                    session_projects::load(store.session_title_store(), db, &roster_page);
+                let metadata = native_session_context::load(
+                    store.session_title_store(),
+                    db,
+                    &roster_page,
+                    native_sources,
+                );
+                for session in &roster_page.sessions {
+                    let key = native_session_context::SessionKey::for_page_session(session);
+                    let Some(row) = catalog.sessions.iter_mut().find(|row| {
+                        row.harness_id == session.harness_id.as_str()
+                            && row.session_id == session.session_id
+                    }) else {
+                        continue;
+                    };
+                    if let Some(project) = projects.remove(&key) {
+                        row.project_path = Some(project.into_boxed_str());
+                        row.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+                    } else if let Some(workspace) = metadata
+                        .get(&key)
+                        .and_then(|meta| meta.workspace.as_deref())
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                    {
+                        row.project_path = Some(workspace.to_owned().into_boxed_str());
+                        row.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+                    }
+                }
+                let attributions = usage_history::attributions_from_sessions(&catalog.sessions);
+                page.features.usage_history = Some(Box::new(
+                    usage_history::load_workspace_with_projects(store, snapshot_id, &attributions)?,
+                ));
             }
             let history_identity = store.workspace_history_identity();
             let capture_access = store.finding_capture_access();
@@ -7278,14 +7339,7 @@ mod tests {
             .iter()
             .map(|entry| entry.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            labels,
-            [
-                "User request · text not captured here",
-                "Command not captured",
-                "Turn completed"
-            ]
-        );
+        assert_eq!(labels, ["User request", "Shell command"]);
         assert!(page.features.continuation.is_none());
     }
 

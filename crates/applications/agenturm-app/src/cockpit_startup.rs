@@ -324,10 +324,7 @@ impl CockpitStartup {
             Some(live) => {
                 let status = live.status.lock().ok()?;
                 Some(match &status.receiver_error {
-                    Some(error) => format!(
-                        "OTLP unavailable · history is open\n{error}\n{}",
-                        status.notice
-                    ),
+                    Some(_) => format!("OTLP unavailable · history is open\n{}", status.notice),
                     None => status.notice.clone(),
                 })
             }
@@ -391,7 +388,7 @@ fn prepare_live_store(
             if let Err(error) = start(&directory, &db, &worker_live)
                 && let Ok(mut status) = worker_live.status.lock()
             {
-                status.notice = format!("Showing saved history. Collection unavailable: {error}");
+                status.notice = "Showing saved history · collection unavailable".into();
                 status.startup_error = Some(error);
                 worker_live.config_ready.notify_all();
             }
@@ -501,7 +498,10 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
     )?;
     collector.check_telemetry_source_available()?;
     let embedded = if explicitly_managed {
-        format!("Embedded collection · user service unavailable\n{service_error}")
+        format!(
+            "Embedded collection · {}",
+            closed_service_state(&service_error)
+        )
     } else {
         "Embedded collection · runs while the cockpit is open".into()
     };
@@ -587,22 +587,42 @@ fn default_collection_config(
     Ok(path)
 }
 
+fn closed_service_state(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("denied") {
+        "permission denied"
+    } else if lower.contains("disabled") {
+        "disabled"
+    } else if lower.contains("not found") || lower.contains("no such file") {
+        "not installed"
+    } else {
+        "user service unavailable"
+    }
+}
+
 fn collection_notice(report: &CollectionReport) -> Option<String> {
     if report.has_failures() {
         let mut failures = Vec::new();
         if report.failed_sources > 0 {
-            failures.push(format!("{} source failure(s)", report.failed_sources));
+            failures.push(if report.failed_sources == 1 {
+                "1 source unavailable".to_owned()
+            } else {
+                format!("{} sources unavailable", report.failed_sources)
+            });
         }
         if !report.global_failures.is_empty() {
-            failures.push(format!(
-                "{} collection failure(s)",
-                report.global_failures.len()
-            ));
+            failures.push(if report.global_failures.len() == 1 {
+                "1 collection check unavailable".to_owned()
+            } else {
+                format!(
+                    "{} collection checks unavailable",
+                    report.global_failures.len()
+                )
+            });
         }
         return Some(format!(
-            "{} · showing saved history\n{}\nSource errors are separate from recorded agent failures.",
-            failures.join(" · "),
-            report.summary.trim_end()
+            "{} · showing saved history · open diagnostics for collection status",
+            failures.join(" · ")
         ));
     }
     report.discovery.map(|discovery| {
@@ -837,26 +857,17 @@ mod tests {
             false,
         );
         let notice = collection_notice(&report).expect("failure notice");
-        let lines: Vec<_> = notice.lines().collect();
-        assert_eq!(lines[0], "1 source failure(s) · showing saved history");
-        assert!(
-            notice.contains(
-                "harness.pi.broken: AdmissionPoll: Pi source must start with a session header"
-            ),
-            "{notice}"
+        assert_eq!(
+            notice,
+            "1 source unavailable · showing saved history · open diagnostics for collection status"
         );
-        assert!(
-            notice.contains("2 sources checked; 1 source failure"),
-            "{notice}"
-        );
-        assert!(
-            notice.contains("harness.pi.qa: committed 2 observation(s)"),
-            "{notice}"
-        );
-        assert!(
-            notice.contains("Source errors are separate from recorded agent failures."),
-            "{notice}"
-        );
-        assert!(!notice.contains("Showing available history"), "{notice}");
+        // Raw backend diagnostics stay out of the persistent roster notice.
+        for forbidden in [
+            "harness.pi.broken",
+            "Pi source must start with a session header",
+            "committed 2 observation(s)",
+        ] {
+            assert!(!notice.contains(forbidden), "{notice}");
+        }
     }
 }

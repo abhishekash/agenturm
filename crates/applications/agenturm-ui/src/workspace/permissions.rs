@@ -19,16 +19,17 @@ impl Browser {
     }
 
     fn current(&self) -> Option<&PermissionEventRef> {
-        self.data
-            .events
-            .get(self.selection.selected()?)
-            .map(|event| &event.reference)
+        let position = self.selection.selected()?;
+        let index = *self.data.display_order().get(position)?;
+        self.data.events.get(index).map(|event| &event.reference)
     }
 
-    fn replace(&mut self, data: PermissionTimeline) {
-        let selected = self.current().and_then(|prior| {
-            data.events.iter().position(|row| {
-                let next = &row.reference;
+    fn replace(&mut self, mut data: PermissionTimeline) {
+        let prior = self.current().cloned();
+        let order = data.display_order();
+        let selected = prior.and_then(|prior| {
+            order.iter().position(|index| {
+                let next = &data.events[*index].reference;
                 next.owner == prior.owner
                     && next.event_id == prior.event_id
                     && next.revision == prior.revision
@@ -41,7 +42,7 @@ impl Browser {
             .min(data.events.len().saturating_sub(1));
         self.selection
             .select((!data.events.is_empty()).then(|| selected.unwrap_or(fallback)));
-        self.data = data;
+        std::mem::swap(&mut self.data, &mut data);
     }
 }
 
@@ -293,11 +294,15 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
         view.selection,
         HistorySelection::Session(_, SessionView::Permissions)
     );
+    let live = matches!(
+        &view.selection,
+        HistorySelection::PermissionTimeline(route) if route.live
+    );
     let [title, context, tabs, coverage, list, status, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(u16::from(session_tab)),
-        Constraint::Length(2),
+        Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -329,75 +334,40 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
         Paragraph::new(format!(" {}", visible_text(&owner))).style(label_style()),
         context,
     );
-    let mut notices = vec![Line::from(
-        " Allowed now: unknown · no authoritative snapshot",
-    )];
+    let mut notice = Line::default();
     if let Some(browser) = &mut view.permissions {
-        let has_decision = browser
-            .data
-            .events
-            .iter()
-            .any(|event| event.kind == PermissionEventKind::Decision);
-        let coverage_note = match (
-            !is_event && !has_decision && !browser.data.events.is_empty(),
-            browser.data.partial,
-        ) {
-            (true, true) => Some(" No decision in this read · older history incomplete"),
-            (true, false) => Some(" No allow or deny decision in the recorded events"),
-            (false, true) => Some(" History incomplete · older evidence may be missing"),
-            (false, false) => None,
+        let has_events = !browser.data.events.is_empty();
+        let has_decision = browser.data.has_decision();
+        notice = if browser.data.partial && !is_event {
+            Line::from(" History partial · older events may be missing")
+        } else if !is_event && has_events && !has_decision {
+            Line::from(" No decision recorded in this view")
+        } else if !is_event && has_decision {
+            Line::from(" Recorded history · dated decisions do not establish current access")
+        } else {
+            Line::default()
         };
-        if let Some(note) = coverage_note {
-            notices.push(Line::from(note));
-        }
         if is_event {
             draw_event(frame, list, browser);
-        } else if browser.data.events.is_empty() {
+        } else if !has_events {
             frame.render_widget(
-                Paragraph::new(" No permission requests or decisions on this page."),
+                Paragraph::new(" No permission requests or decisions in this recorded page."),
                 list,
             );
         } else {
-            let items = browser.data.events.iter().map(|event| {
-                let mut label = visible_text(&event.label);
-                if event.kind == PermissionEventKind::Decision {
-                    for field in &event.fields {
-                        if matches!(
-                            field.label.as_str(),
-                            "Capability" | "Target" | "Scope" | "Origin"
-                        ) {
-                            label.push_str(" · ");
-                            label.push_str(&visible_text(&field.value));
-                        }
-                    }
-                }
-                let prefix = match event.kind {
-                    PermissionEventKind::Request => "Request",
-                    PermissionEventKind::Decision => "Decision",
-                    PermissionEventKind::Closure => "Closure",
-                    PermissionEventKind::Outcome => "Outcome",
-                };
-                ListItem::new(format!("{prefix:8}  {}  {label}", age(event.timestamp)))
-            });
-            frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_symbol("› ")
-                    .highlight_style(selection_style()),
-                list,
-                &mut browser.selection,
-            );
+            draw_timeline(frame, list, browser, live);
         }
     } else {
         frame.render_widget(Paragraph::new(" Permission history unavailable"), list);
     }
-    frame.render_widget(Paragraph::new(notices), coverage);
+    frame.render_widget(Paragraph::new(notice), coverage);
     if let Some(message) = workspace.message.as_deref() {
         frame.render_widget(Paragraph::new(visible_text(message)), status);
     } else if workspace.pending.is_some() {
         frame.render_widget(Paragraph::new(" Reading permission history…"), status);
     }
     let hint = if is_event {
-        " ↑↓ read · Esc permission history"
+        " ↑↓/PgUp/PgDn read · Esc permission history"
     } else if view
         .permissions
         .as_ref()
@@ -415,12 +385,98 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
     true
 }
 
+fn draw_timeline(frame: &mut Frame, area: Rect, browser: &mut Browser, live: bool) {
+    let order = browser.data.display_order();
+    let selected = browser.selection.selected().unwrap_or_default();
+    let pending = order
+        .iter()
+        .copied()
+        .filter(|index| browser.data.is_pending(&browser.data.events[*index]))
+        .collect::<Vec<_>>();
+    let earlier = order
+        .iter()
+        .copied()
+        .filter(|index| !browser.data.is_pending(&browser.data.events[*index]))
+        .collect::<Vec<_>>();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !pending.is_empty() {
+        lines.push(Line::styled(
+            if live {
+                " AWAITING A DECISION"
+            } else {
+                " REQUESTS RECORDED ON THIS PAGE"
+            },
+            heading_style(),
+        ));
+        push_event_rows(&mut lines, &browser.data, &order, &pending, selected);
+    }
+    if !earlier.is_empty() {
+        if !pending.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(" EARLIER RECORDED EVENTS", heading_style()));
+        push_event_rows(&mut lines, &browser.data, &order, &earlier, selected);
+    }
+    let visible_height = usize::from(area.height).max(1);
+    let selected_line = lines.iter().position(|line| {
+        line.spans
+            .first()
+            .is_some_and(|span| span.content.starts_with('›'))
+    });
+    let scroll = selected_line
+        .filter(|index| *index >= visible_height)
+        .map_or(0, |index| index + 1 - visible_height);
+    browser.scroll = scroll.min(u16::MAX as usize) as u16;
+    frame.render_widget(Paragraph::new(lines).scroll((browser.scroll, 0)), area);
+}
+
+fn push_event_rows(
+    lines: &mut Vec<Line<'static>>,
+    timeline: &PermissionTimeline,
+    order: &[usize],
+    indices: &[usize],
+    selected: usize,
+) {
+    for index in indices {
+        let position = order
+            .iter()
+            .position(|candidate| candidate == index)
+            .unwrap_or(0);
+        let event = &timeline.events[*index];
+        let marker = if position == selected { "›" } else { " " };
+        let mut label = visible_text(&event.label);
+        for field in &event.fields {
+            if matches!(
+                field.label.as_str(),
+                "Capability" | "Target" | "Scope" | "Origin"
+            ) && !field.value.trim().is_empty()
+            {
+                label.push_str(" · ");
+                label.push_str(&visible_text(&field.value));
+            }
+        }
+        let prefix = match event.kind {
+            PermissionEventKind::Request => "Request",
+            PermissionEventKind::Decision => "Decision",
+            PermissionEventKind::Closure => "Closure",
+            PermissionEventKind::Outcome => "Outcome",
+        };
+        let text = format!("{marker} {prefix:8}  {}  {label}", age(event.timestamp));
+        let line = Line::from(text);
+        lines.push(if position == selected {
+            line.style(selection_style())
+        } else {
+            line
+        });
+    }
+}
+
 fn draw_event(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let Some(event) = browser.data.events.first() else {
         frame.render_widget(Paragraph::new(" Permission event unavailable"), area);
         return;
     };
-    let mut rows = vec![event.label.clone(), "Recorded metadata only".to_owned()];
+    let mut rows = vec![event.label.clone()];
     if event.timestamp != 0
         && let Ok(time) =
             time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.timestamp))
@@ -437,14 +493,25 @@ fn draw_event(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         event
             .fields
             .iter()
+            .filter(|row| !row.value.trim().is_empty())
             .map(|row| format!("{} · {}", row.label, row.value)),
     );
-    if event.linked_request.is_some() {
-        rows.push("Exact request link recorded".to_owned());
+    if let Some(link) = &event.linked_request {
+        rows.push(format!(
+            "Request reference · {} r{}",
+            link.event_id, link.revision
+        ));
     }
-    if event.linked_decision.is_some() {
-        rows.push("Exact decision link recorded".to_owned());
+    if let Some(link) = &event.linked_decision {
+        rows.push(format!(
+            "Decision reference · {} r{}",
+            link.event_id, link.revision
+        ));
     }
+    rows.push(format!(
+        "Source reference · snapshot {}",
+        event.reference.proof.snapshot_id
+    ));
     let width = usize::from(area.width.saturating_sub(2));
     let lines = rows
         .iter()

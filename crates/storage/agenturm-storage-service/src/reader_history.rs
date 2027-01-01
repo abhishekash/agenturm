@@ -589,6 +589,8 @@ mod tests {
             load_15m_milli: None,
             memory_total_bytes: None,
             memory_available_bytes: None,
+            disk_free_bytes: None,
+            disk_total_bytes: None,
             processes: vec![HostProcess {
                 pid: 42,
                 parent_pid: Some(1),

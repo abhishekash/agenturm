@@ -373,3 +373,166 @@ fn chronological_or_partial_turn_evidence_never_claims_exact_revision_proof() {
     );
     assert_eq!(completed_only.summary, "Turn completed · No check recorded");
 }
+
+#[test]
+fn turn_verification_requires_rerun_after_fail_edit_pass_edit() {
+    let scope = OutcomeScopeKey::from_observation(&event(
+        1,
+        ObservationKind::Check {
+            category: "test".into(),
+            result: "failed".into(),
+        },
+    ))
+    .unwrap();
+    let failed = check(1, "test", "failed", Some("op-1"));
+    let first_edit = event(
+        2,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+    let passed = check(3, "test", "passed", Some("op-2"));
+    let later_edit = event(
+        4,
+        ObservationKind::FileEdit(FileEdit {
+            deleted: 1,
+            ..FileEdit::default()
+        }),
+    );
+    let review = project_with_scope(
+        &[&failed, &first_edit, &passed, &later_edit],
+        Some(&scope),
+        Coverage::Complete,
+    );
+    assert_eq!(review.verification.status, VerificationStatus::Stale);
+    assert_eq!(
+        review.verification.status_label(),
+        "Check stale · rerun required"
+    );
+    assert!(review.verification.requires_rerun());
+    assert_eq!(review.verification.checks.len(), 1);
+    let check = &review.verification.checks[0];
+    assert_eq!(check.category, "test");
+    assert_eq!(check.result, CheckResult::Passed);
+    assert!(check.stale);
+    assert!(check.requires_rerun);
+    assert_eq!(check.changes_after.len(), 1);
+    assert_eq!(check.state_label(), "stale · rerun required");
+    assert!(
+        review
+            .verification
+            .summary()
+            .contains("test stale · rerun required")
+    );
+    let rows = review.verification_rows();
+    assert!(rows.iter().any(|row| row.label == "Check currency" && row.value == "Check stale · rerun required"));
+    assert!(
+        rows.iter()
+            .any(|row| row.label == "After latest check" && row.value.contains("rerun required"))
+    );
+}
+
+#[test]
+fn turn_verification_unknown_ordering_and_completion_without_checks_stay_unverified() {
+    let pass = check(5, "test", "passed", Some("op-pass"));
+    let mut same_time_edit = event(
+        5,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+    same_time_edit.event_id = "same-time-edit".into();
+    let scope = OutcomeScopeKey::from_observation(&pass).unwrap();
+    let review = project_with_scope(&[&pass, &same_time_edit], Some(&scope), Coverage::Complete);
+    assert_eq!(review.verification.status, VerificationStatus::Unknown);
+    assert!(review.verification.checks[0].ordering_unknown);
+    assert!(review.verification.checks[0].requires_rerun);
+    assert_eq!(
+        review.verification.checks[0].state_label(),
+        "ordering unknown · cannot verify"
+    );
+
+    let end = completed(6);
+    let scope = OutcomeScopeKey::from_observation(&end).unwrap();
+    let review = project_with_scope(&[&end], Some(&scope), Coverage::Complete);
+    assert_eq!(review.verification.status, VerificationStatus::Unknown);
+    assert!(review.verification.checks.is_empty());
+    assert_eq!(
+        review.verification.summary(),
+        "Unverified · no check recorded for this turn"
+    );
+    assert_eq!(review.reported_state.as_deref(), Some("completed"));
+    assert!(!review.verification.requires_rerun());
+}
+
+#[test]
+fn sibling_worker_or_turn_pass_never_verifies_selected_turn_review() {
+    let failed = check(10, "test", "failed", Some("op-failed"));
+    let mut sibling_worker = check(20, "test", "passed", Some("op-worker-b"));
+    sibling_worker.identity.worker_id = Some("worker-b".into());
+    let mut sibling_turn = check(30, "test", "passed", Some("op-turn-b"));
+    sibling_turn.identity.turn_id = Some("turn-b".into());
+    let scope = OutcomeScopeKey::from_observation(&failed).unwrap();
+    let review = project_with_scope(
+        &[&failed, &sibling_worker, &sibling_turn],
+        Some(&scope),
+        Coverage::Complete,
+    );
+    assert_eq!(review.entries.len(), 1);
+    assert_eq!(review.entries[0].event_id, failed.event_id);
+    assert_eq!(review.verification.status, VerificationStatus::Failed);
+    assert_eq!(review.verification.checks.len(), 1);
+    assert_eq!(review.verification.checks[0].result, CheckResult::Failed);
+    assert!(!review.verification.requires_rerun());
+    assert!(!review.summary.contains("passed"));
+}
+
+#[test]
+fn turn_review_binds_action_sequence_result_and_verification_to_exact_worker() {
+    let scope =
+        OutcomeScopeKey::from_observation(&check(3, "test", "failed", Some("op-check"))).unwrap();
+    let mut tool = event(
+        1,
+        ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+        },
+    );
+    tool.identity.operation_id = Some("op-shell".into());
+    let edit = event(
+        2,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 2,
+            ..FileEdit::default()
+        }),
+    );
+    let failed = check(3, "test", "failed", Some("op-check"));
+    let end = completed(4);
+    let mut sibling_pass = check(5, "test", "passed", Some("op-sib"));
+    sibling_pass.identity.worker_id = Some("worker-b".into());
+    let review = project_with_scope(
+        &[&tool, &edit, &failed, &end, &sibling_pass],
+        Some(&scope),
+        Coverage::Complete,
+    );
+    assert_eq!(review.entries.len(), 4);
+    assert_eq!(
+        review
+            .entries
+            .iter()
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        ["Tool", "Reported edit", "Check", "Lifecycle"]
+    );
+    assert!(review.entries[0].label.contains("shell"));
+    assert!(review.entries[0].label.contains("succeeded"));
+    assert!(review.entries[2].label.contains("failed"));
+    assert_eq!(review.reported_state.as_deref(), Some("completed"));
+    assert_eq!(review.verification.status, VerificationStatus::Failed);
+    assert_eq!(review.verification.checks.len(), 1);
+    assert_eq!(review.verification.checks[0].category, "test");
+    assert_eq!(review.verification.checks[0].result, CheckResult::Failed);
+    assert!(!review.verification.status_label().contains("Verified"));
+}

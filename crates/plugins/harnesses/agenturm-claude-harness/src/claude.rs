@@ -435,6 +435,42 @@ fn category(name: &str) -> &'static str {
     }
 }
 
+/// Narrow adapter-side validation for edit tool inputs whose native shape
+/// the protocol summary helper expects. This keeps malformed edit tool calls
+/// as generic file tool rows instead of reporting count-only edit facts.
+fn valid_claude_file_edit_input(name: &str, input: Option<&Value>) -> bool {
+    let Some(fields) = input.and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(path) = fields.get("file_path").and_then(Value::as_str) else {
+        return false;
+    };
+    if path.is_empty() || path.len() > 512 || path.chars().any(char::is_control) {
+        return false;
+    }
+    let has_pair = |value: &Value| {
+        value.get("old_string").and_then(Value::as_str).is_some()
+            && value.get("new_string").and_then(Value::as_str).is_some()
+    };
+    let fields_pair = || {
+        fields.get("old_string").and_then(Value::as_str).is_some()
+            && fields.get("new_string").and_then(Value::as_str).is_some()
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "write" => fields.get("content").and_then(Value::as_str).is_some(),
+        "edit" => fields_pair(),
+        "multiedit" => fields
+            .get("edits")
+            .and_then(Value::as_array)
+            .is_some_and(|edits| {
+                !edits.is_empty()
+                    && edits.len() <= agenturm_protocol::observation::FileEdit::MAX_CHANGES
+                    && edits.iter().all(has_pair)
+            }),
+        _ => false,
+    }
+}
+
 fn mcp_payload((server, tool): (&str, &str), result: &str) -> Value {
     json!(McpCall {
         server: Some(server.to_owned()),
@@ -872,6 +908,7 @@ pub(crate) fn translate_line(
             // line, and a summary outside an active turn cannot satisfy the
             // operation identity the host requires of file edits.
             if !next.turn_id.is_empty()
+                && valid_claude_file_edit_input(name, block.get("input"))
                 && let Some(edit) = claude_file_edit_summary(name, block.get("input"))
             {
                 details.push(fact(
@@ -1446,6 +1483,66 @@ mod tests {
         )
         .unwrap();
         assert!(facts.iter().all(|fact| fact["kind"] != "file_edit"));
+    }
+
+    #[test]
+    fn file_edit_requires_complete_input_shape_and_read_tools_never_report_edits() {
+        let mut context = header_identity(br#"{"sessionId":"session"}"#).unwrap();
+        context.turn_id = digest("active-turn");
+        let tool_row = |name: &str, input: Value| -> Vec<u8> {
+            json!({
+                "type":"assistant","sessionId":"session","uuid":"assistant",
+                "timestamp":"2026-10-24T12:00:01Z",
+                "message":{"content":[{"type":"tool_use","id":"call-1","name":name,"input":input}]}
+            })
+            .to_string()
+            .into_bytes()
+        };
+        // Recognized tools with incomplete shapes stay generic tool rows.
+        for (name, input) in [
+            ("Write", json!({"file_path":"fixture/a.txt"})),
+            (
+                "Edit",
+                json!({"file_path":"fixture/a.rs","old_string":"old"}),
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path":"fixture/a.rs","edits":[{"old_string":"old"}]}),
+            ),
+            ("Read", json!({"file_path":"fixture/a.rs"})),
+            ("Glob", json!({"pattern":"src/**"})),
+            (
+                "Write",
+                json!({"file_path":"bad\npath","content":"private"}),
+            ),
+        ] {
+            let (facts, _) = translate_line(&tool_row(name, input), &context, "origin", 7).unwrap();
+            assert!(
+                facts.iter().all(|fact| fact["kind"] != "file_edit"),
+                "{name} must not report an edit for incomplete or read-only input"
+            );
+            assert!(facts.iter().any(|fact| fact["kind"] == "tool"));
+        }
+        // Complete Write input still reports exactly the count-only summary.
+        let (facts, _) = translate_line(
+            &tool_row(
+                "Write",
+                json!({"file_path":"fixture/a.txt","content":"private content"}),
+            ),
+            &context,
+            "origin",
+            7,
+        )
+        .unwrap();
+        let edit = facts
+            .iter()
+            .find(|fact| fact["kind"] == "file_edit")
+            .unwrap();
+        assert_eq!(
+            edit["payload"],
+            json!({"added":1,"updated":0,"deleted":0,"moved":0})
+        );
+        assert!(!serde_json::to_string(&facts).unwrap().contains("fixture/"));
     }
 
     #[test]

@@ -1,5 +1,10 @@
 //! Paint-only primitives shared by the cockpit. Data, focus and bindings belong to the views.
 use crate::{surface, theme};
+
+mod header;
+#[allow(dead_code)] // Shared state vocabulary for current and upcoming views.
+pub(crate) mod state;
+pub(crate) use header::{RecordHeader, record_header_lines};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -264,6 +269,30 @@ mod tests {
                 assert!(line.to_string().contains(&format!("{k} {v}")));
                 next_x = rect.right() + 2;
             }
+        }
+    }
+
+    #[test]
+    fn hints_keep_primary_and_back_whole_at_sixty_columns() {
+        let pairs = [
+            ("Enter", "inspect"),
+            ("↑↓", "select"),
+            ("/", "filter"),
+            ("f", "kind"),
+            ("#", "refs"),
+            ("Esc", "back"),
+        ];
+        let area = Rect::new(0, 0, 60, 1);
+        let mut hits = Vec::new();
+        let line = hints(area, &pairs, |index, rect| hits.push((index, rect)));
+        let text = line.to_string();
+        assert!(line.width() <= 60, "{text}");
+        assert!(hits.iter().any(|(i, _)| *i == 0));
+        assert!(hits.iter().any(|(i, _)| *i == 5));
+        for (index, rect) in hits {
+            let (k, v) = pairs[index];
+            assert!(text.contains(&format!("{k} {v}")), "{text}");
+            assert!(rect.right() <= area.right());
         }
     }
 

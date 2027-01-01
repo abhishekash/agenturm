@@ -63,7 +63,7 @@ use crate::{heading_style, label_style, surface, theme};
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 18;
-const SUBJECT_FALLBACK: &str = "Untitled task";
+const SUBJECT_FALLBACK: &str = "Recorded run";
 const OWNER_FALLBACK: &str = "Unknown runtime";
 const HEADLINE_FALLBACK: &str = "No recorded summary.";
 const CHECK_FALLBACK: &str = "check";
@@ -1952,7 +1952,10 @@ fn safe_target(raw: &str, redactions: &[String]) -> Option<String> {
         collapsed
     };
     let label = safe_text(&label_source, redactions, 64)?;
-    if matches!(label.as_str(), "…" | "Untitled task" | "Unknown runtime") {
+    if matches!(
+        label.as_str(),
+        "…" | "Untitled task" | "Recorded run" | "Unknown runtime"
+    ) {
         return None;
     }
     Some(label)
@@ -2112,6 +2115,19 @@ pub fn draw(frame: &mut Frame, state: &DecisionReviewState) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_marker_state() -> DecisionReviewState {
+    tests::marker_state()
+}
+
+#[cfg(test)]
+pub(crate) fn test_work_log_state(
+    scope: ExceptionScope,
+    snapshot: agenturm_kernel::ReadSnapshot,
+) -> DecisionReviewState {
+    tests::work_log_state(scope, snapshot)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::evidence_inbox::{
@@ -2234,6 +2250,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_or_redacted_subject_uses_recorded_run_fallback() {
+        for raw in ["", SOURCE] {
+            let item = review_item(scope("session-fallback", None, None), "event", raw);
+            let prepared = prepare_review(&DecisionReviewInput::from_item(item));
+            assert_eq!(prepared.review.subject.task, "Recorded run", "{raw:?}");
+            assert!(!prepared.review.subject.task.contains("Untitled task"));
+        }
+    }
+
     fn simple_input(scope: ExceptionScope) -> DecisionReviewInput {
         let item = review_item(scope, "discovery-event", "Fix checkout");
         DecisionReviewInput::from_item(item)
@@ -2267,6 +2293,25 @@ mod tests {
         let mut review = DecisionReviewState::open(input, origin_place());
         review.set_viewport(80, 24);
         review
+    }
+
+    pub(super) fn work_log_state(
+        scope: ExceptionScope,
+        snapshot: agenturm_kernel::ReadSnapshot,
+    ) -> DecisionReviewState {
+        let mut item = review_item(scope, "work-log-event", "Fix checkout");
+        item.snapshot_id = Some(snapshot);
+        let input = DecisionReviewInput::from_item(item).with_work_log_available(true);
+        open_state(input)
+    }
+
+    pub(super) fn marker_state() -> DecisionReviewState {
+        open_state(simple_input(ExceptionScope {
+            source_id: ExtensionId::parse("harness.fixture").unwrap(),
+            session_id: Some("marker-session".into()),
+            worker_id: None,
+            turn_id: None,
+        }))
     }
 
     fn rendered(state: &DecisionReviewState, width: u16, height: u16) -> String {

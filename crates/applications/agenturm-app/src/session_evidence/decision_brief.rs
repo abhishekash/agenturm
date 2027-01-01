@@ -38,11 +38,14 @@ use agenturm_kernel::revision_verification::{
     RevisionCheckAssessment, RevisionEvidenceGap, RevisionLinkState, RevisionVerdict,
     RevisionVerificationReduction, ScopedRevisionVerification, reduce_revision_verification,
 };
+use agenturm_kernel::turn_lifecycle::reduce_turn_lifecycles;
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
 use agenturm_kernel::work_summary::{
     CheckResult, FactRef, OutcomeState, SummaryValue, VerificationStatus, WorkSummary,
 };
-use agenturm_kernel::{Observation, ReadSnapshot};
+use agenturm_kernel::{
+    ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, ReadSnapshot,
+};
 
 use crate::review_receipt::revision::{
     ArtifactPresentation, ReceiptRevisionPresentation, RecordedSequenceEntry,
@@ -808,6 +811,351 @@ impl CompletionBrief {
     }
 }
 
+/// Maximum plain Overview rows emitted for one exact brief.
+pub(crate) const MAX_BRIEF_OVERVIEW_ROWS: usize = 8;
+/// Maximum check summaries in the default Overview row.
+pub(crate) const MAX_BRIEF_OVERVIEW_CHECKS: usize = 3;
+/// Maximum exact technical references kept separately from plain rows.
+pub(crate) const MAX_BRIEF_OVERVIEW_REFERENCES: usize = 14;
+
+/// Bounded Overview presentation: plain-language rows lead with risk and next
+/// inspection; exact identifiers stay only in the optional references rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BriefOverview {
+    pub rows: Vec<MetricRow>,
+    pub references: Vec<MetricRow>,
+}
+
+fn overview_metric(label: &str, value: impl Into<String>) -> MetricRow {
+    MetricRow {
+        label: label.to_owned(),
+        value: value.into(),
+    }
+}
+
+fn overview_check_text(check: &BriefCheck) -> String {
+    let mut value = format!("{} {}", check.category, check_result_label(check.result));
+    if check.stale || check.chronology == DecisionCheckChronology::LaterReportedEdit {
+        value.push_str(" · later recorded change not covered");
+    }
+    if check.ordering_unknown || check.chronology == DecisionCheckChronology::UnknownOrdering {
+        value.push_str(" · ordering unknown");
+    }
+    if check.result == CheckResult::Passed && !check.matches_reviewed_artifact {
+        value.push_str(" · no exact artifact link");
+    }
+    if !check.failures_after.is_empty() {
+        value.push_str(" · later failure recorded");
+    }
+    if !check.latest {
+        value.push_str(" · earlier recorded check");
+    }
+    value
+}
+
+impl CompletionBrief {
+    fn overview_completed_without_check(&self) -> bool {
+        self.checks.is_empty() && self.lifecycle.state == Some(OutcomeState::Completed)
+    }
+
+    fn overview_risk_text(&self) -> String {
+        match self.status {
+            CompletionBriefStatus::NoEvidence => {
+                "Missing evidence · no retained evidence was recorded for this scope.".into()
+            }
+            CompletionBriefStatus::Failed => {
+                if let Some(check) = self
+                    .checks
+                    .iter()
+                    .filter(|check| check.latest && check.result == CheckResult::Failed)
+                    .max_by(|left, right| {
+                        (left.observed_at_unix_ns.unwrap_or(0), left.category.as_str()).cmp(&(
+                            right.observed_at_unix_ns.unwrap_or(0),
+                            right.category.as_str(),
+                        ))
+                    })
+                {
+                    format!(
+                        "Failed check · {} failed; completion is not supported.",
+                        check.category
+                    )
+                } else if self.lifecycle.state == Some(OutcomeState::Interrupted) {
+                    "Interrupted · recorded agent outcome interrupted; completion is not supported."
+                        .into()
+                } else if self.lifecycle.state == Some(OutcomeState::Failed) {
+                    "Failed · recorded agent outcome failed; completion is not supported.".into()
+                } else if self
+                    .incidents
+                    .iter()
+                    .any(|incident| incident.state == IncidentState::Unresolved)
+                {
+                    "Failed · an earlier recorded failure has no linked recovery.".into()
+                } else {
+                    "Failed · retained evidence does not support completion.".into()
+                }
+            }
+            CompletionBriefStatus::LaterChangeWarning => {
+                "Stale check · a later recorded change is not covered by the recorded pass."
+                    .into()
+            }
+            CompletionBriefStatus::UnknownOrdering => {
+                "Unknown ordering · recorded check and change cannot be ordered; the pass is not established."
+                    .into()
+            }
+            CompletionBriefStatus::ChecksUnsupported => {
+                "Missing evidence · check results were not captured for this scope.".into()
+            }
+            CompletionBriefStatus::PartialCapture => {
+                "Missing evidence · coverage is partial or truncated; missing records could change this result."
+                    .into()
+            }
+            CompletionBriefStatus::NoApplicableCheck => {
+                if self.overview_completed_without_check() {
+                    "Unconfirmed · completed without a recorded check.".into()
+                } else {
+                    "Unconfirmed · no applicable check is recorded for this scope.".into()
+                }
+            }
+            CompletionBriefStatus::ConflictingClaims => {
+                "Unconfirmed · conflicting completion claims are recorded.".into()
+            }
+            CompletionBriefStatus::Unverified => {
+                if self.overview_completed_without_check() {
+                    "Unconfirmed · completed without a recorded check.".into()
+                } else {
+                    "Unconfirmed · retained evidence does not establish an exact recorded check result."
+                        .into()
+                }
+            }
+            CompletionBriefStatus::RecordedRevisionPass => {
+                "Recorded pass · retained recorded evidence only; the current worktree or release is not verified."
+                    .into()
+            }
+        }
+    }
+
+    fn overview_checks_text(&self) -> String {
+        let mut relevant: Vec<&BriefCheck> = {
+            let latest: Vec<&BriefCheck> =
+                self.checks.iter().filter(|check| check.latest).collect();
+            if latest.is_empty() {
+                self.checks.iter().collect()
+            } else {
+                latest
+            }
+        };
+        if relevant.is_empty() {
+            return if self.status == CompletionBriefStatus::NoEvidence {
+                "None recorded in retained evidence for this scope".into()
+            } else if self.coverage.partial {
+                "None recorded on this loaded page; coverage is partial".into()
+            } else {
+                "None recorded for this scope".into()
+            };
+        }
+        relevant.sort_by(|left, right| {
+            right
+                .observed_at_unix_ns
+                .unwrap_or(0)
+                .cmp(&left.observed_at_unix_ns.unwrap_or(0))
+                .then_with(|| left.category.cmp(&right.category))
+        });
+        let truncated = relevant.len() > MAX_BRIEF_OVERVIEW_CHECKS;
+        let mut values: Vec<String> = relevant
+            .into_iter()
+            .take(MAX_BRIEF_OVERVIEW_CHECKS)
+            .map(overview_check_text)
+            .collect();
+        if truncated {
+            values.push("additional recorded checks are in references".into());
+        }
+        values.join(" · ")
+    }
+
+    fn overview_recovery_text(&self) -> Option<String> {
+        if self.incidents.is_empty() && self.recovered_attempts.is_empty() {
+            return None;
+        }
+        let mut values: Vec<String> = Vec::new();
+        for incident in &self.incidents {
+            let text = clean_text(&incident.plain_language);
+            if !text.is_empty() && !values.contains(&text) {
+                values.push(text);
+            }
+            if values.len() == 2 {
+                break;
+            }
+        }
+        if self.incidents.len() > 2 {
+            values.push("additional recorded failures are in references".into());
+        }
+        if values.is_empty() && !self.recovered_attempts.is_empty() {
+            values.push(
+                "An earlier failed attempt was recovered by a linked later passing attempt.".into(),
+            );
+        }
+        (!values.is_empty()).then(|| values.join(" · "))
+    }
+
+    fn overview_freshness_text(&self) -> String {
+        if let Some(change) = &self.latest_change {
+            return clean_text(&change.plain_language);
+        }
+        if self.checks.is_empty() {
+            return if self.coverage.partial {
+                "No recorded check or change ordering on this partial page.".into()
+            } else {
+                "No recorded check to compare with later changes.".into()
+            };
+        }
+        if self.coverage.partial {
+            "No later recorded change on this loaded page; coverage is partial.".into()
+        } else {
+            "No later recorded change after the latest recorded check.".into()
+        }
+    }
+
+    fn overview_next_text(&self) -> String {
+        if self.overview_completed_without_check()
+            && matches!(
+                self.status,
+                CompletionBriefStatus::NoApplicableCheck | CompletionBriefStatus::Unverified
+            )
+        {
+            return "Choose and record an applicable check for this change before relying on completion."
+                .into();
+        }
+        clean_text(&self.next_step.text)
+    }
+
+    /// Bounded plain-language Overview rows plus separate exact references.
+    /// Default rows contain no raw identifiers, event ids or private text.
+    pub(crate) fn overview(&self) -> BriefOverview {
+        let mut rows = Vec::new();
+        rows.push(overview_metric(
+            "Outstanding risk",
+            self.overview_risk_text(),
+        ));
+        rows.push(overview_metric(
+            if self.checks.is_empty() {
+                "Recorded checks"
+            } else {
+                "Relevant checks"
+            },
+            self.overview_checks_text(),
+        ));
+        if let Some(recovery) = self.overview_recovery_text() {
+            rows.push(overview_metric("Recovery", recovery));
+        }
+        rows.push(overview_metric("Freshness", self.overview_freshness_text()));
+        rows.push(overview_metric(
+            "Next inspection",
+            self.overview_next_text(),
+        ));
+        rows.truncate(MAX_BRIEF_OVERVIEW_ROWS);
+        BriefOverview {
+            rows,
+            references: self.overview_reference_rows(),
+        }
+    }
+
+    pub(crate) fn overview_rows(&self) -> Vec<MetricRow> {
+        self.overview().rows
+    }
+
+    fn overview_reference_rows(&self) -> Vec<MetricRow> {
+        let mut references = Vec::new();
+        let mut push = |label: &str, value: String| {
+            if references.len() < MAX_BRIEF_OVERVIEW_REFERENCES {
+                references.push(overview_metric(label, value));
+            }
+        };
+        push("Review status", self.status.label().to_owned());
+        push(
+            "Next inspection kind",
+            self.next_step.kind.label().to_owned(),
+        );
+        push("Source", self.scope.source_id.as_str().to_owned());
+        push("Session", self.scope.session_id.clone());
+        if let Some(worker) = &self.scope.worker_id {
+            push("Worker", worker.clone());
+        }
+        if let Some(turn) = &self.scope.turn_id {
+            push("Turn", turn.clone());
+        }
+        if let Some(artifact) = &self.reviewed_artifact.exact {
+            push(
+                "Reviewed artifact",
+                format!(
+                    "{} · {} · revision {} · {}",
+                    artifact.artifact_kind,
+                    artifact.fact.event_id,
+                    artifact.fact.revision,
+                    artifact.fact.source_id.as_str()
+                ),
+            );
+        }
+        if let Some(artifact) = &self.reviewed_artifact.selected {
+            push(
+                "Selected artifact",
+                format!(
+                    "{} · {} · revision {} · {}",
+                    artifact.artifact_kind,
+                    artifact.fact.event_id,
+                    artifact.fact.revision,
+                    artifact.fact.source_id.as_str()
+                ),
+            );
+        }
+        for check in &self.checks {
+            push(
+                "Recorded check",
+                format!(
+                    "{} · {} · revision {} · {}",
+                    check.category,
+                    check.fact.event_id,
+                    check.fact.revision,
+                    check.fact.source_id.as_str()
+                ),
+            );
+        }
+        for incident in &self.incidents {
+            push(
+                "Recorded failure",
+                format!(
+                    "{} · revision {} · {}",
+                    incident.original_fact.event_id,
+                    incident.original_fact.revision,
+                    incident.original_fact.source_id.as_str()
+                ),
+            );
+        }
+        for recovered in &self.recovered_attempts {
+            push(
+                "Recovery attempt",
+                format!(
+                    "{} · revision {} · {}",
+                    recovered.attempt.fact.event_id,
+                    recovered.attempt.fact.revision,
+                    recovered.attempt.fact.source_id.as_str()
+                ),
+            );
+        }
+        if let Some(change) = &self.latest_change {
+            push(
+                "Latest change",
+                format!(
+                    "{} · revision {} · {}",
+                    change.fact.event_id,
+                    change.fact.revision,
+                    change.fact.source_id.as_str()
+                ),
+            );
+        }
+        references
+    }
+}
+
 struct ReceiptView<'a> {
     available: bool,
     owner_matched: bool,
@@ -991,6 +1339,245 @@ pub(crate) fn reduce_completion_brief(
         receipt,
         page_truncated,
     )
+}
+
+/// Session Overview wiring helper: derive the exact owner scope matching the
+/// latest confirmed turn for the session page (or the session's pinned scope
+/// when no turn lifecycle is retained). Existing worker/turn filters stay
+/// exact; no sibling worker or turn is included.
+pub(crate) fn session_overview_owner(
+    session: &agenturm_ui::RecordedSession,
+    evidence: &[&Observation],
+) -> Option<OutcomeScopeKey> {
+    let source_id = ExtensionId::parse(session.harness_id.clone()).ok()?;
+    let rows: Vec<&Observation> = evidence
+        .iter()
+        .copied()
+        .filter(|row| {
+            row.harness_id == source_id
+                && row.identity.scope == ObservationScope::Session
+                && row.identity.session_id.as_deref() == Some(session.session_id.as_str())
+        })
+        .collect();
+    let lifecycles = reduce_turn_lifecycles(&rows, None, false);
+    let selected = lifecycles
+        .iter()
+        .filter(|turn| {
+            session
+                .turn_id
+                .as_deref()
+                .is_none_or(|turn_id| turn.key.turn_id == turn_id)
+                && session
+                    .worker_id
+                    .as_deref()
+                    .is_none_or(|worker_id| turn.key.worker_id.as_deref() == Some(worker_id))
+        })
+        .max_by(|left, right| {
+            (left.last_observed_at_unix_ns, &left.key)
+                .cmp(&(right.last_observed_at_unix_ns, &right.key))
+        });
+    if let Some(turn) = selected {
+        return Some(OutcomeScopeKey::from_turn_key(&turn.key));
+    }
+    Some(OutcomeScopeKey {
+        source_id,
+        session_id: session.session_id.clone(),
+        worker_id: session.worker_id.clone(),
+        turn_id: session.turn_id.clone(),
+    })
+}
+
+/// Session Overview wiring helper: reduce one session-page brief while
+/// preserving exact per-fact identity. A session row has no pinned turn, so
+/// the brief anchors on the latest confirmed turn when present, includes
+/// session-scoped facts that carry no turn (for example shell checks recorded
+/// by a provider without a turn id), and excludes other turns/workers. The
+/// view scope is normalized only for reduction; every `FactRef` is restored
+/// to its exact original turn identity before returning.
+pub(crate) fn project_session_overview_brief(
+    evidence: &[&Observation],
+    _work: &WorkSummary,
+    owner: &OutcomeScopeKey,
+    snapshot_id: Option<ReadSnapshot>,
+    receipt: Option<&ReceiptRevisionPresentation>,
+    page_truncated: bool,
+) -> CompletionBrief {
+    let owner_worker = owner
+        .worker_id
+        .as_deref()
+        .filter(|worker| !worker.is_empty());
+    let owner_turn = owner.turn_id.as_deref().filter(|turn| !turn.is_empty());
+    let mut original_turns: BTreeMap<(String, Option<String>, String, u32), Option<String>> =
+        BTreeMap::new();
+    let mut owned = Vec::new();
+    for row in evidence {
+        if row.harness_id != owner.source_id
+            || row.identity.session_id.as_deref() != Some(owner.session_id.as_str())
+            || row.identity.scope != ObservationScope::Session
+        {
+            continue;
+        }
+        let row_worker = row
+            .identity
+            .worker_id
+            .as_deref()
+            .filter(|worker| !worker.is_empty());
+        if row_worker != owner_worker {
+            continue;
+        }
+        let row_turn = row
+            .identity
+            .turn_id
+            .as_deref()
+            .filter(|turn| !turn.is_empty());
+        if row_turn.is_some() && row_turn != owner_turn {
+            continue;
+        }
+        if !matches!(
+            row.kind,
+            ObservationKind::Lifecycle { .. }
+                | ObservationKind::Check { .. }
+                | ObservationKind::FileEdit(_)
+                | ObservationKind::FileChange(_)
+                | ObservationKind::Diagnostic { .. }
+                | ObservationKind::NativeRequest(_)
+                | ObservationKind::PermissionDecision(_)
+                | ObservationKind::Tool { .. }
+                | ObservationKind::McpCall { .. }
+                | ObservationKind::WorkerSpawn(_)
+                | ObservationKind::WorkerLaunch(_)
+                | ObservationKind::Relationship { .. }
+                | ObservationKind::ArtifactRevision(_)
+        ) {
+            continue;
+        }
+        let mut normalized = (*row).clone();
+        original_turns.insert(
+            (
+                row.harness_id.as_str().to_owned(),
+                row.identity.session_id.clone(),
+                row.event_id.clone(),
+                row.revision,
+            ),
+            row_turn.map(str::to_owned),
+        );
+        normalized.identity.turn_id = None;
+        owned.push(normalized);
+    }
+    let normalized_owner = OutcomeScopeKey {
+        turn_id: None,
+        ..owner.clone()
+    };
+    let mut brief = reduce_completion_brief(
+        &owned,
+        &[],
+        &[],
+        &normalized_owner,
+        snapshot_id,
+        receipt,
+        page_truncated,
+    );
+    restore_brief_turns(&mut brief, &original_turns);
+    brief.scope = owner.clone();
+    brief
+}
+
+fn restore_fact_turn(
+    fact: &mut FactRef,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) -> bool {
+    let key = (
+        fact.source_id.as_str().to_owned(),
+        fact.session_id.clone(),
+        fact.event_id.clone(),
+        fact.revision,
+    );
+    if let Some(turn_id) = original_turns.get(&key) {
+        fact.turn_id = turn_id.clone();
+        true
+    } else {
+        false
+    }
+}
+
+fn restore_optional_artifact_turns(
+    artifact: &mut Option<BriefArtifact>,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    if let Some(artifact) = artifact {
+        restore_fact_turn(&mut artifact.fact, original_turns);
+    }
+}
+
+fn restore_reviewed_match_turns(
+    matched: &mut ReviewedArtifactMatch,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    match matched {
+        ReviewedArtifactMatch::Exact { reviewed, linked } => {
+            restore_fact_turn(&mut reviewed.fact, original_turns);
+            restore_optional_artifact_turns(linked, original_turns);
+        }
+        ReviewedArtifactMatch::DifferentRevision { reviewed, linked }
+        | ReviewedArtifactMatch::TimingOnly { reviewed, linked } => {
+            restore_optional_artifact_turns(reviewed, original_turns);
+            restore_optional_artifact_turns(linked, original_turns);
+        }
+        ReviewedArtifactMatch::Unknown { reviewed } => {
+            restore_optional_artifact_turns(reviewed, original_turns);
+        }
+        ReviewedArtifactMatch::ConflictingOrNotExact => {}
+    }
+}
+
+fn restore_brief_turns(
+    brief: &mut CompletionBrief,
+    original_turns: &BTreeMap<(String, Option<String>, String, u32), Option<String>>,
+) {
+    if let Some(change) = &mut brief.latest_change {
+        restore_fact_turn(&mut change.fact, original_turns);
+    }
+    restore_optional_artifact_turns(&mut brief.reviewed_artifact.selected, original_turns);
+    restore_optional_artifact_turns(&mut brief.reviewed_artifact.exact, original_turns);
+    for check in &mut brief.checks {
+        restore_fact_turn(&mut check.fact, original_turns);
+        for fact in &mut check.changes_after {
+            restore_fact_turn(fact, original_turns);
+        }
+        for fact in &mut check.failures_after {
+            restore_fact_turn(fact, original_turns);
+        }
+        restore_reviewed_match_turns(&mut check.artifact_match, original_turns);
+    }
+    for incident in &mut brief.incidents {
+        restore_fact_turn(&mut incident.original_fact, original_turns);
+        for attempt in &mut incident.later_attempts {
+            restore_fact_turn(&mut attempt.fact, original_turns);
+        }
+        for evidence in &mut incident.evidence {
+            restore_fact_turn(&mut evidence.fact, original_turns);
+        }
+    }
+    for recovered in &mut brief.recovered_attempts {
+        restore_fact_turn(&mut recovered.incident_original_fact, original_turns);
+        restore_fact_turn(&mut recovered.attempt.fact, original_turns);
+    }
+    if let Some(conflict) = &mut brief.unresolved_contradiction {
+        for fact in &mut conflict.facts {
+            restore_fact_turn(fact, original_turns);
+        }
+    }
+    for conflict in &mut brief.conflicts {
+        for fact in &mut conflict.facts {
+            restore_fact_turn(fact, original_turns);
+        }
+    }
+    if let Some(fact) = &mut brief.lifecycle.fact {
+        restore_fact_turn(fact, original_turns);
+    }
+    for entry in &mut brief.chronology {
+        restore_fact_turn(&mut entry.fact, original_turns);
+    }
 }
 
 fn build_completion_brief(
@@ -4244,5 +4831,296 @@ mod tests {
             truncated.missing_cause.as_ref().map(|cause| cause.kind),
             Some(BriefMissingCauseKind::PartialCapture)
         );
+    }
+
+    fn overview_row<'a>(overview: &'a BriefOverview, label: &str) -> &'a str {
+        overview
+            .rows
+            .iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.as_str())
+            .unwrap_or_else(|| panic!("missing overview row {label}: {:?}", overview.rows))
+    }
+
+    #[test]
+    fn overview_completed_without_checks_stays_unconfirmed_and_points_to_recording_a_check() {
+        let owner = default_scope();
+        let rows = vec![lifecycle("complete-only", 100, "completed")];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        assert!(!brief.is_clean_recorded_pass());
+        assert!(!brief.current_worktree_verified());
+        let overview = brief.overview();
+        let risk = overview_row(&overview, "Outstanding risk");
+        assert!(risk.starts_with("Unconfirmed"), "{risk}");
+        assert!(
+            risk.contains("completed without a recorded check"),
+            "{risk}"
+        );
+        let checks = overview_row(&overview, "Recorded checks");
+        assert!(checks.contains("None recorded"), "{checks}");
+        let next = overview_row(&overview, "Next inspection");
+        assert!(
+            next.contains("record an applicable check"),
+            "next inspection should say to record a check: {next}"
+        );
+        assert!(
+            overview
+                .rows
+                .iter()
+                .all(|row| row.label != "Relevant checks"),
+            "{:?}",
+            overview.rows
+        );
+    }
+
+    #[test]
+    fn overview_failed_interrupted_and_missing_evidence_are_distinct() {
+        let owner = default_scope();
+        let failed = reduce_completion_brief(
+            &[lifecycle("failed-run", 100, "failed")],
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let interrupted = reduce_completion_brief(
+            &[lifecycle("interrupted-run", 100, "interrupted")],
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let no_evidence = reduce_completion_brief(
+            &[],
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let partial = reduce_completion_brief(
+            &[check("partial-pass", 100, "test", "passed")],
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            true,
+        );
+        let failed_risk = overview_row(&failed.overview(), "Outstanding risk").to_owned();
+        let interrupted_risk = overview_row(&interrupted.overview(), "Outstanding risk").to_owned();
+        let missing_risk = overview_row(&no_evidence.overview(), "Outstanding risk").to_owned();
+        let partial_risk = overview_row(&partial.overview(), "Outstanding risk").to_owned();
+        assert!(failed_risk.starts_with("Failed"), "{failed_risk}");
+        assert!(!failed_risk.contains("Missing evidence"), "{failed_risk}");
+        assert!(!failed_risk.contains("Interrupted"), "{failed_risk}");
+        assert!(
+            interrupted_risk.starts_with("Interrupted"),
+            "{interrupted_risk}"
+        );
+        assert!(
+            !interrupted_risk.contains("Missing evidence"),
+            "{interrupted_risk}"
+        );
+        assert!(!interrupted_risk.contains("Failed"), "{interrupted_risk}");
+        assert!(
+            missing_risk.starts_with("Missing evidence"),
+            "{missing_risk}"
+        );
+        assert!(!missing_risk.contains("Failed"), "{missing_risk}");
+        assert!(!missing_risk.contains("Interrupted"), "{missing_risk}");
+        assert!(
+            partial_risk.starts_with("Missing evidence"),
+            "{partial_risk}"
+        );
+        assert!(!partial_risk.contains("Failed"), "{partial_risk}");
+        assert!(!partial_risk.contains("Interrupted"), "{partial_risk}");
+        assert_ne!(failed_risk, interrupted_risk);
+        assert_ne!(failed_risk, missing_risk);
+        assert_ne!(interrupted_risk, missing_risk);
+        assert!(failed.overview().rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
+    }
+
+    #[test]
+    fn overview_shows_recovered_incident_separately_from_revision_freshness() {
+        let owner = default_scope();
+        let rows = vec![
+            check("fail-check", 100, "test", "failed"),
+            check("pass-check", 200, "test", "passed"),
+            edit("late-edit", 300),
+            lifecycle("complete", 400, "completed"),
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        assert_eq!(brief.status, CompletionBriefStatus::LaterChangeWarning);
+        assert!(
+            brief
+                .incidents
+                .iter()
+                .any(|incident| incident.state == IncidentState::Recovered)
+        );
+        let overview = brief.overview();
+        let recovery = overview_row(&overview, "Recovery");
+        let freshness = overview_row(&overview, "Freshness");
+        assert!(
+            recovery.to_ascii_lowercase().contains("recovered"),
+            "{recovery}"
+        );
+        assert!(!recovery.contains("Latest change"), "{recovery}");
+        assert!(!recovery.contains("not cover"), "{recovery}");
+        assert!(freshness.contains("Latest change"), "{freshness}");
+        assert!(
+            freshness.contains("not cover") || freshness.contains("does not cover"),
+            "{freshness}"
+        );
+        assert_ne!(recovery, freshness);
+        let risk = overview_row(&overview, "Outstanding risk");
+        assert!(risk.starts_with("Stale check"), "{risk}");
+        let next = overview_row(&overview, "Next inspection");
+        assert!(next.to_ascii_lowercase().contains("re-run"), "{next}");
+    }
+
+    #[test]
+    fn overview_exact_recorded_pass_stays_retained_only_and_never_claims_current_worktree() {
+        let owner = default_scope();
+        let rows = vec![
+            artifact_obs(
+                "exact-commit",
+                50,
+                "git_commit",
+                ArtifactRevisionValue::Known(known_token(3)),
+                ObservationArtifactRevisionOrigin::ProducerDeclared,
+                Some("exact-pass"),
+            ),
+            check("exact-pass", 200, "test", "passed"),
+            lifecycle("exact-complete", 250, "completed"),
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        assert_eq!(brief.status, CompletionBriefStatus::RecordedRevisionPass);
+        assert!(!brief.current_worktree_verified());
+        let overview = brief.overview();
+        let risk = overview_row(&overview, "Outstanding risk");
+        assert!(risk.contains("Recorded pass"), "{risk}");
+        assert!(risk.contains("retained recorded evidence"), "{risk}");
+        assert!(risk.contains("current worktree"), "{risk}");
+        assert!(risk.contains("not verified"), "{risk}");
+        assert!(!risk.contains("current worktree verified"), "{risk}");
+        let checks = overview_row(&overview, "Relevant checks");
+        assert!(checks.contains("test passed"), "{checks}");
+        let freshness = overview_row(&overview, "Freshness");
+        assert!(
+            freshness.contains("No later recorded change"),
+            "{freshness}"
+        );
+        let next = overview_row(&overview, "Next inspection");
+        assert!(next.contains("retained evidence"), "{next}");
+    }
+
+    #[test]
+    fn overview_plain_rows_contain_no_raw_ids_or_private_content() {
+        let owner = default_scope();
+        let mut failed_lifecycle = lifecycle("private-failure-event", 500, "failed");
+        if let ObservationKind::Lifecycle { reason_code, .. } = &mut failed_lifecycle.kind {
+            *reason_code = Some("internal_reason_code".into());
+        }
+        let rows = vec![
+            artifact_obs(
+                "secret-artifact-event",
+                50,
+                "git_commit",
+                ArtifactRevisionValue::Known(known_token(1)),
+                ObservationArtifactRevisionOrigin::ProducerDeclared,
+                Some("pass-check"),
+            ),
+            check("fail-check", 100, "test", "failed"),
+            check("pass-check", 200, "test", "passed"),
+            edit("late-edit", 300),
+            failed_lifecycle,
+        ];
+        let brief = reduce_completion_brief(
+            &rows,
+            &[],
+            &[],
+            &owner,
+            Some(ReadSnapshot::from(SNAPSHOT)),
+            None,
+            false,
+        );
+        let overview = brief.overview();
+        assert!(overview.rows.len() <= MAX_BRIEF_OVERVIEW_ROWS);
+        assert!(overview.references.len() <= MAX_BRIEF_OVERVIEW_REFERENCES);
+        let plain = overview
+            .rows
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for raw in [
+            SOURCE,
+            SESSION,
+            WORKER,
+            TURN,
+            "fail-check",
+            "pass-check",
+            "late-edit",
+            "private-failure-event",
+            "secret-artifact-event",
+            "internal_reason_code",
+            "op-",
+            "harness.",
+        ] {
+            assert!(
+                !plain.contains(raw),
+                "plain overview row leaked raw identity {raw}:\n{plain}"
+            );
+        }
+        assert_plain_language_has_no_reference_ids(
+            &plain,
+            &[
+                "fail-check",
+                "pass-check",
+                "late-edit",
+                "private-failure-event",
+            ],
+        );
+        // Exact identity remains available separately for a references view.
+        let references = overview
+            .references
+            .iter()
+            .map(|row| format!("{} {}", row.label, row.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(references.contains(SOURCE), "{references}");
+        assert!(references.contains(SESSION), "{references}");
+        assert!(references.contains("pass-check"), "{references}");
+        assert!(references.contains("secret-artifact-event"), "{references}");
     }
 }

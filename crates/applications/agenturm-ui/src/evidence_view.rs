@@ -1,7 +1,7 @@
 //! Tables for the app's already-scoped, metadata-only evidence projections.
 
 use super::TraceOperationTarget;
-use super::work_log::WorkLogEntry;
+use super::work_log::{WorkLogEntry, WorkLogFilter};
 use super::{draw_view_bar, heading_style, label_style, panel, selection_style};
 use super::{visible_text, wrap_display_width};
 use crate::theme;
@@ -35,6 +35,10 @@ pub struct EvidenceTable {
     /// Technical references (`#` toggle) are appended to the selected
     /// detail only when true; ordinary rows never show source ids.
     pub show_references: bool,
+    /// Active loaded work-log filter for this pane (All for other tables).
+    pub work_log_filter: WorkLogFilter,
+    /// Empty host/archive tables stay one pane: no empty detail side pane.
+    pub plain_empty: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -62,6 +66,8 @@ impl EvidenceSpec {
             work_log: Vec::new(),
             references: Vec::new(),
             show_references: false,
+            work_log_filter: WorkLogFilter::All,
+            plain_empty: false,
         }
     }
 }
@@ -74,39 +80,35 @@ pub(super) fn header(
 ) {
     let [brand, tabs] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-    let coverage = if model.truncated {
-        " · partial page"
-    } else {
-        ""
-    };
-    let heading = if model
-        .selected_evidence()
-        .is_some_and(EvidenceTable::is_work_log)
-    {
-        // The work log is a reading surface, not a counter: never show
-        // event totals here. Coverage stays explicit instead.
-        format!(" Agenturm   ·   Work log{coverage}")
-    } else {
-        format!(
-            " Agenturm   ·   {} observations{coverage}",
-            model.observations
-        )
-    };
+    let coverage = if model.truncated { " partial page" } else { "" };
+    // Secondary evidence screens use their exact tab and pane titles; the
+    // global masthead and observation counters are not repeated here.
+    let heading = coverage.to_owned();
     frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
     draw_view_bar(frame, model, tabs, pointer);
 }
 
-pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, inspector: &str) {
+pub(super) fn loading(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    _inspector: &str,
+    elapsed: Option<std::time::Duration>,
+) {
     let [brand, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     frame.render_widget(
         Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
         brand,
     );
-    let (list, detail) = panes(frame, body);
-    frame.render_widget(Paragraph::new("Loading history…").block(panel(title)), list);
+    // One delayed loading line: fast reads paint no loading flash, slow reads
+    // paint one line with no spinner echo and no empty side pane.
+    let line = match elapsed {
+        Some(elapsed) => crate::components::state::loading_line("history", elapsed),
+        None => Some("Loading history…".into()),
+    };
     frame.render_widget(
-        Paragraph::new("Waiting for recorded evidence").block(panel(inspector)),
-        detail,
+        Paragraph::new(line.unwrap_or_default()).block(panel(title)),
+        body,
     );
 }
 
@@ -131,6 +133,11 @@ pub(super) struct Inspection {
 impl Inspection {
     pub(super) fn clamp(&mut self, limit: usize) {
         self.offset = self.offset.min(limit);
+    }
+
+    #[cfg(test)]
+    pub(super) fn offset(&self) -> usize {
+        self.offset
     }
 
     pub(super) fn key(&mut self, key: KeyCode, page: usize, limit: usize) {
@@ -287,6 +294,10 @@ impl EvidenceTable {
         let selected = visible.map_or(Some(selected_position), |rows| {
             rows.get(selected_position).copied()
         });
+        if self.plain_empty && self.rows.is_empty() {
+            self.draw_list_filtered(frame, area, visible, selected_position);
+            return;
+        }
         let (list, inspector) = panes(frame, area);
         self.draw_list_filtered(frame, list, visible, selected_position);
         let width = inspector.width.saturating_sub(2).max(1);
@@ -339,14 +350,23 @@ impl EvidenceTable {
     ) {
         let count = visible.map_or(self.rows.len(), <[usize]>::len);
         if count == 0 {
-            frame.render_widget(
-                Paragraph::new(if visible.is_some() {
-                    "No loaded row matches these filters."
+            let line = if visible.is_some() {
+                if self.is_work_log() {
+                    self.work_log_filter.empty_message()
                 } else {
-                    self.spec.empty
-                })
-                .wrap(ratatui::widgets::Wrap { trim: true })
-                .block(panel(self.spec.title)),
+                    "No loaded row matches these filters.".to_owned()
+                }
+            } else {
+                crate::components::state::SourceState::Empty {
+                    reason: self.spec.empty,
+                    remedy: None,
+                }
+                .line()
+            };
+            frame.render_widget(
+                Paragraph::new(line)
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .block(panel(self.spec.title)),
                 area,
             );
             return;
@@ -533,6 +553,57 @@ mod tests {
         assert!(text.contains("Source") && text.contains("Result"));
         assert!(table.open_inspection(0).is_some());
         assert!(table.inspection_limit(0, 80, 1) > 0);
+    }
+
+    #[test]
+    fn loading_renders_one_line_without_an_empty_side_pane() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| loading(frame, frame.area(), "Traces", "Trace detail", None))
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert_eq!(text.matches("Loading history").count(), 1, "{text}");
+        assert!(!text.contains("Waiting for recorded evidence"), "{text}");
+    }
+
+    #[test]
+    fn technical_references_stay_scoped_sanitized_and_keep_reader_offset() {
+        let mut table = table(vec![MetricRow {
+            label: "Result".into(),
+            value: "failed".into(),
+        }]);
+        table.context.clear();
+        table.references = vec![vec![
+            MetricRow {
+                label: "Event".into(),
+                value: "event-\u{1b}[31m".into(),
+            },
+            MetricRow {
+                label: "Revision".into(),
+                value: "7".into(),
+            },
+        ]];
+        assert!(!render(&table, 80, 24, 0).contains("Revision"));
+        table.show_references = true;
+        let open = render(&table, 80, 24, 0);
+        assert!(
+            open.contains("Event") && open.contains("Revision"),
+            "{open}"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| table.draw_expanded(frame, frame.area(), 0, &Inspection { offset: 1 }))
+            .unwrap();
+        let shifted = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(shifted.contains("Revision"), "{shifted}");
+        let text = terminal.backend().to_string();
+        assert!(!text.chars().any(|ch| ch == '\u{1b}'), "{text:?}");
     }
 
     #[test]

@@ -57,8 +57,8 @@ pub use workbench::evaluation::{
     TraceEvaluationEntry,
 };
 pub use workbench::investigation::{
-    InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead, LocalHistoryFile,
-    SelectedHistory,
+    FailureIncidentView, FailureRecoveryState, InvestigationKind, InvestigationMatch,
+    InvestigationPage, InvestigationRead, LocalHistoryFile, SelectedHistory,
 };
 pub use workbench::storage_settings::{
     STORAGE_PROFILES, StorageAccess, StorageAgeLimit, StorageBudgetPressure, StorageByteLimit,
@@ -96,6 +96,7 @@ pub use work_log::{
 pub fn provider_label_for_source(source: &str, configured: Option<&str>) -> String {
     workspace::command_center::provider_label_for_source(source, configured)
 }
+pub use workspace::changes;
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     DecisionHomePage, HistorySelection, HomeEvidence, HomeReview, McpSearchScope,
@@ -167,6 +168,7 @@ pub struct UiModel {
     /// `Some(None)` means main-agent records only, `Some(Some(id))` one
     /// exact worker. Derived from loaded evidence (see coverage note).
     work_log_worker: BTreeMap<ExtensionId, Option<String>>,
+    work_log_anchor: BTreeMap<ExtensionId, WorkLogEntryId>,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -245,6 +247,7 @@ impl UiModel {
             activity_requests_only: false,
             work_log_filter: BTreeMap::new(),
             work_log_worker: BTreeMap::new(),
+            work_log_anchor: BTreeMap::new(),
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -362,13 +365,14 @@ impl UiModel {
             .unwrap_or(WorkLogFilter::All);
         let worker_scope = self.work_log_worker.get(id);
         let work_log_active = kind_filter != WorkLogFilter::All || worker_scope.is_some();
+        let Some(table) = self.evidence.get_mut(id) else {
+            return;
+        };
+        table.work_log_filter = kind_filter;
         if !requests_only && matcher.is_none() && !work_log_active {
             self.evidence_projection.remove(id);
             return;
         }
-        let Some(table) = self.evidence.get(id) else {
-            return;
-        };
         let rows = table
             .rows
             .iter()
@@ -508,22 +512,75 @@ impl UiModel {
         self.update_scroll_limit();
     }
 
-    /// `f`: cycle All → Files → Commands → Checks → MCP → Errors.
+    fn store_work_log_anchor(&mut self) {
+        let Some(id) = self.selected_evidence_id() else {
+            return;
+        };
+        let Some(actual) = self.evidence_actual_row() else {
+            return;
+        };
+        let Some(entry_id) = self
+            .evidence
+            .get(&id)
+            .and_then(|table| table.work_log.get(actual))
+            .map(|entry| entry.id.clone())
+        else {
+            return;
+        };
+        self.work_log_anchor.insert(id, entry_id);
+    }
+
+    fn restore_work_log_anchor(&mut self, id: &ExtensionId) {
+        let anchor = self.work_log_anchor.get(id).cloned();
+        let visible_len = self.evidence_visible().map_or_else(
+            || self.evidence.get(id).map_or(0, |table| table.rows.len()),
+            <[usize]>::len,
+        );
+        let position = anchor.and_then(|anchor| {
+            let actual = self
+                .evidence
+                .get(id)?
+                .work_log
+                .iter()
+                .position(|entry| entry.id == anchor)?;
+            self.evidence_visible()?
+                .iter()
+                .position(|index| *index == actual)
+        });
+        self.scroll = position.unwrap_or_else(|| self.scroll.min(visible_len.saturating_sub(1)));
+        self.update_scroll_limit();
+    }
+
+    fn clear_work_log_filter(&mut self) -> Option<WorkLogFilter> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let current = self.work_log_filter.get(&id).copied().unwrap_or_default();
+        if current == WorkLogFilter::All {
+            return None;
+        }
+        self.work_log_filter.insert(id.clone(), WorkLogFilter::All);
+        self.refresh_evidence_projection(&id);
+        self.restore_work_log_anchor(&id);
+        Some(WorkLogFilter::All)
+    }
+
+    /// `f`: cycle All -> Changes -> Commands -> Failures -> Requests while
+    /// keeping the cursor on the selected entry identity.
     pub(crate) fn cycle_work_log_filter(&mut self) -> Option<WorkLogFilter> {
         if !self.work_log_available() {
             return None;
         }
         let id = self.selected_evidence_id()?;
-        let previous = self.evidence_actual_row();
-        let next = self
-            .work_log_filter
-            .get(&id)
-            .copied()
-            .unwrap_or_default()
-            .next();
+        let current = self.work_log_filter.get(&id).copied().unwrap_or_default();
+        if current == WorkLogFilter::All || !self.work_log_anchor.contains_key(&id) {
+            self.store_work_log_anchor();
+        }
+        let next = current.next();
         self.work_log_filter.insert(id.clone(), next);
         self.refresh_evidence_projection(&id);
-        self.reselect_after_projection_change(&id, previous);
+        self.restore_work_log_anchor(&id);
         Some(next)
     }
 
@@ -812,6 +869,9 @@ impl UiModel {
             if key == KeyCode::Esc && self.evidence_filter_key(key) {
                 return true;
             }
+            if key == KeyCode::Esc && self.clear_work_log_filter().is_some() {
+                return true;
+            }
             // Work-log controls never fire while the `/` draft owns text.
             if !self.evidence_filter_editing() {
                 match key {
@@ -930,7 +990,10 @@ impl UiModel {
         if self.help {
             return key == KeyCode::Char('q');
         }
-        match key {
+        let selected_work_log = self
+            .selected_evidence()
+            .is_some_and(EvidenceTable::is_work_log);
+        let quit = match key {
             KeyCode::Char('q') | KeyCode::Esc => true,
             KeyCode::Right | KeyCode::Tab => {
                 self.select_next();
@@ -957,7 +1020,21 @@ impl UiModel {
                 false
             }
             _ => false,
+        };
+        if !quit
+            && selected_work_log
+            && matches!(
+                key,
+                KeyCode::Down
+                    | KeyCode::Up
+                    | KeyCode::Char('j' | 'k')
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
+        {
+            self.store_work_log_anchor();
         }
+        quit
     }
 }
 
@@ -1486,21 +1563,10 @@ fn draw_at(
             Constraint::Length(2),
         ])
         .split(area);
-    let mut header = vec![Span::styled(
-        " Agenturm ",
-        label_style().add_modifier(Modifier::BOLD),
-    )];
-    header.push(Span::raw(format!(" · {} observations", model.observations)));
-    if turn_picker.is_some() {
-        header.push(Span::raw(" · Select a turn"));
-    } else if model.in_turn {
-        header.push(Span::raw(" · Esc back"));
-    } else if model.turn_available {
-        header.push(Span::raw(" · T Turns"));
-    }
+    let mut header: Vec<Span<'_>> = Vec::new();
     if model.truncated {
         header.push(Span::styled(
-            " · older history available",
+            " Older history available",
             theme::foreground(theme::palette().primary),
         ));
     }
@@ -1597,6 +1663,8 @@ fn render_turn_picker(
         // readable label and leave exact metadata to the turn view.
         let owner = if title == " Worker turns " {
             format!("{owner} · turn {}", visible_text(&turn.turn_id))
+        } else if turn.worker_id.is_some() && !owner.to_lowercase().contains("worker") {
+            format!("{owner} · worker")
         } else {
             owner
         };
@@ -1659,6 +1727,16 @@ fn draw_view_bar(
 }
 
 pub(crate) fn render_selected_pane(frame: &mut Frame, model: &UiModel, area: Rect) {
+    render_selected_pane_in(frame, model, area, true);
+}
+
+/// Render the selected pane body without repeating a section title already
+/// shown by the inspector tab strip.
+pub(crate) fn render_selected_pane_untitled(frame: &mut Frame, model: &UiModel, area: Rect) {
+    render_selected_pane_in(frame, model, area, false);
+}
+
+fn render_selected_pane_in(frame: &mut Frame, model: &UiModel, area: Rect, show_title: bool) {
     let Some(pane) = model.panes.get(model.selected) else {
         frame.render_widget(
             Paragraph::new("No section content is available for this session.")
@@ -1668,7 +1746,15 @@ pub(crate) fn render_selected_pane(frame: &mut Frame, model: &UiModel, area: Rec
         );
         return;
     };
-    let block = panel(pane.title.as_str());
+    let block = if show_title {
+        panel(pane.title.as_str())
+    } else {
+        ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::TOP)
+            .padding(ratatui::widgets::Padding::new(1, 1, 0, 1))
+            .border_style(theme::foreground(theme::palette().border_subtle))
+            .style(surface(theme::palette().surface))
+    };
     let inner = block.inner(area);
     let width = inner.width.max(1);
     let uncached;
@@ -2056,7 +2142,6 @@ mod tests {
             if width < MIN_WIDTH || height < MIN_HEIGHT {
                 assert!(text.contains("Terminal too small"));
             } else {
-                assert!(text.contains("Agenturm"));
                 assert!(text.contains("Activity"));
             }
         }
@@ -2182,6 +2267,40 @@ mod tests {
     }
 
     #[test]
+    fn turn_chooser_marks_worker_turns_without_exposing_worker_ids() {
+        let turn = RecordedTurn {
+            harness_id: "harness.pi.84696a53dd5da30d7b963bfa8731a852".into(),
+            session_id: "7bbdcf41-b1a6-47c0-ad1e-c12cb81ea903".into(),
+            turn_id: "a44d1f21-17ec-46ad-9dce-2949e884417a".into(),
+            worker_id: Some("worker-opaque-identifier".into()),
+            snapshot_id: 9.into(),
+            observed_at_unix_ns: 1_700_000_000_000_000_000,
+            lifecycle: Some(("completed".into(), None)),
+        };
+        let labels = workspace::command_center::CatalogLabels::default();
+        let mut state = ListState::default().with_selected(Some(0));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_turn_picker(
+                    frame,
+                    std::slice::from_ref(&turn),
+                    &mut state,
+                    Some(&labels),
+                    frame.area(),
+                    "Turns on this page",
+                )
+            })
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert!(text.contains("worker"), "{text}");
+        for key in [&turn.harness_id, &turn.session_id, &turn.turn_id] {
+            assert!(!text.contains(key), "leaked {key}: {text}");
+        }
+        assert!(!text.contains("worker-opaque-identifier"), "{text}");
+    }
+
+    #[test]
     fn selected_session_trace_tables_keep_linked_operation_targets() {
         let mut snapshot = snapshot_with_panes();
         let id = ExtensionId::parse("session-traces").unwrap();
@@ -2234,9 +2353,36 @@ mod tests {
         assert_eq!(model.toggle_references(), Some(true));
         assert!(model.selected_evidence().unwrap().show_references);
         assert_eq!(model.toggle_references(), Some(false));
+        model.set_viewport(80, 24);
         assert!(model.evidence_key(KeyCode::Enter));
+        let row = model.evidence_actual_row();
+        assert!(model.evidence_inspection.is_some());
+        assert!(model.evidence_key(KeyCode::PageDown));
+        let offset = model
+            .evidence_inspection
+            .as_ref()
+            .map(evidence_view::Inspection::offset);
+        assert_eq!(
+            model
+                .evidence_inspection
+                .as_ref()
+                .map(evidence_view::Inspection::offset),
+            offset
+        );
         assert!(model.evidence_key(KeyCode::Char('#')));
         assert!(model.selected_evidence().unwrap().show_references);
+        assert!(model.evidence_inspection.is_some());
+        assert_eq!(model.evidence_actual_row(), row);
+        assert_eq!(
+            model
+                .evidence_inspection
+                .as_ref()
+                .map(evidence_view::Inspection::offset),
+            offset
+        );
+        assert!(model.evidence_key(KeyCode::Esc));
+        assert!(model.evidence_inspection.is_none());
+        assert_eq!(model.evidence_actual_row(), row);
         assert_eq!(model.toggle_references(), Some(false));
     }
 }

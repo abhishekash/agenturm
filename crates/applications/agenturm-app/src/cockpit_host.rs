@@ -156,8 +156,21 @@ fn current_host_rows() -> Vec<MetricRow> {
             format!("{} MiB", ki_b / 1024),
         ));
     }
+    if let Some((free, total)) = capture::disk_usage() {
+        rows.push(row(
+            "Host disk",
+            format!("{} free / {} total", gib(free), gib(total)),
+        ));
+    }
     rows.extend(process::current_process_rows());
     rows
+}
+
+#[cfg(target_os = "linux")]
+fn gib(bytes: u64) -> String {
+    let whole = bytes / (1024 * 1024 * 1024);
+    let tenths = (bytes % (1024 * 1024 * 1024)) * 10 / (1024 * 1024 * 1024);
+    format!("{whole}.{tenths} GiB")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -213,6 +226,19 @@ fn host_metric_rows(sample: &agenturm_kernel::HostSample) -> Vec<MetricRow> {
                 counter(cpu.system_ticks),
                 counter(cpu.idle_ticks),
                 counter(cpu.nice_ticks)
+            ),
+        ));
+    }
+    if let (Some(free), Some(total)) = (sample.disk_free_bytes, sample.disk_total_bytes)
+        && total > 0
+        && free <= total
+    {
+        rows.push(row(
+            "Host disk",
+            format!(
+                "{} MiB free / {} MiB total",
+                free / (1024 * 1024),
+                total / (1024 * 1024)
             ),
         ));
     }
@@ -282,6 +308,8 @@ mod inventory_tests {
                 load_15m_milli: None,
                 memory_total_bytes: None,
                 memory_available_bytes: None,
+                disk_free_bytes: None,
+                disk_total_bytes: None,
                 processes: Vec::new(),
                 processes_partial: false,
             }),
@@ -351,6 +379,8 @@ mod inventory_tests {
             load_15m_milli: Some(0),
             memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
             memory_available_bytes: None,
+            disk_free_bytes: Some(100 * 1024 * 1024 * 1024),
+            disk_total_bytes: Some(200 * 1024 * 1024 * 1024),
             processes: Vec::new(),
             processes_partial: true,
         };
@@ -366,6 +396,10 @@ mod inventory_tests {
         );
         assert_eq!(value("Host memory total"), Some("8192 MiB"));
         assert_eq!(value("Host memory available"), None);
+        assert_eq!(
+            value("Host disk"),
+            Some("102400 MiB free / 204800 MiB total")
+        );
         assert_eq!(
             value("Host CPU (user · system · idle · nice ticks)"),
             Some("12 · 3 · 40 · unknown")

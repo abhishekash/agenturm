@@ -590,7 +590,7 @@ def story_same_title_three_sources(root, binaries, fixture, entry):
             narrowed = wait("/  Pi", "1 shown", "Checkout review")
             require("Claude Code" not in narrowed, f"Pi search did not narrow at {size}:\n{narrowed}")
             key("N")
-            failures = wait("Recorded failures", "Checkout review · Pi", "Check failed")
+            failures = wait("Recorded failures", "Checkout review · Pi", "Tool failed")
             assert_human_time(failures, "same-title recorded failures")
             assert_no_private_ids(failures, entry, (ALPHA, BETA, GAMMA, SHARED_SESSION))
             key("#")
@@ -598,7 +598,7 @@ def story_same_title_three_sources(root, binaries, fixture, entry):
             require(f"Source  {ALPHA}" in references, "receipt lacks exact source reference")
             assert_reference(references, "Session", SHARED_SESSION)
             key("\x1b")
-            wait("Recorded failures", "Check failed")
+            wait("Recorded failures", "Tool failed")
             key("\x1b")
             restored = wait("/  Pi", "1 shown", "Checkout review")
             require(
@@ -619,15 +619,15 @@ def story_same_title_three_sources(root, binaries, fixture, entry):
             key("7")
             wait("Findings", "test · failed")
             key("\r")
-            wait("1 occurrence", "test · failed")
+            wait("Occurrences", "test · failed")
             key("\r")
             detail = wait(
                 "Exact retained occurrence",
                 "Task  Checkout review",
                 "Runtime  Pi",
-                "Signal  Check · test · failed",
-                "Source route  Recorded metadata only",
-                "Next action",
+                "Impact  test · failed",
+                "Recorded as  Check",
+                "Evidence  Recorded metadata only",
             )
             assert_human_time(detail, "same-title exact occurrence")
             assert_no_private_ids(detail, entry, (ALPHA, BETA, GAMMA, SHARED_SESSION))
@@ -866,22 +866,23 @@ def story_many_newer_non_failures(root, binaries, fixture, entry):
         ):
             agents = wait("Checkout review")
             key("N")
-            failures = wait("Recorded failures", "Checkout review · Pi", "Check failed")
+            failures = wait("Recorded failures", "Checkout review · Pi", "Tool failed")
             assert_human_time(failures, "older failure list")
             assert_no_private_ids(failures, entry, (ALPHA, session))
             key("\x1b")
             wait("Checkout review")
             key("7")
-            findings = wait("end of scope", "test · failed", absent=("No findings", "] Older page"))
+            findings = wait("Findings", "test · failed", absent=("No findings", "] Older page"))
             assert_no_private_ids(findings, entry, (ALPHA, session))
             key("\r")
-            wait("1 occurrence", "test · failed")
+            wait("Occurrences", "test · failed")
             key("\r")
             detail = wait(
                 "Exact retained occurrence",
                 "Task  Checkout review",
                 "Runtime  Pi",
-                "Next action",
+                "Impact  test · failed",
+                "Evidence  Recorded metadata only",
             )
             assert_human_time(detail, "older failure exact occurrence")
             assert_no_private_ids(detail, entry, (ALPHA, session))
@@ -1306,7 +1307,7 @@ def story_metadata_only(root, binaries, fixture, entry):
             agents = wait("Checkout review")
             assert_no_private_ids(agents, entry, (ALPHA, METADATA_SESSION))
             key("N")
-            failures = wait("Recorded failures", "Checkout review · Pi", "Check failed")
+            failures = wait("Recorded failures", "Checkout review · Pi", "Tool failed")
             assert_human_time(failures, "metadata-only recorded failure")
             assert_no_private_ids(failures, entry, (ALPHA, METADATA_SESSION))
             key("\x1b")
@@ -1314,20 +1315,15 @@ def story_metadata_only(root, binaries, fixture, entry):
             key("7")
             wait("Findings", "test · failed")
             key("\r")
-            wait("1 occurrence", "test · failed")
+            wait("Occurrences", "test · failed")
             key("\r")
             detail = wait(
                 "Exact retained occurrence",
                 "Task  Checkout review",
                 "Runtime  Pi",
-                "Signal  Check · test · failed",
-                "Source route  Recorded metadata only",
-                "Next action",
-            )
-            flat = " ".join(detail.split())
-            require(
-                "Check the owning agent" in flat,
-                f"metadata-only safe next action missing:\n{detail}",
+                "Impact  test · failed",
+                "Recorded as  Check",
+                "Evidence  Recorded metadata only",
             )
             assert_human_time(detail, "metadata-only exact occurrence")
             assert_no_private_ids(detail, entry, (ALPHA, METADATA_SESSION))
@@ -1443,7 +1439,7 @@ def story_delayed_collector(root, binaries, fixture, entry):
             agents = wait("Checkout review", "Attention")
             assert_no_private_ids(agents, entry, (ALPHA, DELAYED_SESSION))
             key("N")
-            failures = wait("Recorded failures", "Checkout review · Pi", "Check failed")
+            failures = wait("Recorded failures", "Checkout review · Pi", "Tool failed")
             assert_human_time(failures, "delayed collected failure")
             require("Lifecycle failed" in failures, f"collected provider failure missing:\n{failures}")
             assert_no_private_ids(failures, entry, (ALPHA, DELAYED_SESSION))
@@ -1543,7 +1539,7 @@ def story_late_read_a_to_b(root, binaries, fixture, entry):
             key("/Pi\r")
             narrowed = wait("/  Pi", "1 shown", "Checkout review")
             key("N")
-            failures = wait("Recorded failures", "Checkout review · Pi", "Check failed")
+            failures = wait("Recorded failures", "Checkout review · Pi", "Tool failed")
             assert_human_time(failures, "late-read A failure")
             assert_no_private_ids(failures, entry, (ALPHA, BETA, LATE_A_SESSION, LATE_B_SESSION))
             key("\x1b")

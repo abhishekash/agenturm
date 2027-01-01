@@ -9,7 +9,7 @@ use agenturm_kernel::workflow_alerts::{
 const SPEC: EvidenceSpec = EvidenceSpec {
     title: "Workflow incidents",
     inspector: "Selected incident",
-    columns: &[("Incident", 3), ("Owner", 5), ("Delivery", 3)],
+    columns: &[("Incident", 5), ("Owner", 5), ("Delivery", 3)],
     empty: "No incidents established by this history page.",
 };
 
@@ -199,6 +199,11 @@ impl Alerts {
                     .delivery(alert)
                     .map_or("Unrecorded", |delivery| delivery_label(delivery.state));
                 let label = kind(&alert.kind);
+                let row_label = format!(
+                    "{} · {}",
+                    short_kind(&alert.kind),
+                    crate::workspace::age(alert.evidence.observed_at_unix_ns)
+                );
                 let owner = labels.request_context(&WorkAnchor {
                     source: alert.scope.source_id.as_str().to_owned(),
                     session: alert.scope.session_id.clone(),
@@ -221,7 +226,7 @@ impl Alerts {
                             WorkflowAlertCoverage::ReportedLowerBound => "Reported lower bound",
                         },
                     ),
-                    value("Recorded approval state", approval_state(&alert.kind)),
+                    value("Recorded incident state", incident_state(&alert.kind)),
                     value("Delivery", delivery),
                 ];
                 if let Some(delivery) = self.delivery(alert) {
@@ -260,7 +265,7 @@ impl Alerts {
                     );
                 }
                 EvidenceRow {
-                    cells: vec![label.into(), owner, delivery.into()],
+                    cells: vec![row_label, owner, delivery.into()],
                     details,
                 }
             })
@@ -304,38 +309,50 @@ impl Alerts {
             .selected
             .and_then(|selected| visible.iter().position(|index| *index == selected))
             .unwrap_or_default();
-        let keys = if let Some(detail) = &mut self.detail {
+        let keys: String = if let Some(detail) = &mut self.detail {
             let page = usize::from(body.height.saturating_sub(2)).max(1);
             let limit = table.inspection_limit(index, body.width, page);
             self.scroll_bounds = (page, limit);
             detail.clamp(limit);
             table.draw_expanded(frame, body, index, detail);
             if self.technical_details {
-                "↑↓ scroll · PgUp/PgDn · Esc incident detail"
+                "↑↓ scroll · PgUp/PgDn · Esc incident detail".into()
             } else {
-                "↑↓ scroll · PgUp/PgDn · d Details · Esc incidents"
+                "↑↓ scroll · PgUp/PgDn · d Details · Esc incidents".into()
             }
         } else {
             table.draw(frame, body, index);
-            if self.retry().is_some() {
-                if self.include_older_completions {
-                    "Enter inspect · T retry delivery · R refresh\nh hide older · Tab requests · S settings · Esc back"
-                } else {
-                    "Enter inspect · T retry delivery · R refresh\nh older · Tab requests · S settings · Esc back"
-                }
-            } else {
-                if self.include_older_completions {
-                    "Enter inspect · R refresh\nh hide older · Tab requests · S settings · Esc back"
-                } else {
-                    "Enter inspect · R refresh · h older completions\nTab requests · S settings · Esc back"
-                }
+            let cutoff = current_time_unix_ns()
+                .saturating_sub(RECENT_COMPLETION_DAYS.saturating_mul(NANOS_PER_DAY));
+            let has_older = self.inbox.page.alerts.iter().any(|alert| {
+                alert.kind == WorkflowAlertKind::Completion
+                    && alert.evidence.observed_at_unix_ns < cutoff
+            });
+            let mut line_one = Vec::new();
+            if !visible.is_empty() {
+                line_one.push("Enter inspect");
             }
+            if self.retry().is_some() {
+                line_one.push("T retry delivery");
+            }
+            line_one.push("R refresh");
+            if has_older {
+                line_one.push(if self.include_older_completions {
+                    "h hide older"
+                } else {
+                    "h older"
+                });
+            }
+            format!(
+                "{}\nTab requests · S settings · Esc back",
+                line_one.join(" · ")
+            )
         };
-        draw_footer(frame, foot, keys, pending, status);
+        draw_footer(frame, foot, &keys, pending, status);
     }
 }
 
-fn approval_state(value: &WorkflowAlertKind) -> &'static str {
+fn incident_state(value: &WorkflowAlertKind) -> &'static str {
     match value {
         WorkflowAlertKind::Failure => "Recorded failure · response stays in the native terminal",
         WorkflowAlertKind::Interruption => {
@@ -356,6 +373,17 @@ fn current_time_unix_ns() -> u64 {
         .ok()
         .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
         .unwrap_or(0)
+}
+
+fn short_kind(value: &WorkflowAlertKind) -> &'static str {
+    match value {
+        WorkflowAlertKind::Failure => "Failed",
+        WorkflowAlertKind::Interruption => "Interrupted",
+        WorkflowAlertKind::Completion => "Completed",
+        WorkflowAlertKind::Tokens => "Tokens",
+        WorkflowAlertKind::UsdCost => "USD cost",
+        WorkflowAlertKind::Elapsed => "Elapsed",
+    }
 }
 
 fn kind(value: &WorkflowAlertKind) -> &'static str {
@@ -476,8 +504,8 @@ mod tests {
             assert!(!text.contains(&chosen.evidence.event_id));
             assert!(text.contains("T retry delivery"));
             assert!(
-                text.contains("h older"),
-                "default retry footer clipped at {width} columns: {text}"
+                !text.contains("h older"),
+                "no older-completion action is offered when none exist: {text}"
             );
             assert!(
                 text.contains("R refresh"),
@@ -497,7 +525,7 @@ mod tests {
             assert!(text.contains("Source reported"));
             assert!(!text.contains("Observed Unix ns"));
             assert!(text.contains("Codex worker"));
-            assert!(text.contains("Recorded approval state"));
+            assert!(text.contains("Recorded incident state"));
             assert!(text.contains("d Details"));
             for identity in [
                 chosen.scope.source_id.as_str(),
@@ -776,8 +804,16 @@ mod tests {
                 .unwrap();
             let text = terminal.backend().to_string();
             assert!(
-                text.contains("h older completions"),
+                text.contains("h older"),
                 "default footer clipped at {width} columns: {text}"
+            );
+            assert!(
+                !text.contains("Enter inspect"),
+                "empty incident list must not advertise inspection: {text}"
+            );
+            assert!(
+                !text.contains("T retry delivery"),
+                "no retry action without retryable delivery: {text}"
             );
             assert!(
                 text.contains("R refresh"),
@@ -801,6 +837,31 @@ mod tests {
                 "revealed footer clipped at {width} columns: {text}"
             );
             without_retry.key(KeyCode::Char('h'));
+        }
+    }
+
+    #[test]
+    fn workflow_incidents_keep_full_age_visible_in_rows_at_narrow_widths() {
+        let observed = current_time_unix_ns().saturating_sub(2 * 60_000_000_000);
+        let expected_age = crate::workspace::age(observed);
+        let alert = fixture_alert("recent-completion", WorkflowAlertKind::Completion, observed);
+        let mut browser = Alerts::new(fixture_inbox(vec![alert]));
+        for (width, height) in [(60, 18), (80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
+            let text = terminal.backend().to_string();
+            let row = text
+                .lines()
+                .find(|line| line.contains("Completed"))
+                .unwrap_or_else(|| panic!("completion row missing at {width}: {text}"));
+            assert!(
+                row.contains(&expected_age),
+                "age '{expected_age}' clipped at {width} in row: {row}"
+            );
+            assert!(
+                row.contains(&format!("Completed · {expected_age}")),
+                "row should keep short kind and full age at {width}: {row}"
+            );
         }
     }
 }

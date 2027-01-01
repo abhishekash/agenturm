@@ -24,30 +24,35 @@ pub(super) enum Tab {
     #[default]
     Overview,
     Prompts,
-    Details,
+    Changes,
     Activity,
+    Usage,
+    Details,
     Mcp,
     Tools,
     Permissions,
 }
 
 impl Tab {
-    const ORDER: [Tab; 7] = [
+    /// Everyday primary sections. Specialist sections (Details, MCP, Tools,
+    /// Permissions, metrics, review) remain reachable through Inspect and
+    /// direct keys without taking space in the primary strip.
+    pub(super) const ORDER: [Tab; 5] = [
         Tab::Overview,
         Tab::Prompts,
-        Tab::Details,
+        Tab::Changes,
         Tab::Activity,
-        Tab::Mcp,
-        Tab::Tools,
-        Tab::Permissions,
+        Tab::Usage,
     ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Prompts => "Prompts",
+            Self::Changes => "Changes",
+            Self::Activity => "Activity",
+            Self::Usage => "Usage",
             Self::Details => "Details",
-            Self::Activity => "Work log",
             Self::Mcp => "MCP",
             Self::Tools => "Tools",
             Self::Permissions => "Permissions",
@@ -58,7 +63,9 @@ impl Tab {
         match view {
             SessionView::Overview => Some(Self::Overview),
             SessionView::Details => Some(Self::Details),
+            SessionView::Changes => Some(Self::Changes),
             SessionView::Activity => Some(Self::Activity),
+            SessionView::Usage => Some(Self::Usage),
             SessionView::Mcp => Some(Self::Mcp),
             SessionView::Tools => Some(Self::Tools),
             SessionView::Permissions => Some(Self::Permissions),
@@ -69,12 +76,14 @@ impl Tab {
     pub(super) fn view(self) -> Option<SessionView> {
         match self {
             Self::Overview => Some(SessionView::Overview),
-            Self::Details => Some(SessionView::Details),
+            Self::Prompts => None,
+            Self::Changes => Some(SessionView::Changes),
             Self::Activity => Some(SessionView::Activity),
+            Self::Usage => Some(SessionView::Usage),
+            Self::Details => Some(SessionView::Details),
             Self::Mcp => Some(SessionView::Mcp),
             Self::Tools => Some(SessionView::Tools),
             Self::Permissions => Some(SessionView::Permissions),
-            Self::Prompts => None,
         }
     }
 
@@ -90,7 +99,8 @@ impl Tab {
         let index = Self::ORDER
             .iter()
             .position(|tab| *tab == self)
-            .unwrap_or_default() as isize;
+            .map(|index| index as isize)
+            .unwrap_or(if direction > 0 { -1 } else { 0 });
         let next = (index + direction).rem_euclid(Self::ORDER.len() as isize);
         Self::ORDER[next as usize]
     }
@@ -100,6 +110,8 @@ pub(super) struct Presentation<'a> {
     pub labels: &'a command_center::CatalogLabels,
     pub pending: bool,
     pub message: Option<&'a str>,
+    pub archive: bool,
+    pub collision: bool,
 }
 
 pub(super) fn draw(
@@ -114,6 +126,8 @@ pub(super) fn draw(
         labels,
         pending,
         message,
+        archive,
+        collision,
     } = presentation;
     let HistorySelection::Session(session, mode) = &view.selection else {
         return;
@@ -136,7 +150,7 @@ pub(super) fn draw(
     ])
     .areas(area);
 
-    draw_header(frame, head, session, labels);
+    draw_header(frame, head, session, labels, archive, collision);
     draw_tabs(frame, tabs, tab, Some(pointer));
 
     let ui = &page.ui;
@@ -163,10 +177,19 @@ pub(super) fn draw(
             table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
         if table.is_work_log() && ui.evidence_inspection.is_none() {
-            Some(
-                "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · Esc back"
-                    .to_owned(),
-            )
+            let has_command = page
+                .operation_details
+                .iter()
+                .any(|entry| entry.kind == crate::OperationDetailKind::Command);
+            let refs = if ui.selected_evidence_has_references() {
+                " · # refs"
+            } else {
+                ""
+            };
+            let command = if has_command { " · C command" } else { "" };
+            Some(format!(
+                "↑↓ select · Enter detail · / filter · f kind{command}{refs} · W worker · Esc back"
+            ))
         } else if ui.evidence_inspection.is_some() {
             let refs = if ui.selected_evidence_has_references() {
                 " · # refs"
@@ -185,7 +208,7 @@ pub(super) fn draw(
             ))
         }
     } else {
-        crate::render_selected_pane(frame, ui, body);
+        crate::render_selected_pane_untitled(frame, ui, body);
         match tab {
             Tab::Details if page.session_references.is_some() => Some(
                 if page.showing_session_references {
@@ -244,6 +267,8 @@ pub(super) fn draw_prompts(
         labels,
         pending,
         message,
+        archive,
+        collision,
     } = presentation;
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
@@ -261,7 +286,7 @@ pub(super) fn draw_prompts(
         Constraint::Length(3),
     ])
     .areas(area);
-    draw_header(frame, head, session, labels);
+    draw_header(frame, head, session, labels, archive, collision);
     navigator.set_layout(area.width);
     let browsing = navigator.section_navigation_available();
     draw_tabs(frame, tabs, Tab::Prompts, browsing.then_some(pointer));
@@ -269,14 +294,8 @@ pub(super) fn draw_prompts(
     let mut lines = Vec::new();
     if let Some(error) = message {
         lines.push(Line::styled(visible_text(error), label_style()));
-    } else if pending
-        && matches!(
-            navigator.status(),
-            super::prompt::PromptStatus::Loading { .. }
-        )
-    {
-        lines.push(Line::styled("Loading this prompt page…", label_style()));
     }
+    let _ = pending;
     let hints = navigator.hints_for(area.width);
     let keys = if browsing {
         format!("Tab sections · {hints}")
@@ -292,31 +311,43 @@ fn draw_header(
     head: Rect,
     session: &RecordedSession,
     labels: &command_center::CatalogLabels,
+    archive: bool,
+    collision: bool,
 ) {
-    let name = visible_text(&labels.session_name(session));
-    let project = project_label(session);
-    let provider = visible_text(session.provider_label());
-    let state = visible_text(session.state.as_deref().unwrap_or("unknown"));
-    let updated = age(session.updated_at_unix_ns);
-    let mut context = format!(" Recorded state: {state} · {updated}");
-    if session.worker_id.is_some() {
-        context.push_str(" · Worker");
-    }
-    if !name.split(" · ").any(|part| part == provider) {
-        context.push_str(&format!(" · {provider}"));
-    }
-    if session.project_origin.is_some() {
-        context.push_str(&format!(" · {}", visible_text(&project)));
-    }
+    let name = labels.session_name(session);
+    let project = session
+        .project_origin
+        .is_some()
+        .then(|| project_label(session));
+    let provider = session.provider_label();
+    let age_text = age(session.updated_at_unix_ns);
+    let updated = (session.updated_at_unix_ns != 0)
+        .then(|| crate::time_format::clock(session.updated_at_unix_ns))
+        .map(|clock| clock.get(..5).unwrap_or(clock.as_str()).to_owned());
+    let header = crate::components::RecordHeader {
+        title: &name,
+        project: project.as_deref(),
+        state: session.state.as_deref(),
+        age: (age_text != "—").then_some(age_text.as_str()),
+        runtime: Some(provider),
+        collision,
+        worker: session.worker_id.is_some(),
+        updated: updated.as_deref(),
+        archive,
+    };
+    let lines = crate::components::record_header_lines(&header, head.width)
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                line.style(theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD))
+            } else {
+                line.style(label_style())
+            }
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(
-                format!(" Session · {name}"),
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Line::styled(context, label_style()),
-        ])
-        .block(
+        Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::BOTTOM)
                 .border_style(theme::foreground(theme::palette().border_subtle)),
@@ -336,7 +367,7 @@ pub(super) fn draw_tabs(
     let mut line = Vec::new();
     for (tab, compact) in Tab::ORDER
         .into_iter()
-        .zip(["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"])
+        .zip(["Over", "Prompts", "Changes", "Act", "Usage"])
     {
         let label = if full { tab.label() } else { compact };
         let span = crate::components::tab(label, tab == current);
@@ -419,7 +450,7 @@ mod tests {
                 .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
                 .map(|cell| cell.symbol())
                 .collect();
-            let expected = ["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"]
+            let expected = ["Over", "Prompts", "Changes", "Act", "Usage"]
                 [Tab::ORDER.iter().position(|t| *t == tab).unwrap()];
             assert_eq!(label.trim_start_matches('>'), expected);
         }
@@ -433,16 +464,53 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
 
         terminal
-            .draw(|frame| draw_header(frame, frame.area(), &session, &labels))
+            .draw(|frame| draw_header(frame, frame.area(), &session, &labels, false, false))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let context: String = buffer.content()[60..120]
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(context.starts_with(" Recorded state: waiting · "));
-        assert!(context.contains("Codex"));
-        assert!(context.contains("agenturm"));
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("waiting"), "{text}");
+        assert!(text.contains("Codex"), "{text}");
+        assert!(text.contains("agenturm"), "{text}");
+        assert!(!text.contains("Recorded state:"), "{text}");
+        assert!(!text.contains("worker-123"), "{text}");
+    }
+
+    #[test]
+    fn colliding_untitled_same_project_runs_are_distinct_at_sixty_columns() {
+        let mut first = session();
+        first.task_title = None;
+        first.native_context = None;
+        first.state = Some("working".into());
+        first.worker_id = None;
+        first.updated_at_unix_ns = 1_800_000_000_000_000_000;
+        let mut second = first.clone();
+        second.harness_id = "harness.pi".into();
+        second.state = Some("completed".into());
+        second.updated_at_unix_ns = 1_800_000_060_000_000_000;
+        let mut labels = command_center::CatalogLabels::default();
+        labels.update(&[first.clone(), second.clone()]);
+        let render = |session: &RecordedSession| {
+            let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+            terminal
+                .draw(|frame| draw_header(frame, frame.area(), session, &labels, false, true))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let left = render(&first);
+        let right = render(&second);
+        assert_ne!(left, right);
+        assert!(
+            left.contains("payments") || left.contains("agenturm"),
+            "{left}"
+        );
+        assert!(!left.contains("opaque-session-id"), "{left}");
+        assert!(!right.contains("opaque-session-id"), "{right}");
     }
 }

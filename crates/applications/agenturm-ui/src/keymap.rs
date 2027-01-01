@@ -153,6 +153,7 @@ pub(crate) mod id {
     pub(crate) const FAMILY: &str = "session.family";
     pub(crate) const OVERVIEW: &str = "session.overview";
     pub(crate) const SESSION_ACTIVITY: &str = "session.activity";
+    pub(crate) const SESSION_CHANGES: &str = "session.changes";
     pub(crate) const SESSION_PERMISSIONS: &str = "session.permissions";
     pub(crate) const SESSION_USAGE: &str = "session.usage";
     pub(crate) const SESSION_METRICS: &str = "session.metrics";
@@ -1019,6 +1020,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         &[Context::CommandCenter, Context::History],
     ),
     action(
+        id::SESSION_CHANGES,
+        "c",
+        "Session changes",
+        "Open proven recorded file change evidence for the exact selected session",
+        Group::Review,
+        &[Context::History],
+    ),
+    action(
         id::SESSION_PERMISSIONS,
         "M",
         "Session permissions",
@@ -1062,7 +1071,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::INSPECTOR_SECTIONS,
         "Tab / Shift+Tab · ←/→",
         "Switch session section",
-        "Switch between Overview, Prompts, Details, Work log, MCP, Tools and Permissions",
+        "Switch between Overview, Prompts, Changes, Activity and Usage; specialists open from Inspect",
         Group::Review,
         &[Context::History],
     ),

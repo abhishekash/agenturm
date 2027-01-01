@@ -238,7 +238,10 @@ impl Palette {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| words.iter().all(|word| entry.matches_word(word)))
+            .filter(|(_, entry)| {
+                (words.is_empty() || entry.enabled)
+                    && words.iter().all(|word| entry.matches_word(word))
+            })
             .map(|(index, _)| index)
             .collect();
         self.selection = previous_key
@@ -304,24 +307,16 @@ impl Palette {
             "type to search…",
             !redacted,
         );
-        let session_count = self
-            .entries
-            .iter()
-            .filter(|entry| entry.key != "session|all")
-            .count();
-        let count_text = match self.kind {
-            Some(Kind::Sessions) => format!(
-                " {} session{} · {} visible",
-                session_count,
-                if session_count == 1 { "" } else { "s" },
-                self.visible.len()
-            ),
-            _ => format!(
-                " {} action{} · {} visible",
-                self.entries.len(),
-                if self.entries.len() == 1 { "" } else { "s" },
-                self.visible.len()
-            ),
+        // Filter arithmetic is noise before a query is typed; once filtering,
+        // only the number of current matches helps judge the result.
+        let count_text = if self.query.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {} match{}",
+                self.visible.len(),
+                if self.visible.len() == 1 { "" } else { "es" }
+            )
         };
         frame.render_widget(Paragraph::new(count_text).style(theme::muted()), count);
 
@@ -343,6 +338,7 @@ impl Palette {
             };
             let group = format!("  ·  {}", crate::visible_text(&entry.group));
             let show_group = show_detail
+                && self.kind != Some(Kind::Sessions)
                 && !entry.group.is_empty()
                 && UnicodeWidthStr::width(crate::visible_text(&label).as_str())
                     + UnicodeWidthStr::width(group.as_str())
@@ -591,8 +587,13 @@ mod tests {
             palette.open_sessions(entries);
             let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
             terminal.draw(|frame| palette.draw(frame)).unwrap();
-            assert!(text(&terminal).contains("1 session ·"));
-            assert!(!text(&terminal).contains("0 sessions"));
+            let rendered = text(&terminal);
+            assert!(!rendered.contains("visible"), "{rendered}");
+            assert!(!rendered.contains("SESSIONS"), "{rendered}");
+            palette.key(key(KeyCode::Char('x')));
+            palette.key(key(KeyCode::Char('a')));
+            terminal.draw(|frame| palette.draw(frame)).unwrap();
+            assert!(text(&terminal).contains("1 match"), "{}", text(&terminal));
         }
     }
 

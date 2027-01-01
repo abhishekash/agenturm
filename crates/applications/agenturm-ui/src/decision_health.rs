@@ -22,6 +22,7 @@ use crate::{components, heading_style, theme};
 
 pub const MAX_DISPLAYED_COLLECTOR_ISSUES: usize = 12;
 pub const MAX_DISPLAYED_AGENT_FAILURES: usize = 8;
+const RUN_FALLBACK: &str = "Recorded run";
 
 /// Closed collector-condition vocabulary adapted from ER-10 diagnostics.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -203,13 +204,45 @@ impl AgentFailureItem {
         project: Option<String>,
         runtime: impl Into<String>,
     ) -> Self {
+        let runtime = runtime.into();
+        let task = usable_failure_task(&task.into())
+            .unwrap_or_else(|| derived_failure_task(project.as_deref(), &runtime));
         Self {
-            task: task.into(),
+            task,
             project,
-            runtime: runtime.into(),
+            runtime,
             kind: AgentFailureKind::Failed,
         }
     }
+}
+
+fn usable_failure_task(task: &str) -> Option<String> {
+    let trimmed = task.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\'])
+        || trimmed.chars().any(char::is_control)
+        || trimmed.eq_ignore_ascii_case("Untitled task")
+        || trimmed.eq_ignore_ascii_case("Unnamed task")
+    {
+        return None;
+    }
+    Some(trimmed.chars().take(80).collect())
+}
+
+/// Project/runtime-derived fallback so anonymous runs stay distinguishable
+/// without an "Untitled task" counter.
+fn derived_failure_task(project: Option<&str>, runtime: &str) -> String {
+    let project = project.map(str::trim).filter(|value| {
+        !value.is_empty() && !value.contains(['/', '\\']) && !value.chars().any(char::is_control)
+    });
+    if let Some(project) = project {
+        return format!("{project} run");
+    }
+    let runtime = runtime.trim();
+    if !runtime.is_empty() && !runtime.eq_ignore_ascii_case("Unknown runtime") {
+        return format!("{runtime} run");
+    }
+    RUN_FALLBACK.to_owned()
 }
 
 /// Explicit bounded-saved-history freshness. No wall-clock inference and no
@@ -497,8 +530,10 @@ impl ModelOrigin {
             || trimmed.contains('/')
             || trimmed.contains('\\')
             || trimmed.chars().any(char::is_control)
+            || trimmed.eq_ignore_ascii_case("Untitled task")
+            || trimmed.eq_ignore_ascii_case("Unnamed task")
         {
-            "Untitled task".to_owned()
+            RUN_FALLBACK.to_owned()
         } else {
             trimmed.chars().take(80).collect()
         };
@@ -512,7 +547,7 @@ impl ModelOrigin {
 
 impl Default for ModelOrigin {
     fn default() -> Self {
-        Self::new("Untitled task")
+        Self::new(RUN_FALLBACK)
     }
 }
 
@@ -1026,16 +1061,16 @@ mod tests {
     #[test]
     fn path_like_origin_and_bounds_are_not_exposed() {
         let origin = ModelOrigin::new("/home/operator/private/secret-repo");
-        assert_eq!(origin.task(), "Untitled task");
+        assert_eq!(origin.task(), "Recorded run");
         let mut state = DecisionHealthState::new(DecisionHealthModel::default());
         let event = state.open_detail(origin);
         assert_eq!(event, DecisionHealthEvent::OpenDetail);
         let rendered = detail(&state, 90, 30);
         assert!(!rendered.contains("/home/operator/private"), "{rendered}");
-        assert!(rendered.contains("Esc back to Untitled task"), "{rendered}");
+        assert!(rendered.contains("Esc back to Recorded run"), "{rendered}");
         assert_eq!(
             state.handle_key(KeyCode::Esc),
-            DecisionHealthEvent::ReturnToTask(ModelOrigin::new("Untitled task"))
+            DecisionHealthEvent::ReturnToTask(ModelOrigin::new("Recorded run"))
         );
     }
 
@@ -1057,5 +1092,21 @@ mod tests {
         );
         assert_eq!(state.model().collector_count(), 2);
         assert_eq!(state.model().agent_failure_count(), 2);
+    }
+
+    #[test]
+    fn failure_item_and_origin_fallbacks_avoid_untitled_task() {
+        assert_eq!(ModelOrigin::new("Untitled task").task(), "Recorded run");
+        assert_eq!(ModelOrigin::new("Unnamed task").task(), "Recorded run");
+        assert_eq!(ModelOrigin::default().task(), "Recorded run");
+        let project = AgentFailureItem::new("", Some("storefront".into()), "Pi");
+        assert_eq!(project.task, "storefront run");
+        let runtime = AgentFailureItem::new("Untitled task", None, "Claude Code");
+        assert_eq!(runtime.task, "Claude Code run");
+        let bare = AgentFailureItem::new("Untitled task", None, "Unknown runtime");
+        assert_eq!(bare.task, "Recorded run");
+        for item in [project, runtime, bare] {
+            assert!(!item.task.contains("Untitled task"));
+        }
     }
 }

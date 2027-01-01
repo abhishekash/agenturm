@@ -326,12 +326,13 @@ fn read_latest_catalog_point(
     watermark: i64,
     candidate_limit: usize,
     work: &mut MetricCatalogWork,
-) -> Result<Option<(String, u64)>> {
+) -> Result<Option<(String, u64, String, i64)>> {
     let limit = i64::try_from(candidate_limit)
         .map_err(|_| StoreError::Invalid("metric catalog point limit is invalid"))?;
     let mut statement = connection.prepare_cached(
         "SELECT json_extract(o.kind_json, '$.series'), o.observed_at_unix_ns,
-                o.history_sequence
+                o.history_sequence, json_extract(o.kind_json, '$.data'),
+                json_extract(o.kind_json, '$.flags')
          FROM agenturm_observations AS o INDEXED BY agenturm_metric_series_points
          WHERE o.source_key = ?1 AND o.kind_code = 13
            AND json_extract(o.kind_json, '$.series.id') = ?2
@@ -344,14 +345,19 @@ fn read_latest_catalog_point(
     while let Some(row) = rows.next()? {
         scanned += 1;
         if row.get::<_, i64>(2)? <= watermark {
-            latest = Some((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+            latest = Some((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            ));
             break;
         }
     }
     drop(rows);
     work.point_rows = work.point_rows.saturating_add(scanned);
     record_metric_vm_steps(&statement, work);
-    let Some((metadata, observed_at)) = latest else {
+    let Some((metadata, observed_at, data, flags)) = latest else {
         if scanned == candidate_limit {
             return Err(StoreError::Invalid(
                 "metric catalog exceeds its bounded point work budget; narrow the query",
@@ -361,7 +367,7 @@ fn read_latest_catalog_point(
     };
     let observed_at = u64::try_from(observed_at)
         .map_err(|_| StoreError::Invalid("stored metric timestamp is invalid"))?;
-    Ok(Some((metadata, observed_at)))
+    Ok(Some((metadata, observed_at, data, flags)))
 }
 
 fn catalog(
@@ -417,7 +423,7 @@ fn catalog(
                 remaining,
                 work,
             )?;
-            let Some((metadata, latest_unix_ns)) = latest else {
+            let Some((metadata, latest_unix_ns, latest_data, latest_flags)) = latest else {
                 if budget_exceeded {
                     break 'sources;
                 }
@@ -463,11 +469,20 @@ fn catalog(
                     continue;
                 }
             }
+            let data: agenturm_kernel::metric::MetricData = serde_json::from_str(&latest_data)
+                .map_err(|_| StoreError::Invalid("stored metric latest value is invalid"))?;
+            let flags = u32::try_from(latest_flags)
+                .map_err(|_| StoreError::Invalid("stored metric latest flags are invalid"))?;
             entries.push(MetricSeriesEntry {
                 key,
                 series,
                 description,
                 latest_unix_ns,
+                latest_value: Some(
+                    agenturm_kernel::retained_history::MetricLatestValue::from_data_with_flags(
+                        &data, flags,
+                    ),
+                ),
             });
             if entries.len() == limit + 1 {
                 break 'sources;

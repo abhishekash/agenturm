@@ -1,6 +1,6 @@
 //! Bounded metadata views shared by stores and readers.
 
-use crate::metric::{MetricPoint, MetricSeries};
+use crate::metric::{MetricData, MetricFloat, MetricNumber, MetricPoint, MetricSeries};
 use crate::{ExtensionId, ObservationKind, ReadSnapshot, TraceSpan, TraceStatus};
 use serde::{Deserialize, Serialize};
 
@@ -184,6 +184,51 @@ impl MetricHistoryQuery {
     }
 }
 
+/// Bounded latest-point value metadata for the metric catalog. Histogram
+/// buckets, bounds and exemplars stay on the point detail read.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricLatestValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<MetricNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<MetricFloat>,
+    #[serde(default)]
+    pub no_recorded_value: bool,
+}
+
+impl MetricLatestValue {
+    pub fn from_data(data: &MetricData) -> Self {
+        let mut value = Self {
+            number: None,
+            count: None,
+            sum: None,
+            no_recorded_value: false,
+        };
+        match data {
+            MetricData::Gauge { value: number } | MetricData::Sum { value: number } => {
+                value.number = *number;
+            }
+            MetricData::Histogram { count, sum, .. }
+            | MetricData::ExponentialHistogram { count, sum, .. }
+            | MetricData::Summary { count, sum, .. } => {
+                value.count = *count;
+                value.sum = *sum;
+            }
+        }
+        value
+    }
+
+    pub fn from_data_with_flags(data: &MetricData, flags: u32) -> Self {
+        let mut value = Self::from_data(data);
+        // Mirrors agenturm_protocol::metric::NO_RECORDED_VALUE (bit 0).
+        value.no_recorded_value = flags & 1 != 0;
+        value
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricSeriesEntry {
@@ -192,6 +237,9 @@ pub struct MetricSeriesEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub latest_unix_ns: u64,
+    /// Value of the point at `latest_unix_ns`; absent for older writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_value: Option<MetricLatestValue>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

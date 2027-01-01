@@ -109,8 +109,14 @@ fn v2_g02_primary() {
         assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
         workspace.finish(Ok(WorkspaceResponse::History(empty_page())));
         let history = workspace_text(&mut workspace, width, height);
-        let navigation = history.lines().next().expect("history navigation row");
-        assert_three_primary(navigation, &format!("work log {width}×{height}"));
+        assert!(
+            !history
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .contains("1 Agents"),
+            "secondary history view omits the global masthead: {history}"
+        );
     }
 }
 
@@ -157,7 +163,7 @@ fn v2_g02_numeric() {
     assert!(!workspace.palette.is_open());
     let picker = workspace_text(&mut workspace, 120, 32);
     assert!(
-        picker.contains("5 destinations"),
+        picker.contains("Inspector") || picker.contains("Operations"),
         "palette opens the Inspect picker: {picker}"
     );
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -192,12 +198,13 @@ fn v2_g02_picker() {
     for expected in [
         "Inspect",
         "Search",
-        "5 destinations",
         "MCP",
         "Traces",
         "Host",
         "Metrics",
         "Findings",
+        "Operations",
+        "Usage",
         "Back",
         "Esc back",
     ] {
@@ -237,7 +244,14 @@ fn v2_g02_picker() {
     // From a secondary destination, the primary bar stays three destinations,
     // and cancelling the picker restores the exact secondary view.
     let mcp_origin = workspace_text(&mut workspace, 80, 24);
-    assert_three_primary(mcp_origin.lines().next().unwrap(), "MCP destination 80×24");
+    assert!(
+        !mcp_origin
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("1 Agents"),
+        "secondary MCP view omits the global masthead: {mcp_origin}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     assert_ne!(workspace_text(&mut workspace, 80, 24), mcp_origin);
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -319,13 +333,7 @@ fn v2_g02_picker() {
     ));
     workspace.finish(Ok(WorkspaceResponse::History(empty_page())));
     let metrics_origin = workspace_text(&mut workspace, 80, 24);
-    assert!(mouse_at(
-        &mut workspace,
-        &sender,
-        &metrics_origin,
-        "Inspect",
-        click()
-    ));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     let picker = workspace_text(&mut workspace, 80, 24);
     assert!(mouse_at(&mut workspace, &sender, &picker, "Back", click()));
     assert_eq!(workspace_text(&mut workspace, 80, 24), metrics_origin);
@@ -397,10 +405,9 @@ fn v2_g02_typing() {
         assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
     }
     let filtered = workspace_text(&mut workspace, 120, 32);
-    assert!(filtered.contains("5 destinations"), "{filtered}");
-    assert!(filtered.contains("1 visible"), "{filtered}");
+    assert!(filtered.contains("1 match"), "{filtered}");
     assert!(filtered.contains("Metrics"), "{filtered}");
-    for hidden in ["MCP", "Traces", "Host", "Findings"] {
+    for hidden in ["MCP", "Traces", "Host", "Findings", "Operations", "Usage"] {
         assert!(
             !filtered.contains(hidden),
             "{hidden:?} should be filtered out:\n{filtered}"
@@ -470,6 +477,8 @@ fn v2_g02_focus() {
         ("› Host", "Host"),
         ("› Metrics", "Metrics"),
         ("› Findings", "Findings"),
+        ("› Operations", "Operations"),
+        ("› Usage", "Usage"),
         ("› Back", "Back"),
     ] {
         assert!(!press(&mut workspace, &sender, KeyCode::Tab));
@@ -603,18 +612,21 @@ fn v2_g02_prompts_isolation() {
 
     let origin = workspace_text(&mut workspace, 120, 32);
     assert!(
-        origin.lines().next().unwrap().contains("I Inspect"),
-        "Prompts inspector keeps the primary bar: {origin}"
+        !origin.lines().next().unwrap().contains("I Inspect"),
+        "Prompts inspector owns its compact header without a masthead: {origin}"
     );
 
     // Open from Prompts via the action key. Picker keys win over inline
     // prompt navigation and reader interception.
     assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(
+        picker.contains("Operations") && picker.contains("Usage"),
+        "{picker}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Tab));
     let tabbed = workspace_text(&mut workspace, 120, 32);
-    assert!(tabbed.contains("› MCP"), "{tabbed}");
+    assert!(tabbed.contains("› Details"), "{tabbed}");
     assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
     assert_eq!(workspace.focus(), keymap::Focus::InspectPicker);
     assert!(
@@ -655,25 +667,12 @@ fn v2_g02_prompts_isolation() {
     assert!(!press(&mut workspace, &sender, KeyCode::Enter));
     assert!(!workspace.palette.is_open());
     let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(
+        picker.contains("Operations") && picker.contains("Usage"),
+        "{picker}"
+    );
     assert!(!press(&mut workspace, &sender, KeyCode::Char('4')));
     assert!(!press(&mut workspace, &sender, KeyCode::Char('?')));
-    assert!(requests.try_recv().is_err());
-    assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-    assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
-    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
-
-    // Mouse activation of the primary Inspect control has the same isolation.
-    assert!(mouse_at(
-        &mut workspace,
-        &sender,
-        &origin,
-        "Inspect",
-        click()
-    ));
-    let picker = workspace_text(&mut workspace, 120, 32);
-    assert!(picker.contains("5 destinations"), "{picker}");
-    assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
     assert!(requests.try_recv().is_err());
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
     assert_eq!(workspace_text(&mut workspace, 120, 32), origin);

@@ -166,9 +166,8 @@ fn shown(page: &HistoryPage) -> &PermissionTimeline {
     assert!(page.features.mcp_inventory.is_none());
     let pane = &page.snapshot.panes[page.initial_pane.as_ref().unwrap()];
     assert!(
-        pane.rows
-            .iter()
-            .any(|row| row.label == "Current authority" && row.value.starts_with("Unknown"))
+        pane.rows.iter().any(|row| row.label == "Current authority"
+            && row.value.starts_with("Not established"))
     );
     let timeline = page.features.permission_timeline.as_deref().unwrap();
     assert!(!format!("{pane:?}{timeline:?}").contains(SECRET));
@@ -433,4 +432,115 @@ fn session_permissions_find_an_older_decision_behind_execution_activity() {
         shown(&read_event(&store, &db, &history.events[0].reference).unwrap()).events[0].label,
         "Allowed"
     );
+}
+
+#[test]
+fn permission_history_keeps_worker_metadata_sanitized_and_history_dated() {
+    let proof = RequestProof {
+        snapshot_id: 7.into(),
+        history_identity: Some("fixture-history".into()),
+    };
+    let mut timeline = PermissionTimeline {
+        events: vec![
+            agenturm_ui::PermissionEvent {
+                reference: PermissionEventRef {
+                    owner: WorkAnchor {
+                        source: SOURCE.into(),
+                        session: "main-session".into(),
+                        worker: None,
+                        turn: None,
+                    },
+                    event_id: "decision-main".into(),
+                    revision: 0,
+                    proof: proof.clone(),
+                },
+                linked_request: None,
+                linked_decision: None,
+                kind: PermissionEventKind::Decision,
+                timestamp: 100,
+                label: "Allowed".into(),
+                fields: vec![
+                    MetricRow {
+                        label: "Capability".into(),
+                        value: SECRET.into(),
+                    },
+                    MetricRow {
+                        label: "Target".into(),
+                        value: SECRET.into(),
+                    },
+                    MetricRow {
+                        label: "Scope".into(),
+                        value: "Once".into(),
+                    },
+                    MetricRow {
+                        label: "Origin".into(),
+                        value: "User".into(),
+                    },
+                ],
+            },
+            agenturm_ui::PermissionEvent {
+                reference: PermissionEventRef {
+                    owner: owner(),
+                    event_id: "decision-worker".into(),
+                    revision: 0,
+                    proof: proof.clone(),
+                },
+                linked_request: None,
+                linked_decision: None,
+                kind: PermissionEventKind::Decision,
+                timestamp: 101,
+                label: "Allowed".into(),
+                fields: vec![
+                    MetricRow {
+                        label: "Capability".into(),
+                        value: SECRET.into(),
+                    },
+                    MetricRow {
+                        label: "Target".into(),
+                        value: SECRET.into(),
+                    },
+                    MetricRow {
+                        label: "Scope".into(),
+                        value: "Once".into(),
+                    },
+                    MetricRow {
+                        label: "Origin".into(),
+                        value: "User".into(),
+                    },
+                ],
+            },
+        ],
+        proof: proof.clone(),
+        partial: false,
+    };
+    timeline.events[0].reference.proof = proof.clone();
+    let page = metadata_page(timeline, false);
+    let timeline = page.features.permission_timeline.as_deref().unwrap();
+    assert_eq!(timeline.events.len(), 2);
+    assert_eq!(
+        timeline.events[0]
+            .fields
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Capability", "Target", "Scope", "Origin"],
+        "main-session dated decision keeps admitted metadata"
+    );
+    assert_eq!(
+        timeline.events[1]
+            .fields
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Scope", "Origin"],
+        "worker-scoped capability and target never leak into metadata"
+    );
+    assert!(
+        !format!("{:?}", timeline.events[1]).contains(SECRET),
+        "worker-scoped metadata cannot leak capability or target"
+    );
+    let pane = &page.snapshot.panes[page.initial_pane.as_ref().unwrap()];
+    assert!(pane.rows.iter().any(|row| row.label == "Current authority"
+        && row.value
+            == "Not established by recorded events · historical decisions are dated history"));
 }

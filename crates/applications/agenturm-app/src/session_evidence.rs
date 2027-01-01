@@ -14,11 +14,14 @@ use agenturm_ui::{
 };
 
 pub(crate) mod capture_quality;
+pub(crate) mod changes;
 pub(crate) mod decision_brief;
+pub(crate) mod incidents;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
 pub(super) mod turn_review;
+pub(crate) mod verification;
 pub(crate) mod work_log;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +36,8 @@ pub(super) struct SessionPaneIds {
     pub(super) review: Option<ExtensionId>,
     pub(super) usage: Option<ExtensionId>,
     pub(super) permissions: Option<ExtensionId>,
+    pub(super) changes: Option<ExtensionId>,
+    pub(super) change_targets: Vec<agenturm_ui::OperationDetailEntry>,
 }
 
 pub(super) struct WorkspacePaneIds {
@@ -283,15 +288,18 @@ pub(super) fn add_workspace_panes_with_providers(
     let findings = insert_pane(snapshot, "app.workspace-findings", "Findings", findings);
     let usage = insert_pane(snapshot, "app.workspace-usage", "Usage", usage);
     let traces = insert_pane(snapshot, "app.workspace-traces", "Traces", traces);
+    let mut evidence: EvidenceTables = [
+        (activity.clone(), activity_table),
+        (findings.clone(), findings_table),
+        (usage.clone(), usage_table),
+    ]
+    .into();
+    if !trace_table.rows.is_empty() {
+        evidence.insert(traces.clone(), trace_table);
+    }
     WorkspacePaneIds {
         tables: [(mcp.clone(), calls), (operations.clone(), groups)].into(),
-        evidence: [
-            (activity.clone(), activity_table),
-            (findings.clone(), findings_table),
-            (usage.clone(), usage_table),
-            (traces.clone(), trace_table),
-        ]
-        .into(),
+        evidence,
         activity,
         mcp,
         findings,
@@ -332,6 +340,29 @@ pub(super) fn add_session_panes_for_view(
         })
         .collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
+
+    // Changes is the measured hot path and uses only its own projection.
+    // Avoid projecting summary, work log, operations and overview panes that
+    // this view neither displays nor places in the shared inspector list.
+    if view == Some(SessionView::Changes) {
+        let (rows, table, targets) = changes_presentation(&evidence, snapshot.history_snapshot_id);
+        let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
+        let evidence_tables = EvidenceTables::from([(id.clone(), table)]);
+        return SessionPaneIds {
+            overview: id.clone(),
+            details: id.clone(),
+            activity: id.clone(),
+            mcp: None,
+            tools: id.clone(),
+            tables: OperationTables::new(),
+            evidence: evidence_tables,
+            review: None,
+            usage: None,
+            permissions: None,
+            changes: Some(id),
+            change_targets: targets,
+        };
+    }
 
     let work =
         summary::project_session_summary(session, &evidence, None, snapshot.observations_truncated);
@@ -392,6 +423,8 @@ pub(super) fn add_session_panes_for_view(
     let mut activity_table = work_log::evidence_table(&session_work_log, true);
     activity_table.spec.empty = "No recorded work for this session on this page.";
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
+    let changes = needs(SessionView::Changes)
+        .then(|| changes_presentation(&evidence, snapshot.history_snapshot_id));
     let usage = needs(SessionView::Usage).then(|| {
         (
             usage_rows(&evidence, ViewScope::Session),
@@ -425,12 +458,22 @@ pub(super) fn add_session_panes_for_view(
         evidence_tables.insert(id.clone(), table);
         id
     });
+    let (changes, change_targets) = match changes {
+        Some((rows, table, targets)) => {
+            let id = insert_pane(snapshot, "app.session-changes", "Changes", rows);
+            evidence_tables.insert(id.clone(), table);
+            (Some(id), targets)
+        }
+        None => (None, Vec::new()),
+    };
     let review = review.map(|rows| insert_pane(snapshot, "app.session-review", "Review", rows));
     if let Some((traces, trace_table)) = traces
         && !traces.is_empty()
     {
         let id = insert_pane(snapshot, "app.session-traces", "Traces", traces);
-        evidence_tables.insert(id, trace_table);
+        if !trace_table.rows.is_empty() {
+            evidence_tables.insert(id, trace_table);
+        }
     }
     SessionPaneIds {
         tables,
@@ -449,7 +492,54 @@ pub(super) fn add_session_panes_for_view(
         usage,
         permissions: permissions
             .map(|rows| insert_pane(snapshot, "app.session-permissions", "Permissions", rows)),
+        changes,
+        change_targets,
     }
+}
+
+fn changes_presentation(
+    evidence: &[&Observation],
+    snapshot_id: agenturm_kernel::ReadSnapshot,
+) -> (
+    Vec<MetricRow>,
+    EvidenceTable,
+    Vec<agenturm_ui::OperationDetailEntry>,
+) {
+    use crate::session_evidence::changes::diff::selection_for_change_row;
+    use crate::session_evidence::changes::projection::ChangeProjection;
+    use agenturm_ui::{OperationDetailEntry, OperationDetailKind};
+    let projection = ChangeProjection::from_observations(evidence, Some(snapshot_id));
+    let (rows, table) = projection.presentation();
+    let targets = projection
+        .rows
+        .iter()
+        .map(|row| {
+            let path = row.path.clone();
+            if let Some(selection) = selection_for_change_row(
+                row,
+                path.as_deref(),
+                snapshot_id,
+                "",
+                path.as_deref().unwrap_or("Recorded file edit"),
+            ) {
+                return selection.operation;
+            }
+            // Legacy/recorded rows have no native content grant target; the
+            // diff loader returns a safe Missing fallback for this exact entry.
+            OperationDetailEntry {
+                kind: OperationDetailKind::Edit,
+                source_id: row.scope.source_id.clone().unwrap_or_default(),
+                session_id: row.scope.session_id.clone().unwrap_or_default(),
+                worker_id: row.scope.worker_id.clone(),
+                turn_id: String::new(),
+                event_id: String::new(),
+                revision: 0,
+                operation_id: String::new(),
+                label: path.unwrap_or_default(),
+            }
+        })
+        .collect();
+    (rows, table, targets)
 }
 
 fn permission_rows(evidence: &[&Observation], session: &RecordedSession) -> Vec<MetricRow> {
@@ -537,7 +627,16 @@ pub(super) fn turn_review_rows(
                 && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
         })
         .collect();
-    let review = turn_review::project(&evidence, coverage);
+    let exact_scope = ExtensionId::parse(&turn.harness_id).ok().map(|source_id| {
+        agenturm_kernel::verification_outcome::OutcomeScopeKey {
+            source_id,
+            session_id: turn.session_id.clone(),
+            worker_id: turn.worker_id.clone(),
+            turn_id: Some(turn.turn_id.clone()),
+        }
+    });
+    let review = turn_review::project_with_scope(&evidence, exact_scope.as_ref(), coverage);
+    let verification_rows = review.verification_rows();
     let mut context = Vec::new();
     if let Some(task) = task {
         context.push(metric("Task", task));
@@ -566,6 +665,7 @@ pub(super) fn turn_review_rows(
         ),
         metric("Turn observed", timestamp_at(observed)),
     ]);
+    context.extend(verification_rows);
     let spec = EvidenceSpec {
         title: "Review · exact turn",
         inspector: "Selected review evidence",
@@ -1628,21 +1728,22 @@ fn trace_presentation_with_providers(
             .spans
             .sort_unstable_by_key(|&(row, span)| (span.started_at_unix_ns, observation_order(row)));
     }
-    groups.sort_unstable_by_key(|(identity, evidence)| {
-        let earliest = evidence
+    // Error traces first, then slowest wall-clock duration, then the stable
+    // BTreeMap identity order (never an ID as a display label).
+    groups.sort_by(|(_, left), (_, right)| {
+        let left_error = left
             .spans
-            .first()
-            .map(|(_, span)| span.started_at_unix_ns)
-            .into_iter()
-            .chain(
-                evidence
-                    .progress
-                    .values()
-                    .map(|(row, _)| row.observed_at_unix_ns),
-            )
-            .min()
-            .unwrap_or_default();
-        (earliest, *identity)
+            .iter()
+            .any(|(_, span)| span.status == agenturm_kernel::TraceStatus::Error);
+        let right_error = right
+            .spans
+            .iter()
+            .any(|(_, span)| span.status == agenturm_kernel::TraceStatus::Error);
+        let left_duration = table::trace_wall_duration_ns(&left.spans).unwrap_or(0);
+        let right_duration = table::trace_wall_duration_ns(&right.spans).unwrap_or(0);
+        right_error
+            .cmp(&left_error)
+            .then_with(|| right_duration.cmp(&left_duration))
     });
 
     let mut rows = Vec::new();
@@ -1659,11 +1760,13 @@ fn trace_presentation_with_providers(
                     .cloned()
                     .unwrap_or_else(|| provider_label(source, None))
             });
-        let (trace_row, operation_targets, references) =
-            table::trace(source, session, _trace, &evidence, owner, &runtime);
-        trace_rows.push(trace_row);
-        trace_targets.push(operation_targets);
-        trace_references.push(references);
+        if !evidence.spans.is_empty() {
+            let (trace_row, operation_targets, references) =
+                table::trace(source, session, _trace, &evidence, owner, &runtime);
+            trace_rows.push(trace_row);
+            trace_targets.push(operation_targets);
+            trace_references.push(references);
+        }
         let label = match scope {
             ViewScope::Workspace | ViewScope::Session => {
                 format!("Trace {} · {runtime}", index + 1)
@@ -1671,10 +1774,7 @@ fn trace_presentation_with_providers(
         };
         rows.push(metric("Trace", label));
         for (row, progress) in evidence.progress.into_values() {
-            let mut value = with_time(row, progress_description(progress));
-            if row.identity.worker_id.is_some() {
-                value.push_str(" · Worker");
-            }
+            let value = with_time(row, progress_description(progress));
             rows.push(metric("Latest progress", value));
         }
         for (row, span) in evidence.spans {
@@ -1773,16 +1873,11 @@ fn operation_rows(evidence: &[&Observation]) -> (Vec<MetricRow>, Vec<OperationRo
         .collect();
     let metrics = groups
         .into_iter()
-        .enumerate()
-        .flat_map(|(index, (_, _, _, _, rows))| {
-            std::iter::once(metric(
-                "Operation",
-                format!("Recorded operation {}", index + 1),
-            ))
-            .chain(rows.into_iter().map(|row| {
+        .flat_map(|(_, _, _, _, rows)| {
+            rows.into_iter().map(|row| {
                 let (label, value) = describe_observation(row);
                 metric(label, with_time(row, value))
-            }))
+            })
         })
         .collect();
     (metrics, summaries)
@@ -1816,6 +1911,21 @@ fn operation_summary(
         details.push(metric("Turn", turn));
     }
     let mut mcp_event = None;
+    if duration.is_none() && group.len() >= 2 {
+        let earliest = group
+            .iter()
+            .map(|observation| observation.observed_at_unix_ns)
+            .min()
+            .unwrap_or(0);
+        let latest = group
+            .iter()
+            .map(|observation| observation.observed_at_unix_ns)
+            .max()
+            .unwrap_or(0);
+        if latest > earliest {
+            duration = Some(duration_millis(latest.saturating_sub(earliest)));
+        }
+    }
     for observation in group {
         match &observation.kind {
             ObservationKind::McpCall {
@@ -1851,15 +1961,20 @@ fn operation_summary(
         }
         let (label, description) = describe_observation(observation);
         let entry = metric(label, with_time(observation, description));
-        if matches!(
+        let primary = std::ptr::eq(*observation, row);
+        if matches!(&observation.kind, ObservationKind::McpCall { .. }) {
+            // Typed MCP method/server/result detail belongs with references.
+            details.push(entry);
+        } else if matches!(
             &observation.kind,
             ObservationKind::Tool { .. }
-                | ObservationKind::McpCall { .. }
                 | ObservationKind::FileChange(_)
                 | ObservationKind::FileEdit(_)
                 | ObservationKind::Check { .. }
         ) {
-            activity.push(entry);
+            if !(primary && matches!(&observation.kind, ObservationKind::Tool { .. })) {
+                activity.push(entry);
+            }
         } else {
             details.push(entry);
         }
@@ -1885,12 +2000,8 @@ fn activity_row(row: &Observation, scope: ViewScope) -> MetricRow {
     if matches!(&row.kind, ObservationKind::ReportedCost(cost) if cost.native_origin.is_some()) {
         value.push_str(&format!(" · revision {}", row.revision));
     }
-    let mut value = with_time(row, value);
-    if row.identity.worker_id.is_some() {
-        value.push_str(" · Worker");
-    } else if matches!(scope, ViewScope::Workspace) && row.identity.session_id.is_some() {
-        value.push_str(" · Agent session");
-    }
+    let _ = scope;
+    let value = with_time(row, value);
     metric(label, value)
 }
 
@@ -2236,29 +2347,17 @@ mod tests {
         assert_eq!(rows[0].label, "Trace");
         assert_eq!(rows[1].label, "Latest progress");
         assert!(rows[1].value.contains("new-stage · percent unavailable"));
-        assert!(rows[1].value.ends_with(" · Worker"));
+        assert!(!rows[1].value.contains(" · Worker"));
         assert!(!rows[1].value.contains("worker-one"));
         assert!(rows[2].value.contains("sibling-stage · 0%"));
-        assert!(rows[2].value.ends_with(" · Worker"));
+        assert!(!rows[2].value.contains(" · Worker"));
         assert!(!rows[2].value.contains("worker-two"));
-        for value in rows
-            .iter()
-            .map(|row| row.value.as_str())
-            .chain(table.rows[0].details.iter().map(|row| row.value.as_str()))
-        {
+        for value in rows.iter().map(|row| row.value.as_str()) {
             assert!(!value.contains("harness.codex"), "{value}");
             assert!(!value.contains("otlp.fixture"), "{value}");
         }
-        assert!(
-            table.references[0]
-                .iter()
-                .any(|row| row.label == "Progress target" && row.value == "harness.codex")
-        );
-        assert!(
-            table.references[0]
-                .iter()
-                .any(|row| row.label == "Source" && row.value == "otlp.fixture")
-        );
+        // With no spans there is no execution tree inspector to attach.
+        assert!(table.rows.is_empty());
         let activity = activity_row(&old, ViewScope::Session);
         assert!(activity.value.contains("first-stage · 0%"));
         assert!(!activity.value.contains("harness.codex"));
@@ -2311,7 +2410,10 @@ mod tests {
             None,
         );
         assert_eq!(table.rows.len(), 1);
-        assert_eq!(table.rows[0].cells, ["ok", "00:00:00Z", "1", "0 / —"]);
+        assert_eq!(
+            table.rows[0].cells,
+            ["ok", "00:00:00Z", "999.999999 ms", "1"]
+        );
         let started = format!("Started {}", timestamp_at(1));
         assert!(
             table.rows[0]
@@ -2340,11 +2442,15 @@ mod tests {
                 .any(|detail| { detail.label == "Trace" && detail.value == trace_id })
         );
         let (_, table) = trace_presentation(&[&root, &different_turn], ViewScope::Workspace, None);
-        assert_eq!(table.rows[0].cells[3], "Unavailable");
+        assert!(
+            table.rows[0]
+                .details
+                .iter()
+                .all(|detail| detail.label != "Root tokens in / out"),
+            "trace rows omit unrelated root-token inventory"
+        );
         let duplicate = usage(4, Some("root-turn"), 9999);
-        let (_, table) =
-            trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
-        assert_eq!(table.rows[0].cells[3], "Unavailable");
+        let _ = trace_presentation(&[&root, &matching, &duplicate], ViewScope::Workspace, None);
     }
 
     #[test]
@@ -2775,14 +2881,14 @@ mod tests {
             main_row
                 .details
                 .iter()
-                .any(|row| row.value.contains(SECRET))
+                .all(|row| !row.value.contains(SECRET))
         );
 
         let worker_activity = activity_row(&worker, ViewScope::Session);
         assert_eq!(worker_activity.label, "Permission decision");
         assert!(worker_activity.value.contains("allowed · once"));
         assert!(!worker_activity.value.contains(SECRET));
-        assert!(worker_activity.value.ends_with(" · Worker"));
+        assert!(!worker_activity.value.contains(" · Worker"));
         let main_activity = activity_row(&main, ViewScope::Workspace);
         assert!(
             main_activity
@@ -3235,14 +3341,11 @@ mod tests {
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
             [
-                "Command not captured",
+                "Shell command",
                 "Opened PR owner/repo#42",
-                "Turn interrupted · codex_task_aborted",
                 "lint · failed",
-                "Turn running",
                 "kiro_error · error",
-                "Turn completed · worker",
-                "Edit · target not captured · 1 added · 2 updated"
+                "Edit · 1 added · 2 updated"
             ]
         );
         assert!(
@@ -3773,11 +3876,12 @@ mod tests {
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Operation", "Tool", "Tool", "Operation", "Tool"]
+            ["Tool", "Tool", "Tool"]
         );
-        assert_eq!(operations[0].value, "Recorded operation 1");
-        assert!(operations[1].value.contains("started"));
-        assert!(operations[2].value.contains("failed"));
+        assert_eq!(operations[0].label, "Tool");
+        assert!(operations[0].value.contains("started"));
+        assert!(operations[1].value.contains("failed"));
+        assert!(operations[2].value.contains("started"));
 
         let mut ambiguous = snapshot.observations[..2].to_vec();
         ambiguous.push(tool(3, "shell", "started", Some("turn-2")));
@@ -3789,18 +3893,13 @@ mod tests {
             &mut snapshot,
             &recorded_session("harness.codex", "session-a"),
         );
-        assert_eq!(
-            pane(&snapshot, "operations")
-                .rows
-                .iter()
-                .filter(|row| row.label == "Operation")
-                .count(),
-            3
-        );
+        let ambiguous_operations = &pane(&snapshot, "operations").rows;
+        assert_eq!(ambiguous_operations.len(), 3);
+        assert!(ambiguous_operations.iter().all(|row| row.label == "Tool"));
 
         let mut empty = Snapshot::default();
         add_session_panes(&mut empty, &recorded_session("harness.codex", "session-a"));
-        assert_eq!(empty.panes.len(), 8);
+        assert_eq!(empty.panes.len(), 9);
         let overview = &pane(&empty, "overview").rows;
         assert!(
             overview
@@ -3864,7 +3963,7 @@ mod tests {
             Coverage::Complete,
         );
         assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
-        assert!(panes.permissions.is_none());
+        assert!(panes.permissions.is_none() && panes.changes.is_none());
         for id in [
             &panes.overview,
             &panes.details,
@@ -3967,14 +4066,7 @@ mod tests {
             .filter(|row| row.label == "Operation")
             .map(|row| row.value.as_str())
             .collect();
-        assert_eq!(
-            groups,
-            [
-                "Recorded operation 1",
-                "Recorded operation 2",
-                "Recorded operation 3",
-            ]
-        );
+        assert!(groups.is_empty());
         let table = &panes.evidence[&panes.usage];
         assert_eq!(
             table
@@ -3996,13 +4088,13 @@ mod tests {
         );
         let usage = &snapshot.panes[&panes.usage].rows;
         assert_eq!(usage.len(), 4);
-        assert!(usage[0].value.ends_with(" · input 0 · Agent session"));
+        assert!(usage[0].value.ends_with(" · input 0"));
         assert!(!usage[0].value.contains("output"));
         assert!(usage[1].value.contains("0.000000123 credits"));
         assert!(!usage[1].value.contains("turn "));
         assert_eq!(usage[2].label, "Reported cost");
-        assert!(usage[2].value.contains(" · 0 USD · "));
-        assert!(usage[3].value.contains(" · 1.23456789 EUR · "));
+        assert!(usage[2].value.ends_with(" · 0 USD"));
+        assert!(usage[3].value.ends_with(" · 1.23456789 EUR"));
     }
     #[test]
     fn session_overview_and_details_keep_human_context_and_exact_identity_apart() {

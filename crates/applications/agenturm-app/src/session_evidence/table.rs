@@ -2,7 +2,7 @@ use super::{
     TraceOwnerContext, describe_observation, duration_millis, metric, progress_description,
     timestamp, timestamp_at,
 };
-use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
+use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan, TraceStatus};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
 use std::collections::{BTreeSet, HashMap};
 
@@ -28,12 +28,7 @@ pub(super) const USAGE: EvidenceSpec = EvidenceSpec {
 pub(super) const TRACES: EvidenceSpec = EvidenceSpec {
     title: "Traces",
     inspector: "Execution tree",
-    columns: &[
-        ("Root result", 3),
-        ("Started", 5),
-        ("Spans", 2),
-        ("Root tok in/out", 4),
-    ],
+    columns: &[("Result", 3), ("Started", 5), ("Duration", 3), ("Spans", 2)],
     empty: "No trace evidence on this page.",
 };
 
@@ -113,28 +108,30 @@ fn clock(row: &Observation) -> String {
 }
 
 fn identity(row: &Observation) -> impl Iterator<Item = MetricRow> + '_ {
-    let worker = row.identity.worker_id.as_deref();
-    let worker = if matches!(
-        row.kind,
-        ObservationKind::WorkerSpawn(_) | ObservationKind::WorkerLaunch(_)
-    ) {
-        ("Parent worker", Some(worker.unwrap_or("Unreported")))
-    } else {
-        ("Worker", Some(worker.unwrap_or("Unreported")))
-    };
-    [
-        ("Source", Some(row.harness_id.as_str())),
-        ("Session", row.identity.session_id.as_deref()),
-        ("Turn", row.identity.turn_id.as_deref()),
-        worker,
-        ("Operation", row.identity.operation_id.as_deref()),
-        ("Event", Some(row.event_id.as_str())),
-    ]
-    .into_iter()
-    .filter_map(|(label, value)| value.map(|value| metric(label, value)))
-    .chain(std::iter::once_with(|| {
-        metric("Revision", row.revision.to_string())
-    }))
+    let mut rows = vec![metric("Source", row.harness_id.as_str())];
+    if let Some(session) = row.identity.session_id.as_deref() {
+        rows.push(metric("Session", session));
+    }
+    if let Some(turn) = row.identity.turn_id.as_deref() {
+        rows.push(metric("Turn", turn));
+    }
+    if let Some(worker) = row.identity.worker_id.as_deref() {
+        let label = if matches!(
+            row.kind,
+            ObservationKind::WorkerSpawn(_) | ObservationKind::WorkerLaunch(_)
+        ) {
+            "Parent worker"
+        } else {
+            "Worker"
+        };
+        rows.push(metric(label, worker));
+    }
+    if let Some(operation) = row.identity.operation_id.as_deref() {
+        rows.push(metric("Operation", operation));
+    }
+    rows.push(metric("Event", row.event_id.as_str()));
+    rows.push(metric("Revision", row.revision.to_string()));
+    rows.into_iter()
 }
 
 pub(super) fn trace(
@@ -154,25 +151,9 @@ pub(super) fn trace(
         _ => None,
     };
     let status = root.map_or("Unknown", |(_, span)| span.status.as_str());
-    let tokens = root.and_then(|(row, root)| {
-        let mut matches = evidence.usage.iter().filter(|(usage_row, usage)| {
-            usage.span.span_id == root.span_id
-                && usage.target_source_id == root.target_source_id
-                && usage_row.identity.turn_id == row.identity.turn_id
-                && usage_row.identity.worker_id == row.identity.worker_id
-        });
-        match (matches.next(), matches.next()) {
-            (Some((_, usage)), None) => Some((usage.input_tokens, usage.output_tokens)),
-            _ => None,
-        }
-    });
-    let tokens = tokens
-        .filter(|(input, output)| input.is_some() || output.is_some())
-        .map_or_else(
-            || "Unavailable".into(),
-            |(input, output)| format!("{} / {}", token_count(input), token_count(output)),
-        );
     let count = evidence.spans.len().to_string();
+    let duration_ns = trace_wall_duration_ns(&evidence.spans);
+    let duration = duration_ns.map_or_else(|| "—".into(), duration_millis);
     let runtime = owner
         .and_then(|owner| owner.runtime.as_deref())
         .map(str::trim)
@@ -234,7 +215,6 @@ pub(super) fn trace(
         "On this page",
         format!("root {status} · {count} span rows"),
     ));
-    details.push(metric("Root tokens in / out", &tokens));
     details.extend(evidence.progress.values().map(|(row, progress)| {
         metric(
             "Latest progress on page",
@@ -329,7 +309,7 @@ pub(super) fn trace(
     }
     (
         EvidenceRow {
-            cells: vec![status.into(), clock_at(started_ns), count, tokens],
+            cells: vec![status.into(), clock_at(started_ns), duration, count],
             details,
         },
         targets,
@@ -337,8 +317,15 @@ pub(super) fn trace(
     )
 }
 
-fn token_count(value: Option<u64>) -> String {
-    value.map_or_else(|| "—".into(), |value| value.to_string())
+pub(super) fn trace_wall_duration_ns(spans: &[(&Observation, &TraceSpan)]) -> Option<u64> {
+    let first = spans.first()?;
+    let mut start = first.1.started_at_unix_ns;
+    let mut end = first.0.observed_at_unix_ns;
+    for (row, span) in spans.iter().skip(1) {
+        start = start.min(span.started_at_unix_ns);
+        end = end.max(row.observed_at_unix_ns);
+    }
+    Some(end.saturating_sub(start))
 }
 
 fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
@@ -364,6 +351,30 @@ fn trace_span_tree(spans: &[(&Observation, &TraceSpan)]) -> Vec<MetricRow> {
         }
     }
 
+    let error_first = |left: &usize, right: &usize| {
+        let left_span = spans[*left].1;
+        let right_span = spans[*right].1;
+        let left_error = left_span.status == TraceStatus::Error;
+        let right_error = right_span.status == TraceStatus::Error;
+        right_error
+            .cmp(&left_error)
+            .then_with(|| {
+                let left_duration = spans[*left]
+                    .0
+                    .observed_at_unix_ns
+                    .saturating_sub(left_span.started_at_unix_ns);
+                let right_duration = spans[*right]
+                    .0
+                    .observed_at_unix_ns
+                    .saturating_sub(right_span.started_at_unix_ns);
+                right_duration.cmp(&left_duration)
+            })
+            .then_with(|| left.cmp(right))
+    };
+    roots.sort_by(error_first);
+    for children in &mut children {
+        children.sort_by(error_first);
+    }
     let mut rows = Vec::with_capacity(spans.len());
     let mut visited = vec![false; spans.len()];
     let mut stack: Vec<_> = roots

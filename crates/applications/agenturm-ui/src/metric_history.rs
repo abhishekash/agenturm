@@ -6,10 +6,12 @@ use super::{
     theme, visible_text, wrap_display_width,
 };
 use agenturm_kernel::ReadSnapshot;
-use agenturm_kernel::metric::{ExponentialBuckets, MetricData, MetricPoint, MetricSeries};
+use agenturm_kernel::metric::{
+    ExponentialBuckets, MetricData, MetricKind, MetricPoint, MetricSeries,
+};
 use agenturm_kernel::retained_history::{
     MAX_METRIC_SEARCH_BYTES, MetricExemplarTrace, MetricHistoryPage, MetricHistoryQuery,
-    MetricPointEntry, MetricPointPosition, MetricSeriesEntry, MetricSeriesKey,
+    MetricLatestValue, MetricPointEntry, MetricPointPosition, MetricSeriesEntry, MetricSeriesKey,
     MetricSeriesPosition,
 };
 use ratatui::layout::Constraint;
@@ -103,6 +105,7 @@ impl<Row, Position> Pages<Row, Position> {
 
 struct PointHistory {
     series: MetricSeriesKey,
+    series_meta: MetricSeries,
     pages: Pages<MetricPointEntry, MetricPointPosition>,
 }
 
@@ -151,7 +154,7 @@ struct TraceDetail {
 enum PendingRead {
     SeriesPage,
     Search(String),
-    OpenSeries(MetricSeriesKey),
+    OpenSeries(MetricSeriesEntry),
     PointPage(MetricSeriesKey),
     Exemplar(MetricPointPosition, usize),
 }
@@ -245,15 +248,23 @@ impl MetricBrowser {
                 self.filter = Filter::with_query(query);
             }
             (
-                PendingRead::OpenSeries(series),
+                PendingRead::OpenSeries(entry),
                 MetricHistoryPage::Points {
                     snapshot_id,
                     rows,
                     next,
                 },
-            ) if self.matches_points(&series, snapshot_id, &rows, next.as_ref()) => {
+            ) if self.matches_points(
+                &entry.key,
+                &entry.series,
+                snapshot_id,
+                &rows,
+                next.as_ref(),
+            ) =>
+            {
                 self.history = Some(PointHistory {
-                    series,
+                    series: entry.key,
+                    series_meta: entry.series,
                     pages: Pages::new(rows, next),
                 });
             }
@@ -264,7 +275,14 @@ impl MetricBrowser {
                     rows,
                     next,
                 },
-            ) if self.matches_points(&series, snapshot_id, &rows, next.as_ref()) => {
+            ) if self.matches_points(
+                &series,
+                &self.point_series_meta(&series),
+                snapshot_id,
+                &rows,
+                next.as_ref(),
+            ) =>
+            {
                 let Some(history) = &mut self.history else {
                     return false;
                 };
@@ -344,9 +362,27 @@ impl MetricBrowser {
         }
     }
 
+    fn point_series_meta(&self, series: &MetricSeriesKey) -> MetricSeries {
+        self.history
+            .as_ref()
+            .filter(|history| history.series == *series)
+            .map(|history| history.series_meta.clone())
+            .unwrap_or_else(|| MetricSeries {
+                id: series.series_id.clone(),
+                name: String::new(),
+                unit: String::new(),
+                service: None,
+                scope: None,
+                kind: agenturm_kernel::metric::MetricKind::Gauge,
+                temporality: agenturm_kernel::metric::MetricTemporality::Unspecified,
+                monotonic: None,
+            })
+    }
+
     fn matches_points(
         &self,
         series: &MetricSeriesKey,
+        series_meta: &MetricSeries,
         snapshot: ReadSnapshot,
         rows: &[MetricPointEntry],
         next: Option<&MetricPointPosition>,
@@ -354,8 +390,16 @@ impl MetricBrowser {
         let matches = |point: &MetricPointPosition| {
             point.series == *series && point.snapshot_id == self.snapshot_id
         };
+        // A points page belongs to one exact series with one unit. Mixing
+        // inconsistent units or series metadata is rejected rather than shown
+        // as one continuous measurement.
         snapshot == self.snapshot_id
-            && rows.iter().all(|row| matches(&row.position))
+            && rows.iter().all(|row| {
+                matches(&row.position)
+                    && (series_meta.name.is_empty()
+                        || (row.point.series == *series_meta
+                            && row.point.series.unit == series_meta.unit))
+            })
             && next.is_none_or(matches)
     }
 
@@ -488,7 +532,7 @@ impl MetricBrowser {
             match key {
                 KeyCode::Enter => self.catalog.current.selected().map(|row| {
                     (
-                        PendingRead::OpenSeries(row.key.clone()),
+                        PendingRead::OpenSeries(row.clone()),
                         MetricHistoryQuery::Points {
                             series: row.key.clone(),
                             snapshot_id: self.snapshot_id,
@@ -597,9 +641,8 @@ impl MetricBrowser {
             return LoadedView {
                 title: "Metric point".into(),
                 scope: format!(
-                    "{} / {} / {snapshot}",
-                    point.position.series.source_id.as_str(),
-                    point.position.event_id
+                    "{} · {snapshot}",
+                    series_scope(&point.point.series, &point.position.series.source_id)
                 ),
                 rows: detail_rows(point_lines(point, detail.exemplar, true)),
                 truncated: point.point.exemplars.len() > 1,
@@ -619,9 +662,8 @@ impl MetricBrowser {
             return LoadedView {
                 title: "Metric points".into(),
                 scope: format!(
-                    "{} / {} / {snapshot}",
-                    history.series.source_id.as_str(),
-                    history.series.series_id
+                    "{} · {snapshot}",
+                    series_scope(&history.series_meta, &history.series.source_id)
                 ),
                 rows,
                 truncated: !history.pages.previous.is_empty()
@@ -634,9 +676,8 @@ impl MetricBrowser {
             return LoadedView {
                 title: "Metric series details".into(),
                 scope: format!(
-                    "{} / {} / {snapshot}",
-                    row.key.source_id.as_str(),
-                    row.key.series_id
+                    "{} · {snapshot}",
+                    series_scope(&row.series, &row.key.source_id)
                 ),
                 rows: detail_rows(series_lines(row)),
                 truncated: false,
@@ -654,18 +695,8 @@ impl MetricBrowser {
                 .rows
                 .iter()
                 .map(|row| MetricRow {
-                    label: row.series.name.clone(),
-                    value: format!(
-                        "{} · {} · {} · series {}",
-                        row.key.source_id.as_str(),
-                        row.series.kind.label(),
-                        if row.series.unit.is_empty() {
-                            "unit unreported"
-                        } else {
-                            &row.series.unit
-                        },
-                        row.series.id
-                    ),
+                    label: visible_text(&row.series.name),
+                    value: catalog_row_value(row, self.source_id.is_none()),
                 })
                 .collect(),
             truncated: !self.catalog.previous.is_empty() || self.catalog.current.next.is_some(),
@@ -740,13 +771,17 @@ impl MetricBrowser {
                     frame,
                     list,
                     " Metric points ",
-                    vec!["No retained points.".into()],
+                    vec!["No retained points for this series.".into()],
                     None,
                 );
             } else {
+                let heading = format!(
+                    " Metric points · {} · newest first ",
+                    visible_text(&history.series_meta.name)
+                );
                 frame.render_stateful_widget(
                     List::new(items)
-                        .block(panel(" Metric points  ·  newest first "))
+                        .block(panel(heading.as_str()))
                         .highlight_symbol("›  ")
                         .highlight_style(selection_style()),
                     list,
@@ -795,16 +830,13 @@ impl MetricBrowser {
             } else {
                 " OTLP series · All authorized metric sources "
             };
+            let multiple_sources = self.source_id.is_none();
             let page = &mut self.catalog.current;
             let items = page.rows.iter().map(|row| {
                 ListItem::new(Line::from(vec![
                     Span::raw(visible_text(&row.series.name)),
                     Span::styled(
-                        format!(
-                            "  {}  {}",
-                            row.series.kind.label(),
-                            row.key.source_id.as_str()
-                        ),
+                        format!("  {}", catalog_row_value(row, multiple_sources)),
                         label_style(),
                     ),
                 ]))
@@ -955,49 +987,92 @@ fn present<T: Display>(value: Option<T>) -> String {
     value.map_or_else(|| "Unreported".into(), |value| value.to_string())
 }
 
+fn short_timestamp(nanos: u64) -> String {
+    let Ok(at) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)) else {
+        return "time unavailable".into();
+    };
+    format!("{} {:02}:{:02} UTC", at.date(), at.hour(), at.minute())
+}
+
+fn latest_value_text(series: &MetricSeries, latest: &MetricLatestValue) -> String {
+    if latest.no_recorded_value {
+        return "No recorded value".into();
+    }
+    let unit = &series.unit;
+    match series.kind {
+        MetricKind::Gauge | MetricKind::Sum => measured(latest.number, unit),
+        MetricKind::Histogram | MetricKind::ExponentialHistogram | MetricKind::Summary => {
+            let count = latest
+                .count
+                .map_or_else(|| "—".into(), |count| count.to_string());
+            let sum = measured(latest.sum, unit);
+            format!("count {count} · sum {sum}")
+        }
+    }
+}
+
+fn catalog_row_value(row: &MetricSeriesEntry, multiple_sources: bool) -> String {
+    let mut parts = Vec::new();
+    match row.latest_value.as_ref() {
+        Some(latest) => parts.push(latest_value_text(&row.series, latest)),
+        None if !row.series.unit.is_empty() => parts.push(visible_text(&row.series.unit)),
+        None => {}
+    }
+    let _ = multiple_sources;
+    parts.push(format!("latest {}", short_timestamp(row.latest_unix_ns)));
+    parts.join(" · ")
+}
+
+fn series_scope(series: &MetricSeries, source: &agenturm_kernel::ExtensionId) -> String {
+    let mut parts = vec![visible_text(&series.name)];
+    if let Some(service) = series.service.as_deref() {
+        parts.push(format!("service {}", visible_text(service)));
+    }
+    if let Some(scope) = series.scope.as_deref() {
+        parts.push(format!("scope {}", visible_text(scope)));
+    }
+    parts.push(format!("source {}", source.as_str()));
+    parts.join(" · ")
+}
+
+/// Distinguishing dimensions for one series: name, unit when reported,
+/// service/scope when present, and source. No raw attributes or identifiers.
 fn series_descriptor(series: &MetricSeries, source: &agenturm_kernel::ExtensionId) -> Vec<String> {
-    vec![
-        visible_text(&series.name),
-        format!("Kind {}", series.kind.label()),
-        format!(
-            "Unit {}",
-            if series.unit.is_empty() {
-                "Unreported".into()
-            } else {
-                visible_text(&series.unit)
-            }
-        ),
-        format!("Source {}", source.as_str()),
-        format!(
-            "Service {}",
-            present(series.service.as_deref().map(visible_text))
-        ),
-        format!(
-            "Scope {}",
-            present(series.scope.as_deref().map(visible_text))
-        ),
-        format!("Temporality {}", series.temporality.label()),
-        format!("Monotonic {}", present(series.monotonic)),
-    ]
+    let mut lines = vec![visible_text(&series.name)];
+    if !series.unit.is_empty() {
+        lines.push(format!("Unit {}", visible_text(&series.unit)));
+    }
+    lines.push(format!("Source {}", source.as_str()));
+    if let Some(service) = series.service.as_deref() {
+        lines.push(format!("Service {}", visible_text(service)));
+    }
+    if let Some(scope) = series.scope.as_deref() {
+        lines.push(format!("Scope {}", visible_text(scope)));
+    }
+    lines
 }
 
 fn series_lines(row: &MetricSeriesEntry) -> Vec<String> {
     let mut lines = series_descriptor(&row.series, &row.key.source_id);
-    lines.insert(
-        1,
-        format!(
-            "Description {}",
-            present(row.description.as_deref().map(visible_text))
-        ),
-    );
+    if let Some(description) = row.description.as_deref() {
+        lines.insert(1, format!("Description {}", visible_text(description)));
+    }
+    if let Some(latest) = row.latest_value.as_ref() {
+        lines.push(format!(
+            "Latest value {}",
+            latest_value_text(&row.series, latest)
+        ));
+    }
     lines.push(format!("Latest {}", timestamp(row.latest_unix_ns)));
+    lines.push("Window  Latest retained point in loaded history".into());
     lines
 }
 
 fn measured(value: Option<impl Display>, unit: &str) -> String {
     match value {
         Some(n) if !unit.is_empty() => format!("{n} {}", visible_text(unit)),
-        _ => present(value),
+        Some(n) => n.to_string(),
+        None => "No recorded value".into(),
     }
 }
 
@@ -1009,7 +1084,9 @@ fn point_summary(point: &MetricPoint) -> String {
         MetricData::Histogram { count, sum, .. }
         | MetricData::ExponentialHistogram { count, sum, .. }
         | MetricData::Summary { count, sum, .. } => {
-            format!("count {}   sum {}", present(*count), present(*sum))
+            let count = count.map_or_else(|| "—".into(), |count| count.to_string());
+            let sum = measured(*sum, &point.series.unit);
+            format!("count {count}   sum {sum}")
         }
     };
     if !point.no_recorded_value() {
@@ -1021,10 +1098,15 @@ fn point_summary(point: &MetricPoint) -> String {
 
 fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<String> {
     let point = &row.point;
-    let mut lines = vec![
-        format!("End {}", timestamp(row.position.observed_at_unix_ns)),
-        format!("Start {}", present(point.start_unix_ns.map(timestamp))),
-        format!(
+    let mut lines = vec![format!(
+        "End {}",
+        timestamp(row.position.observed_at_unix_ns)
+    )];
+    if let Some(start) = point.start_unix_ns {
+        lines.push(format!("Start {}", timestamp(start)));
+    }
+    if point.flags != 0 {
+        lines.push(format!(
             "Flags {}{}",
             point.flags,
             if point.no_recorded_value() {
@@ -1032,24 +1114,25 @@ fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<Strin
             } else {
                 ""
             }
-        ),
-    ];
+        ));
+    }
     if let Some(sample) = point.exemplars.get(exemplar) {
         lines.extend([
             format!(
                 "Exemplar {}/{}  Value {}",
                 exemplar + 1,
                 point.exemplars.len(),
-                present(sample.value)
+                sample
+                    .value
+                    .map_or_else(|| "—".into(), |value| value.to_string())
             ),
             format!("  Time {}", timestamp(sample.time_unix_ns)),
-            format!("  Trace {}", present(sample.trace_id.as_deref())),
-            format!("  Span {}", present(sample.span_id.as_deref())),
         ]);
     }
+    let unit = &point.series.unit;
     match &point.data {
         MetricData::Gauge { value } | MetricData::Sum { value } => {
-            lines.push(format!("Value {}", measured(*value, &point.series.unit)));
+            lines.push(format!("Value {}", measured(*value, unit)));
         }
         MetricData::Histogram {
             count,
@@ -1059,11 +1142,9 @@ fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<Strin
             explicit_bounds,
             bucket_counts,
         } => {
-            lines.extend(summary(*count, *sum));
-            lines.extend([
-                format!("Min {}", present(*min)),
-                format!("Max {}", present(*max)),
-            ]);
+            lines.extend(summary(*count, *sum, unit));
+            lines.push(format!("Min {}", measured(*min, unit)));
+            lines.push(format!("Max {}", measured(*max, unit)));
             if full {
                 for (index, count) in bucket_counts.iter().enumerate() {
                     let lower = explicit_bounds
@@ -1087,14 +1168,18 @@ fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<Strin
             positive,
             negative,
         } => {
-            lines.extend(summary(*count, *sum));
-            lines.extend([
-                format!("Min {}", present(*min)),
-                format!("Max {}", present(*max)),
-                format!("Scale {}", present(*scale)),
-                format!("Zero count {}", present(*zero_count)),
-                format!("Zero threshold {}", present(*zero_threshold)),
-            ]);
+            lines.extend(summary(*count, *sum, unit));
+            lines.push(format!("Min {}", measured(*min, unit)));
+            lines.push(format!("Max {}", measured(*max, unit)));
+            if let Some(scale) = scale {
+                lines.push(format!("Scale {scale}"));
+            }
+            if let Some(zero_count) = zero_count {
+                lines.push(format!("Zero count {zero_count}"));
+            }
+            if let Some(zero_threshold) = zero_threshold {
+                lines.push(format!("Zero threshold {zero_threshold}"));
+            }
             if full {
                 exponential_rows(&mut lines, "Positive", positive.as_ref());
                 exponential_rows(&mut lines, "Negative", negative.as_ref());
@@ -1105,27 +1190,53 @@ fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<Strin
             sum,
             quantiles,
         } => {
-            lines.extend(summary(*count, *sum));
+            lines.extend(summary(*count, *sum, unit));
             if full {
-                lines.extend(
-                    quantiles
-                        .iter()
-                        .map(|sample| format!("Quantile {}  {}", sample.quantile, sample.value)),
-                );
+                lines.extend(quantiles.iter().map(|sample| {
+                    format!(
+                        "Quantile {}  {}",
+                        sample.quantile,
+                        measured(Some(sample.value), unit)
+                    )
+                }));
             }
         }
     }
-    lines.extend(series_descriptor(
+    lines.extend(point_series_descriptor(
         &point.series,
         &row.position.series.source_id,
     ));
     lines
 }
 
-fn summary(count: Option<u64>, sum: Option<agenturm_kernel::metric::MetricFloat>) -> [String; 2] {
+/// Point detail already shows the measured unit on each value, so the
+/// descriptor carries only distinguishing dimensions and avoids repeating it.
+fn point_series_descriptor(
+    series: &MetricSeries,
+    source: &agenturm_kernel::ExtensionId,
+) -> Vec<String> {
+    let mut parts = vec![visible_text(&series.name)];
+    if let Some(service) = series.service.as_deref() {
+        parts.push(format!("service {}", visible_text(service)));
+    }
+    if let Some(scope) = series.scope.as_deref() {
+        parts.push(format!("scope {}", visible_text(scope)));
+    }
+    parts.push(format!("source {}", source.as_str()));
+    vec![format!("Series {}", parts.join(" · "))]
+}
+
+fn summary(
+    count: Option<u64>,
+    sum: Option<agenturm_kernel::metric::MetricFloat>,
+    unit: &str,
+) -> [String; 2] {
     [
-        format!("Count {}", present(count)),
-        format!("Sum {}", present(sum)),
+        format!(
+            "Count {}",
+            count.map_or_else(|| "—".into(), |count| count.to_string())
+        ),
+        format!("Sum {}", measured(sum, unit)),
     ]
 }
 
@@ -1229,6 +1340,7 @@ mod tests {
                 series: series.clone(),
                 latest_unix_ns: 16,
                 description: None,
+                latest_value: None,
             };
             let mut browser = MetricBrowser::scoped(
                 MetricHistoryPage::Series {
@@ -1261,6 +1373,7 @@ mod tests {
             };
             browser.history = Some(PointHistory {
                 series: position.series.clone(),
+                series_meta: point.series.clone(),
                 pages: Pages::new(vec![MetricPointEntry { position, point }], None),
             });
             assert!(render(&mut terminal, &mut browser).contains(expected));
@@ -1303,6 +1416,7 @@ mod tests {
             },
             latest_unix_ns: 1,
             description: None,
+            latest_value: None,
         };
         let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
             snapshot_id: 4.into(),
@@ -1341,6 +1455,191 @@ mod tests {
     }
 
     #[test]
+    fn metric_history_points_show_time_dimensions_and_unit_once_without_inferred_rate() {
+        let source = ExtensionId::parse("otlp.fixture").unwrap();
+        let series = MetricSeries {
+            id: "1".repeat(64),
+            name: "agent.latency".into(),
+            unit: "ms".into(),
+            service: Some("telemetry-service".into()),
+            scope: Some("sdk.fixture".into()),
+            kind: MetricKind::Gauge,
+            temporality: MetricTemporality::Unspecified,
+            monotonic: None,
+        };
+        let key = MetricSeriesKey {
+            source_id: source,
+            series_id: series.id.clone(),
+        };
+        let entry = MetricSeriesEntry {
+            key: key.clone(),
+            series: series.clone(),
+            latest_unix_ns: 1_000_000_000,
+            description: Some("Previously retained request duration".into()),
+            latest_value: Some(MetricLatestValue {
+                number: Some(MetricNumber::Int(17)),
+                count: None,
+                sum: None,
+                no_recorded_value: false,
+            }),
+        };
+        let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
+            snapshot_id: 4.into(),
+            rows: vec![entry],
+            next: None,
+        })
+        .unwrap();
+        let catalog = browser.loaded_view();
+        assert!(catalog.rows[0].label.contains("agent.latency"));
+        assert!(
+            catalog.rows[0].value.starts_with("17 ms · ")
+                && catalog.rows[0].value.contains("latest "),
+            "{}",
+            catalog.rows[0].value
+        );
+        assert_eq!(catalog.rows[0].value.matches("ms").count(), 1);
+        assert!(!catalog.rows[0].value.contains("series "));
+        assert!(!catalog.rows[0].value.contains(&series.id));
+        assert!(!catalog.rows[0].value.contains("Gauge"));
+        assert!(!catalog.rows[0].value.to_lowercase().contains("rate"));
+
+        let MetricInput::Read(query) = browser.key(KeyCode::Enter, false) else {
+            panic!("open series");
+        };
+        assert!(matches!(
+            *query,
+            MetricHistoryQuery::Points { ref series, snapshot_id, .. }
+                if *series == key && snapshot_id == 4.into()
+        ));
+        let point = MetricPoint {
+            series: series.clone(),
+            start_unix_ns: None,
+            flags: 0,
+            data: MetricData::Gauge {
+                value: Some(MetricNumber::Int(17)),
+            },
+            exemplars: Vec::new(),
+        };
+        let position = MetricPointPosition {
+            series: key.clone(),
+            snapshot_id: 4.into(),
+            observed_at_unix_ns: 2_000_000_000,
+            event_id: point.event_id(2_000_000_000),
+        };
+        assert!(browser.apply(MetricHistoryPage::Points {
+            snapshot_id: 4.into(),
+            rows: vec![MetricPointEntry {
+                position,
+                point: point.clone(),
+            }],
+            next: None,
+        }));
+        let view = browser.loaded_view();
+        let mut text = view.scope.clone();
+        text.push('\n');
+        text.push_str(
+            &view
+                .rows
+                .iter()
+                .map(|row| format!("{} {}", row.label, row.value))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert!(text.contains("1970-01-01 00:00:02 UTC"), "{text}");
+        assert!(text.contains("17 ms"), "{text}");
+        assert!(
+            text.contains("agent.latency · service telemetry-service"),
+            "{text}"
+        );
+        assert!(text.contains("scope sdk.fixture"), "{text}");
+        assert!(
+            !text.contains("Start "),
+            "missing start is not shown: {text}"
+        );
+        assert!(
+            !text.contains("Flags "),
+            "zero flags are technical only: {text}"
+        );
+        assert!(!text.contains("Unreported"), "{text}");
+        assert!(!text.contains("Unit ms"), "unit is not repeated: {text}");
+        assert!(
+            !text.contains("/s") && !text.contains("rate"),
+            "no inferred rate: {text}"
+        );
+        assert_eq!(text.matches("17 ms").count(), 1, "value shown once: {text}");
+
+        // One isolated point cannot produce a trend or rate display.
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        assert!(matches!(
+            browser.key(KeyCode::Enter, false),
+            MetricInput::Handled
+        ));
+        let screen = render(&mut terminal, &mut browser);
+        assert!(screen.contains("Value 17 ms"), "{screen}");
+        assert!(!screen.to_lowercase().contains("rate"));
+        assert!(!screen.contains("Trend"));
+    }
+
+    #[test]
+    fn metric_history_rejects_points_with_a_different_unit_or_series_metadata() {
+        let source = ExtensionId::parse("otlp.fixture").unwrap();
+        let series = MetricSeries {
+            id: "1".repeat(64),
+            name: "agent.latency".into(),
+            unit: "ms".into(),
+            service: None,
+            scope: None,
+            kind: MetricKind::Gauge,
+            temporality: MetricTemporality::Unspecified,
+            monotonic: None,
+        };
+        let key = MetricSeriesKey {
+            source_id: source,
+            series_id: series.id.clone(),
+        };
+        let entry = MetricSeriesEntry {
+            key: key.clone(),
+            series: series.clone(),
+            latest_unix_ns: 1,
+            description: None,
+            latest_value: None,
+        };
+        let mut browser = MetricBrowser::new(MetricHistoryPage::Series {
+            snapshot_id: 4.into(),
+            rows: vec![entry],
+            next: None,
+        })
+        .unwrap();
+        let MetricInput::Read(_) = browser.key(KeyCode::Enter, false) else {
+            panic!("open series");
+        };
+        let mut mixed = series.clone();
+        mixed.unit = "bytes".into();
+        let point = MetricPoint {
+            series: mixed,
+            start_unix_ns: None,
+            flags: 0,
+            data: MetricData::Gauge {
+                value: Some(MetricNumber::Int(3)),
+            },
+            exemplars: Vec::new(),
+        };
+        let position = MetricPointPosition {
+            series: key,
+            snapshot_id: 4.into(),
+            observed_at_unix_ns: 1,
+            event_id: point.event_id(1),
+        };
+        assert!(!browser.apply(MetricHistoryPage::Points {
+            snapshot_id: 4.into(),
+            rows: vec![MetricPointEntry { position, point }],
+            next: None,
+        }));
+        assert!(browser.history.is_none());
+        assert!(browser.catalog.current.rows.len() == 1);
+    }
+
+    #[test]
     fn metric_browser_keeps_exact_selection_through_pinned_points_and_exemplar() {
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1372,12 +1671,14 @@ mod tests {
                 series: other,
                 latest_unix_ns: 15,
                 description: None,
+                latest_value: None,
             };
             let selected = MetricSeriesEntry {
                 key: key.clone(),
                 series: series.clone(),
                 latest_unix_ns: 16,
                 description: Some("Previously retained request duration".into()),
+                latest_value: None,
             };
             let series_page = |rows, next| MetricHistoryPage::Series {
                 snapshot_id: snapshot,
@@ -1484,9 +1785,10 @@ mod tests {
                 MetricInput::Handled
             ));
             let screen = render(&mut terminal, &mut browser);
-            assert!(screen.contains("Value 0"));
+            assert!(screen.contains("Value 0 ms"));
             assert!(screen.contains("Exemplar 1/1"));
-            assert!(screen.contains("Unit ms"));
+            assert!(!screen.contains("No recorded value"));
+            assert!(screen.contains("Series agent.latency"));
             let MetricInput::Read(request) = browser.key(KeyCode::Enter, false) else {
                 panic!("resolve exact metric exemplar");
             };

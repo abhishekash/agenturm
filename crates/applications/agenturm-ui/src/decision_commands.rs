@@ -562,13 +562,27 @@ mod tests {
 
         let mut palette = Palette::default();
         palette.open_commands(entries);
+        // Before filtering, the unavailable action is visible and explains
+        // why it cannot run. While filtering, unavailable actions are not
+        // advertised as search results.
+        assert!(
+            palette
+                .entries()
+                .iter()
+                .any(|entry| entry.key == disabled_id && !entry.enabled)
+        );
         search(&mut palette, "add decision");
-        palette.select_key(disabled_id);
-        assert_eq!(palette.selected().unwrap().key, disabled_id);
-        assert!(!palette.selected().unwrap().enabled);
-        assert_eq!(palette.key(key(KeyCode::Enter)), Outcome::Open);
+        assert!(
+            palette
+                .selected()
+                .is_none_or(|entry| entry.enabled && entry.key != disabled_id)
+        );
+        match palette.key(key(KeyCode::Enter)) {
+            Outcome::Run(chosen) => assert_ne!(chosen, disabled_id),
+            Outcome::Open => {}
+            other => panic!("unexpected filtered palette outcome: {other:?}"),
+        }
         assert!(palette.is_open());
-        assert_eq!(palette.selected().unwrap().detail, reason);
     }
 
     #[test]

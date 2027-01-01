@@ -937,39 +937,9 @@ impl Store {
             ),
             _ => return Err(StoreError::StaleContentGrant),
         };
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT o.event_id, state.cursor, o.session_id, o.worker_id,
-                    CASE WHEN ?9 THEN COALESCE(o.turn_id, '') ELSE o.turn_id END,
-                    o.observed_at_unix_ns, o.revision, proof.cursor
-             FROM agenturm_observations AS o {index}
-             JOIN agenturm_source_state AS state ON state.source_id = o.source_id
-             JOIN agenturm_history_batches AS admission ON admission.request_id = o.request_id
-             LEFT JOIN agenturm_content_cursor_proofs AS proof ON proof.request_id = o.request_id
-                AND ((?7 AND proof.cursor GLOB 'oc4:*') OR (NOT ?7 AND proof.cursor GLOB 'v2:*'))
-             WHERE o.source_id = ?1 AND {selection}
-               AND ((?5 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?5)
-               AND o.scope = 'session' AND (?9 OR o.turn_id IS NOT NULL) AND o.operation_id IS NULL
-               AND json_extract(o.kind_json, '$.kind') = 'message'
-               AND json_extract(o.kind_json, '$.role') = 'user'
-               AND admission.sequence <= ?8
-               AND (proof.request_id IS NOT NULL OR ((NOT ?7 OR state.cursor GLOB 'oc3:*') AND o.request_id = (
-                   SELECT newest.request_id FROM agenturm_history_batches AS newest
-                   JOIN agenturm_ingest_receipts AS receipt USING (request_id)
-                   WHERE receipt.source_id = ?1 ORDER BY newest.sequence DESC LIMIT 1
-               )))
-               AND NOT EXISTS (
-                   SELECT 1 FROM agenturm_observations AS newer
-                   WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
-                         AND newer.revision > o.revision
-                         AND NOT (?7 AND ?2 IS NOT NULL AND proof.request_id IS NOT NULL)
-                   UNION ALL
-                   SELECT 1 FROM agenturm_retired_observations AS newer
-                   WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
-                         AND newer.revision > o.revision
-               )
-             ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC
-             LIMIT ?6",
-        ))?;
+        let mut statement = self
+            .connection
+            .prepare(&user_text_candidates_query(index, selection))?;
         let rows = statement.query_map(
             params![
                 scope.source_id.as_str(),
@@ -1000,6 +970,42 @@ impl Store {
         found.reverse();
         Ok(found)
     }
+}
+
+fn user_text_candidates_query(index: &str, selection: &str) -> String {
+    format!(
+        "SELECT o.event_id, state.cursor, o.session_id, o.worker_id,
+                CASE WHEN ?9 THEN COALESCE(o.turn_id, '') ELSE o.turn_id END,
+                o.observed_at_unix_ns, o.revision, proof.cursor
+         FROM agenturm_observations AS o {index}
+         JOIN agenturm_source_state AS state ON state.source_id = o.source_id
+         JOIN agenturm_history_batches AS admission ON admission.request_id = o.request_id
+         LEFT JOIN agenturm_content_cursor_proofs AS proof ON proof.request_id = o.request_id
+            AND ((?7 AND proof.cursor GLOB 'oc4:*') OR (NOT ?7 AND proof.cursor GLOB 'v2:*'))
+         WHERE o.source_id = ?1 AND {selection}
+           AND ((?5 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?5)
+           AND o.scope = 'session' AND (?9 OR o.turn_id IS NOT NULL) AND o.operation_id IS NULL
+           AND json_extract(o.kind_json, '$.kind') = 'message'
+           AND json_extract(o.kind_json, '$.role') = 'user'
+           AND admission.sequence <= ?8
+           AND (proof.request_id IS NOT NULL OR ((NOT ?7 OR state.cursor GLOB 'oc3:*') AND o.request_id = (
+               SELECT newest.request_id FROM agenturm_history_batches AS newest
+               JOIN agenturm_ingest_receipts AS receipt USING (request_id)
+               WHERE receipt.source_id = ?1 ORDER BY newest.sequence DESC LIMIT 1
+           )))
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_observations AS newer
+               WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
+                     AND newer.revision > o.revision
+                     AND NOT (?7 AND ?2 IS NOT NULL AND proof.request_id IS NOT NULL)
+               UNION ALL
+               SELECT 1 FROM agenturm_retired_observations AS newer
+               WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
+                     AND newer.revision > o.revision
+           )
+         ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC
+         LIMIT ?6"
+    )
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1335,6 +1341,277 @@ mod tests {
         assert!(proven(&store));
         store.prune_observations_before(31).unwrap();
         assert!(!proven(&store));
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn prompt_reference_plans_and_windows_stay_exact_for_1_100_101_and_256() {
+        use agenturm_kernel::{
+            Observation, ObservationIdentity, ObservationKind, ObservationStore,
+        };
+        use rusqlite::types::Value;
+
+        let directory = scratch("prompt-reference-windows");
+        let db = directory.join("history.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let source_a = ExtensionId::parse("harness.pi").unwrap();
+        let source_b = ExtensionId::parse("harness.codex").unwrap();
+        let scope_a = ContentGrantScope::new(source_a.clone(), ContentKind::PiUserText, [3; 32]);
+        let scope_b = ContentGrantScope::new(source_b.clone(), ContentKind::PiUserText, [4; 32]);
+        let cursor = |source: u8, revision: u8| {
+            format!(
+                "v2:{source}:{revision}:9:{}:{}:{}:opaque",
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64)
+            )
+        };
+        let prompt_observation = |source: &ExtensionId,
+                                  session: &str,
+                                  event_id: String,
+                                  revision: u32,
+                                  timestamp: u64,
+                                  role: &str| {
+            let mut identity = ObservationIdentity::session(session);
+            identity.turn_id = Some(format!("turn-{event_id}"));
+            Observation {
+                harness_id: source.clone(),
+                event_id,
+                revision,
+                identity,
+                observed_at_unix_ns: timestamp,
+                kind: ObservationKind::Message { role: role.into() },
+            }
+        };
+        let mut rows_a = Vec::new();
+        for (session, count) in [
+            ("session-1", 1usize),
+            ("session-100", 100),
+            ("session-101", 101),
+            ("session-256", 256),
+        ] {
+            for index in 0..count {
+                rows_a.push(prompt_observation(
+                    &source_a,
+                    session,
+                    format!("a-{session}-{index:04}"),
+                    0,
+                    u64::try_from(index).unwrap() + 10,
+                    "user",
+                ));
+                // Assistant rows in the same exact session must never list.
+                rows_a.push(prompt_observation(
+                    &source_a,
+                    session,
+                    format!("a-assistant-{session}-{index:04}"),
+                    0,
+                    u64::try_from(index).unwrap() + 10,
+                    "assistant",
+                ));
+            }
+        }
+        store
+            .commit(source_a.as_str(), None, &cursor(1, 0), &rows_a)
+            .unwrap();
+
+        // Foreign source with the same session IDs and event IDs must never
+        // leak into the selected source window.
+        let mut rows_b = Vec::new();
+        for (session, count) in [
+            ("session-1", 1usize),
+            ("session-100", 100),
+            ("session-101", 101),
+            ("session-256", 256),
+        ] {
+            for index in 0..count {
+                rows_b.push(prompt_observation(
+                    &source_b,
+                    session,
+                    format!("b-{session}-{index:04}"),
+                    0,
+                    u64::try_from(index).unwrap() + 10,
+                    "user",
+                ));
+            }
+        }
+        store
+            .commit(source_b.as_str(), None, &cursor(2, 0), &rows_b)
+            .unwrap();
+
+        // Exact-revision data: revision 1 supersedes revision 0.
+        let mut rows = vec![prompt_observation(
+            &source_a,
+            "session-exact",
+            "event-exact".into(),
+            0,
+            500,
+            "user",
+        )];
+        store
+            .commit(source_a.as_str(), Some(&cursor(1, 0)), &cursor(1, 1), &rows)
+            .unwrap();
+        rows.clear();
+        rows.push(prompt_observation(
+            &source_a,
+            "session-exact",
+            "event-exact".into(),
+            1,
+            501,
+            "user",
+        ));
+        store
+            .commit(source_a.as_str(), Some(&cursor(1, 1)), &cursor(1, 2), &rows)
+            .unwrap();
+
+        for (session, count) in [
+            ("session-1", 1usize),
+            ("session-100", 100),
+            ("session-101", 101),
+            ("session-256", 256),
+        ] {
+            let references = store
+                .with_user_content_fence(|store| {
+                    store
+                        .current_user_text_references(&scope_a, session, None)
+                        .unwrap()
+                })
+                .unwrap();
+            assert_eq!(references.len(), count, "{session}");
+            let events = references
+                .iter()
+                .map(|(event, _)| event.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                events.iter().all(|event| event.starts_with("a-")),
+                "{session}: foreign source row leaked"
+            );
+            assert!(
+                events.iter().all(|event| !event.contains("assistant")),
+                "{session}: assistant row leaked"
+            );
+            let mut sorted = references.clone();
+            sorted.sort_by(|left, right| {
+                left.1
+                    .observed_at_unix_ns
+                    .cmp(&right.1.observed_at_unix_ns)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            assert_eq!(references, sorted, "{session}: stable ascending order");
+            let foreign = store
+                .with_user_content_fence(|store| {
+                    store
+                        .current_user_text_references(&scope_b, session, None)
+                        .unwrap()
+                })
+                .unwrap();
+            assert_eq!(foreign.len(), count, "{session}: source B window");
+            assert!(foreign.iter().all(|(event, _)| event.starts_with("b-")));
+        }
+
+        let exact = store
+            .with_user_content_fence(|store| {
+                store
+                    .current_user_text_evidence(&scope_a, "event-exact", 0, None)
+                    .unwrap()
+            })
+            .unwrap();
+        assert!(
+            exact.is_none(),
+            "superseded exact revision must fail closed"
+        );
+        let current = store
+            .with_user_content_fence(|store| {
+                store
+                    .current_user_text_evidence(&scope_a, "event-exact", 1, None)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(current.expect("current revision").revision, 1);
+        assert!(
+            !store
+                .with_user_content_fence(|store| {
+                    store
+                        .current_user_text_evidence(&scope_b, "event-exact", 1, None)
+                        .unwrap()
+                })
+                .unwrap()
+                .is_some(),
+            "foreign source exact lookup must fail closed"
+        );
+
+        let plan = |sql: &str| {
+            let mut statement = store
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = statement
+                .query_map(
+                    params![
+                        "harness.pi",
+                        Option::<String>::None,
+                        Option::<i64>::None,
+                        Some("session-256"),
+                        Option::<String>::None,
+                        256i64,
+                        0i64,
+                        i64::MAX,
+                        0i64,
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Value>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.into_iter()
+                .map(|(_, _, _, detail)| match detail {
+                    Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let session_plan = plan(&user_text_candidates_query(
+            "INDEXED BY agenturm_observations_by_session",
+            "o.session_id = ?4",
+        ));
+        assert!(
+            session_plan.iter().any(|line| {
+                line.contains("SEARCH o USING INDEX agenturm_observations_by_session")
+            }),
+            "{session_plan:?}"
+        );
+        assert!(
+            !session_plan
+                .iter()
+                .any(|line| line.starts_with("SCAN o")
+                    || line.contains("SCAN agenturm_observations")),
+            "listing must not walk all observations: {session_plan:?}"
+        );
+        let exact_plan = plan(&user_text_candidates_query(
+            "",
+            "o.event_id = ?2 AND o.revision = ?3",
+        ));
+        assert!(
+            exact_plan.iter().any(|line| {
+                line.contains("SEARCH o USING INDEX sqlite_autoindex_agenturm_observations_1")
+            }),
+            "{exact_plan:?}"
+        );
+        assert!(
+            !exact_plan
+                .iter()
+                .any(|line| line.starts_with("SCAN o")
+                    || line.contains("SCAN agenturm_observations")),
+            "exact revision must use the primary key: {exact_plan:?}"
+        );
+
         drop(store);
         fs::remove_dir_all(directory).unwrap();
     }

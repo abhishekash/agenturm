@@ -249,6 +249,7 @@ pub(super) fn scan(
     history: &dyn agenturm_kernel::ObservationStore,
     history_binding: &str,
     mut visit: impl FnMut(FailureCandidate<'_>) -> Result<(), String>,
+    mut visit_page: impl FnMut(&[agenturm_kernel::Observation], bool, ReadSnapshot),
 ) -> Result<Coverage, String> {
     use super::native::{encoded, hash};
     use agenturm_kernel::{ObservationQuery, retained_history::FindingProjection};
@@ -296,13 +297,28 @@ pub(super) fn scan(
     {
         return Err("Failure cursor belongs to another reader; restart the search".into());
     }
-    let page = match (projected, turn) {
-        (Some(page), _) => page,
-        (None, Some(turn)) => history.query_worker_turn_observations(&query, turn, worker)?,
-        (None, None) => history.query_observations(&query)?,
+    let (page, incident_page) = match (projected, turn) {
+        (Some(page), None) => {
+            let raw = history.query_observations(&query)?;
+            (page, Some(raw))
+        }
+        (Some(page), Some(_)) => (page, None),
+        (None, Some(turn)) => (
+            history.query_worker_turn_observations(&query, turn, worker)?,
+            None,
+        ),
+        (None, None) => (history.query_observations(&query)?, None),
     };
     if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
         return Err("Failure reader returned a different snapshot".into());
+    }
+    if let Some(raw) = &incident_page {
+        if raw.snapshot_id != page.snapshot_id {
+            return Err("Failure reader returned a different snapshot".into());
+        }
+        visit_page(&raw.observations, raw.has_more, raw.snapshot_id);
+    } else {
+        visit_page(&page.observations, page.has_more, page.snapshot_id);
     }
     let mut matched = 0;
     for row in page.observations.iter().rev() {
@@ -361,31 +377,37 @@ pub(super) fn emit_page(
     use agenturm_kernel::ObservationKind;
     use serde_json::json;
 
-    let coverage = scan(search, history, history_binding, |item| {
-        let row = item.row;
-        let mut record = json!({
-            "type":"failure_candidate", "kind":item.kind, "reported_result":item.result,
-            "category":item.category, "source_id":row.harness_id, "identity":row.identity,
-            "position":position(row, item.snapshot_id),
-        });
-        if let ObservationKind::TraceSpan(span) = &row.kind {
-            record["trace_id"] = json!(span.trace_id);
-            record["span_id"] = json!(span.span_id);
-        }
-        if let ObservationKind::OtlpErrorLog(log) = &row.kind {
-            record["severity_number"] = json!(log.severity_number);
-            if let Some(trace_id) = &log.trace_id {
-                record["trace_id"] = json!(trace_id);
+    let coverage = scan(
+        search,
+        history,
+        history_binding,
+        |item| {
+            let row = item.row;
+            let mut record = json!({
+                "type":"failure_candidate", "kind":item.kind, "reported_result":item.result,
+                "category":item.category, "source_id":row.harness_id, "identity":row.identity,
+                "position":position(row, item.snapshot_id),
+            });
+            if let ObservationKind::TraceSpan(span) = &row.kind {
+                record["trace_id"] = json!(span.trace_id);
+                record["span_id"] = json!(span.span_id);
             }
-            if let Some(span_id) = &log.span_id {
-                record["span_id"] = json!(span_id);
+            if let ObservationKind::OtlpErrorLog(log) = &row.kind {
+                record["severity_number"] = json!(log.severity_number);
+                if let Some(trace_id) = &log.trace_id {
+                    record["trace_id"] = json!(trace_id);
+                }
+                if let Some(span_id) = &log.span_id {
+                    record["span_id"] = json!(span_id);
+                }
             }
-        }
-        if let Some(reference) = item.encoded_reference(history_binding)? {
-            record["source_reference"] = json!(reference);
-        }
-        emit(output, record)
-    })?;
+            if let Some(reference) = item.encoded_reference(history_binding)? {
+                record["source_reference"] = json!(reference);
+            }
+            emit(output, record)
+        },
+        |_, _, _| {},
+    )?;
     emit(
         output,
         json!({

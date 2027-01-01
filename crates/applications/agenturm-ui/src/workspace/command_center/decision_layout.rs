@@ -39,7 +39,7 @@ const WIDE_LIST_BASE: u16 = 65;
 /// the remaining row width. Actions are never clipped.
 const MIN_REASON_CELLS: usize = 12;
 const MAX_TOKEN_CELLS: usize = 24;
-const TASK_FALLBACK: &str = "Untitled task";
+const TASK_FALLBACK: &str = "Recorded run";
 const REASON_FALLBACK: &str = "No reason recorded";
 const ACTION_FALLBACK: &str = "Open";
 const ACTION_KEY_FALLBACK: &str = "Enter";
@@ -91,7 +91,8 @@ impl DecisionSectionKind {
 pub struct DecisionRow {
     /// Exact owner identity. Used for selection/navigation only; never shown.
     pub key: InboxOwnerKey,
-    /// Safe task title. UUID/identifier-shaped titles become "Untitled task".
+    /// Safe task title. UUID/identifier-shaped or empty titles derive a
+    /// project/runtime/start label, falling back to "Recorded run".
     pub task: String,
     /// Safe project label. Raw paths are reduced to the final component.
     pub project: Option<String>,
@@ -259,23 +260,30 @@ struct StagedRow {
 impl StagedRow {
     fn from_input(input: DecisionRow) -> Self {
         let key = input.key;
+        let project = input
+            .project
+            .as_deref()
+            .and_then(|project| safe_project(project, &key));
+        let runtime = safe_runtime(&input.runtime, &key);
+        let worker = input
+            .worker
+            .as_deref()
+            .and_then(|worker| safe_worker(worker, &key));
+        let recorded_time = optional_copy(input.recorded_time.as_deref(), &key);
+        let task = safe_task(&input.task, &key).unwrap_or_else(|| {
+            derived_task_label(project.as_deref(), &runtime, recorded_time.as_deref())
+        });
         Self {
-            task: safe_task(&input.task, &key),
-            project: input
-                .project
-                .as_deref()
-                .and_then(|project| safe_project(project, &key)),
-            runtime: safe_runtime(&input.runtime, &key),
-            worker: input
-                .worker
-                .as_deref()
-                .and_then(|worker| safe_worker(worker, &key)),
+            task,
+            project,
+            runtime,
+            worker,
             reason: safe_copy(&input.reason, &key, REASON_FALLBACK),
             action: safe_copy(&input.action, &key, ACTION_FALLBACK),
             action_key: safe_copy(&input.action_key, &key, ACTION_KEY_FALLBACK),
             lifecycle: optional_copy(input.lifecycle.as_deref(), &key),
             verification: optional_copy(input.verification.as_deref(), &key),
-            recorded_time: optional_copy(input.recorded_time.as_deref(), &key),
+            recorded_time,
             coverage: optional_copy(input.coverage.as_deref(), &key),
             key,
         }
@@ -611,8 +619,8 @@ fn looks_like_raw_id(text: &str) -> bool {
         || matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn safe_task(raw: &str, key: &InboxOwnerKey) -> String {
-    let cleaned = clean(raw).unwrap_or_default();
+fn safe_task(raw: &str, key: &InboxOwnerKey) -> Option<String> {
+    let cleaned = clean(raw)?;
     let titled = crate::human_task_title(&cleaned).trim().to_owned();
     let redacted = redact_key(titled, key);
     let token = redacted.trim();
@@ -622,11 +630,42 @@ fn safe_task(raw: &str, key: &InboxOwnerKey) -> String {
         || key_matches(token, key)
         || token == "Unnamed task"
         || token == "Generated file"
+        || token.eq_ignore_ascii_case("Untitled task")
+        || token.eq_ignore_ascii_case(TASK_FALLBACK)
     {
-        TASK_FALLBACK.to_owned()
-    } else {
-        token.to_owned()
+        return None;
     }
+    Some(token.to_owned())
+}
+
+/// Safe project/runtime/start-derived label for an anonymous run. An explicit
+/// admitted title always wins; this never emits an "Untitled task" counter.
+fn derived_task_label(project: Option<&str>, runtime: &str, recorded_time: Option<&str>) -> String {
+    let project = project.map(str::trim).filter(|value| {
+        !value.is_empty()
+            && !value.contains(['/', '\\'])
+            && !value.chars().any(char::is_control)
+            && !value.eq_ignore_ascii_case("Unknown runtime")
+            && !value.eq_ignore_ascii_case(TASK_FALLBACK)
+    });
+    let runtime = runtime.trim();
+    let runtime_known = !runtime.is_empty()
+        && !runtime.eq_ignore_ascii_case("Unknown runtime")
+        && !runtime.eq_ignore_ascii_case(TASK_FALLBACK);
+    let mut label = match (project, runtime_known) {
+        (Some(project), true) => format!("{project} · {runtime}"),
+        (Some(project), false) => project.to_owned(),
+        (None, true) => format!("{runtime} run"),
+        (None, false) => TASK_FALLBACK.to_owned(),
+    };
+    if let Some(time) = recorded_time
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        label.push_str(" · ");
+        label.push_str(time);
+    }
+    label
 }
 
 fn safe_project(raw: &str, key: &InboxOwnerKey) -> Option<String> {
@@ -1492,8 +1531,9 @@ mod tests {
             Vec::new(),
         );
         let info = home.row(0).expect("row exists");
-        assert_eq!(info.task, "Untitled task");
+        assert_eq!(info.task, "project-tail · 2026-12-30 09:00:50");
         assert_eq!(info.context, "project-tail · Unknown runtime");
+        assert!(!info.task.contains("Untitled task"));
         assert_eq!(info.reason, "Awaiting reply from …");
         assert!(!info.action.contains('\u{1b}'));
         let mut state = DecisionLayoutState::default();
@@ -1754,6 +1794,43 @@ mod tests {
                 assert!(text.contains("Selected task"), "{width}x{height}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn anonymous_rows_keep_exact_keys_and_time_derived_labels_without_untitled() {
+        let rows = (0..24)
+            .map(|index| {
+                let key = InboxOwnerKey::new(
+                    format!("raw-source-anon-{index}"),
+                    format!("raw-session-anon-{index}"),
+                    None,
+                );
+                DecisionRow::new(key, "bce737f5-19c9-4eb8-88b2-364d2bb58c31")
+                    .with_project(Some("payments-api"))
+                    .with_runtime("Pi")
+                    .with_reason("Run completed")
+                    .with_action("Review run")
+                    .with_recorded_time(format!("2026-12-30 09:00:{index:02}"))
+            })
+            .collect::<Vec<_>>();
+        let home = DecisionHome::compose(Vec::new(), Vec::new(), Vec::new(), rows);
+        assert_eq!(home.len(), 24);
+        let mut keys = BTreeSet::new();
+        for index in 0..24 {
+            let row = home.row(index).expect("row");
+            assert_eq!(
+                row.task,
+                format!("payments-api · Pi · 2026-12-30 09:00:{index:02}")
+            );
+            assert!(!row.task.contains("Untitled task"), "{}", row.task);
+            keys.insert(row.key.clone());
+            let mut state = DecisionLayoutState::default();
+            assert!(state.select_key(&home, row.key));
+        }
+        assert_eq!(keys.len(), 24, "each anonymous run stays selectable by key");
+        let mut state = DecisionLayoutState::default();
+        let text = render_text(&home, &mut state, chrome(), 120, 30);
+        assert!(!text.contains("Untitled task"), "{text}");
     }
 
     #[test]

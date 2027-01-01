@@ -25,6 +25,12 @@ pub struct HostSample {
     pub load_15m_milli: Option<u64>,
     pub memory_total_bytes: Option<u64>,
     pub memory_available_bytes: Option<u64>,
+    /// Free bytes available to the caller on the sampled filesystem root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_bytes: Option<u64>,
+    /// Total bytes on the sampled filesystem root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
     pub processes: Vec<HostProcess>,
     pub processes_partial: bool,
 }
@@ -86,9 +92,15 @@ impl HostSample {
     }
 
     pub fn is_valid(&self) -> bool {
+        let disk_valid = match (self.disk_free_bytes, self.disk_total_bytes) {
+            (None, None) => true,
+            (Some(free), Some(total)) => total > 0 && free <= total,
+            _ => false,
+        };
         valid_boot_id(&self.boot_id)
             && self.hostname.as_deref().is_none_or(Self::valid_hostname)
             && self.clock_ticks_per_second.is_none_or(|value| value > 0)
+            && disk_valid
             && self.processes.len() <= MAX_HOST_PROCESSES
             && self.processes.iter().all(|process| {
                 process.pid > 0
@@ -323,5 +335,51 @@ mod tests {
             assert!(!HostProcess::valid_working_directory_name(invalid));
         }
         assert!(!HostProcess::valid_working_directory_name(&"x".repeat(129)));
+    }
+    #[test]
+    fn host_disk_fields_are_optional_validated_and_round_trip() {
+        let prior = serde_json::json!({
+            "boot_id": "11111111-1111-1111-1111-111111111111",
+            "clock_ticks_per_second": null, "cpu": null, "load_1m_milli": null,
+            "load_5m_milli": null, "load_15m_milli": null, "memory_total_bytes": null,
+            "memory_available_bytes": null, "processes": [], "processes_partial": false,
+        });
+        let old: HostSample = serde_json::from_value(prior.clone()).unwrap();
+        assert_eq!(old.disk_free_bytes, None);
+        assert_eq!(old.disk_total_bytes, None);
+        assert_eq!(serde_json::to_value(&old).unwrap(), prior);
+
+        let mut with_disk = prior.clone();
+        with_disk["disk_free_bytes"] = serde_json::json!(300_u64);
+        with_disk["disk_total_bytes"] = serde_json::json!(500_u64);
+        let sample: HostSample = serde_json::from_value(with_disk.clone()).unwrap();
+        assert_eq!(sample.disk_free_bytes, Some(300));
+        assert_eq!(sample.disk_total_bytes, Some(500));
+        assert!(sample.is_valid());
+        assert_eq!(serde_json::to_value(&sample).unwrap(), with_disk);
+
+        // Zero total, free greater than total, or only one half are invalid.
+        for (free, total) in [
+            (Some(0), Some(0)),
+            (Some(501), Some(500)),
+            (Some(1), None),
+            (None, Some(500)),
+        ] {
+            let mut invalid = prior.clone();
+            if let Some(free) = free {
+                invalid["disk_free_bytes"] = serde_json::json!(free);
+            }
+            if let Some(total) = total {
+                invalid["disk_total_bytes"] = serde_json::json!(total);
+            }
+            let sample: HostSample = serde_json::from_value(invalid).unwrap();
+            assert!(!sample.is_valid(), "{free:?}/{total:?}");
+        }
+        // Full disk with zero free bytes remains a valid measurement.
+        let mut full = prior;
+        full["disk_free_bytes"] = serde_json::json!(0_u64);
+        full["disk_total_bytes"] = serde_json::json!(500_u64);
+        let sample: HostSample = serde_json::from_value(full).unwrap();
+        assert!(sample.is_valid());
     }
 }
