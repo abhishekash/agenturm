@@ -2037,10 +2037,10 @@ pub(super) fn work_log_rows(page: &agenturm_ui::WorkLogPage, exact_agent: bool) 
         .iter()
         .map(|entry| {
             metric(
-                &entry.label,
+                &entry.action_label(),
                 format!(
                     "{} · {} · {}",
-                    agenturm_ui::work_log::clock_label(entry.observed_at_unix_ns),
+                    entry.time_label(),
                     entry.actor.label(),
                     entry.result.label()
                 ),

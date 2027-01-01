@@ -3868,7 +3868,7 @@ fn load_workspace_history_with_sources(
                 page.initial_pane = panes.changes;
                 return Ok(page);
             }
-            session_display::add_context_for_view(
+            let overview_action = session_display::add_context_and_action_for_view(
                 &mut snapshot,
                 &panes.overview,
                 &session,
@@ -3884,6 +3884,10 @@ fn load_workspace_history_with_sources(
                 session_display::summarize_details(&mut snapshot, &panes.details, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.session_references = references;
+            page.features.overview_action = (view == SessionView::Overview)
+                .then_some(overview_action)
+                .flatten()
+                .map(overview_action_from_brief);
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
                 page.review_pane = panes.review.clone();
@@ -6032,6 +6036,49 @@ fn content_provider_registry_for_plugins<'a>(
         }
     }
     registry
+}
+
+fn overview_action_from_brief(
+    action: crate::session_evidence::decision_brief::BriefAction,
+) -> agenturm_ui::OverviewAction {
+    use crate::session_evidence::decision_brief::{BriefActionLocality, BriefTargetKind};
+    use agenturm_ui::{
+        OverviewAction, OverviewActionLocality, OverviewActionTarget, OverviewActionTargetKind,
+    };
+    let kind = match action.target.kind {
+        BriefTargetKind::Incident => OverviewActionTargetKind::Incident,
+        BriefTargetKind::Request => OverviewActionTargetKind::Request,
+        BriefTargetKind::Operation => OverviewActionTargetKind::Operation,
+        BriefTargetKind::Check => OverviewActionTargetKind::Check,
+        BriefTargetKind::Change => OverviewActionTargetKind::Change,
+        BriefTargetKind::Outcome => OverviewActionTargetKind::Outcome,
+    };
+    let locality = match action.locality {
+        BriefActionLocality::LocalMetadata => OverviewActionLocality::LocalMetadata,
+        BriefActionLocality::PrivateLocal => OverviewActionLocality::PrivateLocal,
+        BriefActionLocality::DeniedLocal => OverviewActionLocality::DeniedLocal,
+    };
+    OverviewAction {
+        key: action.key,
+        label: action.label,
+        target: OverviewActionTarget {
+            kind,
+            source_id: action.target.source_id,
+            session_id: action.target.session_id,
+            worker_id: action.target.worker_id,
+            turn_id: action.target.turn_id,
+            operation_id: action.target.operation_id,
+            event_id: action.target.event_id,
+            revision: action.target.revision,
+            snapshot_id: action.target.snapshot_id,
+            observed_at_unix_ns: action.target.observed_at_unix_ns,
+            occurrence: action.target.occurrence,
+            operation_label: action.target.operation_label,
+            cause_label: action.target.cause_label,
+        },
+        locality,
+        local_reason: action.local_reason,
+    }
 }
 
 impl ValidatedCollectionConfig {

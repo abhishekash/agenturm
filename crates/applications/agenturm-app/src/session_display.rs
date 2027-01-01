@@ -135,6 +135,7 @@ pub(super) fn add_context(snapshot: &mut Snapshot, pane: &ExtensionId, session: 
 
 /// Build Overview rows for a specific session view. The completion brief is
 /// reduced only when Overview is actually shown, keeping other tabs cheap.
+#[allow(dead_code)] // Used by the test helper and retained for existing callers.
 pub(super) fn add_context_for_view(
     snapshot: &mut Snapshot,
     pane: &ExtensionId,

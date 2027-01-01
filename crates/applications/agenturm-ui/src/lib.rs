@@ -23,6 +23,7 @@ mod live_receiver;
 mod loaded_view;
 pub mod metric_history;
 mod operation_table;
+mod overview_action;
 mod palette;
 mod pane_filter;
 mod permission_timeline;
@@ -86,6 +87,9 @@ pub use workbench::{
     WorkflowAlertInbox,
 };
 
+pub use overview_action::{
+    OverviewAction, OverviewActionLocality, OverviewActionTarget, OverviewActionTargetKind,
+};
 pub use work_log::{
     WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
     WorkLogEntryId, WorkLogFilter, WorkLogGroup, WorkLogPage, WorkLogResult,
@@ -549,6 +553,68 @@ impl UiModel {
         });
         self.scroll = position.unwrap_or_else(|| self.scroll.min(visible_len.saturating_sub(1)));
         self.update_scroll_limit();
+    }
+
+    /// Select the exact local Work log row behind an Overview action target.
+    /// Exact technical references are shown for the selected row; private
+    /// payload detail is never revealed by this navigation.
+    pub(crate) fn focus_work_log_target(&mut self, target: &OverviewActionTarget) -> bool {
+        let Some(pane_index) = self.panes.iter().position(|pane| {
+            pane.id.as_ref().is_some_and(|id| {
+                self.evidence
+                    .get(id)
+                    .is_some_and(EvidenceTable::is_work_log)
+            })
+        }) else {
+            return false;
+        };
+        let Some(id) = self.panes[pane_index].id.clone() else {
+            return false;
+        };
+        let Some(table) = self.evidence.get_mut(&id) else {
+            return false;
+        };
+        let matching: Vec<usize> = table
+            .work_log
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                work_log_entry_matches_target(entry, target).then_some(index)
+            })
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+        let selected_index = if matching.len() == 1 {
+            matching[0]
+        } else if let Some(occurrence) = target.occurrence {
+            let position = usize::try_from(occurrence)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .unwrap_or(usize::MAX);
+            let Some(index) = matching.get(position).copied() else {
+                return false;
+            };
+            index
+        } else {
+            matching[0]
+        };
+        let anchor = table.work_log[selected_index].id.clone();
+        table.show_references = true;
+        self.selected = pane_index;
+        self.work_log_filter.remove(&id);
+        self.work_log_worker.remove(&id);
+        self.evidence_filter.remove(&id);
+        self.activity_requests_only = false;
+        self.evidence_inspection = None;
+        self.work_log_anchor.insert(id.clone(), anchor);
+        self.refresh_evidence_projection(&id);
+        self.scroll = match self.evidence_visible() {
+            Some(visible) => visible.binary_search(&selected_index).unwrap_or(0),
+            None => selected_index,
+        };
+        self.update_scroll_limit();
+        true
     }
 
     fn clear_work_log_filter(&mut self) -> Option<WorkLogFilter> {
@@ -1069,6 +1135,8 @@ pub struct TurnReviewTargets {
 pub struct HistoryFeatures {
     /// Full provenance for the Details tab, disclosed with `#`.
     pub session_references: Option<Vec<MetricRow>>,
+    /// One contextual Overview action bound to the selected lead's exact target.
+    pub overview_action: Option<OverviewAction>,
     /// Exact inspector panes built from the same unprojected session page.
     pub inspector_panes: Box<[(SessionView, ExtensionId)]>,
     /// Ordered continuation of the unfiltered history page.
@@ -1098,6 +1166,7 @@ pub struct HistoryPage {
 struct PageView {
     session_references: Option<Vec<MetricRow>>,
     showing_session_references: bool,
+    overview_action: Option<OverviewAction>,
     inspector_panes: Box<[(SessionView, ExtensionId)]>,
     snapshot_id: ReadSnapshot,
     review_before: Option<ObservationPosition>,
@@ -1192,6 +1261,7 @@ impl PageView {
             snapshot_id,
             session_references: page.features.session_references,
             showing_session_references: false,
+            overview_action: page.features.overview_action,
             inspector_panes: page.features.inspector_panes,
             review_before: None,
             review_events,
@@ -1268,6 +1338,42 @@ impl PageView {
                 .and_then(|pane| pane.id.as_ref())
                 == Some(review)
         })
+    }
+}
+
+/// Match one Work log row against the exact Overview action target identity.
+pub(crate) fn work_log_entry_matches_target(
+    entry: &work_log::WorkLogEntry,
+    target: &OverviewActionTarget,
+) -> bool {
+    let id = &entry.id;
+    if id.source_id != target.source_id
+        || id.session_id != target.session_id
+        || id.worker_id != target.worker_id
+    {
+        return false;
+    }
+    let event_matches = (id.invocation.event_id == target.event_id
+        && id.invocation.revision == target.revision)
+        || id.result.as_ref().is_some_and(|result| {
+            result.event_id == target.event_id && result.revision == target.revision
+        });
+    if let Some(turn) = &target.turn_id {
+        if id.turn_id.as_deref() != Some(turn.as_str()) {
+            return false;
+        }
+    } else if id.turn_id.is_some() && !event_matches {
+        return false;
+    }
+    match (&target.operation_id, &id.operation_id) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (None, None) => {}
+        _ => return false,
+    }
+    if target.operation_id.is_some() {
+        event_matches || id.operation_id.is_some()
+    } else {
+        event_matches
     }
 }
 
