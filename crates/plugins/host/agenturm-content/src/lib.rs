@@ -37,6 +37,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+mod assistant_text;
+pub use assistant_text::{
+    AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider, ProvenAssistantReply,
+};
 const APPROVAL_REQUIRED_SUFFIX: &str = " preview requires approval for the current source";
 
 /// Whether a content proof error reports the existing source content approval grant is missing.
