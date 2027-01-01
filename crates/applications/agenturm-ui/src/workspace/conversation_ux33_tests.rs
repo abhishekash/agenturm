@@ -1,5 +1,6 @@
 //! Focused UX33 conversation excerpt and reply-reader wiring tests.
 
+use super::prompt::reply_reader::{ReplyIdentity, ReplyInput, ReplyOpenError, ReplyReaderState};
 use super::tests::{press, session, session_history_page, workspace_text};
 use super::*;
 
@@ -327,6 +328,118 @@ fn late_reply_body_is_dropped_after_the_exact_selection_changes() {
     );
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(!text.contains("LATE_PRIVATE_REPLY_BODY"), "{text}");
+}
+
+#[test]
+fn reply_reader_denial_revocation_and_rapid_worker_switches_never_paint_old_bodies() {
+    use crate::workbench::{PromptKind, prompt_channel};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::Instant;
+
+    let render = |state: &mut ReplyReaderState| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let buffer = terminal.draw(|frame| state.draw(frame)).unwrap().buffer;
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let identity = |worker: &str, message: &str| ReplyIdentity {
+        anchor: WorkAnchor {
+            source: "harness.opencode.review".into(),
+            session: "ses-review".into(),
+            worker: Some(worker.into()),
+            turn: Some("turn-2".into()),
+        },
+        message_id: message.into(),
+        revision: 0,
+        snapshot_id: Some(9.into()),
+        history_identity: Some("history-1".into()),
+    };
+    let start = Instant::now();
+    let mut state = ReplyReaderState::default();
+    let worker_a = identity("worker-a", "reply-a");
+    let token_a = state.request(worker_a.clone());
+    let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+    state
+        .open(
+            token_a,
+            &worker_a,
+            "OPEN_WORKER_A_BODY".into(),
+            receiver,
+            start,
+        )
+        .unwrap();
+    assert!(render(&mut state).contains("OPEN_WORKER_A_BODY"));
+
+    // A denied fresh read for the open token clears the body immediately and
+    // fences the stale delivery.
+    assert!(state.deny(token_a));
+    assert!(!state.is_open());
+    let cleared = render(&mut state);
+    assert!(!cleared.contains("OPEN_WORKER_A_BODY"), "{cleared}");
+    let (_late, late_receiver) = prompt_channel(PromptKind::AgentReply);
+    assert_eq!(
+        state.open(
+            token_a,
+            &worker_a,
+            "STALE_DENIED_BODY".into(),
+            late_receiver,
+            start
+        ),
+        Err(ReplyOpenError::NotRequested)
+    );
+
+    // Rapid worker switches and revocation leave no pending body that a late
+    // delivery or Escape/Back can resurrect.
+    let token_b = state.request(worker_a.clone());
+    let (_delivery_b, receiver_b) = prompt_channel(PromptKind::AgentReply);
+    state
+        .open(
+            token_b,
+            &worker_a,
+            "REVOKED_WORKER_A_BODY".into(),
+            receiver_b,
+            start,
+        )
+        .unwrap();
+    let worker_b = identity("worker-b", "reply-b");
+    let closed = state
+        .selection_changed(&worker_b.anchor)
+        .expect("worker switch closes the open reply");
+    assert_eq!(closed.identity, worker_a);
+    let token_b_request = state.request(worker_b.clone());
+    state.revoke();
+    assert_eq!(state.pending_identity(), None);
+    let (_delivery_b2, receiver_b2) = prompt_channel(PromptKind::AgentReply);
+    assert_eq!(
+        state.open(
+            token_b_request,
+            &worker_b,
+            "REVOKED_WORKER_B_BODY".into(),
+            receiver_b2,
+            start
+        ),
+        Err(ReplyOpenError::NotRequested)
+    );
+    assert!(!render(&mut state).contains("WORKER_B_BODY"));
+
+    let token_c = state.request(worker_b.clone());
+    let (_delivery_c, receiver_c) = prompt_channel(PromptKind::AgentReply);
+    state
+        .open(token_c, &worker_b, "ESCAPED_BODY".into(), receiver_c, start)
+        .unwrap();
+    let ReplyInput::Close(_) = state.key(KeyCode::Esc) else {
+        panic!("Escape closes the reply reader");
+    };
+    assert!(!state.is_open());
+    assert!(!render(&mut state).contains("ESCAPED_BODY"));
+    state.selection_changed(&worker_b.anchor);
+    assert!(!state.is_open());
+    assert_eq!(state.pending_identity(), None);
 }
 
 #[test]

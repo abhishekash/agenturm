@@ -2173,6 +2173,22 @@ mod conversation_ux33_tests {
 
     impl ConversationFixture {
         fn new(label: &str, prompt: &str, reply: &str, complete: bool) -> Self {
+            Self::new_with_contract(
+                label,
+                prompt,
+                reply,
+                complete,
+                ContentProviderContract::Generic,
+            )
+        }
+
+        fn new_with_contract(
+            label: &str,
+            prompt: &str,
+            reply: &str,
+            complete: bool,
+            contract: ContentProviderContract,
+        ) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "agenturm-ux33-conversation-{label}-{}-{}",
                 std::process::id(),
@@ -2209,11 +2225,8 @@ mod conversation_ux33_tests {
             let mut registry = ContentProviderRegistry::new();
             registry
                 .register(
-                    ContentProviderDescriptor::new(
-                        plugin_id.clone(),
-                        ContentProviderContract::Generic,
-                    )
-                    .with_assistant_text(Arc::new(SyntheticConversationProvider)),
+                    ContentProviderDescriptor::new(plugin_id.clone(), contract)
+                        .with_assistant_text(Arc::new(SyntheticConversationProvider)),
                 )
                 .unwrap();
             let db = root.join("history.sqlite");
@@ -2251,6 +2264,10 @@ mod conversation_ux33_tests {
                 ],
             )
             .unwrap();
+            drop(store);
+            // Prompt-lane writers are read-only or absent; writes open their
+            // own collector lease below so tests match that production shape.
+            let store = Store::open_read_only(&db).unwrap();
             Self {
                 root,
                 source_root,
@@ -2262,6 +2279,18 @@ mod conversation_ux33_tests {
                 registry,
                 store,
             }
+        }
+
+        fn write_store(&self) -> Store {
+            Store::open_collector(&self.db).unwrap()
+        }
+
+        fn grant_content(&self, scope: &agenturm_store::ContentGrantScope) {
+            self.write_store().grant_content(scope).unwrap();
+        }
+
+        fn revoke_content(&self, source_id: &ExtensionId, kind: agenturm_store::ContentKind) {
+            self.write_store().revoke_content(source_id, kind).unwrap();
         }
 
         fn scope(&self) -> conversation::ConversationScope {
@@ -2300,7 +2329,7 @@ mod conversation_ux33_tests {
 
         fn grant_scope(&mut self) -> agenturm_store::ContentGrantScope {
             let scope = self.assistant_grant();
-            self.store.grant_content(&scope).unwrap();
+            self.grant_content(&scope);
             scope
         }
 
@@ -2310,15 +2339,7 @@ mod conversation_ux33_tests {
             history: &str,
         ) -> Result<ConversationOverview, String> {
             let scope = self.scope();
-            load_conversation_overview(
-                &self.db,
-                self,
-                scope,
-                snapshot,
-                Some(history),
-                Some(&self.store),
-                None,
-            )
+            load_conversation_overview(&self.db, self, scope, snapshot, Some(history), None, None)
         }
     }
 
@@ -2353,6 +2374,17 @@ mod conversation_ux33_tests {
         store.history_identity().unwrap()
     }
 
+    fn overview_debug(overview: &ConversationOverview) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?}",
+            overview.access,
+            overview.request_failure,
+            overview.latest_instruction_failure,
+            overview.pending_question_failure,
+            overview.reply_failure
+        )
+    }
+
     #[test]
     fn conversation_permissions_states_and_transient_stale_delivery() {
         let mut fixture =
@@ -2385,7 +2417,7 @@ mod conversation_ux33_tests {
 
         // Grant the separate assistant scope: both excerpts become available
         // and the reply finality is Latest when completion is unknown.
-        fixture.store.grant_content(&scope).unwrap();
+        fixture.grant_content(&scope);
         let both = fixture.overview(snapshot, &history).unwrap();
         assert_eq!(both.request.as_ref().unwrap().text, REQUEST_SENTINEL);
         assert_eq!(both.reply.as_ref().unwrap().text, REPLY_SENTINEL);
@@ -2426,10 +2458,7 @@ mod conversation_ux33_tests {
 
         // Revocation clears transient reply content while prompt access stays
         // available; a later re-approval is a fresh grant binding/epoch.
-        fixture
-            .store
-            .revoke_content(&source, agenturm_store::ContentKind::OpenCodeAssistantText)
-            .unwrap();
+        fixture.revoke_content(&source, agenturm_store::ContentKind::OpenCodeAssistantText);
         let revoked_permissions =
             resolve_conversation_permissions(&fixture.store, &fixture, &source);
         assert_eq!(revoked_permissions.request, ConversationPermission::Granted);
@@ -2505,7 +2534,7 @@ mod conversation_ux33_tests {
             &source,
             SESSION_ID,
             None,
-            Some(&fixture.store),
+            None,
             None,
         )
         .unwrap();
@@ -2529,7 +2558,7 @@ mod conversation_ux33_tests {
                 snapshot_id: reference.snapshot_id,
                 history_identity: reference.history_identity.as_deref(),
             },
-            Some(&fixture.store),
+            None,
             None,
         );
         // The sidecar was changed above and the source grant is current; the
@@ -2565,7 +2594,7 @@ mod conversation_ux33_tests {
                 snapshot_id: reference.snapshot_id,
                 history_identity: reference.history_identity.as_deref(),
             },
-            Some(&fixture.store),
+            None,
             None,
         )
         .unwrap();
@@ -2586,7 +2615,7 @@ mod conversation_ux33_tests {
                 snapshot_id: reference.snapshot_id,
                 history_identity: reference.history_identity.as_deref(),
             },
-            Some(&fixture.store),
+            None,
             Some(&cancelled),
         )
         .err()
@@ -2619,15 +2648,35 @@ mod conversation_ux33_tests {
         ));
         let revoke = content_options(&[
             "revoke",
-            "--db",
-            "history.sqlite",
-            "--source-id",
-            SOURCE_ID,
             "--kind",
             "opencode.assistant_text",
+            "--source-id",
+            SOURCE_ID,
+            "--config",
+            "sources.json",
+            "--db",
+            "history.sqlite",
         ]);
         assert!(matches!(
             revoke.action,
+            Action::Revoke {
+                kind: Some(ContentOperationKind::Assistant)
+            }
+        ));
+        // The revoke hint format is runnable with the documented --config flag.
+        let parsed_hint = content_options(&[
+            "revoke",
+            "--kind",
+            "opencode.assistant_text",
+            "--source-id",
+            SOURCE_ID,
+            "--config",
+            "<sources.json>",
+            "--db",
+            "<history.sqlite>",
+        ]);
+        assert!(matches!(
+            parsed_hint.action,
             Action::Revoke {
                 kind: Some(ContentOperationKind::Assistant)
             }
@@ -2665,6 +2714,247 @@ mod conversation_ux33_tests {
         assert!(preview.is_err());
     }
     #[test]
+    fn assistant_access_is_scoped_live_and_revocable_without_inferring_from_prompts() {
+        let mut fixture =
+            ConversationFixture::new("access", REQUEST_SENTINEL, REPLY_SENTINEL, true);
+        let (snapshot, history) = fixture.snapshot_and_history();
+        let source = fixture.source_id.clone();
+
+        // Without an assistant grant the prompt is visible, the answer is
+        // permission-required and the exact source scope is still described.
+        let overview = fixture.overview(snapshot, &history).unwrap();
+        assert_eq!(overview.request.as_ref().unwrap().text, REQUEST_SENTINEL);
+        assert!(overview.reply.is_none());
+        assert!(matches!(
+            overview.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+        let access = &overview.access;
+        assert_eq!(access.content_kind, "opencode.assistant_text");
+        assert_eq!(access.source_label, "Configured source");
+        assert!(access.can_grant && !access.granted);
+        for required in [
+            "visible agent answer text",
+            "this exact local source only",
+            "Prompts remain separate",
+            "no reasoning or tool output",
+            "read-only local source",
+        ] {
+            assert!(access.permits.contains(required), "{}", access.permits);
+        }
+        assert!(
+            access.revoke_hint.contains(
+                "agenturm content revoke --kind opencode.assistant_text --source-id harness.ux33.conversation"
+            ),
+            "{}",
+            access.revoke_hint
+        );
+        assert!(access.revoke_hint.contains("--config <sources.json>"));
+        let tokens = access
+            .revoke_hint
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(tokens[0], "agenturm");
+        assert_eq!(tokens[1], "content");
+        let parsed = parse(&tokens[2..]).expect("revoke hint must be a runnable command");
+        assert!(matches!(
+            parsed.action,
+            Action::Revoke {
+                kind: Some(ContentOperationKind::Assistant)
+            }
+        ));
+        assert_eq!(parsed.source_id, source);
+        let debug = overview_debug(&overview);
+        assert!(!debug.contains(REPLY_SENTINEL), "{debug}");
+
+        // Explicit approval updates the same scope; prompt access was never
+        // consulted to infer it.
+        set_assistant_reply_grant(&fixture.db, &fixture, SOURCE_ID, true, Some(&fixture.store))
+            .unwrap();
+        let granted = fixture.overview(snapshot, &history).unwrap();
+        assert_eq!(granted.permissions.reply, ConversationPermission::Granted);
+        assert!(granted.access.granted && !granted.access.can_grant);
+        assert_eq!(granted.access.content_kind, access.content_kind);
+        assert_eq!(granted.access.source_label, access.source_label);
+        assert_eq!(granted.access.revoke_hint, access.revoke_hint);
+        assert_eq!(granted.reply.as_ref().unwrap().text, REPLY_SENTINEL);
+
+        // An independent process revocation is visible on the next fresh page
+        // and a direct fresh read is approval-required with no body.
+        fixture.revoke_content(&source, agenturm_store::ContentKind::OpenCodeAssistantText);
+        let externally_revoked = fixture.overview(snapshot, &history).unwrap();
+        assert!(externally_revoked.access.can_grant && !externally_revoked.access.granted);
+        assert!(externally_revoked.reply.is_none());
+        assert!(matches!(
+            externally_revoked.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+        assert!(!overview_debug(&externally_revoked).contains(REPLY_SENTINEL));
+        let reference = &list_assistant_references_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            SESSION_ID,
+            None,
+            None,
+            None,
+        )
+        .unwrap()[0];
+        let selection = || AssistantSelection {
+            session_id: SESSION_ID,
+            worker_id: None,
+            turn_id: &reference.turn_id,
+            event_id: &reference.event_id,
+            revision: reference.revision,
+            snapshot_id: reference.snapshot_id,
+            history_identity: reference.history_identity.as_deref(),
+        };
+        let denied = read_assistant_reply_excerpt_cancellable(
+            &fixture.db,
+            &fixture,
+            &source,
+            selection(),
+            None,
+            None,
+        )
+        .err()
+        .expect("revoked assistant read must fail");
+        assert!(
+            agenturm_content::requires_content_approval(&denied),
+            "fresh denied read must be classified as permission-required: {denied}"
+        );
+        assert!(!denied.contains(REPLY_SENTINEL), "{denied}");
+
+        // Re-approval and explicit function revocation round-trip through the
+        // durable store and keep the fresh granted flag truthful.
+        set_assistant_reply_grant(&fixture.db, &fixture, SOURCE_ID, true, None).unwrap();
+        let regranted = fixture.overview(snapshot, &history).unwrap();
+        assert!(regranted.access.granted && !regranted.access.can_grant);
+        assert_eq!(regranted.reply.as_ref().unwrap().text, REPLY_SENTINEL);
+        set_assistant_reply_grant(&fixture.db, &fixture, SOURCE_ID, false, None).unwrap();
+        let revoked = fixture.overview(snapshot, &history).unwrap();
+        assert!(revoked.access.can_grant && !revoked.access.granted);
+        assert!(revoked.reply.is_none());
+        assert!(matches!(
+            revoked.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+        assert!(!overview_debug(&revoked).contains(REPLY_SENTINEL));
+
+        // The stale path still carries fresh access state and never a body.
+        set_assistant_reply_grant(&fixture.db, &fixture, SOURCE_ID, true, None).unwrap();
+        let wrong_snapshot: ReadSnapshot = 999u64.into();
+        let stale = fixture.overview(wrong_snapshot, &history).unwrap();
+        assert!(stale.stale.is_some());
+        assert!(stale.access.granted && !stale.access.can_grant);
+        assert!(stale.reply.is_none());
+        assert!(matches!(
+            stale.reply_failure,
+            Some(ConversationPartFailure::Stale(_))
+        ));
+        assert!(!overview_debug(&stale).contains(REPLY_SENTINEL));
+        fixture.revoke_content(&source, agenturm_store::ContentKind::OpenCodeAssistantText);
+        let stale_revoked = fixture.overview(wrong_snapshot, &history).unwrap();
+        assert!(stale_revoked.access.can_grant && !stale_revoked.access.granted);
+        assert!(!overview_debug(&stale_revoked).contains(REPLY_SENTINEL));
+    }
+
+    #[test]
+    fn set_assistant_reply_grant_rejects_invalid_unsupported_and_unconfigured_sources() {
+        let fixture =
+            ConversationFixture::new("access-errors", REQUEST_SENTINEL, REPLY_SENTINEL, true);
+        let invalid = set_assistant_reply_grant(&fixture.db, &fixture, "bad source id", true, None)
+            .unwrap_err();
+        assert!(invalid.contains("invalid content source ID"), "{invalid}");
+        let missing =
+            set_assistant_reply_grant(&fixture.db, &fixture, "harness.missing", true, None)
+                .unwrap_err();
+        assert!(missing.contains("Source is not configured"), "{missing}");
+
+        // A configured source without the assistant-text capability refuses
+        // both grant and revoke clearly and initializes access info on denial.
+        let unsupported = ConversationFixture::new_with_contract(
+            "access-unsupported",
+            REQUEST_SENTINEL,
+            REPLY_SENTINEL,
+            true,
+            ContentProviderContract::Pi,
+        );
+        let snapshot: ReadSnapshot = 9u64.into();
+        let unsupported_history = unsupported.store.history_identity().unwrap();
+        let overview = load_conversation_overview(
+            &unsupported.db,
+            &unsupported,
+            unsupported.scope(),
+            snapshot,
+            Some(&unsupported_history),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            overview.permissions.reply,
+            ConversationPermission::Unsupported(_)
+        ));
+        assert!(!overview.access.can_grant && !overview.access.granted);
+        assert!(overview.reply.is_none());
+        assert!(matches!(
+            overview.reply_failure,
+            Some(ConversationPartFailure::Unavailable(_))
+        ));
+        assert!(!overview_debug(&overview).contains(REPLY_SENTINEL));
+        for grant in [true, false] {
+            let error =
+                set_assistant_reply_grant(&unsupported.db, &unsupported, SOURCE_ID, grant, None)
+                    .unwrap_err();
+            assert!(
+                error.contains("assistant-text capability"),
+                "unsupported capability must return its clear refusal: {error}"
+            );
+        }
+        let still_unsupported = load_conversation_overview(
+            &unsupported.db,
+            &unsupported,
+            unsupported.scope(),
+            snapshot,
+            Some(&unsupported_history),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!still_unsupported.access.granted && !still_unsupported.access.can_grant);
+        assert!(still_unsupported.reply.is_none());
+
+        // A configured-but-missing source still returns an initialized access
+        // description with Denied state and no excerpt.
+        let missing_scope = conversation::ConversationScope {
+            source_id: ExtensionId::parse("harness.missing").unwrap(),
+            session_id: SESSION_ID.into(),
+            worker_id: None,
+            turn_id: None,
+        };
+        let fixture_history = fixture.store.history_identity().unwrap();
+        let missing_overview = load_conversation_overview(
+            &fixture.db,
+            &fixture,
+            missing_scope,
+            snapshot,
+            Some(&fixture_history),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!missing_overview.access.can_grant && !missing_overview.access.granted);
+        assert!(missing_overview.reply.is_none());
+        assert!(matches!(
+            missing_overview.reply_failure,
+            Some(ConversationPartFailure::Denied(_))
+        ));
+        assert!(!overview_debug(&missing_overview).contains(REQUEST_SENTINEL));
+    }
+
+    #[test]
     fn conversation_dispatch_returns_independent_page_states() {
         let mut fixture =
             ConversationFixture::new("dispatch", REQUEST_SENTINEL, REPLY_SENTINEL, true);
@@ -2678,7 +2968,7 @@ mod conversation_ux33_tests {
         };
         let result = crate::cockpit_workflows::execute_prompt_with_config(
             &fixture.db,
-            Some(&fixture.store),
+            None,
             agenturm_ui::WorkCommand::Conversation {
                 anchor: anchor.clone(),
                 snapshot_id: snapshot,
@@ -2708,16 +2998,13 @@ mod conversation_ux33_tests {
 
         // Without the assistant grant the same request still shows, while the
         // reply carries PermissionRequired with no body or reply entry.
-        fixture
-            .store
-            .revoke_content(
-                &fixture.source_id,
-                agenturm_store::ContentKind::OpenCodeAssistantText,
-            )
-            .unwrap();
+        fixture.revoke_content(
+            &fixture.source_id,
+            agenturm_store::ContentKind::OpenCodeAssistantText,
+        );
         let result = crate::cockpit_workflows::execute_prompt_with_config(
             &fixture.db,
-            Some(&fixture.store),
+            None,
             agenturm_ui::WorkCommand::Conversation {
                 anchor: anchor.clone(),
                 snapshot_id: snapshot,

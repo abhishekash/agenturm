@@ -182,7 +182,12 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
             config: PathBuf::from(values.remove("--config").ok_or(USAGE)?),
             kind,
         },
-        "revoke" => Action::Revoke { kind },
+        "revoke" => {
+            // The documented manual revoke command accepts --config for
+            // symmetry with grant; revocation itself is source+kind based.
+            let _ = values.remove("--config");
+            Action::Revoke { kind }
+        }
         "list" if kind.is_none() => Action::List {
             config: PathBuf::from(values.remove("--config").ok_or(USAGE)?),
             session_id: values.remove("--session-id").ok_or(USAGE)?.to_owned(),
@@ -375,6 +380,18 @@ impl fmt::Debug for AuthorizedAssistantExcerpt {
     }
 }
 
+/// Provider-agnostic description of the single assistant-reply scope shown for
+/// the selected conversation source. It never contains private answer text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AssistantAccessInfo {
+    pub content_kind: String,
+    pub source_label: String,
+    pub permits: String,
+    pub revoke_hint: String,
+    pub can_grant: bool,
+    pub granted: bool,
+}
+
 /// Backend conversation projection for one exact selected scope. Excerpts
 /// exist only where the independent permission/proof succeeded.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -383,6 +400,7 @@ pub(crate) struct ConversationOverview {
     pub(crate) scope: conversation::ConversationScope,
     pub(crate) selection: conversation::ConversationSelection,
     pub(crate) permissions: ConversationPermissions,
+    pub(crate) access: AssistantAccessInfo,
     pub(crate) request: Option<ConversationExcerpt>,
     pub(crate) latest_instruction: Option<ConversationExcerpt>,
     pub(crate) pending_question: Option<ConversationExcerpt>,
@@ -466,20 +484,140 @@ pub(crate) fn assistant_reply_permission(
     config: &(impl ContentSourceConfig + ?Sized),
     source: &ExtensionId,
 ) -> ConversationPermission {
+    assistant_reply_permission_and_access(store, config, source).0
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn content_kind_name(kind: agenturm_store::ContentKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{kind:?}"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unavailable_assistant_access(source_id: &ExtensionId) -> AssistantAccessInfo {
+    AssistantAccessInfo {
+        content_kind: "unavailable".into(),
+        source_label: source_id.as_str().to_owned(),
+        permits: "No assistant reply access is available for this source; agent answer text is not shown.".into(),
+        revoke_hint: format!(
+            "No assistant reply content kind is available for {}.",
+            source_id.as_str()
+        ),
+        can_grant: false,
+        granted: false,
+    }
+}
+
+/// Resolves assistant-reply disclosure and its exact, provider-agnostic grant
+/// scope together. Prompt access never participates in this decision.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assistant_reply_permission_and_access(
+    store: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+) -> (ConversationPermission, AssistantAccessInfo) {
     let registry = config.content_provider_registry();
     let resolver = source_resolver(config);
-    match agenturm_content::bind_assistant_with_registry(&registry, &resolver, source) {
-        Err(error) if agenturm_content::assistant_text_unsupported(&error) => {
-            ConversationPermission::Unsupported(error)
+    match agenturm_content::bind_assistant_with_registry(&registry, &resolver, source_id) {
+        Err(error) if agenturm_content::assistant_text_unsupported(&error) => (
+            ConversationPermission::Unsupported(error),
+            unavailable_assistant_access(source_id),
+        ),
+        Err(error) => (
+            ConversationPermission::Denied(error),
+            unavailable_assistant_access(source_id),
+        ),
+        Ok(bound) => {
+            let scope = bound.scope();
+            let content_kind = content_kind_name(scope.kind());
+            let source_id_text = scope.source_id().as_str().to_owned();
+            let source_label = bound.label().to_owned();
+            let permits = format!(
+                "Shows visible agent answer text from this exact local source only ({source_id_text}). Prompts remain separate; no reasoning or tool output; read-only local source."
+            );
+            let revoke_hint = format!(
+                "agenturm content revoke --kind {content_kind} --source-id {source_id_text} --config <sources.json> --db <history.sqlite>"
+            );
+            let access = |can_grant: bool, granted: bool| AssistantAccessInfo {
+                content_kind: content_kind.clone(),
+                source_label: source_label.clone(),
+                permits: permits.clone(),
+                revoke_hint: revoke_hint.clone(),
+                can_grant,
+                granted,
+            };
+            match store.current_content_grant(scope) {
+                Ok(Some(_)) => (ConversationPermission::Granted, access(false, true)),
+                Ok(None) => (
+                    ConversationPermission::ApprovalRequired(
+                        "Agent reply needs separate content approval for this source".into(),
+                    ),
+                    access(true, false),
+                ),
+                Err(error) => (
+                    ConversationPermission::Denied(error.to_string()),
+                    access(false, false),
+                ),
+            }
         }
-        Err(error) => ConversationPermission::Denied(error),
-        Ok(bound) => match store.current_content_grant(bound.scope()) {
-            Ok(Some(_)) => ConversationPermission::Granted,
-            Ok(None) => ConversationPermission::ApprovalRequired(
-                "Agent reply needs separate content approval for this source".into(),
-            ),
-            Err(error) => ConversationPermission::Denied(error.to_string()),
-        },
+    }
+}
+
+/// Applies an explicit approval or revocation for the exact bound assistant
+/// reply scope. It never infers assistant access from prompt access and never
+/// grants a different capability.
+pub(crate) fn set_assistant_reply_grant(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &str,
+    grant: bool,
+    writer: Option<&Store>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _ = writer;
+        let source =
+            ExtensionId::parse(source_id).map_err(|_| "invalid content source ID".to_owned())?;
+        let registry = config.content_provider_registry();
+        let resolver = source_resolver(config);
+        let bound = agenturm_content::bind_assistant_with_registry(&registry, &resolver, &source)?;
+        let scope = bound.scope().clone();
+        let mut store = open_store(db)?;
+        if grant {
+            store
+                .grant_content(&scope)
+                .map_err(|error| error.to_string())?;
+            if store
+                .current_content_grant(&scope)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Err("Assistant reply approval was not retained".into());
+            }
+        } else {
+            store
+                .revoke_content(scope.source_id(), scope.kind())
+                .map_err(|error| error.to_string())?;
+            if store
+                .current_content_grant(&scope)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                return Err("Assistant reply approval is still active".into());
+            }
+        }
+        let fresh = agenturm_content::bind_assistant_with_registry(&registry, &resolver, &source)?;
+        if fresh.scope() != &scope {
+            return Err("The assistant reply source changed while updating access".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (db, config, source_id, grant, writer);
+        Err("Assistant reply access requires Linux or macOS".into())
     }
 }
 
@@ -663,7 +801,8 @@ pub(crate) fn load_conversation_overview(
         &opened
     };
     let request_permission = user_prompt_permission(config, &scope.source_id);
-    let reply_permission = assistant_reply_permission(store, config, &scope.source_id);
+    let (reply_permission, mut access) =
+        assistant_reply_permission_and_access(store, config, &scope.source_id);
     let permissions = ConversationPermissions {
         request: request_permission.clone(),
         reply: reply_permission.clone(),
@@ -766,6 +905,11 @@ pub(crate) fn load_conversation_overview(
     } else {
         reply_list_failure = Some(permission_failure(&effective_reply_permission));
     }
+    access.can_grant = matches!(
+        effective_reply_permission,
+        ConversationPermission::ApprovalRequired(_)
+    );
+    access.granted = matches!(effective_reply_permission, ConversationPermission::Granted);
     let replies_truncated = reply_refs.len() >= agenturm_store::MAX_ASSISTANT_REFERENCES;
 
     if stale.is_none()
@@ -805,6 +949,7 @@ pub(crate) fn load_conversation_overview(
         return Ok(ConversationOverview {
             scope,
             permissions,
+            access,
             request: None,
             latest_instruction: None,
             pending_question: None,
@@ -994,6 +1139,10 @@ pub(crate) fn load_conversation_overview(
                         });
                     }
                     Err(error) => {
+                        if agenturm_content::requires_content_approval(&error) {
+                            access.can_grant = true;
+                            access.granted = false;
+                        }
                         reply_failure = Some(classify_conversation_error(&error, false));
                     }
                 }
@@ -1017,6 +1166,7 @@ pub(crate) fn load_conversation_overview(
             request: request_permission,
             reply: effective_reply_permission,
         },
+        access,
         request,
         latest_instruction,
         pending_question,

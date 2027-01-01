@@ -46,6 +46,7 @@ pub(crate) struct ReplyToken(u64);
 /// The active reply reader plus the request token that authorized it.
 pub(crate) struct ReplyReader {
     identity: ReplyIdentity,
+    token: ReplyToken,
     screen: PromptScreen,
 }
 
@@ -126,25 +127,33 @@ impl ReplyReaderState {
         let screen = PromptScreen::new_agent_reply(text, receiver, now);
         self.open = Some(ReplyReader {
             identity: identity.clone(),
+            token,
             screen,
         });
         Ok(())
     }
 
-    /// A denied or unavailable read clears the pending request without
-    /// retaining any body or status text from the refusal.
+    /// A denied or unavailable read clears both a pending request and an open
+    /// body carrying that token without retaining any status text from the
+    /// refusal. A stale denial for an earlier token leaves newer state alone.
     pub(crate) fn deny(&mut self, token: ReplyToken) -> bool {
-        if self
+        let pending_matches = self
             .pending
             .as_ref()
-            .is_some_and(|(pending, _)| *pending == token)
-        {
-            self.pending = None;
-            self.generation = self.generation.wrapping_add(1);
-            true
-        } else {
-            false
+            .is_some_and(|(pending, _)| *pending == token);
+        let open_matches = self
+            .open
+            .as_ref()
+            .is_some_and(|reader| reader.token == token);
+        if !pending_matches && !open_matches {
+            return false;
         }
+        self.pending = None;
+        if open_matches {
+            self.open = None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
     }
 
     pub(crate) fn selection_changed(&mut self, selection: &WorkAnchor) -> Option<ReplyClosed> {
@@ -570,6 +579,197 @@ mod tests {
         assert!(frame(&mut state, 80, 24).contains("CURRENT_REPLY_F"));
         assert!(!frame(&mut state, 80, 24).contains("MISMATCHED_BODY"));
         assert!(!frame(&mut state, 80, 24).contains("SUPERSEDED_BODY"));
+    }
+
+    #[test]
+    fn deny_while_reply_open_clears_body_and_blocks_late_delivery() {
+        let start = Instant::now();
+        let reply = identity("reply-open-deny");
+        let mut state = ReplyReaderState::default();
+        let token = state.request(reply.clone());
+        let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                token,
+                &reply,
+                "OPEN_DENIED_SENTINEL".into(),
+                receiver,
+                start,
+            )
+            .unwrap();
+        assert!(frame(&mut state, 80, 24).contains("OPEN_DENIED_SENTINEL"));
+
+        // A refusal for the token that opened the body must remove the body,
+        // not just a pending request.
+        assert!(state.deny(token));
+        assert!(!state.deny(token), "denial is only consumed once");
+        assert!(!state.is_open());
+        assert_eq!(state.identity(), None);
+        assert_eq!(state.pending_identity(), None);
+        let cleared = frame(&mut state, 80, 24);
+        assert!(!cleared.contains("OPEN_DENIED_SENTINEL"), "{cleared}");
+        assert!(!cleared.contains("Agent reply"), "{cleared}");
+
+        // Replaying the denied delivery cannot open the reader again.
+        let (_replay_delivery, replay_receiver) = prompt_channel(PromptKind::AgentReply);
+        assert_eq!(
+            state.open(
+                token,
+                &reply,
+                "REPLAYED_DENIED_BODY".into(),
+                replay_receiver,
+                start
+            ),
+            Err(ReplyOpenError::NotRequested)
+        );
+        assert!(!state.is_open());
+        assert!(!frame(&mut state, 80, 24).contains("REPLAYED_DENIED_BODY"));
+
+        // A later explicit approval opens a fresh token; a stale denial for
+        // the old token must not clear the newer authorized body.
+        let fresh_token = state.request(reply.clone());
+        assert_ne!(fresh_token, token);
+        let (_fresh_delivery, fresh_receiver) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                fresh_token,
+                &reply,
+                "FRESH_AUTHORIZED_SENTINEL".into(),
+                fresh_receiver,
+                start,
+            )
+            .unwrap();
+        assert!(!state.deny(token), "stale denial is ignored");
+        assert!(state.is_open());
+        let rendered = frame(&mut state, 80, 24);
+        assert!(rendered.contains("FRESH_AUTHORIZED_SENTINEL"), "{rendered}");
+        assert!(!rendered.contains("OPEN_DENIED_SENTINEL"), "{rendered}");
+    }
+
+    #[test]
+    fn rapid_worker_switches_source_replacement_and_back_never_resurrect_bodies() {
+        let start = Instant::now();
+        let mut state = ReplyReaderState::default();
+
+        // Open worker A, switch rapidly through B and back to A while late
+        // results for each request are still pending.
+        let reply_a = identity("reply-a");
+        let token_a = state.request(reply_a.clone());
+        let (_delivery_a, receiver_a) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                token_a,
+                &reply_a,
+                "WORKER_A_PRIVATE_BODY".into(),
+                receiver_a,
+                start,
+            )
+            .unwrap();
+        let mut reply_b = reply_a.clone();
+        reply_b.anchor = anchor("worker-b", "turn-2");
+        reply_b.message_id = "reply-b".into();
+        let closed = state
+            .selection_changed(&reply_b.anchor)
+            .expect("switching worker closes A");
+        assert_eq!(closed.identity, reply_a);
+        assert!(!state.is_open());
+        assert!(!frame(&mut state, 80, 24).contains("WORKER_A_PRIVATE_BODY"));
+
+        let token_b = state.request(reply_b.clone());
+        state.selection_changed(&reply_a.anchor);
+        let (_delivery_b, receiver_b) = prompt_channel(PromptKind::AgentReply);
+        assert_eq!(
+            state.open(
+                token_b,
+                &reply_b,
+                "LATE_WORKER_B_BODY".into(),
+                receiver_b,
+                start
+            ),
+            Err(ReplyOpenError::NotRequested)
+        );
+        assert!(!frame(&mut state, 80, 24).contains("LATE_WORKER_B_BODY"));
+
+        // Escape closes and invalidates the current token; a late delivery
+        // and re-entry with the same selection cannot resurrect the body.
+        let token_c = state.request(reply_a.clone());
+        let (_delivery_c, receiver_c) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                token_c,
+                &reply_a,
+                "ESCAPED_PRIVATE_BODY".into(),
+                receiver_c,
+                start,
+            )
+            .unwrap();
+        let ReplyInput::Close(closed) = state.key(KeyCode::Esc) else {
+            panic!("Escape closes the reply reader");
+        };
+        assert_eq!(closed.identity, reply_a);
+        assert!(state.pending_identity().is_none());
+        let (_late_delivery, late_receiver) = prompt_channel(PromptKind::AgentReply);
+        assert_eq!(
+            state.open(
+                token_c,
+                &reply_a,
+                "ESCAPE_LATE_BODY".into(),
+                late_receiver,
+                start
+            ),
+            Err(ReplyOpenError::NotRequested)
+        );
+        state.selection_changed(&reply_a.anchor);
+        assert!(!state.is_open());
+        let after_escape = frame(&mut state, 80, 24);
+        assert!(!after_escape.contains("ESCAPED_PRIVATE_BODY"));
+        assert!(!after_escape.contains("ESCAPE_LATE_BODY"));
+
+        // Source replacement has the same anchor but a new history identity:
+        // revocation drops the old body and the old token is superseded.
+        let token_old_source = state.request(reply_a.clone());
+        let (_old_delivery, old_receiver) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                token_old_source,
+                &reply_a,
+                "OLD_SOURCE_BODY".into(),
+                old_receiver,
+                start,
+            )
+            .unwrap();
+        let revoked = state.revoke().expect("revocation closes the body");
+        assert_eq!(revoked.identity, reply_a);
+        assert!(!frame(&mut state, 80, 24).contains("OLD_SOURCE_BODY"));
+        let mut replaced = reply_a.clone();
+        replaced.history_identity = Some("history-2".into());
+        replaced.message_id = "reply-replaced".into();
+        let token_new_source = state.request(replaced.clone());
+        let (_old_replay, old_replay_receiver) = prompt_channel(PromptKind::AgentReply);
+        assert_eq!(
+            state.open(
+                token_old_source,
+                &reply_a,
+                "OLD_SOURCE_LATE_BODY".into(),
+                old_replay_receiver,
+                start
+            ),
+            Err(ReplyOpenError::Superseded)
+        );
+        let (_new_delivery, new_receiver) = prompt_channel(PromptKind::AgentReply);
+        state
+            .open(
+                token_new_source,
+                &replaced,
+                "NEW_SOURCE_BODY".into(),
+                new_receiver,
+                start,
+            )
+            .unwrap();
+        let rendered = frame(&mut state, 80, 24);
+        assert!(rendered.contains("NEW_SOURCE_BODY"), "{rendered}");
+        assert!(!rendered.contains("OLD_SOURCE_BODY"), "{rendered}");
+        assert!(!rendered.contains("OLD_SOURCE_LATE_BODY"), "{rendered}");
     }
 
     #[test]
