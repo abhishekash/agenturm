@@ -534,7 +534,7 @@ fn classic_frames_are_frozen_at_verified_sizes_with_fixed_fixture() {
         0x49e2_75f9_49f3_a25c_u64,
         0x2864_706a_3bda_ab34,
         0x77c8_3c98_31d6_eb62,
-        0xcfd7_3763_f0e6_a0,
+        0x00cf_d737_63f0_e6a0,
         0x278c_f3ef_c96f_a222,
         0x4db9_1cfc_74f5_a97d,
         0x532f_52ac_ecce_14ab,
