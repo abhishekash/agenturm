@@ -407,7 +407,14 @@ fn overview_rows(
             push("Last action", text);
         }
     }
-    if outcome_state == Some(OutcomeState::Completed) {
+    if outcome_state == Some(OutcomeState::Completed)
+        && !leads.iter().any(|lead| {
+            matches!(
+                lead.kind,
+                PriorityKind::PendingInput | PriorityKind::ActiveOperation
+            )
+        })
+    {
         push("Reported outcome", "Completed".into());
     }
     let children = declared_child_workers(rows);

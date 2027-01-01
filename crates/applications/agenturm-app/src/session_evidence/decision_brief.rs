@@ -1540,7 +1540,12 @@ impl CompletionBrief {
 
         // Agent-claim row stays separate from observed checks and failures.
         match outcome_state {
-            Some(OutcomeState::Completed) => {
+            Some(OutcomeState::Completed)
+                if !matches!(
+                    lead.kind,
+                    BriefOverviewLeadKind::Waiting | BriefOverviewLeadKind::CurrentWork
+                ) =>
+            {
                 push_unique_row(
                     &mut rows,
                     &mut seen_values,
@@ -2674,11 +2679,31 @@ pub(crate) fn session_overview_owner(
     if let Some(turn) = selected {
         return Some(OutcomeScopeKey::from_turn_key(&turn.key));
     }
+    // An unfinished turn may have message/tool facts without a terminal
+    // lifecycle. Keep that exact turn as the observed-work scope instead of
+    // dropping every turn-tagged row from Overview.
+    let latest_turn = rows
+        .iter()
+        .filter(|row| {
+            session
+                .worker_id
+                .as_deref()
+                .is_none_or(|worker| row.identity.worker_id.as_deref() == Some(worker))
+        })
+        .filter_map(|row| {
+            row.identity
+                .turn_id
+                .as_deref()
+                .filter(|turn| !turn.is_empty())
+                .map(|turn| (row.observed_at_unix_ns, turn))
+        })
+        .max()
+        .map(|(_, turn)| turn.to_owned());
     Some(OutcomeScopeKey {
         source_id,
         session_id: session.session_id.clone(),
         worker_id: session.worker_id.clone(),
-        turn_id: session.turn_id.clone(),
+        turn_id: latest_turn.or_else(|| session.turn_id.clone()),
     })
 }
 
