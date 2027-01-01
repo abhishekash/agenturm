@@ -3416,6 +3416,7 @@ mod tests {
             diagnostic_policy(&ObservationKind::Tool {
                 category: "shell".into(),
                 result: "failed".into(),
+                operation: None,
             }),
             None
         );

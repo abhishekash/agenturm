@@ -420,7 +420,7 @@ pub(super) fn add_session_panes_for_view(
     let activity = work_log_rows(&session_work_log, true);
     let mut tables = OperationTables::new();
     let (operations, groups) = operation_rows(&evidence);
-    let mut activity_table = work_log::evidence_table(&session_work_log, true);
+    let activity_table = work_log::evidence_table(&session_work_log, true);
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
     let changes = needs(SessionView::Changes)
         .then(|| changes_presentation(&evidence, snapshot.history_snapshot_id));

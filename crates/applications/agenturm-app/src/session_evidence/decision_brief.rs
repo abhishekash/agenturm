@@ -5967,6 +5967,7 @@ mod tests {
             ObservationKind::Tool {
                 category: "other".into(),
                 result: "failed".into(),
+                operation: None,
             },
         );
         failed_tool.identity.operation_id = Some("op-failed-operation".into());

@@ -1479,6 +1479,7 @@ mod tests {
                 ObservationKind::Tool {
                     category: "other".into(),
                     result: "failed".into(),
+                    operation: None,
                 },
             ),
             observation(
