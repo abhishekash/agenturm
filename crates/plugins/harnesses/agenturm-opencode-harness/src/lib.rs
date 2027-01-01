@@ -7,8 +7,9 @@ mod sqlite;
 pub use sqlite::roster::{SESSION_LABELS, SESSION_ROSTER};
 
 pub use sqlite::{
-    PatchPartEvidence, PromptSourceStamp, ProvenPatchPart, UserPromptEvidence, poll, poll_legacy,
-    prove_patch_part, prove_user_prompts,
+    AssistantTextEvidence, PatchPartEvidence, PromptSourceStamp, ProvenAssistantReplies,
+    ProvenAssistantText, ProvenPatchPart, UserPromptEvidence, poll, poll_legacy,
+    prove_assistant_replies, prove_patch_part, prove_user_prompts,
 };
 
 pub mod capability;

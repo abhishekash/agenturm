@@ -16,10 +16,17 @@ use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+mod assistant;
+#[cfg(test)]
+mod assistant_tests;
 mod recent;
 pub(crate) mod roster;
 #[cfg(test)]
 mod ux32_tests;
+
+pub use assistant::{
+    AssistantTextEvidence, ProvenAssistantReplies, ProvenAssistantText, prove_assistant_replies,
+};
 
 const MAX_ROW_BYTES: i64 = 64 * 1024;
 const MAX_SCAN_ROWS: usize = 256;
@@ -1182,6 +1189,29 @@ impl PromptSourceStamp {
             return Err(invalid(PROMPT_SOURCE_CHANGED));
         }
         Ok(())
+    }
+
+    /// Opaque, parseable binding of the database and WAL fingerprint observed
+    /// while proving content. Callers recheck it at disclosure.
+    pub fn binding(&self) -> String {
+        format!("oc-source-v1:{}:{}", self.0.0, self.0.1)
+    }
+
+    pub fn from_binding(binding: &str) -> Result<Self> {
+        let mut parts = binding.split(':');
+        let (Some("oc-source-v1"), Some(epoch), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid("invalid OpenCode source binding"));
+        };
+        if !valid_digest(epoch) || !valid_digest(signature) {
+            return Err(invalid("invalid OpenCode source binding"));
+        }
+        Ok(Self((epoch.to_owned(), signature.to_owned())))
+    }
+
+    pub fn verify_binding(path: &Path, binding: &str) -> Result<()> {
+        Self::from_binding(binding)?.verify(path)
     }
 }
 
