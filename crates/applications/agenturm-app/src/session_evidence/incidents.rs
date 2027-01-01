@@ -16,8 +16,15 @@ use agenturm_kernel::decision_incidents::{
     IncidentResult, IncidentSignal, IncidentState, reduce_decision_incidents,
 };
 use agenturm_kernel::verification_outcome::OutcomeScopeKey;
-use agenturm_kernel::work_summary::{ActionResult, CheckResult, FactRef, WorkActionKind};
-use agenturm_kernel::{Observation, ObservationKind, ObservationPosition, ReadSnapshot};
+use agenturm_kernel::work_summary::{
+    ActionResult, CheckResult, FactRef, OutcomeState, WorkActionKind,
+};
+use agenturm_kernel::{
+    ExtensionId, Observation, ObservationKind, ObservationPosition, ReadSnapshot,
+    is_lifecycle_state,
+};
+
+use super::verification::{self, CheckRecovery};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IncidentCauseOrigin {
@@ -37,10 +44,87 @@ pub(crate) struct IncidentCause {
     pub fact: Option<FactRef>,
 }
 
+/// Why a linked or apparent later pass does not establish recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryBlocker {
+    /// A compatible change in the same exact scope was recorded after the pass.
+    LaterChange,
+    /// Recorded times tie or are missing, so the pass cannot be ordered.
+    OrderingUnknown,
+    /// Earlier retained observations or attempt signals were truncated.
+    IncompleteHistory,
+    /// An interrupted execution was recorded at or after the pass.
+    InterruptedExecution,
+    /// A failed check has no comparable passing check of the same category.
+    IncomparableEvidence,
+}
+
+impl RecoveryBlocker {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LaterChange => "later change after pass",
+            Self::OrderingUnknown => "ordering unknown",
+            Self::IncompleteHistory => "incomplete history",
+            Self::InterruptedExecution => "interrupted execution",
+            Self::IncomparableEvidence => "incomparable later success",
+        }
+    }
+}
+
+/// Recorded lifecycle outcome for one exact scope, kept separate from
+/// operation recovery. A completed run stays completed even when an earlier
+/// operation failed without a linked retry; an unresolved operation never
+/// rewrites the run outcome to failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedSessionOutcome {
+    pub scope: OutcomeScopeKey,
+    pub state: OutcomeState,
+    pub recorded_state: String,
+    pub reason_code: Option<String>,
+    pub fact: FactRef,
+}
+
+impl RecordedSessionOutcome {
+    pub(crate) fn is_completed(&self) -> bool {
+        self.state == OutcomeState::Completed
+    }
+
+    pub(crate) fn is_run_failure(&self) -> bool {
+        self.state.is_failure()
+    }
+}
+
+/// Typed exact target for the primary Overview action when operation recovery
+/// is not established. Every identity component comes from the recorded
+/// original failure fact; missing optional identities stay `None` and are
+/// never filled from a sibling worker, turn or later attempt.
+///
+/// `operation_label` and `cause_label` are safe bounded metadata labels only:
+/// never a raw command, prompt, path, argument or output text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IncidentTarget {
+    pub source_id: ExtensionId,
+    pub session_id: String,
+    pub worker_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub event_id: String,
+    pub revision: u32,
+    pub snapshot_id: Option<ReadSnapshot>,
+    pub observed_at_unix_ns: Option<u64>,
+    /// Safe operation/occurrence label (for example "Shell command" or
+    /// "Check · test").
+    pub operation_label: String,
+    /// Best known safe cause established by the same operation or scope.
+    pub cause_label: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Incident {
     pub decision: DecisionIncident,
     pub causes: Vec<IncidentCause>,
+    pub recovery: IncidentRecovery,
+    pub session_outcome: Option<RecordedSessionOutcome>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,21 +132,64 @@ pub(crate) struct IncidentPage {
     pub snapshot_id: Option<ReadSnapshot>,
     pub page_truncated: bool,
     pub incidents: Vec<Incident>,
+    pub session_outcomes: Vec<RecordedSessionOutcome>,
     pub unbound_signals: Vec<FactRef>,
     pub coverage: DecisionIncidentCoverage,
 }
 
+fn signal_operation_label(signals: &[IncidentSignal]) -> String {
+    if signals.iter().any(|signal| {
+        matches!(
+            signal,
+            IncidentSignal::Tool {
+                action_kind: WorkActionKind::Command,
+                ..
+            }
+        )
+    }) {
+        return "Shell command".into();
+    }
+    let checks: Vec<&str> = signals
+        .iter()
+        .filter_map(|signal| match signal {
+            IncidentSignal::Check { category, .. } => Some(category.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !checks.is_empty() {
+        return format!("Check · {}", checks.join(", "));
+    }
+    if signals
+        .iter()
+        .any(|signal| matches!(signal, IncidentSignal::McpCall { .. }))
+    {
+        return "MCP call".into();
+    }
+    if signals.iter().any(|signal| {
+        matches!(
+            signal,
+            IncidentSignal::Tool {
+                action_kind: WorkActionKind::FileOperation,
+                ..
+            }
+        )
+    }) {
+        return "File tool".into();
+    }
+    "Tool".into()
+}
+
 impl Incident {
     pub(crate) fn state(&self) -> IncidentState {
-        self.decision.state
+        self.recovery.state
     }
 
     pub(crate) fn is_unresolved(&self) -> bool {
-        self.decision.is_unresolved()
+        self.state() == IncidentState::Unresolved
     }
 
     pub(crate) fn is_recovered(&self) -> bool {
-        self.decision.is_recovered()
+        self.state() == IncidentState::Recovered
     }
 
     pub(crate) fn id(&self) -> &DecisionIncidentId {
@@ -101,46 +228,7 @@ impl Incident {
     /// Neutral operation label derived from the strongest original signal:
     /// one linked shell and check pair is still one shell operation.
     pub(crate) fn operation_label(&self) -> String {
-        let signals = &self.decision.original.signals;
-        if signals.iter().any(|signal| {
-            matches!(
-                signal,
-                IncidentSignal::Tool {
-                    action_kind: WorkActionKind::Command,
-                    ..
-                }
-            )
-        }) {
-            return "Shell command".into();
-        }
-        let checks: Vec<&str> = signals
-            .iter()
-            .filter_map(|signal| match signal {
-                IncidentSignal::Check { category, .. } => Some(category.as_str()),
-                _ => None,
-            })
-            .collect();
-        if !checks.is_empty() {
-            return format!("Check · {}", checks.join(", "));
-        }
-        if signals
-            .iter()
-            .any(|signal| matches!(signal, IncidentSignal::McpCall { .. }))
-        {
-            return "MCP call".into();
-        }
-        if signals.iter().any(|signal| {
-            matches!(
-                signal,
-                IncidentSignal::Tool {
-                    action_kind: WorkActionKind::FileOperation,
-                    ..
-                }
-            )
-        }) {
-            return "File tool".into();
-        }
-        "Tool".into()
+        signal_operation_label(&self.decision.original.signals)
     }
 
     pub(crate) fn has_established_cause(&self) -> bool {
@@ -149,6 +237,96 @@ impl Incident {
 
     pub(crate) fn cause_labels(&self) -> impl Iterator<Item = &str> {
         self.causes.iter().map(|cause| cause.label.as_str())
+    }
+
+    /// Recorded run outcome for this exact scope, separate from operation
+    /// recovery. `None` when no lifecycle outcome was retained for the scope.
+    pub(crate) fn session_outcome(&self) -> Option<&RecordedSessionOutcome> {
+        self.session_outcome.as_ref()
+    }
+
+    /// True when an unresolved earlier operation belongs to a recorded
+    /// completed run. The run stays completed; the operation recovery remains
+    /// unknown and is not a current failed run.
+    pub(crate) fn is_historical_in_completed_run(&self) -> bool {
+        self.is_unresolved()
+            && self
+                .session_outcome
+                .as_ref()
+                .is_some_and(RecordedSessionOutcome::is_completed)
+    }
+
+    /// Typed exact target for the primary Overview action. Present only while
+    /// operation recovery is unresolved; a comparable later pass removes it.
+    pub(crate) fn target(&self) -> Option<IncidentTarget> {
+        if self.is_unresolved() {
+            IncidentTarget::build(&self.decision, &self.causes)
+        } else {
+            None
+        }
+    }
+}
+
+impl IncidentTarget {
+    fn build(decision: &DecisionIncident, causes: &[IncidentCause]) -> Option<Self> {
+        let fact = &decision.original.fact;
+        let session_id = fact
+            .session_id
+            .clone()
+            .or_else(|| Some(decision.scope.session_id.clone()))?;
+        Some(Self {
+            source_id: fact.source_id.clone(),
+            session_id,
+            worker_id: fact.worker_id.clone(),
+            turn_id: fact.turn_id.clone(),
+            operation_id: fact.operation_id.clone(),
+            event_id: fact.event_id.clone(),
+            revision: fact.revision,
+            snapshot_id: fact.snapshot_id.or(decision.snapshot_id),
+            observed_at_unix_ns: fact.observed_at_unix_ns,
+            operation_label: signal_operation_label(&decision.original.signals),
+            cause_label: causes.first().map(|cause| cause.label.clone()),
+        })
+    }
+
+    fn decision_causes(decision: &DecisionIncident) -> Vec<IncidentCause> {
+        let mut causes = Vec::new();
+        for signal in &decision.original.signals {
+            if signal.outcome() == IncidentResult::Failed
+                && let Some(cause) = signal_cause(signal)
+            {
+                push_cause(&mut causes, cause);
+            }
+        }
+        causes
+    }
+
+    /// Accessor from one kernel unresolved incident decision. Returns `None`
+    /// when the decision has a linked recovery; uses the best safe cause
+    /// established by the original failed signals.
+    pub(crate) fn from_decision(decision: &DecisionIncident) -> Option<Self> {
+        if decision.state != IncidentState::Unresolved {
+            return None;
+        }
+        Self::build(decision, &Self::decision_causes(decision))
+    }
+
+    /// Accessor from one incident decision plus retained evidence. Applies the
+    /// same conservative recovery guards as [`group_incidents`] (later edit,
+    /// unknown ordering, incomplete history, interrupted execution) before
+    /// returning a target.
+    pub(crate) fn from_decision_with_evidence(
+        decision: &DecisionIncident,
+        evidence: &[&Observation],
+        page_truncated: bool,
+    ) -> Option<Self> {
+        let rows = latest_observations(evidence);
+        let recovery = assess_recovery(decision, &rows, page_truncated);
+        if recovery.state != IncidentState::Unresolved {
+            return None;
+        }
+        let causes = collect_causes(decision, &rows);
+        Self::build(decision, &causes)
     }
 }
 
@@ -181,6 +359,33 @@ impl IncidentPage {
                     .iter()
                     .any(|reference| reference.fact == *fact)
         })
+    }
+
+    /// Recorded run outcome for one exact scope, never overwritten by an
+    /// unresolved operation in that scope.
+    pub(crate) fn session_outcome(
+        &self,
+        scope: &OutcomeScopeKey,
+    ) -> Option<&RecordedSessionOutcome> {
+        self.session_outcomes
+            .iter()
+            .find(|outcome| &outcome.scope == scope)
+    }
+
+    /// Typed exact target for the newest unresolved incident, intended as the
+    /// primary Overview action. Returns `None` when no incident is unresolved.
+    pub(crate) fn primary_target(&self) -> Option<IncidentTarget> {
+        self.incidents
+            .iter()
+            .filter(|incident| incident.is_unresolved())
+            .max_by_key(|incident| {
+                (
+                    incident.observed_at_unix_ns().unwrap_or(0),
+                    incident.original_fact().event_id.as_str(),
+                    incident.original_fact().revision,
+                )
+            })
+            .and_then(Incident::target)
     }
 }
 
@@ -347,8 +552,39 @@ fn collect_causes(incident: &DecisionIncident, rows: &[&Observation]) -> Vec<Inc
     causes
 }
 
+fn recorded_session_outcomes(
+    rows: &[&Observation],
+    snapshot_id: Option<ReadSnapshot>,
+) -> Vec<RecordedSessionOutcome> {
+    let mut latest: BTreeMap<OutcomeScopeKey, RecordedSessionOutcome> = BTreeMap::new();
+    for &row in rows {
+        let ObservationKind::Lifecycle { state, reason_code } = &row.kind else {
+            continue;
+        };
+        if !is_lifecycle_state(state) {
+            continue;
+        }
+        let Some(scope) = OutcomeScopeKey::from_observation(row) else {
+            continue;
+        };
+        latest.insert(
+            scope.clone(),
+            RecordedSessionOutcome {
+                scope,
+                state: OutcomeState::from_recorded_state(state),
+                recorded_state: state.clone(),
+                reason_code: reason_code.clone(),
+                fact: FactRef::from_observation(row, snapshot_id),
+            },
+        );
+    }
+    latest.into_values().collect()
+}
+
 /// Group admitted observations into incidents using exact identity rules,
 /// retaining established causes and exact source/revision/snapshot facts.
+/// Recovery is verified conservatively against retained evidence and recorded
+/// session outcomes stay separate per exact scope.
 pub(crate) fn group_incidents(
     evidence: &[&Observation],
     snapshot_id: Option<ReadSnapshot>,
@@ -357,26 +593,40 @@ pub(crate) fn group_incidents(
     let reduction: DecisionIncidentReduction =
         reduce_decision_incidents(evidence, snapshot_id, page_truncated);
     let rows = latest_observations(evidence);
+    let session_outcomes = recorded_session_outcomes(&rows, snapshot_id);
     let incidents = reduction
         .incidents
         .into_iter()
-        .map(|decision| {
+        .map(|mut decision| {
             let causes = collect_causes(&decision, &rows);
-            Incident { decision, causes }
+            let recovery = assess_recovery(&decision, &rows, page_truncated);
+            decision.state = recovery.state;
+            let session_outcome = session_outcomes
+                .iter()
+                .find(|outcome| outcome.scope == decision.scope)
+                .cloned();
+            Incident {
+                decision,
+                causes,
+                recovery,
+                session_outcome,
+            }
         })
         .collect();
     IncidentPage {
         snapshot_id: reduction.snapshot_id,
         page_truncated: reduction.page_truncated,
         incidents,
+        session_outcomes,
         unbound_signals: reduction.unbound_signals,
         coverage: reduction.coverage,
     }
 }
 
-/// Scoped recovery summary separated from the original failure time. A later
-/// passing attempt clears an incident only when the kernel linked it to the
-/// same exact scope and check/operation identity with known order.
+/// Scoped recovery summary separated from the original failure time and the
+/// recorded run outcome. A later passing attempt clears an incident only when
+/// the kernel linked it to the same exact scope and check/operation identity
+/// with known order and the retained evidence still supports that pass.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IncidentRecovery {
     pub state: IncidentState,
@@ -384,22 +634,112 @@ pub(crate) struct IncidentRecovery {
     pub recovered_at_unix_ns: Option<u64>,
     pub recovery_scope: Option<OutcomeScopeKey>,
     pub recovery_fact: Option<FactRef>,
+    /// Set when an apparent later pass was rejected by conservative recovery
+    /// checks; `None` when no comparable pass was linked at all.
+    pub blocker: Option<RecoveryBlocker>,
+}
+
+fn unresolved_recovery(
+    decision: &DecisionIncident,
+    blocker: Option<RecoveryBlocker>,
+) -> IncidentRecovery {
+    IncidentRecovery {
+        state: IncidentState::Unresolved,
+        failure_at_unix_ns: decision.observed_at_unix_ns,
+        recovered_at_unix_ns: None,
+        recovery_scope: None,
+        recovery_fact: None,
+        blocker,
+    }
+}
+
+fn check_recovery_blocker(recovery: CheckRecovery) -> Option<RecoveryBlocker> {
+    match recovery {
+        CheckRecovery::CurrentPass => None,
+        CheckRecovery::MissingPass | CheckRecovery::OrderingUnknown => {
+            Some(RecoveryBlocker::OrderingUnknown)
+        }
+        CheckRecovery::IncompleteHistory => Some(RecoveryBlocker::IncompleteHistory),
+        CheckRecovery::LaterChange => Some(RecoveryBlocker::LaterChange),
+        CheckRecovery::InterruptedExecution => Some(RecoveryBlocker::InterruptedExecution),
+    }
+}
+
+fn assess_recovery(
+    decision: &DecisionIncident,
+    rows: &[&Observation],
+    page_truncated: bool,
+) -> IncidentRecovery {
+    if decision.state != IncidentState::Recovered {
+        // The kernel already refused to link a later pass. Absence of a
+        // linked retry leaves recovery unknown; it never proves a failed run.
+        return unresolved_recovery(decision, None);
+    }
+    if page_truncated
+        || decision.later_attempts_truncated
+        || decision.evidence_truncated
+        || decision.original.signals_truncated
+        || decision
+            .later_attempts
+            .iter()
+            .any(|attempt| attempt.signals_truncated)
+    {
+        return unresolved_recovery(decision, Some(RecoveryBlocker::IncompleteHistory));
+    }
+    let Some(attempt) = decision
+        .later_attempts
+        .iter()
+        .find(|attempt| attempt.outcome == IncidentResult::Passed)
+    else {
+        return unresolved_recovery(decision, None);
+    };
+    // Every failed check category needs a comparable passing check of the
+    // same category in the linked attempt. A shell success or another
+    // category cannot stand in for a failed check.
+    let failed_categories: Vec<&str> = decision
+        .original
+        .signals
+        .iter()
+        .filter_map(|signal| match signal {
+            IncidentSignal::Check {
+                category,
+                result: CheckResult::Failed,
+                ..
+            } => Some(category.as_str()),
+            _ => None,
+        })
+        .collect();
+    for category in failed_categories {
+        let passing = attempt.signals.iter().find_map(|signal| match signal {
+            IncidentSignal::Check {
+                category: pass_category,
+                result: CheckResult::Passed,
+                fact,
+            } if pass_category == category => Some(fact),
+            _ => None,
+        });
+        let Some(pass_fact) = passing else {
+            return unresolved_recovery(decision, Some(RecoveryBlocker::IncomparableEvidence));
+        };
+        let evidence =
+            verification::check_recovery(rows, &decision.scope, pass_fact, page_truncated);
+        if let Some(blocker) = check_recovery_blocker(evidence) {
+            return unresolved_recovery(decision, Some(blocker));
+        }
+    }
+    IncidentRecovery {
+        state: IncidentState::Recovered,
+        failure_at_unix_ns: decision.observed_at_unix_ns,
+        recovered_at_unix_ns: attempt.observed_at_unix_ns,
+        recovery_scope: Some(attempt.scope.clone()),
+        recovery_fact: Some(attempt.fact.clone()),
+        blocker: None,
+    }
 }
 
 impl Incident {
     pub(crate) fn recovery(&self) -> IncidentRecovery {
-        let recovered = self
-            .decision
-            .later_attempts
-            .iter()
-            .find(|attempt| attempt.outcome == IncidentResult::Passed);
-        IncidentRecovery {
-            state: self.decision.state,
-            failure_at_unix_ns: self.decision.observed_at_unix_ns,
-            recovered_at_unix_ns: recovered.and_then(|attempt| attempt.observed_at_unix_ns),
-            recovery_scope: recovered.map(|attempt| attempt.scope.clone()),
-            recovery_fact: recovered.map(|attempt| attempt.fact.clone()),
-        }
+        self.recovery.clone()
     }
 
     pub(crate) fn recovery_label(&self) -> &'static str {
@@ -814,6 +1154,72 @@ mod tests {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scoped_event(
+        id: &str,
+        at: u64,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        turn: &str,
+        kind: ObservationKind,
+    ) -> Observation {
+        let mut row = event(id, at, kind);
+        row.harness_id = ExtensionId::parse(source).unwrap();
+        row.identity.session_id = Some(session.into());
+        row.identity.worker_id = worker.map(str::to_owned);
+        row.identity.turn_id = Some(turn.into());
+        row.identity.operation_id = None;
+        row
+    }
+
+    fn edit_event(
+        id: &str,
+        at: u64,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        turn: &str,
+    ) -> Observation {
+        scoped_event(
+            id,
+            at,
+            source,
+            session,
+            worker,
+            turn,
+            ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+                updated: 1,
+                ..agenturm_kernel::FileEdit::default()
+            }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lifecycle_event(
+        id: &str,
+        at: u64,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        turn: &str,
+        state: &str,
+        reason: Option<&str>,
+    ) -> Observation {
+        scoped_event(
+            id,
+            at,
+            source,
+            session,
+            worker,
+            turn,
+            ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: reason.map(str::to_owned),
+            },
+        )
+    }
+
     #[test]
     fn retry_later_comparable_pass_recovers_and_preserves_original_failure_time() {
         let failed = check_event(
@@ -1113,5 +1519,331 @@ mod tests {
         assert_eq!(old.state, IncidentState::Recovered);
         assert_eq!(old.failure_at_unix_ns, Some(10));
         assert_eq!(old.recovered_at_unix_ns, Some(20));
+    }
+
+    #[test]
+    fn fail_edit_pass_edit_requires_another_check_before_recovery() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let first_edit = edit_event(
+            "edit-before-pass",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+        );
+        let passed = check_event(
+            "passed",
+            30,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let later_edit = edit_event(
+            "edit-after-pass",
+            40,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+        );
+        let rows = [
+            failed.clone(),
+            first_edit.clone(),
+            passed.clone(),
+            later_edit,
+        ];
+        let page = group(&rows);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_unresolved());
+        assert_eq!(incident.state(), IncidentState::Unresolved);
+        let recovery = incident.recovery();
+        assert_eq!(recovery.state, IncidentState::Unresolved);
+        assert_eq!(recovery.recovered_at_unix_ns, None);
+        assert_eq!(recovery.recovery_fact, None);
+        assert_eq!(recovery.blocker, Some(RecoveryBlocker::LaterChange));
+        let target = incident
+            .target()
+            .expect("stale pass leaves an exact failure target");
+        assert_eq!(target.event_id, "failed");
+        assert_eq!(target.cause_label.as_deref(), Some("Check test failed"));
+
+        // Without the later edit, the same pass after the earlier edit is
+        // comparable and current.
+        let rows = [failed, first_edit, passed];
+        let page = group(&rows);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_recovered());
+        assert_eq!(incident.recovery().blocker, None);
+        assert_eq!(incident.recovery().recovered_at_unix_ns, Some(30));
+        assert!(incident.target().is_none());
+    }
+
+    #[test]
+    fn incomplete_history_never_establishes_recovery() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let passed = check_event(
+            "passed",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let refs = [&failed, &passed];
+        let page = group_incidents(&refs, Some(9.into()), true);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(page.page_truncated);
+        assert!(incident.is_unresolved());
+        assert_eq!(incident.state(), IncidentState::Unresolved);
+        let recovery = incident.recovery();
+        assert_eq!(recovery.blocker, Some(RecoveryBlocker::IncompleteHistory));
+        assert_eq!(recovery.recovered_at_unix_ns, None);
+        assert!(incident.target().is_some());
+
+        // The kernel alone links the pass; the evidence-aware accessor keeps
+        // the incomplete-history guard.
+        let reduction = reduce_decision_incidents(&refs, Some(9.into()), true);
+        assert_eq!(reduction.incidents[0].state, IncidentState::Recovered);
+        assert!(IncidentTarget::from_decision(&reduction.incidents[0]).is_none());
+        assert!(
+            IncidentTarget::from_decision_with_evidence(&reduction.incidents[0], &refs, true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn interrupted_execution_never_recovers_and_outcome_stays_separate() {
+        let failed = tool_with_operation("shell-failed", 10, "op-a", "shell", "failed");
+        let interrupted =
+            tool_with_operation("shell-interrupted", 20, "op-a", "shell", "interrupted");
+        let page = group(&[failed, interrupted]);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_unresolved());
+        assert_eq!(incident.recovery().blocker, None);
+        assert_eq!(incident.recovery().recovered_at_unix_ns, None);
+        let causes: Vec<&str> = incident.cause_labels().collect();
+        assert!(causes.contains(&"Shell command failed"), "{causes:?}");
+        assert!(causes.contains(&"Shell command interrupted"), "{causes:?}");
+        assert_eq!(
+            incident.target().unwrap().cause_label.as_deref(),
+            Some("Shell command failed")
+        );
+
+        let failed_check = check_event(
+            "check-failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let interrupted_turn = lifecycle_event(
+            "turn-interrupted",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "interrupted",
+            Some("user_abort"),
+        );
+        let page = group(&[failed_check, interrupted_turn]);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_unresolved());
+        let outcome = incident
+            .session_outcome()
+            .expect("lifecycle outcome retained");
+        assert_eq!(outcome.state, OutcomeState::Interrupted);
+        assert!(outcome.is_run_failure());
+        assert!(!outcome.is_completed());
+    }
+
+    #[test]
+    fn historical_failure_in_completed_session_is_not_a_current_failed_run() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let completed = lifecycle_event(
+            "completed",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "completed",
+            None,
+        );
+        let page = group(&[failed, completed]);
+        assert_eq!(page.incidents.len(), 1);
+        let incident = &page.incidents[0];
+        assert!(incident.is_unresolved());
+        assert_eq!(incident.recovery_label(), "Unresolved");
+        assert_eq!(incident.recovery().blocker, None);
+        assert!(incident.is_historical_in_completed_run());
+        let outcome = incident
+            .session_outcome()
+            .expect("completed run outcome retained separately");
+        assert_eq!(outcome.state, OutcomeState::Completed);
+        assert!(outcome.is_completed());
+        assert!(!outcome.is_run_failure());
+        assert_eq!(
+            page.session_outcome(&incident.decision.scope)
+                .map(|outcome| outcome.state),
+            Some(OutcomeState::Completed)
+        );
+        assert_eq!(page.session_outcomes.len(), 1);
+        let target = incident
+            .target()
+            .expect("earlier failure remains inspectable");
+        assert_eq!(
+            target.source_id,
+            ExtensionId::parse("harness.fixture").unwrap()
+        );
+        assert_eq!(target.session_id, "session-a");
+        assert_eq!(target.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(target.turn_id.as_deref(), Some("turn-a"));
+        assert_eq!(target.operation_id.as_deref(), Some("failed-op"));
+        assert_eq!(target.event_id, "failed");
+        assert_eq!(target.revision, 0);
+        assert_eq!(target.snapshot_id, Some(9.into()));
+        assert_eq!(target.observed_at_unix_ns, Some(10));
+        assert_eq!(target.operation_label, "Check · test");
+        assert_eq!(target.cause_label.as_deref(), Some("Check test failed"));
+    }
+
+    #[test]
+    fn unresolved_target_keeps_exact_identity_and_primary_selects_newest() {
+        let older = check_event(
+            "older-failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let newer = check_event(
+            "newer-failed",
+            30,
+            "harness.fixture",
+            "session-b",
+            Some("worker-b"),
+            "turn-b",
+            "lint",
+            "failed",
+        );
+        let page = group(&[older.clone(), newer]);
+        let target = page.primary_target().expect("newest unresolved target");
+        assert_eq!(target.event_id, "newer-failed");
+        assert_eq!(target.session_id, "session-b");
+        assert_eq!(target.worker_id.as_deref(), Some("worker-b"));
+        assert_eq!(target.turn_id.as_deref(), Some("turn-b"));
+        assert_eq!(target.operation_id.as_deref(), Some("newer-failed-op"));
+        assert_eq!(target.operation_label, "Check · lint");
+        assert_eq!(target.cause_label.as_deref(), Some("Check lint failed"));
+        assert_eq!(target.snapshot_id, Some(9.into()));
+
+        let reduction = reduce_decision_incidents(&[&older], Some(9.into()), false);
+        let decision = &reduction.incidents[0];
+        let from_decision = IncidentTarget::from_decision(decision).unwrap();
+        assert_eq!(from_decision.event_id, "older-failed");
+        assert_eq!(from_decision.operation_label, "Check · test");
+        assert_eq!(
+            from_decision.cause_label.as_deref(),
+            Some("Check test failed")
+        );
+        assert!(IncidentTarget::from_decision_with_evidence(decision, &[&older], false).is_some());
+    }
+
+    #[test]
+    fn matched_retry_has_no_primary_target_and_other_success_stays_unresolved() {
+        let failed = check_event(
+            "failed",
+            10,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "failed",
+        );
+        let passed = check_event(
+            "passed",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "test",
+            "passed",
+        );
+        let refs = [&failed, &passed];
+        let page = group_incidents(&refs, Some(9.into()), false);
+        assert!(page.incidents[0].is_recovered());
+        assert!(page.primary_target().is_none());
+        let reduction = reduce_decision_incidents(&refs, Some(9.into()), false);
+        assert!(IncidentTarget::from_decision(&reduction.incidents[0]).is_none());
+        assert!(
+            IncidentTarget::from_decision_with_evidence(&reduction.incidents[0], &refs, false)
+                .is_none()
+        );
+
+        let other_suite = check_event(
+            "build-pass",
+            20,
+            "harness.fixture",
+            "session-a",
+            Some("worker-a"),
+            "turn-a",
+            "build",
+            "passed",
+        );
+        let page = group(&[failed, other_suite]);
+        assert!(page.incidents[0].is_unresolved());
+        assert_eq!(
+            page.incidents[0].recovery().blocker,
+            None,
+            "different category is never linked in the first place"
+        );
+        assert!(page.primary_target().is_some());
     }
 }
