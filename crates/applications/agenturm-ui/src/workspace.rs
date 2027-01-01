@@ -2744,6 +2744,7 @@ impl Workspace {
             request_generation: generation,
         });
         if sender.send(request).is_err() {
+            self.conversation_key = None;
             return false;
         }
         self.conversation_pending = Some(generation);
@@ -8126,7 +8127,11 @@ fn run_workspace_internal(
                 )
                 .is_some();
                 if !prompt_body_held && let Ok(result) = results.try_recv() {
-                    if workspace.pending.is_none() {
+                    let conversation_result = matches!(
+                        &result,
+                        Ok(WorkspaceResponse::Work(WorkResult::Conversation(_)))
+                    );
+                    if conversation_result || workspace.pending.is_none() {
                         dirty |= workspace.finish_conversation_result(result);
                     } else {
                         if matches!(workspace.pending, Some(Change::RefreshSessions)) {
