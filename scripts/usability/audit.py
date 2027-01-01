@@ -397,6 +397,7 @@ def negative_controls():
     for screen_line, expected_key in [
         ("Next action  Inspect failed operation · e", "e"),
         ("Enter  Open failed operation", "\r"),
+        ("Action  Enter · Open exact evidence", "\r"),
         ("Next action  Press Enter to inspect failure", "\r"),
         ("Failed operation  Inspect failed operation (o)", "o"),
     ]:
@@ -1039,7 +1040,8 @@ def _displayed_action_key(screen):
     verb = r"(?:opens?|open|views?|view|inspects?|inspect|shows?|show|go(?:es)?\s+to)"
     context = re.compile(r"\b(?:fail\w*|incident\w*|operation\w*|evidence|occurrence|failure)\b", re.I)
     forward = re.compile(
-        rf"(?:^|\s|\||·|\(|\[)(Enter|Space|Tab|[A-Za-z?])\s+{verb}\b", re.IGNORECASE
+        rf"(?:^|\s|\||·|\(|\[)(Enter|Space|Tab|[A-Za-z?])\s*(?:·|\||:|,|-)?\s*{verb}\b",
+        re.IGNORECASE,
     )
     press = re.compile(r"\bPress\s+(Enter|Space|Tab|[A-Za-z?])\b", re.IGNORECASE)
     parenthesised = re.compile(r"[\(\[]\s*(Enter|Space|Tab|[A-Za-z?])\s*[\)\]]")
@@ -1187,6 +1189,12 @@ def ux32_overview_scenario(f, meta, width, height):
             meta["session"] not in overview,
             "Overview showed raw session identity instead of human evidence",
         )
+        for field in ("worker_source", "worker_session", "worker_id"):
+            if meta.get(field):
+                require(
+                    meta[field] not in overview,
+                    f"Overview borrowed sibling worker identity {field}",
+                )
         require(
             "src/checkout.rs" not in overview,
             "Overview displayed the unverified edit target that is meant to stay out of the brief",
@@ -1223,7 +1231,7 @@ def ux32_overview_failure_scenario(f, meta, width, height):
         key(action_key)
         destination = poll(lambda text: text != overview, "contextual Overview destination")
         require(CANARY not in destination, "private canary visible on destination")
-        refs = destination
+        results = {"overview": overview, "destination": destination}
         expected = {
             "source": meta["source"],
             "session": meta["session"],
@@ -1231,6 +1239,7 @@ def ux32_overview_failure_scenario(f, meta, width, height):
             "operation": meta["native_operation"],
             "turn": meta["expected"]["turn_request"],
         }
+
         def identity_visible(text):
             compact = _compact(text)
             return (
@@ -1238,30 +1247,44 @@ def ux32_overview_failure_scenario(f, meta, width, height):
                 and meta["session"] in compact
                 and meta["native_operation"] in compact
             )
-        if not identity_visible(refs):
-            key("#")
-            refs = poll(
-                lambda text: identity_visible(text) or text != destination,
-                "destination technical references",
-                timeout=4.0,
-            )
-            if identity_visible(refs):
-                pass
-        combined = destination + "\n" + refs
+
+        combined = destination
+        if not identity_visible(destination):
+            # Compact 80×24 previews truncate the operation reference; Enter
+            # opens the exact selected-operation detail without losing scope.
+            key("\r")
+            detail = poll(identity_visible, "exact operation detail destination", timeout=5.0)
+            require(CANARY not in detail, "private canary visible on operation detail")
+            combined = destination + "\n" + detail
+            results["detail"] = detail
         check_destination(combined, **expected)
         require(
             meta["expected"]["turn_request"] in _compact(combined),
             "destination did not identify the exact request/turn occurrence",
         )
-        # Back restores the Overview decision and then the selected roster row.
-        if refs != destination:
-            key("#")
-            poll(lambda text: text == destination or "Overview" in text, "hide destination references", timeout=3.0)
-        key("\x1b")
-        restored = poll(
-            lambda text: "Overview" in text and "Prompts" in text and text != refs,
-            "Esc restores Overview",
-        )
+        for field in ("worker_id", "worker_session", "worker_source"):
+            if meta.get(field):
+                require(
+                    meta[field] not in combined,
+                    f"destination borrowed sibling worker identity {field}",
+                )
+        # Esc/Back returns through any nested Work log layer to Overview, then
+        # to the same selected roster row.
+        previous = results.get("detail", destination)
+        restored = None
+        for _ in range(3):
+            key("\x1b")
+            current = poll(lambda text: text != previous, "Esc/Back step", timeout=4.0)
+            if (
+                "Overview" in current
+                and "Prompts" in current
+                and "Work log" not in current
+                and "Selected operation" not in current
+            ):
+                restored = current
+                break
+            previous = current
+        require(restored is not None, "Esc/Back did not restore Overview")
         check_overview_semantics(restored, known_markers=("shell", "bash", "command", "operation"))
         key("\x1b")
         roster = wait("command center", title)
@@ -1269,7 +1292,7 @@ def ux32_overview_failure_scenario(f, meta, width, height):
             _ux32_selected_marker(roster, title),
             "Esc/Back from incident did not restore the selected roster row",
         )
-        return {"overview": overview, "destination": destination, "references": refs}
+        return results
 
 
 def _work_log_loaded(text):
@@ -1302,10 +1325,17 @@ def _assert_meaningful_work_log_labels(screen, meta):
     ]
     require(started_lines, "unresolved start is hidden or no longer distinct")
     require("User request" in screen, "user request boundary is missing")
+    started_specific = [v for v in started if len(v.split()) >= 2] or started
+    failed_specific = [v for v in failed if len(v.split()) >= 2] or failed
     for line in failed_lines:
         require(
-            not any(v in line for v in started),
+            not any(v in line for v in started_specific),
             "unresolved start and failed command were combined",
+        )
+    for line in started_lines:
+        require(
+            not any(v in line for v in failed_specific),
+            "unresolved start was rendered as the failed command",
         )
 
 
@@ -1358,6 +1388,10 @@ def ux32_work_log_scenario(f, meta, width, height):
             or str(expected["repeated_shell_successes"]) in group_screen,
             "group count is not visible on the selected group",
         )
+        require(
+            re.search(r"\b\d{2}:\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2}:\d{2}\b", group_screen),
+            "group first/last time range is not visible",
+        )
         check_work_log(
             group_screen,
             grouped=True,
@@ -1379,16 +1413,27 @@ def ux32_work_log_scenario(f, meta, width, height):
             allowed_codes=allowed,
             prohibited_codes=prohibited,
         )
+        # Esc/Back collapses expansion and restores the same group row.
+        key("\x1b")
+        collapsed = poll(
+            lambda text: text != expanded and bool(GROUP_HINTS.search(text)) and "pytest" in text,
+            "Esc/Back restores grouped row",
+            timeout=3.5,
+        )
+        check_work_log(
+            collapsed,
+            grouped=True,
+            group_count=expected["repeated_shell_successes"],
+            allowed_codes=allowed,
+            prohibited_codes=prohibited,
+        )
         require(
-            all(
-                any(token in expanded for token in _command_variants(expected["failed_command"]))
-                for _ in (0,)
-            ),
-            "expanded group hid the separate failure",
+            any(token in collapsed for token in _command_variants(expected["failed_command"])),
+            "collapsed Work log hid the separate failure",
         )
         # Filter to failures and verify the repeated successes and request are excluded.
         key("f")
-        filtered = poll(lambda text: text != expanded, "Work log kind filter", timeout=3.0)
+        filtered = poll(lambda text: text != collapsed, "Work log kind filter", timeout=3.0)
         filtered_ok = False
         for _ in range(5):
             if "failed" in filtered.lower() and "pytest" not in filtered:
@@ -1405,7 +1450,10 @@ def ux32_work_log_scenario(f, meta, width, height):
         # Restore Work log selection and reach the retained diagnostic route
         # (global Findings, key 7), then open the routine diagnostics.
         key("\x1b")
-        restored = poll(_work_log_loaded, "Esc/Back restores Work log")
+        restored = poll(
+            lambda text: _work_log_loaded(text) and any(token in text for token in ("pytest", "cargo")),
+            "Esc/Back restores Work log",
+        )
         route_key = _diagnostics_route_key(restored) or "7"
         key(route_key)
         findings = poll(
