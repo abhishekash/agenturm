@@ -546,8 +546,13 @@ fn bounded_sizes_malformed_parts_and_unsupported_schema_fail_closed() {
     assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
     assert_eq!(proved.text_limit_bytes, HARNESS_TEXT_LIMIT);
     assert_eq!(proved.text, "x".repeat(HARNESS_TEXT_LIMIT));
+    assert_eq!(
+        proved.ending.as_deref(),
+        Some("x".repeat(HARNESS_TEXT_LIMIT).as_str())
+    );
 
-    // Oversized raw part row exceeds the per-row bound.
+    // Oversized raw part row exceeds the per-row/proof bound with an explicit
+    // specific limit rather than disappearing.
     let (_scratch, path) = fixture_db("oversized-row");
     let (cursor, records) = collect_observations(&path);
     let reply = assistant_observations(&records, "ses_assistant_fixture")[1].clone();
@@ -555,13 +560,14 @@ fn bounded_sizes_malformed_parts_and_unsupported_schema_fail_closed() {
         .unwrap()
         .execute(
             "UPDATE session_part SET data=?1 WHERE message_id='msg_reply' AND ordinal=1",
-            [json!({"type":"text","text":"y".repeat(70 * 1024)}).to_string()],
+            [json!({"type":"text","text":"y".repeat(270 * 1024)}).to_string()],
         )
         .unwrap();
     let error = prove_one(&path, &cursor, "ses_assistant_fixture", &reply, None)
         .err()
         .unwrap();
     assert!(error.to_string().contains("oversized"));
+    assert!(error.to_string().contains("256 KiB proof limit"));
 
     // An older layout with no current session tables is explicitly unsupported.
     let scratch = Scratch::new("unsupported");
@@ -829,6 +835,10 @@ fn long_reply_boundaries_are_exact_and_truncate_only_above_16_kib() {
     assert_eq!(proved.full_bytes, original.len());
     assert_eq!(proved.text, "a".repeat(16_383));
     assert!(original.starts_with(&proved.text));
+    assert_eq!(
+        proved.ending.as_deref(),
+        Some(&original[original.len() - 16 * 1024..])
+    );
     assert!(!proved.text.contains('\u{FFFD}'));
     let proof = proved.admitted_proof.clone();
     let again = prove_one(&path, &cursor, "ses_long", &reply, Some(&proof)).unwrap();
@@ -845,7 +855,11 @@ fn long_reply_boundaries_are_exact_and_truncate_only_above_16_kib() {
     assert_eq!(proved.full_bytes, cjk.len());
     assert_eq!(proved.text.len(), 16_383);
     assert!(cjk.starts_with(&proved.text));
-    assert!(!proved.text.contains('\u{FFFD}'));
+    let ending = proved.ending.as_ref().expect("verified ending");
+    assert!(ending.len() <= 16 * 1024);
+    assert!(cjk.ends_with(ending));
+    assert!(cjk.is_char_boundary(cjk.len() - ending.len()));
+    assert!(!proved.text.contains('\u{FFFD}') && !ending.contains('\u{FFFD}'));
 }
 
 #[test]
@@ -869,7 +883,10 @@ fn reported_9_9_kb_and_18_9_kb_replies_never_vanish() {
     assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
     assert!(text_18_9.starts_with(&proved.text));
     assert!(!proved.text.contains(tail));
-    assert!(!proved.text.contains('\u{FFFD}'));
+    let ending = proved.ending.as_ref().expect("verified ending");
+    assert!(ending.ends_with(tail));
+    assert!(text_18_9.ends_with(ending));
+    assert!(!proved.text.contains('\u{FFFD}') && !ending.contains('\u{FFFD}'));
     let proof = proved.admitted_proof.clone();
 
     // Rewriting only the unseen tail changes the exact proof.
@@ -904,14 +921,136 @@ fn multipart_reply_boundary_and_64_kib_proof_limit_are_explicit() {
             .ends_with(&"b".repeat(HARNESS_TEXT_LIMIT - first.len() - 2))
     );
 
-    let huge_first = "x".repeat(40 * 1024);
-    let huge_second = "y".repeat(40 * 1024);
+    let huge_first = "x".repeat(140 * 1024);
+    let huge_second = "y".repeat(140 * 1024);
     let (_scratch, path, cursor, reply) =
         standalone_reply("over-proof-limit", &[&huge_first, &huge_second]);
     let error = prove_one(&path, &cursor, "ses_long", &reply, None)
         .err()
         .unwrap();
-    assert!(error.to_string().contains("64 KiB proof limit"), "{error}");
+    assert!(error.to_string().contains("256 KiB proof limit"), "{error}");
+}
+
+#[test]
+fn seventy_thousand_character_reply_returns_verified_ending_with_proof() {
+    let tail = "VERIFIED_TAIL_70K";
+    let mut original = "a".repeat(70_000 - tail.len());
+    original.push_str(tail);
+    let (_scratch, path, cursor, reply) = standalone_reply("seventy-k", &[&original]);
+    let proven = prove_one(&path, &cursor, "ses_long", &reply, None).unwrap();
+    let proved = proven.replies.get(&reply.event_id).unwrap();
+    assert!(proved.truncated);
+    assert_eq!(proved.full_bytes, 70_000);
+    assert_eq!(proved.text.len(), HARNESS_TEXT_LIMIT);
+    assert!(original.starts_with(&proved.text));
+    let ending = proved.ending.as_ref().expect("verified ending");
+    assert!(ending.ends_with(tail));
+    assert!(original.ends_with(ending));
+    let proof = proved.admitted_proof.clone();
+    let again = prove_one(&path, &cursor, "ses_long", &reply, Some(&proof)).unwrap();
+    assert_eq!(
+        again
+            .replies
+            .get(&reply.event_id)
+            .unwrap()
+            .ending
+            .as_deref(),
+        Some(ending.as_str())
+    );
+
+    // Rewriting any unseen tail byte invalidates the exact admission proof.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE session_part SET data=?1 WHERE message_id='msg_long_reply' AND ordinal=0",
+            [
+                json!({"type":"text","text":original.replace(tail, "REWRITTEN_TAIL_70")})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+    let rewritten = prove_one(&path, &cursor, "ses_long", &reply, Some(&proof)).unwrap();
+    assert!(rewritten.replies.is_empty());
+}
+
+#[test]
+fn trailing_progress_update_is_not_selected_over_final_answer() {
+    let (scratch, path, db) = standalone_db("trailing-progress", false);
+    insert_session(&db, "ses_long", None);
+    insert_message(
+        &db,
+        "msg_long_user",
+        "ses_long",
+        "user",
+        10,
+        1_794_650_501_000,
+        &json!({"text": "Long request"}),
+    );
+    insert_message(
+        &db,
+        "msg_final",
+        "ses_long",
+        "assistant",
+        20,
+        1_794_650_501_020,
+        &json!({"finish":"stop","content":[]}),
+    );
+    insert_part(
+        &db,
+        "msg_final",
+        "ses_long",
+        0,
+        "text",
+        1_794_650_501_020,
+        &json!({"type":"text","text":"Substantive final answer."}),
+    );
+    // A later incidental progress row in the same turn must not displace the
+    // substantive visible final answer.
+    insert_message(
+        &db,
+        "msg_progress_after",
+        "ses_long",
+        "assistant",
+        25,
+        1_794_650_501_025,
+        &json!({"finish":"tool-calls","content":[]}),
+    );
+    insert_part(
+        &db,
+        "msg_progress_after",
+        "ses_long",
+        0,
+        "text",
+        1_794_650_501_025,
+        &json!({"type":"text","text":"INCIDENTAL_PROGRESS_TEXT"}),
+    );
+    insert_message(
+        &db,
+        "msg_long_idle",
+        "ses_long",
+        "idle",
+        30,
+        1_794_650_501_030,
+        &json!({"outcome":"succeeded"}),
+    );
+    drop(db);
+    let (cursor, records) = collect_observations(&path);
+    let observations = assistant_observations(&records, "ses_long");
+    assert_eq!(observations.len(), 2);
+    let mut probed = 0usize;
+    let mut proved_final = false;
+    for observation in &observations {
+        let proven = prove_one(&path, &cursor, "ses_long", observation, None).unwrap();
+        if let Some(reply) = proven.replies.get(&observation.event_id) {
+            probed += 1;
+            assert_eq!(reply.text, "Substantive final answer.");
+            assert!(!reply.text.contains("INCIDENTAL_PROGRESS_TEXT"));
+            proved_final = true;
+        }
+    }
+    assert_eq!(probed, 1, "only the substantive final answer proves");
+    assert!(proved_final);
+    drop(scratch);
 }
 
 #[test]

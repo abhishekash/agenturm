@@ -1105,48 +1105,71 @@ pub(crate) fn load_conversation_overview(
     let mut reply_identity = None;
     let mut reply_finality = None;
     let mut reply_failure = reply_list_failure.clone();
-    if let Some(reply_ref) = selection.reply.as_ref() {
+    if selection.reply.is_some() {
         match &effective_reply_permission {
             ConversationPermission::Granted => {
-                let (snapshot, history) = assistant_meta
-                    .get(&(
-                        reply_ref.message.event_id.clone(),
-                        reply_ref.message.revision,
-                    ))
-                    .cloned()
-                    .unwrap_or((None, None));
-                let selection = AssistantSelection {
-                    session_id: &reply_ref.message.session_id,
-                    worker_id: reply_ref.message.worker_id.as_deref(),
-                    turn_id: &reply_ref.message.turn_id,
-                    event_id: &reply_ref.message.event_id,
-                    revision: reply_ref.message.revision,
-                    snapshot_id: snapshot,
-                    history_identity: history.as_deref(),
-                };
-                match read_assistant_reply_excerpt_cancellable(
-                    db,
-                    config,
-                    &scope.source_id,
-                    selection,
-                    Some(store),
-                    cancel,
-                ) {
-                    Ok(excerpt) => {
-                        reply_finality = Some(excerpt.finality);
-                        reply_identity = Some(excerpt.identity);
-                        reply = Some(ConversationExcerpt {
-                            text: excerpt.text,
-                            grant_binding: Some(excerpt.grant_binding),
-                        });
-                    }
-                    Err(error) => {
-                        if agenturm_content::requires_content_approval(&error) {
-                            access.can_grant = true;
-                            access.granted = false;
+                let mut candidates = conversation::reply_candidates(&selection, &references);
+                if candidates.is_empty()
+                    && let Some(current) = selection.reply.clone()
+                {
+                    candidates.push(current);
+                }
+                let mut failure: Option<String> = None;
+                for (index, candidate) in candidates.iter().enumerate() {
+                    let (snapshot, history) = assistant_meta
+                        .get(&(
+                            candidate.message.event_id.clone(),
+                            candidate.message.revision,
+                        ))
+                        .cloned()
+                        .unwrap_or((None, None));
+                    let assistant_selection = AssistantSelection {
+                        session_id: &candidate.message.session_id,
+                        worker_id: candidate.message.worker_id.as_deref(),
+                        turn_id: &candidate.message.turn_id,
+                        event_id: &candidate.message.event_id,
+                        revision: candidate.message.revision,
+                        snapshot_id: snapshot,
+                        history_identity: history.as_deref(),
+                    };
+                    match read_assistant_reply_excerpt_cancellable(
+                        db,
+                        config,
+                        &scope.source_id,
+                        assistant_selection,
+                        Some(store),
+                        cancel,
+                    ) {
+                        Ok(excerpt) => {
+                            reply_finality = Some(excerpt.finality);
+                            reply_identity = Some(excerpt.identity);
+                            reply = Some(ConversationExcerpt {
+                                text: excerpt.text,
+                                grant_binding: Some(excerpt.grant_binding),
+                            });
+                            selection.reply = Some(candidate.clone());
+                            selection.reply_finality = Some(excerpt.finality);
+                            selection.reply_absence = conversation::ReplyAbsence::None;
+                            failure = None;
+                            break;
                         }
-                        reply_failure = Some(classify_conversation_error(&error, false));
+                        Err(error) => {
+                            if agenturm_content::requires_content_approval(&error) {
+                                access.can_grant = true;
+                                access.granted = false;
+                            }
+                            let more = index + 1 < candidates.len();
+                            if more && agenturm_content::assistant_text_unavailable(&error) {
+                                failure = Some(error);
+                                continue;
+                            }
+                            failure = Some(error);
+                            break;
+                        }
                     }
+                }
+                if let Some(error) = failure {
+                    reply_failure = Some(classify_conversation_error(&error, false));
                 }
             }
             ConversationPermission::ApprovalRequired(reason) => {
