@@ -10,6 +10,7 @@
 - **Harness fixes commit:** `f6405ea518b35100f2946fea06a34d09493496e0` (reset fallback uses Shift+A; compact reply hint matches the current menu; see `scripts/usability/ux34_validate.py` and `ux34_keys.py`)
 - **Artifact root:** `/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate-final/`
 - **Synthetic-only:** all fixtures are disposable synthetic histories; no personal/operator history was read. Automated offscreen Linux VTE; not a human study.
+- **Independent acceptance (UX34-18):** ACCEPT — independent reusable checks on frozen candidate `67ddf868…` total 1466 checks (1465 pass + 1 intended subtle-reviewed-marker observation); see `/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/acceptance-r3/acceptance-report.html`.
 
 ## Commands run
 
@@ -61,7 +62,7 @@ python3 scripts/usability/ux34_measure.py --binary <candidate> \
 | active-updating | Agents WORKING / pytest started; Review running, Latest reply, OBSERVED WORK pytest started | `Next s Open Activity` | 1-action return, Activity all sizes | PASS (static snapshot) |
 | delegated-worker-failure | Worker Review shows failed request/report/OBSERVED WORK/NEEDS ATTENTION; same-source ten-agent row nests `Delegated retry review › Worker retry failure Failed` | `Next s Inspect the failed turn's evidence` / worker `Enter Open Activity · check` | Worker Review all sizes; cross-source note below | PASS with cross-source observation |
 | long-reply-conclusion | 9,994-byte reply; reader top shows excerpt/limit notice; reader bottom shows `Conclusion: Do not deploy this release.` | `r Read agent reply`; PgDn scroll | Conclusion visible after scroll at all sizes (3/3/8/14 scroll changes); scroll anchor `Section 39` preserved on resize | PASS |
-| ten-agent-review | Header `3 need attention · 1 working · 6 completed`; filter counts `All 10 | Needs attention 3 | Working 1 | Completed 6`; 10 shown | Enter selects target; rapid Down/Up changes selection | Selection/filter preserved across 80/60/120 resize; 60x18 scroll reaches remaining rows | PASS |
+| ten-agent-review | Header `3 need attention · 1 working · 6 completed`; filter counts `All 10 / Needs attention 3 / Working 1 / Completed 6`; 10 shown | Enter selects target; rapid Down/Up changes selection | Selection/filter preserved across 80/60/120 resize; 60x18 scroll reaches remaining rows | PASS |
 | permission-denied | Review shows `Next Agent reply hidden · a Enable replies`; reply body/canary hidden | `a` opens `Agent reply access` modal; Esc closes | Modal open/close all sizes; canary false; 1-action return | PASS |
 | revoked | Same concise hidden state; no reply body/canary | `a` modal; Esc closes | Modal all sizes; canary false; 1-action return | PASS |
 

@@ -36,6 +36,7 @@ figure.wide{grid-column:1/-1}
 <li><strong>Harness fixes commit:</strong> <code>f6405ea518b35100f2946fea06a34d09493496e0</code> (reset fallback uses Shift+A; compact reply hint matches the current menu; see <code>scripts/usability/ux34_validate.py</code> and <code>ux34_keys.py</code>)</li>
 <li><strong>Artifact root:</strong> <code>/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate-final/</code></li>
 <li><strong>Synthetic-only:</strong> all fixtures are disposable synthetic histories; no personal/operator history was read. Automated offscreen Linux VTE; not a human study.</li>
+<li><strong>Independent acceptance (UX34-18):</strong> ACCEPT — independent reusable checks on frozen candidate <code>67ddf868…</code> total 1466 checks (1465 pass + 1 intended subtle-reviewed-marker observation); see <code>/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/acceptance-r3/acceptance-report.html</code>.</li>
 </ul>
 <h2>Commands run</h2>
 <pre><code class="language-sh">python3 scripts/usability/ux34_validate.py \
@@ -136,10 +137,7 @@ python3 scripts/usability/ux34_measure.py --binary &lt;candidate&gt; \
 </tr>
 <tr>
 <td>ten-agent-review</td>
-<td>Header <code>3 need attention · 1 working · 6 completed</code>; filter counts `All 10</td>
-<td>Needs attention 3</td>
-<td>Working 1</td>
-<td>Completed 6`; 10 shown</td>
+<td>Header <code>3 need attention · 1 working · 6 completed</code>; filter counts <code>All 10 / Needs attention 3 / Working 1 / Completed 6</code>; 10 shown</td>
 <td>Enter selects target; rapid Down/Up changes selection</td>
 <td>Selection/filter preserved across 80/60/120 resize; 60x18 scroll reaches remaining rows</td>
 <td>PASS</td>
