@@ -784,7 +784,7 @@ mod observability_demo {
         cockpit.key("S");
         cockpit.wait(&["Agents"], &["Local tracing"]);
         cockpit.wait(
-            &["Agenturm command center", "1 Agents", "Invoice rounding"],
+            &["AGENTURM", "1 Agents", "Invoice rounding"],
             &["Needs you"],
         );
         cockpit.key(":");
@@ -1233,7 +1233,7 @@ mod observability_demo {
         cockpit.key("E");
         cockpit.wait(
             &[
-                "E Failed/interrupted runs",
+                "Failed/interrupted runs",
                 "Lifecycle failure",
                 "Lifecycle abort",
             ],
