@@ -10,7 +10,32 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+/// The one concise first-use action shown inline while the selected source has
+/// no assistant-reply grant. Exact source details, scope and CLI hints stay in
+/// the confirmation modal opened by `a`.
+#[allow(dead_code)] // Shared concise copy used by Review tests and split-pane callers.
+pub(crate) const ENABLE_REPLIES_ACTION: &str = "Agent reply hidden · a Enable replies";
+
+/// Concise inline action summary when an exact source's assistant replies are
+/// already shared; detailed scope and CLI revocation stay in the modal.
+pub(crate) const SHARED_ACCESS_ACTION: &str = "Shared · a inspect or revoke";
+
+/// Concise inline access summary for Overview and Review permission states.
+/// It never includes the source ID, exact scope or grant/revoke CLI commands;
+/// those belong to the explicit confirmation modal only.
+#[allow(dead_code)]
+pub(crate) fn concise_access_summary(access: &ConversationAccess) -> &'static str {
+    if access.granted {
+        SHARED_ACCESS_ACTION
+    } else if access.can_grant {
+        ENABLE_REPLIES_ACTION
+    } else {
+        "Unavailable · a inspect"
+    }
+}
 
 /// The explicit action confirmed from the access review modal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,9 +55,18 @@ pub(crate) enum AccessKey {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccessControl {
+    Approve,
+    Revoke,
+    Cancel,
+}
+
 #[derive(Default)]
 pub(crate) struct AssistantAccess {
     access: Option<ConversationAccess>,
+    focus: usize,
+    notice: Option<&'static str>,
 }
 
 impl AssistantAccess {
@@ -41,42 +75,125 @@ impl AssistantAccess {
     }
 
     pub(crate) fn open_review(&mut self, access: ConversationAccess) {
+        self.notice = None;
         self.access = Some(access);
+        self.reset_focus();
+    }
+
+    fn controls(&self) -> Vec<AccessControl> {
+        let Some(access) = self.access.as_ref() else {
+            return Vec::new();
+        };
+        let mut controls = Vec::new();
+        if access.can_grant && !access.granted {
+            controls.push(AccessControl::Approve);
+        }
+        if access.granted {
+            controls.push(AccessControl::Revoke);
+        }
+        controls.push(AccessControl::Cancel);
+        controls
+    }
+
+    fn reset_focus(&mut self) {
+        let controls = self.controls();
+        // Default to the non-destructive choice: approval when needed, cancel
+        // otherwise. Tab / Shift+Tab reaches every visible control.
+        self.focus = controls
+            .iter()
+            .position(|control| *control == AccessControl::Approve)
+            .or_else(|| {
+                controls
+                    .iter()
+                    .position(|control| *control == AccessControl::Cancel)
+            })
+            .unwrap_or(0);
     }
 
     pub(crate) fn close(&mut self) -> bool {
+        self.notice = None;
+        self.focus = 0;
         self.access.take().is_some()
     }
 
-    /// Escape closes; Enter confirms approval only when approval is still
-    /// needed and possible; `x` confirms revocation only when a grant is
-    /// currently active. Every other key while open does nothing.
+    /// Modal ownership: Esc closes one layer, Tab / Shift+Tab moves between
+    /// visible controls, Enter activates the focused control, and legacy x
+    /// still revokes an active grant. Other keys explain themselves instead of
+    /// silently doing nothing; q never reaches the shell while open.
     pub(crate) fn key(&mut self, code: KeyCode) -> AccessKey {
         let Some(access) = self.access.as_ref() else {
             return AccessKey::None;
         };
+        let controls = self.controls();
         match code {
             KeyCode::Esc => {
                 self.access = None;
+                self.notice = None;
                 AccessKey::Close
             }
-            KeyCode::Enter if access.can_grant && !access.granted => {
-                let access = access.clone();
-                self.access = None;
-                AccessKey::Request {
-                    action: AccessAction::Approve,
-                    access,
+            KeyCode::Tab | KeyCode::BackTab => {
+                if controls.is_empty() {
+                    self.focus = 0;
+                } else if code == KeyCode::Tab {
+                    self.focus = (self.focus + 1) % controls.len();
+                } else {
+                    self.focus = (self.focus + controls.len() - 1) % controls.len();
+                }
+                self.notice = None;
+                AccessKey::None
+            }
+            KeyCode::Enter => {
+                match controls
+                    .get(self.focus)
+                    .copied()
+                    .unwrap_or(AccessControl::Cancel)
+                {
+                    AccessControl::Approve if access.can_grant && !access.granted => {
+                        let access = access.clone();
+                        self.access = None;
+                        self.notice = None;
+                        AccessKey::Request {
+                            action: AccessAction::Approve,
+                            access,
+                        }
+                    }
+                    AccessControl::Revoke if access.granted => {
+                        let access = access.clone();
+                        self.access = None;
+                        self.notice = None;
+                        AccessKey::Request {
+                            action: AccessAction::Revoke,
+                            access,
+                        }
+                    }
+                    _ => {
+                        self.access = None;
+                        self.notice = None;
+                        AccessKey::Close
+                    }
                 }
             }
             KeyCode::Char('x') if access.granted => {
                 let access = access.clone();
                 self.access = None;
+                self.notice = None;
                 AccessKey::Request {
                     action: AccessAction::Revoke,
                     access,
                 }
             }
-            _ => AccessKey::None,
+            KeyCode::Char('x') => {
+                self.notice = Some("Revoke is unavailable; no reply grant is active");
+                AccessKey::None
+            }
+            KeyCode::Char('q') => {
+                self.notice = Some("Permission modal owns keys; Esc cancels, Tab moves");
+                AccessKey::None
+            }
+            _ => {
+                self.notice = Some("Use Tab to move, Enter to activate, Esc to cancel");
+                AccessKey::None
+            }
         }
     }
 
@@ -104,8 +221,9 @@ impl AssistantAccess {
             area.width.saturating_sub(2),
             area.height.saturating_sub(2),
         );
+        let footer_height = if self.notice.is_some() { 2 } else { 1 };
         let [body_area, footer_area] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).areas(inner);
 
         let status = if access.granted {
             "Shared for this exact source"
@@ -134,22 +252,33 @@ impl AssistantAccess {
             body_area,
         );
 
-        let mut actions = Vec::new();
-        if access.can_grant && !access.granted {
-            actions.push("Enter approve");
+        let controls = self.controls();
+        let mut spans = Vec::new();
+        for (index, control) in controls.iter().enumerate() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" · "));
+            }
+            let label = match control {
+                AccessControl::Approve => "Enter approve",
+                AccessControl::Revoke => "x revoke",
+                AccessControl::Cancel if controls.len() == 1 => "Esc close",
+                AccessControl::Cancel => "Esc cancel",
+            };
+            let style = if index == self.focus {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
+            };
+            spans.push(Span::styled(label, style));
         }
-        if access.granted {
-            actions.push("x revoke");
+        let mut footer_lines = vec![Line::from(spans)];
+        if let Some(notice) = self.notice {
+            footer_lines.push(Line::from(Span::styled(
+                notice,
+                Style::default().add_modifier(Modifier::ITALIC),
+            )));
         }
-        let footer = if actions.is_empty() {
-            "Esc close".to_owned()
-        } else {
-            format!("{} · Esc cancel", actions.join(" · "))
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(footer)).style(Style::default().add_modifier(Modifier::BOLD)),
-            footer_area,
-        );
+        frame.render_widget(Paragraph::new(footer_lines), footer_area);
     }
 }
 
@@ -226,16 +355,40 @@ mod tests {
 
         let granted = access(false, true);
         state.open_review(granted.clone());
-        assert_eq!(state.key(KeyCode::Enter), AccessKey::None);
+        // The destructive control is reached deliberately with Tab; the
+        // default focus is Cancel so Enter never revokes implicitly.
         assert_eq!(state.key(KeyCode::Char('q')), AccessKey::None);
         assert!(state.is_open());
+        assert_eq!(state.key(KeyCode::Tab), AccessKey::None);
         assert_eq!(
-            state.key(KeyCode::Char('x')),
+            state.key(KeyCode::Enter),
             AccessKey::Request {
                 action: AccessAction::Revoke,
-                access: granted,
+                access: granted.clone(),
             }
         );
+        assert!(!state.is_open());
+
+        state.open_review(granted);
+        assert_eq!(state.key(KeyCode::Enter), AccessKey::Close);
+        assert!(!state.is_open());
+    }
+
+    #[test]
+    fn permissions_modal_owns_keys_tab_moves_controls_and_notice_explains() {
+        let mut state = AssistantAccess::default();
+        state.open_review(access(true, false));
+        // Enter approves when Approve is focused; Tab moves to Cancel.
+        assert_eq!(state.key(KeyCode::Tab), AccessKey::None);
+        assert_eq!(state.key(KeyCode::Enter), AccessKey::Close);
+        assert!(!state.is_open());
+
+        state.open_review(access(true, false));
+        assert_eq!(state.key(KeyCode::Char('q')), AccessKey::None);
+        assert!(state.is_open());
+        let text = rendered(&state, 80, 24);
+        assert!(text.contains("Permission modal owns keys"), "{text}");
+        assert_eq!(state.key(KeyCode::Esc), AccessKey::Close);
         assert!(!state.is_open());
     }
 
@@ -268,6 +421,26 @@ mod tests {
     }
 
     #[test]
+    fn concise_access_summary_is_actionable_without_source_or_cli_clutter() {
+        assert_eq!(
+            ENABLE_REPLIES_ACTION,
+            "Agent reply hidden · a Enable replies"
+        );
+        let first_use = concise_access_summary(&access(true, false));
+        assert_eq!(first_use, ENABLE_REPLIES_ACTION);
+        let granted = concise_access_summary(&access(false, true));
+        assert!(granted.contains("a inspect or revoke"), "{granted}");
+        let unavailable = concise_access_summary(&access(false, false));
+        assert!(unavailable.contains("Unavailable"), "{unavailable}");
+        for summary in [first_use, granted, unavailable] {
+            assert!(!summary.contains(SOURCE_ID), "{summary}");
+            assert!(!summary.contains(KIND), "{summary}");
+            assert!(!summary.contains("agenturm content"), "{summary}");
+            assert!(!summary.contains("--source-id"), "{summary}");
+        }
+    }
+
+    #[test]
     fn revoke_modal_shows_revoke_confirmation_and_unavailable_is_closable_only() {
         let mut state = AssistantAccess::default();
         state.open_review(access(false, true));
@@ -290,8 +463,8 @@ mod tests {
             "{unavailable}"
         );
         assert!(unavailable.contains("Esc close"), "{unavailable}");
-        assert_eq!(state.key(KeyCode::Enter), AccessKey::None);
         assert_eq!(state.key(KeyCode::Char('x')), AccessKey::None);
+        assert!(state.is_open());
         assert_eq!(state.key(KeyCode::Esc), AccessKey::Close);
         assert!(rendered(&state, 60, 18).is_empty());
     }

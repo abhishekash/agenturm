@@ -1,0 +1,62 @@
+{
+  "task": "UX34-01 baseline",
+  "binary": {
+    "path": "/home/abhishekash/abhi-codes/agentic/agenturm-ux33/repair739/candidate-bin/agenturm",
+    "sha256": "79baa7667142ca61a3d128ee250dc16c3d61f9c3d37d82d33b0d1be20a05d2f8"
+  },
+  "artifact_root": "/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline",
+  "script": "scripts/usability/ux34_baseline.py",
+  "command": "python3 scripts/usability/ux34_baseline.py --out /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline --overwrite",
+  "sizes": ["160x45", "120x36", "80x24", "60x18"],
+  "workflows": [
+    "review-no-checks",
+    "implementation",
+    "failed-verification",
+    "research-no-checks",
+    "live-updating",
+    "delegated-worker-failure",
+    "long-reply-conclusion",
+    "permission-denied",
+    "generic-operation-labels"
+  ],
+  "frames": 120,
+  "key_tests": 470,
+  "verification": {
+    "agents_all_present": true,
+    "overview_all_present": true,
+    "review_all_present": true,
+    "missing": []
+  },
+  "advertised_keys": {
+    "dead_keys": [],
+    "no_visible_change": [
+      {
+        "key": "1",
+        "context": "agents",
+        "label": "Agents",
+        "reason": "already the current Agents view"
+      },
+      {
+        "key": "r",
+        "context": "overview",
+        "scenario": "permission-denied",
+        "reason": "not advertised without reply grant; reply remains hidden"
+      }
+    ]
+  },
+  "baseline_failures": [
+    "Generic operation labels (Last action read/edit succeeded, Tool file/shell · succeeded, Action Enter · Open Work log · operation) hide named files/commands.",
+    "Delegated worker failure appears only as a separate failed worker row; parent remains Ready/completed with no worker-failure attention.",
+    "Live-style active workflow says Current work Running · no current operation recorded plus generic action labels.",
+    "Long reply Overview shows byte-bound truncation notice (first 7.8 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB) instead of a readable conclusion-focused result.",
+    "Permission-denied Overview surfaces approval/access jargon and does not advertise reply reading.",
+    "Failed verification uses generic Failed operation/Reported outcome wording.",
+    "60x18 Overview vertically clips Duration/Action rows for several workflows and truncates the long-reply excerpt."
+  ],
+  "limitations": [
+    "Automated offscreen Linux VTE captures; not a human usability study.",
+    "Synthetic disposable fixtures only; no personal histories read.",
+    "Live-updating fixture is a static active snapshot, not a running collector.",
+    "Key suite covers all sizes for review-no-checks and 80x24 for the other workflows."
+  ]
+}

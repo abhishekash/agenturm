@@ -1358,8 +1358,8 @@ mod tests {
             if row.label == "Action" {
                 assert_eq!(index, rows.len() - 1, "Action must remain last: {rows:?}");
                 assert!(
-                    row.value.starts_with("Enter · Open Work log · "),
-                    "Action must name Work log and the target: {rows:?}"
+                    row.value.starts_with("Enter · Open Activity · "),
+                    "Action must name Activity and the target: {rows:?}"
                 );
                 assert!(!row.value.contains("exact evidence"), "{rows:?}");
             }
@@ -1409,7 +1409,7 @@ mod tests {
             vec![
                 MetricRow {
                     label: "Open".into(),
-                    value: "s Work log".into(),
+                    value: "s Activity".into(),
                 },
                 MetricRow {
                     label: "Coverage".into(),
@@ -1438,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open Work log · request")
+            Some("Enter · Open Activity · request")
         );
         assert_eq!(action.target.kind, decision_brief::BriefTargetKind::Request);
         assert_eq!(action.target.source_id, SOURCE);
@@ -1666,7 +1666,7 @@ mod tests {
         assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open Work log · failed operation")
+            Some("Enter · Open Activity · failed operation")
         );
         assert_eq!(action.key, "Enter");
         assert_eq!(action.target.source_id, SOURCE);
@@ -1734,10 +1734,10 @@ mod tests {
         assert!(row_value(rows, "Reported outcome").is_none(), "{rows:?}");
         assert_eq!(
             row_value(rows, "Action"),
-            Some("Enter · Open Work log · failed operation")
+            Some("Enter · Open Activity · failed operation")
         );
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open Work log · failed operation");
+        assert_eq!(action.label, "Open Activity · failed operation");
         assert_eq!(action.target.source_id, SOURCE);
         assert_eq!(action.target.session_id, SESSION);
         assert_eq!(action.target.worker_id.as_deref(), Some(WORKER));

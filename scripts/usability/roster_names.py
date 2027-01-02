@@ -18,8 +18,21 @@ OWNER = "ses_shared_owner"
 # Use a timestamp inside the native backfill window.
 NOW = datetime.now(UTC)
 DAY = NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-CANARY = "private-prompt-not-a-title"
+# UX34 Review legitimately renders the authorized user request in its wide
+# split preview. Keep the prompt sentinel out of every roster name/title and
+# keep a separate private tool-output canary absent from the whole screen.
+PROMPT_TEXT = "private-prompt-not-a-title"
+CANARY = "private-output-not-for-display"
 WORKSPACE = "/work/storefront"
+
+
+def assert_prompt_not_a_name(cells, width=120):
+    for line in cells.splitlines():
+        if PROMPT_TEXT in line:
+            require(
+                width >= 120 and "│" in line and PROMPT_TEXT in line.split("│", 1)[1],
+                "private prompt text leaked into a roster row or title",
+            )
 
 
 def save(path, value):
@@ -67,7 +80,7 @@ def story(root, binaries, fixture_adapter):
     transcript(
         blank,
         "unlabeled",
-        {"type": "message", "id": "req", "timestamp": DAY, "message": {"role": "user", "content": CANARY}},
+        {"type": "message", "id": "req", "timestamp": DAY, "message": {"role": "user", "content": PROMPT_TEXT}},
         {
             "type": "message", "id": "shell", "timestamp": DAY,
             "message": {"role": "bashExecution", "command": "cargo test", "exitCode": 1,
@@ -106,9 +119,9 @@ def story(root, binaries, fixture_adapter):
 
     def screen(present, absent=(), size=(120, 36)):
         with terminal(f, *size, classic=True) as send:
-            return send(
+            cells = send(
                 "wait",
-                present=["command center", *present],
+                present=["AGENTURM", *present],
                 absent=[
                     CANARY,
                     OWNER,
@@ -120,6 +133,8 @@ def story(root, binaries, fixture_adapter):
                     *absent,
                 ],
             )
+            assert_prompt_not_a_name(cells, size[0])
+            return cells
 
     fixture = json.loads(
         (ROOT / "crates/test-support/fixtures/native_review/opencode-2.2.5.synthetic.json").read_text()
@@ -136,14 +151,21 @@ def story(root, binaries, fixture_adapter):
         )
         db.execute(
             "INSERT INTO session_message VALUES('msg_r',?,'user',1,?2,?2,?3)",
-            (OWNER, int(NOW.timestamp() * 1000), json.dumps({"text": CANARY})),
+            (OWNER, int(NOW.timestamp() * 1000), json.dumps({"text": PROMPT_TEXT})),
         )
         db.commit()
         collect()
+        # The UX34 Agents header no longer prints the version; verify it in the
+        # contextual Help header, which carries the running CLI version.
+        with terminal(f, 120, 36, classic=True) as send:
+            send("wait", present=["AGENTURM", "Fix tax rounding", "Review receipts"], absent=[CANARY])
+            send("key", key="?")
+            help_cells = send("wait", present=["Help · Agents", f"Agenturm v{version}"], absent=[CANARY])
+            require(f"Agenturm v{version}" in help_cells, "cockpit help version must match the running CLI version")
         # No saved tasks or content grants. The same session ID belongs to three sources.
         for size in SIZES:
             cells = screen(["Fix tax rounding", "Check refunds", "Review receipts", "Pi session"], size=size)
-            require(f"v{version}" in cells.splitlines()[0], "cockpit header must match the running CLI version")
+            require("AGENTURM" in cells.splitlines()[0], "cockpit roster header is missing")
             require("Unknown" not in cells, "roster or selected task showed a placeholder status")
             require(any("Pi" in line and "Pi session" in line for line in cells.splitlines()),
                     "the unnamed Pi row keeps a stable one-line fallback name")
@@ -176,13 +198,24 @@ def story(root, binaries, fixture_adapter):
         with terminal(f, 120, 36, live=True, classic=True) as send:
             send("wait", present=["Enable local OpenTelemetry tracing"], absent=[])
             send("key", key="S")
-            send("wait", present=["Agents"], absent=["Local tracing"])
-            send("wait", present=["Balance stock", "Check refunds"], absent=[CANARY, "Fix tax rounding"])
+            send("wait", present=["AGENTURM", "Agents"], absent=["Local tracing"])
+            live_cells = send(
+                "wait", present=["AGENTURM", "Balance stock", "Check refunds"],
+                absent=[CANARY, "Fix tax rounding"],
+            )
+            assert_prompt_not_a_name(live_cells, 120)
         # Name an actually unnamed session without opening private prompts or typing an ID.
         with terminal(f, 120, 36, classic=True) as send:
-            send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
+            naming_cells = send(
+                "wait", present=["AGENTURM", "Fix tax rounding", "Review receipts"], absent=[CANARY]
+            )
+            assert_prompt_not_a_name(naming_cells, 120)
             send("key", key="/tests failed")
-            send("wait", present=["Pi session · storefront", "Tests failed", "Next"], absent=["Fix tax rounding", CANARY])
+            search_cells = send(
+                "wait", present=["Pi session · storefront", "Tests failed", "Next"],
+                absent=["Fix tax rounding", CANARY],
+            )
+            assert_prompt_not_a_name(search_cells, 120)
             send("key", key="\r")
             send("key", key="b")
             send("wait", present=["No saved tasks"], absent=[CANARY])
@@ -209,7 +242,7 @@ def story(root, binaries, fixture_adapter):
         db.executemany(
             "INSERT INTO session_message VALUES(?,?,'user',?,?,?,?)",
             [(f"msg_{i}", "new-owner" if i == 2 else OWNER, i, now_ms, now_ms,
-              json.dumps({"text": CANARY})) for i in range(2, 12)],
+              json.dumps({"text": PROMPT_TEXT})) for i in range(2, 12)],
         )
         db.commit()
         # The admitted OpenCode session's explicit title updates live; the Pi
@@ -237,7 +270,7 @@ def story(root, binaries, fixture_adapter):
         f.cli("task", "link", task, "--source-id", "harness.opencode", "--session-id", OWNER)
         plugins[-1]["roster_format"] = "unknown-labels/1"
         save(catalog, {"version": 1, "plugins": plugins})
-        screen(["Recheck refunds", "storefront"], ["Audit returns", "Review receipts"])
+        screen(["Recheck refunds"], ["Audit returns", "Review receipts", "storefront"])
 
         # Same native ID in a replacement database must not inherit the old
         # epoch's receipt. Make the replacement while SQLite can see the WAL.

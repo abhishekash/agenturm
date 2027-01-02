@@ -345,6 +345,26 @@ impl CommandModel {
             .collect()
     }
 
+    /// Contextual help advertises only actions that can actually run in this
+    /// state. Unavailable actions keep their palette entry with the reason,
+    /// while help avoids offering keys that would only explain a refusal.
+    pub(crate) fn available_help_sections(&self) -> Vec<(&'static str, Vec<String>)> {
+        let mut filtered = Vec::new();
+        let mut sections: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for command in &self.commands {
+            if !command.enabled() {
+                continue;
+            }
+            filtered.push(ContextualCommand {
+                action: command.action,
+                state: CommandState::Enabled,
+            });
+        }
+        let model = CommandModel { commands: filtered };
+        sections.append(&mut model.help_sections());
+        sections
+    }
+
     /// Grouped reference with primary navigation first and advanced
     /// destinations last. Every action present in the model is emitted once
     /// (unless it was explicitly hidden), so search and the palette cannot
@@ -391,9 +411,14 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
-    const CONTEXTS: [Context; 5] = [
+    const CONTEXTS: [Context; 10] = [
         Context::CommandCenter,
-        Context::History,
+        Context::Overview,
+        Context::Review,
+        Context::Activity,
+        Context::Changes,
+        Context::Prompts,
+        Context::Evidence,
         Context::Workbench,
         Context::Investigation,
         Context::Form,
@@ -428,7 +453,7 @@ mod tests {
             .iter()
             .map(|destination| destination_label(*destination))
             .collect();
-        assert_eq!(labels, ["Home", "Agents", "Work log"]);
+        assert_eq!(labels, ["Home", "Agents", "Activity"]);
         assert_eq!(destination_key(Destination::Home), None);
         assert_eq!(destination_key(Destination::Agents), Some('1'));
         assert_eq!(destination_key(Destination::Activity), Some('2'));
@@ -591,7 +616,7 @@ mod tests {
         for (query, expected) in [
             ("home", keymap::id::GO_HOME),
             ("agents", keymap::id::GO_AGENTS),
-            ("work log", keymap::id::GO_ACTIVITY),
+            ("activity", keymap::id::GO_ACTIVITY),
             ("inspect destinations", keymap::id::GO_INSPECT),
             ("mcp", keymap::id::GO_MCP),
             ("traces", keymap::id::GO_TRACES),
@@ -753,10 +778,7 @@ mod tests {
             let navigation = sections.remove(0);
             assert_eq!(navigation.0, "NAVIGATION");
             let mut help = Help::default();
-            help.open(
-                "Command center",
-                vec![decision_routes_section(), navigation],
-            );
+            help.open("Agents", vec![decision_routes_section(), navigation]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| help.draw(frame)).unwrap();
             let rendered: String = terminal
@@ -769,8 +791,8 @@ mod tests {
             for expected in [
                 "NAVIGATION",
                 "Home",
-                "All agents",
-                "Work log",
+                "Agents",
+                "Activity",
                 "DECISION ROUTES",
                 "Recorded failures",
                 "Review the work",
@@ -793,7 +815,7 @@ mod tests {
             }
         });
         let hints = model.hints(&[keymap::id::GO_AGENTS, keymap::id::GO_ACTIVITY], 3);
-        assert_eq!(hints, ["2 Work log"]);
+        assert_eq!(hints, ["2 Activity"]);
         let unknown = model.hints(&["not-an-action"], 3);
         assert!(unknown.is_empty());
     }

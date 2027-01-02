@@ -17,6 +17,7 @@ pub(crate) mod capture_quality;
 pub(crate) mod changes;
 pub(crate) mod decision_brief;
 pub(crate) mod incidents;
+pub(crate) mod observed_outcome;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
@@ -235,7 +236,7 @@ pub(super) fn add_workspace_panes_with_providers(
         if failed > 0 {
             pane.rows.push(metric(
                 "Failure signals",
-                format!("{failed} on this page · 2 opens Work log"),
+                format!("{failed} on this page · 2 opens Activity"),
             ));
         }
         if let Some((row, state)) = evidence.iter().rev().find_map(|row| match &row.kind {
@@ -284,7 +285,7 @@ pub(super) fn add_workspace_panes_with_providers(
         "Operations",
         operations,
     );
-    let activity = insert_pane(snapshot, "app.workspace-activity", "Work log", activity);
+    let activity = insert_pane(snapshot, "app.workspace-activity", "Activity", activity);
     let findings = insert_pane(snapshot, "app.workspace-findings", "Findings", findings);
     let usage = insert_pane(snapshot, "app.workspace-usage", "Usage", usage);
     let traces = insert_pane(snapshot, "app.workspace-traces", "Traces", traces);
@@ -450,7 +451,7 @@ pub(super) fn add_session_panes_for_view(
         rows_or_empty(operations, "No recorded tool operations on this page"),
     );
     tables.insert(tools.clone(), groups);
-    let activity = insert_pane(snapshot, "app.session-activity", "Work log", activity);
+    let activity = insert_pane(snapshot, "app.session-activity", "Activity", activity);
     let mut evidence_tables = EvidenceTables::from([(activity.clone(), activity_table)]);
     let usage = usage.map(|(rows, table)| {
         let id = insert_pane(snapshot, "app.session-usage", "Usage", rows);
@@ -477,12 +478,7 @@ pub(super) fn add_session_panes_for_view(
     SessionPaneIds {
         tables,
         evidence: evidence_tables,
-        overview: insert_pane(
-            snapshot,
-            "app.session-overview",
-            "Session overview",
-            overview,
-        ),
+        overview: insert_pane(snapshot, "app.session-overview", "Review", overview),
         details: insert_pane(snapshot, "app.session-details", "Session details", details),
         activity,
         mcp,
@@ -741,10 +737,7 @@ fn session_overview_rows(
     if let Some(warning) = coverage_warning(work) {
         rows.push(metric("Coverage", warning));
     }
-    rows.push(metric(
-        "Open",
-        "s Work log · Ctrl+R Review · t Traces · u Usage · P Prompts",
-    ));
+    rows.push(metric("Open", "s Activity · P Prompts"));
     rows
 }
 
@@ -963,9 +956,9 @@ fn outcome_overview(outcome: &OutcomeSummary) -> String {
         OutcomeState::Unknown => "Agent outcome unknown",
     }
     .to_owned();
-    if let Some(reason) = outcome.reason_code.as_deref() {
+    if let Some(reason) = outcome.reason_code.as_deref().and_then(displayable_reason) {
         value.push_str(" · ");
-        value.push_str(reason);
+        value.push_str(&reason);
     }
     value
 }
@@ -1096,7 +1089,7 @@ fn failures_summary(evidence: &[&Observation]) -> String {
         "No failures recorded on this page".into()
     } else {
         format!(
-            "{failures} recorded failure signal{} on this page · open Work log or Review for exact evidence",
+            "{failures} recorded failure signal{} on this page · open Activity or Review for exact evidence",
             if failures == 1 { "" } else { "s" }
         )
     }
@@ -2075,6 +2068,55 @@ fn duration_millis(duration: u64) -> String {
     format!("{ms}.{} ms", fraction.trim_end_matches('0'))
 }
 
+/// Shape-only machine reason filter for evidence rows. Provider-specific
+/// vocabulary belongs to provider adapters; shared evidence never echoes raw
+/// lifecycle codes such as `opencode_idle_failed`. Meaningful suffixes are
+/// rendered as bounded plain words, while lifecycle-only idle codes are hidden.
+fn displayable_reason(reason: &str) -> Option<String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let opaque = reason.split_whitespace().count() == 1
+        && reason.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '_' | '.' | ':' | '-' | '/')
+        })
+        && (reason.contains('_') || reason.contains('.') || reason.len() >= 24);
+    if !opaque {
+        return Some(reason.to_owned());
+    }
+    let parts = reason.split('_').filter(|part| !part.is_empty()).count();
+    let rest = if parts >= 3 {
+        reason.split_once('_').map(|(_, rest)| rest)?
+    } else {
+        reason
+    };
+    if rest.is_empty()
+        || rest.starts_with("idle_")
+        || rest.ends_with("_idle")
+        || matches!(
+            rest,
+            "outcome_unknown" | "succeeded" | "requested" | "pending" | "completed"
+        )
+    {
+        return None;
+    }
+    let words: Vec<String> = rest
+        .split(['_', '-', '.', ':'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn lifecycle(state: &str, reason: Option<&str>) -> String {
     if state == "failed"
         && let Some(failure) =
@@ -2085,7 +2127,9 @@ fn lifecycle(state: &str, reason: Option<&str>) -> String {
             None => failure.to_string(),
         };
     }
-    reason.map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
+    reason
+        .and_then(displayable_reason)
+        .map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
 }
 
 pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) {
@@ -3378,7 +3422,7 @@ mod tests {
         for expected in [
             "https://github.com/owner/repo/pull/42",
             "interrupted",
-            "codex_task_aborted",
+            "Task Aborted",
         ] {
             assert!(review[3].value.contains(expected));
         }
@@ -3946,9 +3990,9 @@ mod tests {
         );
         assert_ne!(panes.overview, extension_id);
         assert_eq!(snapshot.panes[&extension_id], extension);
-        assert_eq!(snapshot.panes[&panes.overview].title, "Session overview");
+        assert_eq!(snapshot.panes[&panes.overview].title, "Review");
         assert_eq!(snapshot.panes[&panes.details].title, "Session details");
-        assert_eq!(snapshot.panes[&panes.activity].title, "Work log");
+        assert_eq!(snapshot.panes[&panes.activity].title, "Activity");
         assert_eq!(
             snapshot.panes[panes.review.as_ref().unwrap()].title,
             "Review"
@@ -4048,7 +4092,7 @@ mod tests {
             ..Snapshot::default()
         };
         let panes = add_workspace_panes(&mut snapshot);
-        // Work log: usage, credits and costs produce no rows; the three tool
+        // Activity: usage, credits and costs produce no rows; the three tool
         // operations remain and the material-loss diagnostic stays in
         // Findings with one coverage note.
         assert_eq!(snapshot.panes[&panes.activity].rows.len(), 3);
@@ -4196,7 +4240,7 @@ mod tests {
                 .unwrap_or("")
         };
         assert!(value("Failure").contains("Agent turn failed"));
-        assert!(value("Failure").contains("tool_error"));
+        assert!(value("Failure").contains("Tool Error"));
         assert!(value("Failure").contains("Check failed"));
         assert!(
             value("Recent work").is_empty(),
@@ -4206,7 +4250,7 @@ mod tests {
         assert!(value("Reported edits").contains("at least 2"));
         assert!(value("Reported edits").contains("write unverified"));
         assert_eq!(value("Checks"), "Failed · other");
-        assert_eq!(value("Outcome"), "Agent failed · tool_error");
+        assert_eq!(value("Outcome"), "Agent failed · Tool Error");
         assert_eq!(
             value("Coverage"),
             "Partial · earlier observations omitted · unrecorded work is unknown"

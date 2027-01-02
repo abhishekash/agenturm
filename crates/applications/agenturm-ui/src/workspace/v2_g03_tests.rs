@@ -71,6 +71,10 @@ fn detail_pane(buffer: &Buffer) -> String {
         .join("\n")
 }
 
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn v2_g03_missing() {
     for missing in [None, Some(""), Some("   ")] {
@@ -89,24 +93,30 @@ fn v2_g03_missing() {
         let buffer = render_buffer(&mut workspace, 160, 32);
         let detail = detail_pane(&buffer);
         assert!(
+            detail.contains("OBSERVED WORK") && detail.contains("Activity"),
+            "Review structure stays visible: {detail:?}"
+        );
+        assert!(
             detail.contains("Synthetic latest meaningful action"),
             "the meaningful action stays visible: {detail:?}"
         );
         assert!(
             !detail.contains("Recorded permissions"),
-            "no empty permission heading for {missing:?}: {detail:?}"
+            "Review does not invent a permission heading for {missing:?}: {detail:?}"
         );
         assert!(
             !detail.contains("No decision"),
-            "no no-decision filler for {missing:?}: {detail:?}"
+            "no no-decision filler: {detail:?}"
         );
         assert!(
             !detail.contains("recent evidence"),
-            "no empty-evidence placeholder for {missing:?}: {detail:?}"
+            "no empty-evidence placeholder: {detail:?}"
         );
     }
 
-    // Positive control: a genuinely recorded decision still renders.
+    // Positive control: a genuinely recorded permission stays recorded and
+    // reachable through the exact Permissions inspector, without adding a
+    // synthetic section to Review.
     let mut recorded = task(
         "recorded-permission",
         "Synthetic task with a recorded decision",
@@ -117,18 +127,32 @@ fn v2_g03_missing() {
         Some("Synthetic latest meaningful action"),
         Some("Synthetic permission decision"),
     )));
+    let expected_session = recorded.clone();
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![recorded]));
     let detail = detail_pane(&render_buffer(&mut workspace, 160, 32));
     assert!(
-        detail.contains("Recorded permissions"),
-        "a real recorded permission keeps its heading: {detail:?}"
+        detail.contains("Synthetic latest meaningful action"),
+        "{detail:?}"
     );
-    assert!(
-        detail.contains("Synthetic permission decision"),
-        "a real recorded permission keeps its value: {detail:?}"
-    );
+    assert!(!detail.contains("Recorded permissions"), "{detail:?}");
     assert!(!detail.contains("No decision"), "{detail:?}");
+    assert_eq!(
+        expected_session
+            .native_context
+            .as_deref()
+            .and_then(|context| context.recent_permission.as_deref()),
+        Some("Synthetic permission decision")
+    );
+    let (sender, requests) = mpsc::channel();
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('M')));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(found, SessionView::Permissions),
+            ..
+        }) if session_key(&found) == session_key(&expected_session)
+    ));
 }
 
 #[test]
@@ -152,34 +176,63 @@ fn v2_g03_pending() {
 
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![row.clone()]));
-    let detail = detail_pane(&render_buffer(&mut workspace, 160, 40));
-    let reason_at = detail
-        .find("Approval requested")
-        .unwrap_or_else(|| panic!("pending human reason missing: {detail:?}"));
-    let activity_at = detail
-        .find("Synthetic unrelated activity marker")
-        .unwrap_or_else(|| panic!("latest activity missing: {detail:?}"));
+    let buffer = render_buffer(&mut workspace, 160, 40);
+    let rows = glyph_lines(&buffer);
+    let detail = detail_pane(&buffer);
+    let detail_flat = flat(&detail);
+    assert!(detail.contains("OBSERVED WORK"), "{detail:?}");
     assert!(
-        reason_at < activity_at,
-        "pending request reason precedes activity: {detail:?}"
+        detail_flat.contains("Synthetic unrelated activity marker"),
+        "{detail:?}"
+    );
+    assert!(detail.contains("NEEDS ATTENTION"), "{detail:?}");
+    assert!(
+        detail_flat.contains("Waiting for approval · cargo test --locked synthetic"),
+        "pending approval names its recorded command: {detail:?}"
     );
     assert!(
-        detail.contains("Next"),
-        "selected task offers one next action: {detail:?}"
+        detail_flat.contains("Next")
+            && detail_flat.contains("Approve or deny the request in the agent terminal"),
+        "approval offers its next action: {detail:?}"
+    );
+    let list_side = rows
+        .iter()
+        .map(|line| line.split_once('│').map_or(line.as_str(), |(left, _)| left))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let title_y = rows
+        .iter()
+        .position(|line| line.contains("Synthetic pending approval task"))
+        .expect("selected row");
+    let row_summary = rows
+        .get(title_y + 1)
+        .map(|line| line.split_once('│').map_or(line.as_str(), |(left, _)| left))
+        .unwrap_or("");
+    let row_summary_flat = flat(row_summary);
+    assert!(
+        row_summary_flat.contains("Waiting for approval")
+            && row_summary_flat.contains("cargo test --locked synthetic"),
+        "row preview prioritizes the blocker: {rows:?}"
     );
     assert!(
-        detail.contains("Approve cargo test --locked synthetic"),
-        "approval next action names the recorded command: {detail:?}"
+        !row_summary.contains("Synthetic unrelated activity marker"),
+        "activity does not displace the blocker: {rows:?}"
     );
+    assert!(list_side.contains("NEEDS ATTENTION"), "{rows:?}");
 
-    // Negative control: once the request is gone, no request reason is claimed.
+    // Negative control: once the request is gone, no approval reason or
+    // command is claimed.
     let mut resolved = row;
     resolved.pending_requests.clear();
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![resolved]));
     let detail = detail_pane(&render_buffer(&mut workspace, 160, 40));
-    assert!(!detail.contains("Approval requested"), "{detail:?}");
-    assert!(!detail.contains("Approve cargo test"), "{detail:?}");
+    assert!(!detail.contains("Waiting for approval"), "{detail:?}");
+    assert!(!detail.contains("Approve or deny"), "{detail:?}");
+    assert!(
+        !detail.contains("cargo test --locked synthetic"),
+        "{detail:?}"
+    );
 }
 
 #[test]
@@ -197,20 +250,43 @@ fn v2_g03_failure() {
     )));
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![failed.clone()]));
-    let detail = detail_pane(&render_buffer(&mut workspace, 160, 32));
-    let failure_at = detail
-        .find("Run failed · Network error")
-        .unwrap_or_else(|| panic!("classified failure missing: {detail:?}"));
-    let activity_at = detail
-        .find("Unrelated activity after failure marker")
-        .unwrap_or_else(|| panic!("activity missing: {detail:?}"));
+    let buffer = render_buffer(&mut workspace, 160, 32);
+    let rows = glyph_lines(&buffer);
+    let detail = detail_pane(&buffer);
+    let detail_flat = flat(&detail);
+    assert_eq!(
+        detail_flat
+            .matches("Unrelated activity after failure marker")
+            .count(),
+        1,
+        "activity is retained once: {detail:?}"
+    );
+    assert!(detail.contains("OBSERVED WORK"), "{detail:?}");
+    assert!(detail.contains("NEEDS ATTENTION"), "{detail:?}");
     assert!(
-        failure_at < activity_at,
-        "failure is prioritized over unrelated activity: {detail:?}"
+        detail_flat.contains("Failed: Network Error"),
+        "humanized failure cause is advertised: {detail:?}"
     );
     assert!(
-        detail.contains("Inspect failure evidence"),
+        detail_flat.contains("Next") && detail_flat.contains("Inspect the failed turn's evidence"),
         "failure advertises direct evidence navigation: {detail:?}"
+    );
+    // The Agents row preview prioritizes the failure over unrelated activity.
+    let title_y = rows
+        .iter()
+        .position(|line| line.contains("Synthetic failed verification task"))
+        .expect("selected failed row");
+    let row_summary = rows
+        .get(title_y + 1)
+        .map(|line| line.split_once('│').map_or(line.as_str(), |(left, _)| left))
+        .unwrap_or("");
+    assert!(
+        row_summary.contains("Network Error"),
+        "row summary shows the failure cause: {rows:?}"
+    );
+    assert!(
+        !row_summary.contains("Unrelated activity after failure marker"),
+        "activity does not displace the failure summary: {rows:?}"
     );
 
     // One action opens matching evidence for the exact selected failure.
@@ -239,13 +315,19 @@ fn v2_g03_failure() {
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![healthy]));
     let detail = detail_pane(&render_buffer(&mut workspace, 160, 32));
-    assert!(!detail.contains("Inspect failure evidence"), "{detail:?}");
-    assert!(!detail.contains("Run failed"), "{detail:?}");
+    assert!(detail.contains("Completed checks marker"), "{detail:?}");
+    assert!(
+        !detail.contains("Inspect the failed turn's evidence"),
+        "{detail:?}"
+    );
+    assert!(!detail.contains("NEEDS ATTENTION"), "{detail:?}");
+    assert!(!detail.contains("Failed"), "{detail:?}");
 }
 
 #[test]
 fn v2_g03_age() {
-    // A pending request must not repeat a timestamp: one recorded age only.
+    // A pending request remains actionable without repeating timestamps in the
+    // persistent Review pane.
     let mut pending = task(
         "age-pending",
         "Synthetic age check task",
@@ -261,11 +343,28 @@ fn v2_g03_age() {
     pending.pending_requests.push(request);
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![pending]));
-    let detail = detail_pane(&render_buffer(&mut workspace, 160, 40));
+    let buffer = render_buffer(&mut workspace, 160, 40);
+    let detail = detail_pane(&buffer);
+    let detail_flat = flat(&detail);
+    assert!(
+        detail_flat.contains("Waiting for approval · cargo test --locked synthetic"),
+        "{detail:?}"
+    );
+    assert!(detail.matches("ago").count() <= 1, "{detail:?}");
+
+    // Full-width session Review keeps one timestamp in its header and none
+    // repeated in the body.
+    let (sender, requests) = mpsc::channel();
+    assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+    let _ = requests.try_recv().expect("inspect request");
+    workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
+        "Review",
+    ]))));
+    let full = glyph_lines(&render_buffer(&mut workspace, 160, 40)).join("\n");
     assert_eq!(
-        detail.matches("ago").count(),
+        full.matches("ago").count(),
         1,
-        "the selected task shows exactly one timestamp: {detail:?}"
+        "the selected task shows exactly one timestamp: {full}"
     );
 
     // Unknown recorded lifecycle values do not become invented status labels.
@@ -278,12 +377,16 @@ fn v2_g03_age() {
     unknown.native_context = Some(Box::new(context(Some("Latest synthetic activity"), None)));
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![unknown]));
-    let detail = detail_pane(&render_buffer(&mut workspace, 160, 32));
-    assert_eq!(
-        detail.matches("ago").count(),
-        1,
-        "the unknown-state task shows one timestamp: {detail:?}"
+    let buffer = render_buffer(&mut workspace, 160, 32);
+    let detail = detail_pane(&buffer);
+    let screen = glyph_lines(&buffer).join("\n");
+    assert!(screen.contains("Unconfirmed"), "{screen}");
+    assert!(!screen.contains("Unknown"), "{screen}");
+    assert!(
+        detail.contains("Latest synthetic activity"),
+        "recorded activity remains readable: {detail:?}"
     );
+    assert!(detail.matches("ago").count() <= 1, "{detail:?}");
     for invented in [
         "Unknown",
         "Ready",
@@ -312,25 +415,40 @@ fn v2_g03_age() {
     completed.native_context = Some(Box::new(context(Some("Latest synthetic activity"), None)));
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![completed]));
-    let detail = detail_pane(&render_buffer(&mut workspace, 160, 32));
-    assert!(detail.contains("Ready"), "{detail:?}");
-    assert_eq!(detail.matches("ago").count(), 1, "{detail:?}");
+    let buffer = render_buffer(&mut workspace, 160, 32);
+    let detail = detail_pane(&buffer);
+    let screen = glyph_lines(&buffer).join("\n");
+    assert!(
+        screen.lines().any(|line| line.contains("Completed")),
+        "known classification appears on the selected row: {screen}"
+    );
+    assert!(detail.contains("Latest synthetic activity"), "{detail:?}");
+    assert!(!detail.contains("Ready"), "{detail:?}");
 }
 
 #[test]
 fn v2_g03_small() {
-    let selected = task(
+    let mut selected = task(
         "small-selected",
         "Synthetic compact task with a long descriptive title",
         "running",
         "/synthetic/v2-g03/small",
     );
+    selected.home_evidence.observed = Some(Box::new(crate::outcome::ObservedOutcome {
+        changes: vec![format!(
+            "{} synthetic-tail-token",
+            "long-detail ".repeat(15)
+        )],
+        checks: Vec::new(),
+        git: Vec::new(),
+        failures: Vec::new(),
+    }));
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![selected.clone()]));
     let buffer = render_buffer(&mut workspace, 80, 24);
     let screen = glyph_lines(&buffer).join("\n");
     assert!(
-        !screen.contains("Selected task"),
+        !screen.contains("Selected task") && !screen.contains("Review ─"),
         "80x24 keeps the compact list explicit instead of a cramped sidebar:\n{screen}"
     );
     let selected_line = glyph_lines(&buffer)
@@ -356,25 +474,26 @@ fn v2_g03_small() {
         ),
         _ => panic!("Enter must reach full-width detail"),
     }
-    let mut page = session_history_page(&["Session overview"]);
-    let pane = page
-        .snapshot
-        .panes
-        .values_mut()
-        .next()
-        .expect("synthetic overview pane");
-    pane.rows[0].value = format!("{} synthetic-tail-token", "long-detail ".repeat(40));
+    let page = session_history_page(&["Review"]);
     workspace.finish(Ok(WorkspaceResponse::History(page)));
 
     let buffer = render_buffer(&mut workspace, 80, 24);
     let detail = glyph_lines(&buffer).join("\n");
     assert!(
-        detail.contains("Overview") && detail.contains("Session overview"),
-        "full-width detail is reachable at 80x24:\n{detail}"
+        detail.contains("Review") && detail.contains("OBSERVED WORK"),
+        "full-width Review is reachable at 80x24:\n{detail}"
     );
     assert!(
         detail.contains("synthetic-tail-token"),
         "long detail wraps into view without horizontal scrolling:\n{detail}"
+    );
+    assert!(
+        detail
+            .lines()
+            .filter(|line| line.contains("long-detail"))
+            .count()
+            > 1,
+        "long detail wraps across lines:\n{detail}"
     );
     for line in glyph_lines(&buffer) {
         assert!(
@@ -432,16 +551,7 @@ fn v2_g03_unicode() {
     for (width, height) in [(80, 24), (120, 32), (160, 40)] {
         let buffer = render_buffer(&mut workspace, width, height);
         let rows = glyph_lines(&buffer);
-        let header = rows
-            .iter()
-            .find(|line| line.contains("Last state"))
-            .unwrap_or_else(|| panic!("{width}x{height}: missing state header: {rows:?}"));
-        let state_x = header
-            .split_once("Last state")
-            .map(|(left, _)| left.width())
-            .expect("state header prefix");
-        for (marker, expected_state) in [("TASK-FAILED", "× Failed"), ("TASK-READY", "◇ Ready")]
-        {
+        for (marker, expected_state) in [("TASK-FAILED", "Failed"), ("TASK-READY", "Completed")] {
             let y = rows
                 .iter()
                 .position(|line| {
@@ -449,32 +559,44 @@ fn v2_g03_unicode() {
                         .map_or(line.as_str(), |(left, _)| left)
                         .contains(marker)
                 })
-                .unwrap_or_else(|| panic!("{width}x{height}: missing {marker}: {rows:?}"))
-                as u16;
-            let state: String = (state_x..state_x + 11)
-                .map(|x| buffer[(x as u16, y)].symbol())
-                .collect();
-            assert_eq!(
-                state.trim(),
-                expected_state,
-                "{width}x{height}: wide characters must not shift the state column: {rows:?}"
+                .unwrap_or_else(|| panic!("{width}x{height}: missing {marker}: {rows:?}"));
+            let line = &rows[y];
+            let list_side = line.split_once('│').map_or(line.as_str(), |(left, _)| left);
+            assert!(
+                list_side.trim_end().ends_with(expected_state),
+                "{width}x{height}: state not right aligned for {marker}: {line:?}"
             );
+            assert!(list_side.contains(marker) || width < 120 && list_side.contains('…'));
             if width < 120 {
                 assert!(
-                    rows[usize::from(y)].contains('…'),
-                    "{width}x{height}: a clipped wide title keeps the display-cell ellipsis"
+                    list_side.contains('…'),
+                    "{width}x{height}: a clipped wide title keeps the display-cell ellipsis: {rows:?}"
                 );
             }
         }
+        assert!(rows.iter().any(|line| line.contains("TASK-READY")));
         if width >= 120 {
             let detail = detail_pane(&buffer);
-            assert!(detail.contains("Next"), "{width}x{height}: {detail:?}");
+            let detail_flat = flat(&detail);
             assert!(
-                detail.contains("Inspect failure evidence"),
+                detail.contains("OBSERVED WORK"),
                 "{width}x{height}: {detail:?}"
             );
             assert!(
-                detail.contains("检查失败"),
+                detail.contains("NEEDS ATTENTION"),
+                "{width}x{height}: {detail:?}"
+            );
+            assert!(
+                detail_flat.contains("Failed: Network Error"),
+                "{width}x{height}: {detail:?}"
+            );
+            assert!(
+                detail_flat.contains("Next")
+                    && detail_flat.contains("Inspect the failed turn's evidence"),
+                "{width}x{height}: {detail:?}"
+            );
+            assert!(
+                detail_flat.contains("检查失败"),
                 "{width}x{height}: wide activity remains intact: {detail:?}"
             );
         }

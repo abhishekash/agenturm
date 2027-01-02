@@ -182,6 +182,7 @@ pub(super) fn roster_activity(row: &RecordedSession) -> Option<&str> {
         .filter(|v| !v.trim().is_empty())
 }
 
+#[allow(dead_code)]
 pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     match grouping {
         Grouping::Project => project(row),
@@ -190,6 +191,7 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     }
 }
 
+#[allow(dead_code)]
 fn status_band_label(rank: u8) -> &'static str {
     match rank {
         4 => "Working",
@@ -718,6 +720,7 @@ pub(super) struct FilterCounts {
 impl FilterCounts {
     /// A chip counts matches if *only that dimension* changes. Count owners
     /// before folding the tree; the same pass produces the actual table input.
+    #[allow(dead_code)]
     pub(super) fn project(agents: &AgentList, catalog: &SessionCatalog) -> (Self, Vec<usize>) {
         let mut counts = Self::default();
         let mut matching = Vec::new();
@@ -754,12 +757,12 @@ impl FilterCounts {
 #[derive(Default)]
 pub(super) struct Roster {
     counts: FilterCounts,
-    rows: Vec<DisplayRow>,
+    pub(super) rows: Vec<DisplayRow>,
     /// Map selection in the task list to the display row, including headings.
-    task_rows: Vec<usize>,
+    pub(super) task_rows: Vec<usize>,
 }
 
-enum DisplayRow {
+pub(super) enum DisplayRow {
     Group(String),
     Task { position: usize, height: u16 },
     More,
@@ -774,6 +777,7 @@ impl DisplayRow {
     }
 }
 
+#[allow(dead_code)]
 impl Roster {
     /// Rebuild only when the roster inputs change, never on scroll or resize.
     pub(super) fn new(agents: &AgentList, counts: FilterCounts) -> Self {
@@ -1245,6 +1249,7 @@ fn brand_line(view: &'static str) -> Line<'static> {
     ])
 }
 
+#[cfg(test)]
 pub(super) fn draw(
     frame: &mut Frame,
     agents: &mut AgentList,
@@ -1252,10 +1257,31 @@ pub(super) fn draw(
     message: Option<&str>,
     pointer: &mut Pointer,
 ) {
-    draw_with_window(frame, agents, pending, message, pointer, Roster::window);
+    super::agents_outcome::draw(frame, agents, pending, message, pointer);
+}
+
+pub(super) fn draw_with_review(
+    frame: &mut Frame,
+    agents: &mut AgentList,
+    pending: bool,
+    message: Option<&str>,
+    pointer: &mut Pointer,
+    conversation: Option<&ConversationPage>,
+    preview_scroll: &mut usize,
+) {
+    super::agents_outcome::draw_with_review(
+        frame,
+        agents,
+        pending,
+        message,
+        pointer,
+        conversation,
+        preview_scroll,
+    );
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
     draw_with_window(
         frame,
@@ -1267,6 +1293,7 @@ pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
     );
 }
 
+#[allow(dead_code)]
 fn draw_with_window(
     frame: &mut Frame,
     agents: &mut AgentList,
@@ -1527,7 +1554,7 @@ fn draw_with_window(
         {
             "No sessions updated today on this page · O History"
         }
-        Some(_) => "No sessions match these filters on this page · a reset",
+        Some(_) => "No sessions match these filters on this page · A reset",
     });
     if let Some(empty) = empty_state {
         let (subject, explanation) = empty.split_once(" · ").unwrap_or((empty, ""));
@@ -1630,19 +1657,25 @@ fn draw_with_window(
         )
     });
     let compact_hints = [
-        ("P", "Prompt history"),
-        ("N", keymap::RECORDED_FAILURES_LABEL),
-        ("Enter", "inspect"),
+        (keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+        (
+            keymap::key_label(keymap::id::RECORDED_FAILURES),
+            keymap::RECORDED_FAILURES_LABEL,
+        ),
+        (keymap::key_label(keymap::id::INSPECT), "inspect"),
         if agents
             .current()
             .and_then(super::locatable_request)
             .is_some()
         {
-            ("L", "locate terminal")
+            (
+                keymap::key_label(keymap::id::ROSTER_LOCATE),
+                "locate terminal",
+            )
         } else {
-            ("/", "search")
+            (keymap::key_label(keymap::id::SEARCH), "search")
         },
-        ("?", "help"),
+        (keymap::key_label(keymap::id::HELP), "help"),
     ];
     let hints: &[(&str, &str)] = if agents.editing {
         &[("Enter / Esc", "keep search"), ("Backspace", "edit")]
@@ -1651,11 +1684,14 @@ fn draw_with_window(
             &compact_hints
         } else {
             &[
-                ("P", "Prompt history"),
-                ("N", keymap::RECORDED_FAILURES_LABEL),
-                ("Esc", "clear search"),
-                ("Enter", "inspect"),
-                ("?", "help"),
+                (keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+                (
+                    keymap::key_label(keymap::id::RECORDED_FAILURES),
+                    keymap::RECORDED_FAILURES_LABEL,
+                ),
+                (keymap::key_label(keymap::id::BACK), "clear search"),
+                (keymap::key_label(keymap::id::INSPECT), "inspect"),
+                (keymap::key_label(keymap::id::HELP), "help"),
             ]
         }
     } else if agents
@@ -1664,26 +1700,36 @@ fn draw_with_window(
         .is_some()
     {
         &[
-            ("Enter", "inspect"),
-            ("L", "locate terminal"),
-            ("/", "search"),
-            ("?", "help"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (
+                keymap::key_label(keymap::id::ROSTER_LOCATE),
+                "locate terminal",
+            ),
+            (keymap::key_label(keymap::id::SEARCH), "search"),
+            (keymap::key_label(keymap::id::HELP), "help"),
         ]
     } else if !agents.search.is_empty() {
         &[
-            ("Enter", "inspect"),
-            ("/", "edit"),
-            ("Esc", "clear search"),
-            ("a", "reset all"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (keymap::key_label(keymap::id::SEARCH), "edit"),
+            (keymap::key_label(keymap::id::BACK), "clear search"),
+            (keymap::key_label(keymap::id::RESET), "reset all"),
         ]
     } else {
         &[
             ("↑↓", "select"),
-            ("Enter", "inspect"),
-            ("/", "search"),
-            ("M", "permissions"),
-            (":", "commands"),
-            ("?", "help"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (keymap::key_label(keymap::id::SEARCH), "search"),
+            (
+                keymap::key_label(keymap::id::SESSION_PERMISSIONS),
+                "permissions",
+            ),
+            (
+                keymap::key_label_matching(keymap::id::PALETTE, ":")
+                    .unwrap_or_else(|| keymap::key_label(keymap::id::PALETTE)),
+                "commands",
+            ),
+            (keymap::key_label(keymap::id::HELP), "help"),
         ]
     };
     let hint_area = Rect::new(footer.x, footer.y + 1, footer.width, 1);
@@ -1902,6 +1948,28 @@ fn activity_value(session: &RecordedSession) -> SummaryValue<&str> {
     }
 }
 
+/// Replaceable shell split hook: task J's outcome Review inspector can replace
+/// this call without touching the Agents list or its selection state.
+pub(super) fn draw_selected_detail(
+    frame: &mut Frame,
+    area: Rect,
+    session: Option<&RecordedSession>,
+    empty_state: Option<&str>,
+    show_more: bool,
+    labels: &CatalogLabels,
+    pointer: &mut Pointer,
+) {
+    draw_task_detail(
+        frame,
+        area,
+        session,
+        empty_state,
+        show_more,
+        labels,
+        pointer,
+    );
+}
+
 fn draw_task_detail(
     frame: &mut Frame,
     area: Rect,
@@ -2091,14 +2159,26 @@ fn draw_task_detail(
     }
     frame.render_widget(
         Paragraph::new(vec![
-            action_hint("M", "Permission history"),
-            action_hint("Enter", "Session details"),
-            action_hint("P", "Prompt history"),
-            action_hint("N", keymap::RECORDED_FAILURES_LABEL),
+            action_hint(
+                keymap::key_label(keymap::id::SESSION_PERMISSIONS),
+                "Permission history",
+            ),
+            action_hint(keymap::key_label(keymap::id::INSPECT), "Session details"),
+            action_hint(keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+            action_hint(
+                keymap::key_label(keymap::id::RECORDED_FAILURES),
+                keymap::RECORDED_FAILURES_LABEL,
+            ),
             if super::locatable_request(session).is_some() {
-                action_hint("L", "Locate terminal")
+                action_hint(
+                    keymap::key_label(keymap::id::ROSTER_LOCATE),
+                    "Locate terminal",
+                )
             } else {
-                action_hint("s", "Session activity")
+                action_hint(
+                    keymap::key_label(keymap::id::SESSION_ACTIVITY),
+                    "Session activity",
+                )
             },
         ]),
         actions,

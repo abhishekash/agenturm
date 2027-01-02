@@ -644,7 +644,13 @@ def semantic_screen_checks(label, cells):
             require_failure=False,
         )
     elif label == "Workspace overview":
-        check_workspace_overview_semantics(cells)
+        # UX34 routes `g` from Agents to the selected session Review; the
+        # Workspace overview surface is no longer a primary destination.
+        check_overview_semantics(
+            cells,
+            known_markers=("shell", "bash", "command", "operation"),
+            require_failure=False,
+        )
     elif label in {"Inspector tools", "Operations"}:
         require(
             re.search(r"\bsucceeded\b", cells, re.IGNORECASE)
@@ -719,23 +725,29 @@ def replay(f, width, height, save_cells, check_fixed):
 
         def roster():
             key("1")
-            wait("command center", "Checkout review", absent=("Loading task details",))
+            wait(
+                "AGENTURM",
+                "Checkout review",
+                "Enter Review",
+                absent=("Refreshing…", "Loading session evidence"),
+            )
 
         sample(
             "Agents / History",
             [],
-            "command center",
+            "AGENTURM",
             "Checkout review",
-            "Ready",
-            absent=("Loading task details",),
+            "Clipboard image",
+            "Enter Review",
+            absent=("Refreshing…", "Loading run states", "Loading session evidence"),
         )
-        sample("Agents / Today", "T", "[T Today", "Checkout review")
+        sample("Agents / Today", "T", "Today", "Checkout review")
         sample("Agents / search", ["O", "/", "absent-checkout-task"], "No sessions match")
         key("\x1b")
         wait(absent=("Enter / Esc keep search",))
-        key("a")
-        wait("Checkout review", absent=("No sessions match",))
-        sample("Help", "?", "Help · Command center")
+        key("A")
+        wait("Checkout review", "Enter Review", absent=("No sessions match",))
+        sample("Help", "?", "Help · Agents")
         key("\x1b")
         palette("Choose agent session")
         sample("Session chooser", [], "Choose agent session", "All sessions", absent=("Command palette",))
@@ -744,7 +756,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Home", [], "No open requests", "For review", "Working")
         sample("Exact-turn review", ["j", "\r"], "Review · exact turn", "Tool")
         roster()
-        sample("Workspace work log", "2", "Work log", "Action", "Result")
+        sample("Workspace work log", "2", "Activity", "Action", "Result")
         sample(
             "Work log entry", "\r", "Selected operation", "All agents"
         )
@@ -763,7 +775,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("MCP detail", "\r", "Operation detail", "Observed", absent=("Tool / method",))
         if check_fixed:
             key("#")
-            wait("Technical references", "search_code")
+            wait("No references for the selected row", "search_code")
             key("#")
             wait("Operation detail", "Result", absent=("Technical references",))
         key("\x1b")
@@ -806,8 +818,8 @@ def replay(f, width, height, save_cells, check_fixed):
         wait("1 shown")
         key("\r")
         key("\x1b")
-        wait("Checkout review")
-        sample("Inspector overview", "\r", "Overview", "Prompts", tab="Overview")
+        wait("AGENTURM", "Checkout review", "Enter Review")
+        sample("Inspector overview", "\r", "Review", "Prompts", "REQUEST", tab="Review")
         sample("Inspector prompts", "\t", "Enter to read", tab="Prompts",
                absent=("Inspect the checkout", "Triage the checkout"))
         key("\r")
@@ -898,7 +910,7 @@ def replay(f, width, height, save_cells, check_fixed):
         )
         key("\x1b")
         roster()
-        sample("Workspace overview", "g", "Workspace overview")
+        sample("Workspace overview", "g", "Review", "Prompts", "REQUEST", tab="Review")
         key("\x1b")
         roster()
         sample("Metrics from session", "K", "OTLP series", "checkout.latency")
@@ -1148,13 +1160,13 @@ def ux32_terminal(f, width, height, *, classic=True):
 
 def _ux32_open_agent(key, wait, poll, type_text, query, title):
     key("1")
-    wait("command center", absent=("Loading task details",))
+    wait("AGENTURM", "Enter Review", absent=("Refreshing…", "Loading session evidence"))
     key("/")
     type_text(query)
     wait("1 shown", title)
     key("\r")
     key("\x1b")
-    wait(title)
+    wait("AGENTURM", title, "Enter Review")
 
 
 def _ux32_selected_marker(screen, title):
@@ -1167,10 +1179,11 @@ def ux32_overview_scenario(f, meta, width, height):
         _ux32_open_agent(key, wait, poll, type_text, title, title)
         key("\r")
         overview = wait(
-            "Overview",
+            "Review",
             "Prompts",
-            underlined="Overview",
-            absent=("Loading session evidence",),
+            "REQUEST",
+            underlined="Review",
+            absent=("Loading session evidence", "Loading Review"),
         )
         flags = _privacy_flags(overview)
         require(not flags, f"Overview privacy pattern regression: {flags}")
@@ -1178,12 +1191,17 @@ def ux32_overview_scenario(f, meta, width, height):
         has_required_copy = "An earlier operation failed. Recovery unknown." in collapsed_overview
         check_overview_semantics(overview, known_markers=("shell", "command"))
         require(
-            has_required_copy or re.search(r"\brecovery unknown\b", collapsed_overview, re.I),
-            "Overview did not state that recovery is unknown",
+            has_required_copy
+            or re.search(r"\brecovery unknown\b|\bfailed operation\b", collapsed_overview, re.I),
+            "Review did not surface the earlier failed operation or the required recovery copy",
         )
         require(
             re.search(r"\b(?:shell|command|operation|check|test)\b", collapsed_overview, re.I),
-            "Overview did not identify the earlier failed operation or use the required fallback copy",
+            "Review did not identify the earlier failed operation or use the required fallback copy",
+        )
+        require(
+            re.search(r"\bNext\b", collapsed_overview) or re.search(r"\bOpen Activity\b", collapsed_overview),
+            "Review did not show a next action for the failed operation",
         )
         require(
             meta["session"] not in overview,
@@ -1200,10 +1218,10 @@ def ux32_overview_scenario(f, meta, width, height):
             "Overview displayed the unverified edit target that is meant to stay out of the brief",
         )
         key("\x1b")
-        restored = wait("command center", title)
+        restored = wait("AGENTURM", title, "Enter Review")
         require(
             _ux32_selected_marker(restored, title),
-            "Esc from Overview did not restore the selected roster row",
+            "Esc from Review did not restore the selected roster row",
         )
         return {"overview": overview}
 
@@ -1214,10 +1232,11 @@ def ux32_overview_failure_scenario(f, meta, width, height):
         _ux32_open_agent(key, wait, poll, type_text, title, title)
         key("\r")
         overview = wait(
-            "Overview",
+            "Review",
             "Prompts",
-            underlined="Overview",
-            absent=("Loading session evidence",),
+            "REQUEST",
+            underlined="Review",
+            absent=("Loading session evidence", "Loading Review"),
         )
         flags = _privacy_flags(overview)
         require(not flags, f"Overview privacy pattern regression: {flags}")
@@ -1268,29 +1287,36 @@ def ux32_overview_failure_scenario(f, meta, width, height):
                     meta[field] not in combined,
                     f"destination borrowed sibling worker identity {field}",
                 )
-        # Esc/Back returns through any nested Work log layer to Overview, then
-        # to the same selected roster row.
+        # Esc/Back returns through any nested Activity detail to Review, then
+        # to the same selected roster row. The Review conversation projection
+        # reloads asynchronously, so wait for its REQUEST section rather than a
+        # transient empty Review frame.
+        def review_restored(text):
+            return (
+                "Review" in text
+                and "Prompts" in text
+                and re.search(r"(?m)^\s*REQUEST\s*$", text)
+                and "Selected operation" not in text
+            )
+
         previous = results.get("detail", destination)
         restored = None
-        for _ in range(3):
+        for _ in range(4):
             key("\x1b")
-            current = poll(lambda text: text != previous, "Esc/Back step", timeout=4.0)
-            if (
-                "Overview" in current
-                and "Prompts" in current
-                # The Overview Action row now names its "Open Work log"
-                # destination, so check for the Work log panel header rather
-                # than the words in the footer/Action row.
-                and not re.search(r"(?m)^\s*Work log\s+─", current)
-                and "Selected operation" not in current
-            ):
+            current = poll(
+                lambda text: review_restored(text)
+                or (text != previous and "Selected operation" in text),
+                "Esc/Back step",
+                timeout=4.0,
+            )
+            if review_restored(current):
                 restored = current
                 break
             previous = current
-        require(restored is not None, "Esc/Back did not restore Overview")
+        require(restored is not None, "Esc/Back did not restore Review")
         check_overview_semantics(restored, known_markers=("shell", "bash", "command", "operation"))
         key("\x1b")
-        roster = wait("command center", title)
+        roster = wait("AGENTURM", title, "Enter Review")
         require(
             _ux32_selected_marker(roster, title),
             "Esc/Back from incident did not restore the selected roster row",
@@ -1300,7 +1326,7 @@ def ux32_overview_failure_scenario(f, meta, width, height):
 
 def _work_log_loaded(text):
     return (
-        "Work log" in text
+        "Activity" in text
         and "Action" in text
         and "Result" in text
         and "Loading history" not in text
@@ -1347,7 +1373,7 @@ def ux32_work_log_scenario(f, meta, width, height):
     allowed = _fixture_meta_tokens(meta)
     prohibited = ("unsupported_opencode_message", "unsupported_", "diagnostic:")
     with ux32_terminal(f, width, height) as (key, wait, screen, poll, type_text):
-        wait("command center")
+        wait("AGENTURM", "Checkout work log", absent=("Refreshing…", "Loading run states"))
         key("2")
         work = poll(_work_log_loaded, "Work log loaded")
         flags = _privacy_flags(work)
@@ -1516,7 +1542,12 @@ def ux32_classic_scenario(f, meta, width, height):
     expected = meta["expected"]
     live_title = meta["live"]["title"]
     with ux32_terminal(f, width, height) as (key, wait, screen, poll, type_text):
-        home = wait("command center", live_title)
+        home = wait(
+            "AGENTURM",
+            live_title,
+            f"{expected['attention_filter']} need attention",
+            absent=("Refreshing…", "Loading run states"),
+        )
         flags = _privacy_flags(home)
         require(not flags, f"Classic Agents privacy pattern regression: {flags}")
         require(
@@ -1530,6 +1561,7 @@ def ux32_classic_scenario(f, meta, width, height):
         key("E")
         filtered = poll(
             lambda text: str(expected["failed_interrupted_filter"]) in text
+            and "Failed/interrupted runs" in text
             and re.search(r"Historical (?:failed|interrupted) run", text),
             "Classic failed/interrupted filter",
         )
@@ -1538,14 +1570,23 @@ def ux32_classic_scenario(f, meta, width, height):
             "Classic failed/interrupted filter mixed in the live approval request",
         )
         require(
-            "Failed/interrupted" in filtered or "E " in filtered,
-            "Classic failed/interrupted filter chip changed",
+            "Failed/interrupted runs" in filtered,
+            "Classic failed/interrupted filter summary changed",
         )
         key("E")
-        restored = wait("command center", live_title)
+        restored = wait(
+            "AGENTURM",
+            live_title,
+            f"{expected['attention_filter']} need attention",
+            absent=("Refreshing…", "Loading run states"),
+        )
         require(
             str(expected["total_sessions"]) in restored,
             "Classic Agents did not restore all sessions after clearing the filter",
+        )
+        require(
+            "Failed/interrupted runs" not in restored,
+            "Classic failed/interrupted filter stayed active after clearing",
         )
         return {"home": home, "filtered": filtered}
 

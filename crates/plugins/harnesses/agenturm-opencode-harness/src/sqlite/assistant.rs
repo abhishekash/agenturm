@@ -22,13 +22,17 @@ const ASSISTANT_SOURCE_CHANGED: &str =
 const ASSISTANT_SCHEMA_UNSUPPORTED: &str = "unsupported OpenCode schema for assistant reply proof";
 const MAX_ASSISTANT_EVIDENCE: usize = 64;
 const MAX_ASSISTANT_PARTS: usize = 256;
-/// Maximum bytes returned in one verified reply excerpt. Longer visible
-/// replies are returned as a UTF-8-safe prefix with `truncated = true` and the
-/// exact full byte length, never silently omitted.
+/// Maximum bytes returned in one verified reply prefix. Longer visible
+/// replies are returned as a UTF-8-safe prefix and ending with `truncated =
+/// true` and the exact full byte length, never silently omitted.
 const MAX_ASSISTANT_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum bytes retained from the verified ending of a truncated reply.
+const MAX_ASSISTANT_ENDING_BYTES: usize = 16 * 1024;
+/// Maximum bytes accepted for one native message or visible part row.
+const MAX_ASSISTANT_ROW_BYTES: i64 = 256 * 1024;
 /// Maximum full visible reply accepted for exact proof. A reply above this
 /// bound fails with an explicit proof-limit error instead of disappearing.
-const MAX_ASSISTANT_PROOF_BYTES: usize = 64 * 1024;
+const MAX_ASSISTANT_PROOF_BYTES: usize = 256 * 1024;
 const ASSISTANT_PROOF_PREFIX: &str = "oc7:";
 const ASSISTANT_TEXT_SEPARATOR: &str = "\n\n";
 
@@ -57,6 +61,9 @@ pub struct ProvenAssistantText {
     pub complete: bool,
     /// `text` is only a verified prefix of the full visible reply.
     pub truncated: bool,
+    /// Verified UTF-8-safe ending excerpt when `truncated`; the exact tail of
+    /// the full visible reply within the ending window.
+    pub ending: Option<String>,
     /// Exact UTF-8 byte length of the full visible reply.
     pub full_bytes: usize,
     /// Byte bound applied to `text` (16 KiB).
@@ -87,9 +94,22 @@ struct IdleBoundary {
 struct ExtractedText {
     /// Bounded verified prefix (at most `MAX_ASSISTANT_TEXT_BYTES`).
     text: String,
+    /// Bounded verified suffix (at most `MAX_ASSISTANT_ENDING_BYTES`).
+    ending: String,
     /// Exact byte length of the full visible reply including part separators.
     full_bytes: usize,
     binding_parts: Vec<String>,
+}
+
+fn keep_tail(value: &mut String, maximum: usize) {
+    if value.len() <= maximum {
+        return;
+    }
+    let mut start = value.len() - maximum;
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    value.drain(..start);
 }
 
 fn visible_part_text(raw: &Value) -> Result<Option<&str>> {
@@ -119,10 +139,10 @@ fn append_visible_text(extracted: &mut ExtractedText, text: &str, binding: Strin
         .full_bytes
         .checked_add(separator)
         .and_then(|bytes| bytes.checked_add(text.len()))
-        .ok_or_else(|| invalid("OpenCode assistant reply exceeds its 64 KiB proof limit"))?;
+        .ok_or_else(|| invalid("OpenCode assistant reply exceeds its 256 KiB proof limit"))?;
     if full_bytes > MAX_ASSISTANT_PROOF_BYTES {
         return Err(invalid(
-            "OpenCode assistant reply exceeds its 64 KiB proof limit",
+            "OpenCode assistant reply exceeds its 256 KiB proof limit",
         ));
     }
     if extracted.text.len() < MAX_ASSISTANT_TEXT_BYTES {
@@ -138,6 +158,17 @@ fn append_visible_text(extracted: &mut ExtractedText, text: &str, binding: Strin
             }
             extracted.text.push_str(&text[..end]);
         }
+    }
+    if text.len() >= MAX_ASSISTANT_ENDING_BYTES {
+        let mut tail = text.to_owned();
+        keep_tail(&mut tail, MAX_ASSISTANT_ENDING_BYTES);
+        extracted.ending = tail;
+    } else {
+        if extracted.full_bytes > 0 {
+            extracted.ending.push_str(ASSISTANT_TEXT_SEPARATOR);
+        }
+        extracted.ending.push_str(text);
+        keep_tail(&mut extracted.ending, MAX_ASSISTANT_ENDING_BYTES);
     }
     extracted.full_bytes = full_bytes;
     extracted.binding_parts.push(binding);
@@ -160,13 +191,14 @@ fn session_part_visible(
     let mut rows = statement.query(params![
         session,
         message_id,
-        MAX_ROW_BYTES,
+        MAX_ASSISTANT_ROW_BYTES,
         MAX_ASSISTANT_PARTS as i64 + 1
     ])?;
     let mut present = false;
     let mut seen_ordinals = HashSet::new();
     let mut extracted = ExtractedText {
         text: String::new(),
+        ending: String::new(),
         full_bytes: 0,
         binding_parts: Vec::new(),
     };
@@ -185,8 +217,10 @@ fn session_part_visible(
         if kind.as_deref() != Some("text") {
             continue;
         }
-        if size.is_some_and(|size| size > MAX_ROW_BYTES) {
-            return Err(invalid("OpenCode assistant reply part is oversized"));
+        if size.is_some_and(|size| size > MAX_ASSISTANT_ROW_BYTES) {
+            return Err(invalid(
+                "OpenCode assistant reply part is oversized: exceeds its 256 KiB proof limit",
+            ));
         }
         let Some(data) = data else {
             return Err(invalid("OpenCode assistant reply text part is malformed"));
@@ -221,12 +255,13 @@ fn native_part_visible(
     let mut rows = statement.query(params![
         session,
         message_id,
-        MAX_ROW_BYTES,
+        MAX_ASSISTANT_ROW_BYTES,
         MAX_ASSISTANT_PARTS as i64 + 1
     ])?;
     let mut present = false;
     let mut extracted = ExtractedText {
         text: String::new(),
+        ending: String::new(),
         full_bytes: 0,
         binding_parts: Vec::new(),
     };
@@ -240,8 +275,10 @@ fn native_part_visible(
         let id: Option<String> = row.get(0)?;
         let size: Option<i64> = row.get(1)?;
         let data: Option<String> = row.get(2)?;
-        if size.is_some_and(|size| size > MAX_ROW_BYTES) {
-            return Err(invalid("OpenCode assistant reply part is oversized"));
+        if size.is_some_and(|size| size > MAX_ASSISTANT_ROW_BYTES) {
+            return Err(invalid(
+                "OpenCode assistant reply part is oversized: exceeds its 256 KiB proof limit",
+            ));
         }
         let (Some(id), Some(data)) = (id, data) else {
             return Err(invalid("OpenCode assistant reply part is malformed"));
@@ -259,6 +296,7 @@ fn native_part_visible(
 fn inline_visible_text(message: &Value) -> Result<ExtractedText> {
     let mut extracted = ExtractedText {
         text: String::new(),
+        ending: String::new(),
         full_bytes: 0,
         binding_parts: Vec::new(),
     };
@@ -295,10 +333,22 @@ fn extract_visible_text(
     inline_visible_text(message)
 }
 
+/// Whether an assistant row is an incidental progress/tool step rather than a
+/// substantive visible answer. Text emitted by these steps must never be
+/// selected as the final response.
 fn message_is_progress(message: &Value) -> bool {
     matches!(
         message.get("finish").and_then(Value::as_str),
-        Some("tool-calls" | "tool_calls" | "step" | "progress" | "status")
+        Some(
+            "tool-calls"
+                | "tool_calls"
+                | "tool-use"
+                | "tool_use"
+                | "step"
+                | "progress"
+                | "status"
+                | "partial"
+        )
     )
 }
 
@@ -344,28 +394,65 @@ fn next_idle_boundary(
     }))
 }
 
-fn has_later_assistant(
+/// Whether a later *substantive visible* assistant answer in the same turn
+/// supersedes this candidate. Incidental progress or tool-only/reasoning-only
+/// steps never displace the visible final answer.
+fn has_later_substantive_assistant(
     db: &Connection,
+    schema: &SessionRelationshipColumns,
     cursor: &Cursor,
     session: &str,
     native_id: &str,
     seq: i64,
     next_idle_seq: Option<i64>,
 ) -> Result<bool> {
-    let later: Option<i64> = db
-        .prepare_cached(
-            "SELECT 1 FROM session_message
-             WHERE session_id=?1 AND rowid<=?2 AND type='assistant'
-               AND (seq>?3 OR (seq=?3 AND id<>?4))
-               AND (?5 IS NULL OR seq<?5)
-             ORDER BY seq, id LIMIT 1",
-        )?
-        .query_row(
-            params![session, cursor.message_max, seq, native_id, next_idle_seq],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(later.is_some())
+    let mut statement = db.prepare_cached(
+        "SELECT id, length(CAST(data AS BLOB)),
+                CASE WHEN length(CAST(data AS BLOB))<=?5 THEN data END
+         FROM session_message
+         WHERE session_id=?1 AND rowid<=?2 AND type='assistant'
+           AND (seq>?3 OR (seq=?3 AND id<>?4))
+           AND (?6 IS NULL OR seq<?6)
+         ORDER BY seq, id
+         LIMIT ?7",
+    )?;
+    let mut rows = statement.query(params![
+        session,
+        cursor.message_max,
+        seq,
+        native_id,
+        MAX_ASSISTANT_ROW_BYTES,
+        next_idle_seq,
+        MAX_ASSISTANT_PARTS as i64 + 1
+    ])?;
+    let mut scanned = 0usize;
+    while let Some(row) = rows.next()? {
+        scanned += 1;
+        if scanned > MAX_ASSISTANT_PARTS {
+            return Err(invalid("OpenCode assistant reply part limit exceeded"));
+        }
+        let id: String = row.get(0)?;
+        let size: Option<i64> = row.get(1)?;
+        let data: Option<String> = row.get(2)?;
+        if size.is_some_and(|size| size > MAX_ASSISTANT_ROW_BYTES) {
+            return Err(invalid(
+                "OpenCode assistant reply message is oversized: exceeds its 256 KiB proof limit",
+            ));
+        }
+        let Some(data) = data else {
+            return Err(invalid("OpenCode assistant reply message is malformed"));
+        };
+        let message: Value = serde_json::from_str(&data)
+            .map_err(|_| invalid("OpenCode assistant reply message is malformed"))?;
+        if message_is_progress(&message) {
+            continue;
+        }
+        let extracted = extract_visible_text(db, schema, &message, session, &id)?;
+        if !extracted.text.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn assistant_message_data(db: &Connection, rowid: i64) -> Result<String> {
@@ -375,11 +462,13 @@ fn assistant_message_data(db: &Connection, rowid: i64) -> Result<String> {
                     CASE WHEN length(CAST(data AS BLOB))<=?2 THEN data END
              FROM session_message WHERE rowid=?1",
         )?
-        .query_row(params![rowid, MAX_ROW_BYTES], |row| {
+        .query_row(params![rowid, MAX_ASSISTANT_ROW_BYTES], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
-    if size.is_some_and(|size| size > MAX_ROW_BYTES) {
-        return Err(invalid("OpenCode assistant reply message is oversized"));
+    if size.is_some_and(|size| size > MAX_ASSISTANT_ROW_BYTES) {
+        return Err(invalid(
+            "OpenCode assistant reply message is oversized: exceeds its 256 KiB proof limit",
+        ));
     }
     data.ok_or_else(|| invalid("OpenCode assistant reply message is malformed"))
 }
@@ -574,8 +663,9 @@ pub fn prove_assistant_replies(
             continue;
         }
         let boundary = next_idle_boundary(&db, &cursor, session, candidate.seq)?;
-        if has_later_assistant(
+        if has_later_substantive_assistant(
             &db,
+            &schema,
             &cursor,
             session,
             &candidate.native_id,
@@ -626,6 +716,9 @@ pub fn prove_assistant_replies(
             ProvenAssistantText {
                 event_id: event_id.to_owned(),
                 text: extracted.text,
+                ending: truncated
+                    .then_some(extracted.ending)
+                    .filter(|ending| !ending.is_empty()),
                 turn_id: turn,
                 observed_at_unix_ns: expected.observed_at_unix_ns,
                 final_step: true,

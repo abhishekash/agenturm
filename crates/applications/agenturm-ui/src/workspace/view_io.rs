@@ -212,6 +212,9 @@ impl Workspace {
         if self.prompt.is_some() || self.work.is_some() || self.investigation.is_some() {
             return None;
         }
+        if self.view_io.form.is_some() {
+            return None;
+        }
         if let Some(form) = &mut self.view_io.review_form {
             match key.code {
                 KeyCode::Esc => {
@@ -265,6 +268,10 @@ impl Workspace {
             return Some(false);
         }
         if !self.review_controls_focused() {
+            return None;
+        }
+        let focus = self.focus();
+        if focus.text_entry() || focus.chooser() {
             return None;
         }
         let anchor = self.review_anchor()?;
@@ -555,7 +562,10 @@ impl Workspace {
         }
         if let Some(form) = &mut self.view_io.form {
             match key.code {
-                KeyCode::Esc => self.view_io.form = None,
+                KeyCode::Esc => {
+                    self.view_io.form = None;
+                    self.generation = self.generation.wrapping_add(1);
+                }
                 KeyCode::Backspace => {
                     form.directory.pop();
                     form.message = None;
@@ -596,20 +606,14 @@ impl Workspace {
             }
             return Some(false);
         }
+        let focus = self.focus();
+        if focus.text_entry() || focus.chooser() {
+            return None;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             || !matches!(key.code, KeyCode::Char('c' | 'x'))
-        {
-            return None;
-        }
-        // In a selected session inspector, lowercase `c` opens the Changes
-        // section; Ctrl+C (handled above) and other views keep copy.
-        if key.code == KeyCode::Char('c')
-            && self.history.last().is_some_and(|view| {
-                matches!(&view.selection, HistorySelection::Session(_, session_view)
-                    if inspector::Tab::from_view(*session_view).is_some())
-            })
         {
             return None;
         }

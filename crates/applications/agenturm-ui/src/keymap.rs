@@ -3,6 +3,10 @@
 //! The shell never hard-codes a provider. It names a destination or an action
 //! and lets the per-view modules interpret it. Text editors and private modals
 //! own their input: see [`Focus`] and [`text_entry`] for the ownership rules.
+//!
+//! Every action row carries its real key bindings. Dispatch, contextual help,
+//! footer hints and the command palette resolve the same row, and
+//! `action_unavailable` supplies the runtime reason when a key cannot act.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -23,7 +27,7 @@ pub(crate) enum Destination {
 /// The seven Python 0.2.8 root destinations. `1`..`7` never move.
 pub(crate) const NAVIGATION: &[(char, Destination, &str)] = &[
     ('1', Destination::Agents, "Agents"),
-    ('2', Destination::Activity, "Work log"),
+    ('2', Destination::Activity, "Activity"),
     ('3', Destination::Mcp, "MCP"),
     ('4', Destination::Traces, "Traces"),
     ('5', Destination::Host, "Host"),
@@ -164,6 +168,8 @@ pub(crate) mod id {
     pub(crate) const SEARCH: &str = "view.search";
     pub(crate) const INSPECT: &str = "view.inspect";
     pub(crate) const BACK: &str = "view.back";
+    pub(crate) const MANAGE_REPLY_ACCESS: &str = "reply.access";
+    pub(crate) const MOVE: &str = "view.move";
     pub(crate) const QUIT: &str = "cockpit.quit";
 }
 
@@ -198,32 +204,184 @@ impl Group {
     }
 }
 
-/// Where a key is delivered. This is deliberately coarse: the seam is the
-/// shell, while each per-view module owns the controls inside its region.
+/// Runtime keyboard ownership context. Each context has its own primary keys
+/// and contextual help; global navigation and help remain available.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Context {
     CommandCenter,
-    History,
+    Overview,
+    Review,
+    Activity,
+    Changes,
+    Prompts,
+    Evidence,
     Workbench,
     Investigation,
     Form,
 }
 
 impl Context {
-    const fn every() -> &'static [Context] {
+    #[allow(dead_code)] // exercised by the keyboard/help tests
+    pub(crate) const fn every() -> &'static [Context] {
         &[
             Context::CommandCenter,
-            Context::History,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Prompts,
+            Context::Evidence,
             Context::Workbench,
             Context::Investigation,
             Context::Form,
         ]
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::CommandCenter => "Agents",
+            Self::Overview => "Review",
+            Self::Review => "Session review",
+            Self::Activity => "Activity",
+            Self::Changes => "Changes",
+            Self::Prompts => "Prompts",
+            Self::Evidence => "Session history and inspector",
+            Self::Workbench => "Workbench",
+            Self::Investigation => "Retained history investigation",
+            Self::Form => "Export form",
+        }
+    }
+}
+
+const ALL_CONTEXTS: &[Context] = &[
+    Context::CommandCenter,
+    Context::Overview,
+    Context::Review,
+    Context::Activity,
+    Context::Changes,
+    Context::Prompts,
+    Context::Evidence,
+    Context::Workbench,
+    Context::Investigation,
+    Context::Form,
+];
+const SESSION_CONTEXTS: &[Context] = &[
+    Context::CommandCenter,
+    Context::Overview,
+    Context::Review,
+    Context::Activity,
+    Context::Changes,
+    Context::Evidence,
+];
+const SEARCH_CONTEXTS: &[Context] = &[
+    Context::CommandCenter,
+    Context::Review,
+    Context::Activity,
+    Context::Changes,
+    Context::Evidence,
+    Context::Prompts,
+];
+const EVIDENCE_CONTEXTS: &[Context] = &[
+    Context::Activity,
+    Context::Changes,
+    Context::Review,
+    Context::Evidence,
+];
+const BACK_CONTEXTS: &[Context] = &[
+    Context::CommandCenter,
+    Context::Overview,
+    Context::Review,
+    Context::Activity,
+    Context::Changes,
+    Context::Evidence,
+    Context::Workbench,
+    Context::Investigation,
+    Context::Form,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyPattern {
+    Plain(KeyCode),
+    Ctrl(char),
+    Alt(KeyCode),
+}
+
+impl KeyPattern {
+    fn matches(self, key: KeyEvent) -> bool {
+        match self {
+            Self::Plain(code) => {
+                if matches!(code, KeyCode::BackTab) {
+                    return key.code == KeyCode::BackTab
+                        || (key.code == KeyCode::Tab
+                            && key.modifiers.contains(KeyModifiers::SHIFT));
+                }
+                if matches!(code, KeyCode::Tab) {
+                    return key.code == KeyCode::Tab
+                        && !key.modifiers.contains(KeyModifiers::SHIFT);
+                }
+                plain(key) == Some(code)
+            }
+            Self::Ctrl(expected) => {
+                key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&expected))
+            }
+            Self::Alt(code) => key.modifiers == KeyModifiers::ALT && key.code == code,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Binding {
+    pub(crate) key: KeyPattern,
+    pub(crate) label: &'static str,
+    /// Legacy aliases remain reachable but are never advertised or resolved
+    /// as the primary shortcut when a context has a conflicting primary.
+    pub(crate) advertised: bool,
+}
+
+pub(crate) const fn b_plain(code: KeyCode, label: &'static str) -> Binding {
+    Binding {
+        key: KeyPattern::Plain(code),
+        label,
+        advertised: true,
+    }
+}
+
+pub(crate) const fn b_char(ch: char, label: &'static str) -> Binding {
+    b_plain(KeyCode::Char(ch), label)
+}
+
+pub(crate) const fn b_code(code: KeyCode, label: &'static str) -> Binding {
+    b_plain(code, label)
+}
+
+pub(crate) const fn b_ctrl(ch: char, label: &'static str) -> Binding {
+    Binding {
+        key: KeyPattern::Ctrl(ch),
+        label,
+        advertised: true,
+    }
+}
+
+pub(crate) const fn b_alt(code: KeyCode, label: &'static str) -> Binding {
+    Binding {
+        key: KeyPattern::Alt(code),
+        label,
+        advertised: true,
+    }
+}
+
+pub(crate) const fn legacy(binding: Binding) -> Binding {
+    Binding {
+        advertised: false,
+        ..binding
     }
 }
 
 pub(crate) struct Action {
     pub(crate) id: &'static str,
     pub(crate) keys: &'static str,
+    pub(crate) bindings: &'static [Binding],
     pub(crate) label: &'static str,
     pub(crate) detail: &'static str,
     pub(crate) group: Group,
@@ -233,6 +391,7 @@ pub(crate) struct Action {
 const fn action(
     id: &'static str,
     keys: &'static str,
+    bindings: &'static [Binding],
     label: &'static str,
     detail: &'static str,
     group: Group,
@@ -241,6 +400,7 @@ const fn action(
     Action {
         id,
         keys,
+        bindings,
         label,
         detail,
         group,
@@ -248,141 +408,148 @@ const fn action(
     }
 }
 
-const GO_CONTEXTS: &[Context] = &[
-    Context::CommandCenter,
-    Context::History,
-    Context::Workbench,
-    Context::Investigation,
-    Context::Form,
-];
-
-/// Complete keyboard inventory. Footers and help render from this table; the
-/// palette resolves the same identifiers, so a new action needs one row plus
-/// one dispatch arm.
+/// Complete keyboard inventory. Dispatch, footers, help and the palette all
+/// read this table; each action's bindings are its actual shell keys.
 pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::GO_HOME,
         "palette",
+        &[],
         "Home",
         "Open requests, recent results and recorded work",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_AGENTS,
         "1",
-        "All agents",
-        "Return to the command center and the named session roster",
+        &[b_char('1', "1")],
+        "Agents",
+        "Return to Agents and the named session roster",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_ACTIVITY,
         "2",
-        "Work log",
-        "Developer work log across authorized sources. For one exact agent, choose Work log in its inspector",
+        &[b_char('2', "2")],
+        "Activity",
+        "Recorded activity across authorized sources. For one exact agent, open Activity from its inspector",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_INSPECT,
         "I",
+        &[b_char('I', "I")],
         "Inspect destinations",
         "Open the one Inspect picker for secondary destinations; type to filter, Tab/Shift+Tab focus, Enter opens",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_MCP,
         "3",
+        &[b_char('3', "3")],
         "MCP",
         "MCP calls across authorized sources. For one session, choose MCP in its inspector",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_TRACES,
         "4",
+        &[b_char('4', "4")],
         "Traces",
         "Recorded execution traces",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_HOST,
         "5",
+        &[b_char('5', "5")],
         "Host",
         "Current or recorded host evidence",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_METRICS,
         "6",
+        &[b_char('6', "6")],
         "Metrics",
         "Retained metric instruments",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_FINDINGS,
         "7",
+        &[b_char('7', "7")],
         "Recorded findings",
         "Grouped recorded failure metadata across authorized sources; not collection health",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_OPERATIONS,
         "9",
+        &[b_char('9', "9")],
         "Operations (Rust)",
         "Rust-only retained operation evidence",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::GO_USAGE,
         "U",
+        &[b_char('U', "U")],
         "Usage (Rust)",
         "Rust-only combined retained usage",
         Group::Navigate,
-        GO_CONTEXTS,
+        ALL_CONTEXTS,
     ),
     action(
         id::PALETTE,
         "Ctrl+P / :",
+        &[b_ctrl('p', "Ctrl+P"), b_char(':', ":")],
         "Command palette",
         "Search destinations, sessions, scopes, live controls and current-view actions",
         Group::System,
-        Context::every(),
+        ALL_CONTEXTS,
     ),
     action(
         id::THEMES,
         "F2",
+        &[b_code(KeyCode::F(2), "F2")],
         "Themes",
         "Preview and apply Observation, Current, Bright, Dark or Solarized",
         Group::System,
-        Context::every(),
+        ALL_CONTEXTS,
     ),
     action(
         id::HELP,
         "F1 / ?",
+        &[b_char('?', "?"), b_code(KeyCode::F(1), "F1")],
         "Contextual help",
         "Scrollable reference for this cockpit context; returns to the same control",
         Group::System,
-        Context::every(),
+        ALL_CONTEXTS,
     ),
     action(
         id::SESSION_CHOOSER,
         "",
+        &[],
         "Choose agent session",
         "Choose an exact owner from the loaded page and show it in Agents; keep other roster filters",
         Group::Session,
-        &[Context::CommandCenter, Context::History, Context::Workbench],
+        &[Context::CommandCenter],
     ),
     action(
         id::SCOPE_TODAY,
         "T",
+        &[b_char('T', "T")],
         "Show Today",
         "Sessions updated on the current local calendar date, reviewed or not",
         Group::Session,
@@ -391,6 +558,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SCOPE_HISTORY,
         "O",
+        &[b_char('O', "O")],
         "Show History",
         "Remove only the time limit; keep other filters on this page",
         Group::Session,
@@ -399,6 +567,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::FAILED_RUNS,
         "E",
+        &[b_char('E', "E")],
         FAILED_RUNS_LABEL,
         "Filter the loaded roster by failed or interrupted lifecycle or a worker failure",
         Group::Session,
@@ -407,6 +576,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SESSION_SUBTREE,
         "S",
+        &[b_char('S', "S")],
         "Evidence subtree scope",
         "Add confirmed delegated descendants to the selected agent scope",
         Group::Evidence,
@@ -415,182 +585,242 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SCOPE_SELECTED,
         "",
+        &[],
         "Scope evidence to this session",
         "Open Activity for the exact selected session or turn",
         Group::Evidence,
-        &[Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::SCOPE_ALL,
         "",
+        &[],
         "Clear evidence scope",
         "Return related evidence to all authorized sources",
         Group::Evidence,
-        &[Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::LIVE_PAUSE,
         "p",
+        &[b_char('p', "p")],
         "Pause or resume live updates",
         "Collection continues while the display is frozen",
         Group::Live,
-        &[Context::CommandCenter, Context::History, Context::Workbench],
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::LIVE_REFRESH,
         "R",
+        &[b_char('R', "R")],
         "Refresh now",
         "Re-read the current scope without waiting for the next poll",
         Group::Live,
-        &[Context::CommandCenter, Context::History, Context::Workbench],
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::DIAGNOSTICS,
         "d",
+        &[b_char('d', "d")],
         "Collection diagnostics",
         "Source read errors, saved-history state, freshness/coverage and recent backfill limits",
         Group::Live,
-        Context::every(),
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+        ],
     ),
     action(
         id::RETRY_CONNECTION,
         "",
+        &[],
         "Retry connection now",
         "Retry the current reader; unavailable data stays explicitly empty",
         Group::Live,
-        &[Context::CommandCenter, Context::History, Context::Workbench],
+        SESSION_CONTEXTS,
     ),
     action(
         id::HISTORY_PATHS,
-        "Ctrl+F",
+        "",
+        &[],
         "Investigate recorded paths",
         "Search exact recorded paths in the retained scope",
         Group::Search,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::HISTORY_COMMANDS,
         "",
+        &[],
         "Investigate commands",
         "Search literal recorded command phrases",
         Group::Search,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::HISTORY_INSTRUCTIONS,
         "",
+        &[],
         "Investigate instructions",
         "Search literal recorded user instructions",
         Group::Search,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::HISTORY_FAILURES,
-        "",
+        "Ctrl+F",
+        &[b_ctrl('f', "Ctrl+F")],
         "Investigate failures",
         "Reported lifecycle, tool, MCP, check, trace and log failures",
         Group::Search,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::HISTORY_FAILED_COMMAND,
         "",
+        &[],
         "Investigate failed commands",
         "Literal source-confirmed failed command phrases",
         Group::Search,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::SEARCH,
         "/",
+        &[b_char('/', "/")],
         "Search this view",
         "Filter the visible page; Esc returns to the list",
         Group::Search,
-        &[Context::CommandCenter, Context::History, Context::Workbench],
+        SEARCH_CONTEXTS,
     ),
     action(
         id::EVIDENCE_FILTER,
         "/ filter · Esc clear",
+        &[],
         "Evidence page filter",
         "Apply every query word to the selected evidence table; the committed filter follows older and newer pages",
         Group::Search,
-        &[Context::History],
+        EVIDENCE_CONTEXTS,
     ),
     action(
         id::ACTIVITY_REQUESTS,
         "F",
+        &[b_char('F', "F")],
         "Agent requests only",
         "Show recorded agent requests (approval or user input), not user-authored chat prompts; F restores all activity",
         Group::Search,
-        &[Context::History],
+        &[Context::Activity, Context::Changes, Context::Evidence],
     ),
     action(
         id::WORK_LOG_KIND,
         "f",
-        "Work log kind filter",
+        &[b_char('f', "f")],
+        "Activity kind filter",
         "Cycle All, Files, Commands, Checks, MCP and Errors over the loaded work-log actions; the agent scope does not change",
         Group::Search,
-        &[Context::History],
+        &[Context::Activity],
     ),
     action(
         id::WORK_LOG_REFERENCES,
         "#",
+        &[b_char('#', "#")],
         "References",
         "Show or hide technical source, session, trace, turn, event and revision references for the selected evidence row",
         Group::Evidence,
-        &[Context::History],
+        EVIDENCE_CONTEXTS,
     ),
     action(
         id::WORK_LOG_WORKER,
         "W",
-        "Work log worker",
+        &[b_char('W', "W")],
+        "Activity worker",
         "Cycle all loaded workers, main agent only, then each worker derived from the loaded page; partial pages may miss earlier workers",
         Group::Evidence,
-        &[Context::History],
+        &[Context::Activity],
     ),
     action(
         id::EVIDENCE_HOME_END,
         "Home / End",
+        &[b_code(KeyCode::Home, "Home"), b_code(KeyCode::End, "End")],
         "Evidence first or last",
         "Select the first or last catalog series, point or visible evidence row",
         Group::Page,
-        &[Context::History],
+        EVIDENCE_CONTEXTS,
     ),
     action(
         id::EVIDENCE_PAGE,
         "PgUp / PgDn",
+        &[
+            b_code(KeyCode::PageUp, "PgUp"),
+            b_code(KeyCode::PageDown, "PgDn"),
+        ],
         "Evidence page or detail scroll",
         "Scroll the selected detail by one page, or step the retained investigation page stack",
         Group::Page,
-        &[Context::History, Context::Investigation],
+        &[
+            Context::Activity,
+            Context::Changes,
+            Context::Review,
+            Context::Evidence,
+            Context::Investigation,
+        ],
     ),
     action(
         id::REVIEW,
         "Ctrl+R / V",
+        &[b_ctrl('r', "Ctrl+R"), b_char('V', "V")],
         "Review recorded work",
         "Open exact scoped checks, edits and errors",
         Group::Review,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::PROMPTS,
         "P",
+        &[b_char('P', "P")],
         "Prompt history",
         "Read recorded requests for the selected session",
         Group::Review,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
+    ),
+    action(
+        id::MANAGE_REPLY_ACCESS,
+        "a",
+        &[b_char('a', "a")],
+        "Manage reply access",
+        "Review or change the separate assistant reply permission for this exact source",
+        Group::Review,
+        &[Context::Overview, Context::CommandCenter],
     ),
     action(
         id::REPLY,
         "r",
+        &[b_char('r', "r")],
         "Read agent reply",
-        "Expand the separately authorized visible agent reply for the selected Overview session; Esc returns to the same session",
+        "Expand the separately authorized visible agent reply for the selected Review session; Esc returns to the same session",
         Group::Review,
-        &[Context::History],
+        &[Context::Overview, Context::CommandCenter],
     ),
     action(
         id::RECORDED_FAILURES,
         "N",
+        &[b_char('N', "N")],
         RECORDED_FAILURES_LABEL,
         "N · Search retained failure metadata for the exact selected Agents row at its snapshot",
         Group::Evidence,
@@ -599,262 +829,314 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::PROMPT_READ,
         "Enter / →",
+        &[b_code(KeyCode::Enter, "Enter"), b_code(KeyCode::Right, "→")],
         "Reopen selected prompt",
         "The latest prompt opens automatically; use these keys to reopen the selected text",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_OLDER,
         "[",
+        &[b_char('[', "[")],
         "Earlier loaded prompt",
         "Open the previous prompt directly",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_NEWER,
         "]",
+        &[b_char(']', "]")],
         "Newer loaded prompt",
         "Open the next prompt directly",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_LATEST,
         "l",
+        &[b_char('l', "l")],
         "Latest loaded prompt",
         "Open the newest prompt in the current scope",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_PRESENTATION,
         "z",
+        &[b_char('z', "z")],
         "Readable or original",
         "Toggle the stored presentation for the selected request; unnormalized captures show the readable form unavailable",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_BACK,
         "Esc / ←",
+        &[b_code(KeyCode::Esc, "Esc"), b_code(KeyCode::Left, "←")],
         "Prompt back one layer",
         "Chooser then reader then Prompts section then the roster",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_MAIN_SESSION,
         "m",
+        &[b_char('m', "m")],
         "Main session prompts",
         "Open the verified main session only when the worker anchor proves it belongs to this session",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_EARLIER_PAGE,
         "Tab to Earlier prompts, Enter",
+        &[],
         "Load earlier prompts",
         "Load the next retained page; the adapter cap is disclosed and never presented as a complete transcript",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::PROMPT_RETRY,
         "R",
+        &[b_char('R', "R")],
         "Retry prompt history",
         "Re-issue the current prompt page at the same exact scope and snapshot",
         Group::Review,
-        &[Context::History],
+        &[Context::Prompts],
     ),
     action(
         id::TRACES,
         "t",
+        &[b_char('t', "t")],
         "Selected session traces",
         "Open traces explicitly linked to the selected session, or to the selected MCP call",
         Group::Review,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::TURN,
         "T",
+        &[b_char('T', "T")],
         "Choose recorded turn",
         "Open one exact retained turn from this page",
         Group::Page,
-        &[Context::History],
+        &[
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::MCP_PAYLOAD,
         "M",
+        &[b_char('M', "M")],
         "MCP payloads",
         "Inspect retained call payloads where a grant allows",
         Group::Evidence,
-        &[Context::History],
+        &[
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::FILE_EDITS,
         "e",
+        &[b_char('e', "e")],
         "File edits",
         "Inspect retained file edits for the current turn or review",
         Group::Evidence,
-        &[Context::History],
+        &[
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::COMMAND_PAYLOAD,
         "C",
+        &[b_char('C', "C")],
         "Command detail",
         "Reveal the verified recorded command invocation for the selected work-log operation, where a grant allows",
         Group::Evidence,
-        &[Context::History],
+        &[Context::Activity, Context::Changes, Context::Evidence],
     ),
     action(
         id::REVIEW_NOTES,
         "n",
+        &[b_char('n', "n")],
         "Review notes and decisions",
         "Record or revise this session's review decision",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::MARK_REVIEWED,
-        "y",
+        "Space",
+        &[b_char(' ', "Space"), legacy(b_char('y', "y"))],
         "Mark review acknowledged",
-        "Acknowledge this exact review version",
+        "Mark this exact review version reviewed (Space; legacy y)",
         Group::Review,
-        &[Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::OLDER_PAGE,
         "]",
+        &[b_char(']', "]")],
         "Older page",
         "Load the next older retained page in the same scope",
         Group::Page,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::NEWER_PAGE,
         "[",
+        &[b_char('[', "[")],
         "Newer page",
         "Return to the previously loaded page",
         Group::Page,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::LATEST_PAGE,
         "l",
+        &[b_char('l', "l")],
         "Latest page",
         "Return to the newest page in the same scope",
         Group::Page,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::COPY,
-        "c / Ctrl+C",
+        "Ctrl+C",
+        &[b_ctrl('c', "Ctrl+C")],
         "Copy selected view",
-        "Copy the selected evidence row, loaded view or frozen review receipt; Ctrl+C uses the same public copy when focus permits",
+        "Copy the selected evidence row, loaded view or frozen review receipt; text fields keep the interrupt meaning",
         Group::Evidence,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::EXPORT,
         "x",
+        &[b_char('x', "x")],
         "Export selected view",
         "Prepare a metadata-only export of the selected row, loaded view or frozen review receipt",
         Group::Evidence,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::REVIEW_REFRESH,
         "R",
+        &[b_char('R', "R")],
         "Re-read this review",
         "Re-read the same exact scope and pinned snapshot; late responses for a closed review are discarded",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_CONTROLS,
         "Tab / Shift+Tab",
+        &[
+            b_code(KeyCode::Tab, "Tab"),
+            legacy(b_code(KeyCode::BackTab, "Shift+Tab")),
+        ],
         "Review controls",
         "Move through Earlier, Refresh, Copy, Export, Save task, Excerpt, Draft and Back; Enter or Space activates",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_SAVE_TASK,
-        "s",
+        "",
+        &[],
         "Save review as task",
         "Create a bounded task linked to this exact evidence version and open its editor",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_EXCERPT,
         "o",
+        &[b_char('o', "o")],
         "Review excerpts",
         "Choose one recorded check, edit or error excerpt for a task draft",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_DRAFT,
-        "d",
+        "",
+        &[],
         "Draft task from review",
         "Open a linked task draft without saving the receipt text",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_GIT,
         "g",
+        &[b_char('g', "g")],
         "Review Git capture",
         "Capture a verified workspace snapshot for this review when a workspace binding is available",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::REVIEW_MAP,
         "m",
+        &[b_char('m', "m")],
         "Map review workspace",
         "Bind one verified checkout to this review before capturing Git",
         Group::Review,
-        &[Context::History],
+        &[Context::Review],
     ),
     action(
         id::INTERNAL_REVIEWS,
         "v",
+        &[b_char('v', "v")],
         "Internal reviews",
         "Include or hide captured internal review metadata",
         Group::Session,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::WORKFLOW,
         "w",
+        &[b_char('w', "w")],
         "Workflow inbox",
         "Pending requests, incidents and delivery settings",
         Group::Workflow,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::TASKS,
         "b",
+        &[b_char('b', "b")],
         "Saved tasks",
         "Open, continue or prepare a saved task handoff",
         Group::Workflow,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::WORKFLOW_INCIDENTS,
         "Tab",
+        &[b_code(KeyCode::Tab, "Tab")],
         "Workflow incidents",
         "Open the exact delivery-incident inventory without changing the request selection",
         Group::Workflow,
-        &[Context::CommandCenter, Context::Workbench],
+        &[Context::Workbench],
     ),
     action(
         id::WORKFLOW_SEEN,
         "r / s",
+        &[b_char('r', "r"), b_char('s', "s")],
         "Mark request seen",
         "Acknowledge only this exact pending request; the recorded approval state is unchanged",
         Group::Workflow,
@@ -863,6 +1145,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::ROSTER_LOCATE,
         "L",
+        &[b_char('L', "L")],
         "Locate terminal",
         "Jump only if the selected pending request has a verified local tmux destination",
         Group::Workflow,
@@ -871,6 +1154,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORKFLOW_LOCATE,
         "l",
+        &[b_char('l', "l")],
         "Locate request",
         "Show the verified local or configured cross-host attach route, or the exact refusal",
         Group::Workflow,
@@ -879,6 +1163,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORKFLOW_RESUME,
         "c",
+        &[b_char('c', "c")],
         "Copy resume command",
         "Copy the verified native resume command preview; never execute it",
         Group::Workflow,
@@ -887,6 +1172,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORKFLOW_RETRY,
         "T",
+        &[b_char('T', "T")],
         "Retry delivery",
         "Retry only the exact failed or unavailable delivery attempt and authority",
         Group::Workflow,
@@ -895,6 +1181,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::WORKFLOW_SETTINGS,
         "S",
+        &[b_char('S', "S")],
         "Workflow settings",
         "Edit desktop alerts, thresholds and snooze; a dirty draft arms a discard confirmation",
         Group::Workflow,
@@ -903,14 +1190,16 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TASK_SEARCH,
         "/",
+        &[b_char('/', "/")],
         "Search saved tasks",
         "Search the loaded task page by title, note, workspace or exact linked run; page-local only",
         Group::Search,
-        &[Context::CommandCenter, Context::Workbench],
+        &[Context::Workbench],
     ),
     action(
         id::TASK_BRIEF,
         "p",
+        &[b_char('p', "p")],
         "Task brief",
         "Edit the structured task brief fields with the expected revision",
         Group::Workflow,
@@ -919,6 +1208,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TASK_DECISIONS,
         "v",
+        &[b_char('v', "v")],
         "Task decisions",
         "Choose a decision version or add the next accepted/rejected decision with the expected revision",
         Group::Workflow,
@@ -927,6 +1217,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TASK_DECISION_ADD,
         "n",
+        &[b_char('n', "n")],
         "Add decision",
         "Add a decision version to the selected saved task",
         Group::Workflow,
@@ -935,6 +1226,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TASK_DECISION_SUPERSEDE,
         "s",
+        &[b_char('s', "s")],
         "Supersede decision",
         "Supersede one current decision in this task while preserving prior versions",
         Group::Workflow,
@@ -943,6 +1235,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::HANDOFF_PREVIEW,
         "x",
+        &[b_char('x', "x")],
         "Preview handoff",
         "Preview, copy or export one saved handoff; the panel stays open when the destination already exists",
         Group::Workflow,
@@ -951,6 +1244,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::HANDOFF_COPY,
         "c",
+        &[b_char('c', "c")],
         "Copy handoff preview",
         "Copy the rendered handoff preview without writing a file",
         Group::Workflow,
@@ -959,6 +1253,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::ATTENTION,
         "!",
+        &[b_char('!', "!")],
         "Needs attention",
         "Filter the roster to pending input and recorded attention states",
         Group::Session,
@@ -967,6 +1262,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::MARK_SEEN,
         "X",
+        &[b_char('X', "X")],
         "Mark request seen",
         "Acknowledge one exact current pending request without resolving it",
         Group::Session,
@@ -975,6 +1271,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::REVIEW_FILTER,
         "Y",
+        &[b_char('Y', "Y")],
         "To review",
         "Known unreviewed completed, ended, failed or interrupted runs on this page",
         Group::Session,
@@ -983,6 +1280,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::GROUP,
         "G",
+        &[b_char('G', "G")],
         "Grouping",
         "Cycle project, source and ungrouped roster headings",
         Group::Session,
@@ -991,6 +1289,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::TREE,
         "f / h",
+        &[b_char('f', "f"), b_char('h', "h")],
         "Tree or flat roster",
         "Toggle hierarchy indentation for troubleshooting",
         Group::Session,
@@ -998,7 +1297,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     ),
     action(
         id::RESET,
-        "a",
+        "A",
+        &[b_char('A', "A")],
         "Reset roster filters",
         "Clear time, state, failed/interrupted runs, search and agent/subtree filters; keep grouping",
         Group::Session,
@@ -1007,6 +1307,11 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::FAMILY,
         "Alt+↑/↓/→",
+        &[
+            b_alt(KeyCode::Up, "Alt+↑"),
+            b_alt(KeyCode::Down, "Alt+↓"),
+            b_alt(KeyCode::Right, "Alt+→"),
+        ],
         "Agent family",
         "Parent, first child or next descendant needing attention",
         Group::Session,
@@ -1015,30 +1320,34 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::OVERVIEW,
         "g / m",
-        "Session overview",
-        "Open the exact selected session overview",
+        &[b_char('g', "g"), b_char('m', "m")],
+        "Review",
+        "Open Review for the exact selected session",
         Group::Review,
         &[Context::CommandCenter],
     ),
     action(
         id::SESSION_ACTIVITY,
-        "A / s",
-        "Session work log",
-        "Open the recorded developer work log for the exact selected session",
+        "s",
+        &[b_char('s', "s"), legacy(b_char('A', "A"))],
+        "Session activity",
+        "Open the recorded Activity for the exact selected session",
         Group::Review,
-        &[Context::CommandCenter, Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::SESSION_CHANGES,
         "c",
+        &[b_char('c', "c")],
         "Session changes",
         "Open proven recorded file change evidence for the exact selected session",
         Group::Review,
-        &[Context::History],
+        SESSION_CONTEXTS,
     ),
     action(
         id::SESSION_PERMISSIONS,
         "M",
+        &[b_char('M', "M")],
         "Session permissions",
         "Open read-only permissions evidence for the exact selected session",
         Group::Review,
@@ -1047,22 +1356,37 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SESSION_USAGE,
         "u",
+        &[b_char('u', "u")],
         "Session usage",
         "Open retained usage for the exact selected session",
         Group::Review,
-        &[Context::CommandCenter],
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+        ],
     ),
     action(
         id::SESSION_METRICS,
         "K",
+        &[b_char('K', "K")],
         "All-source Metrics",
         "Open the retained OTLP metric catalog across all authorized metric sources",
         Group::Review,
-        &[Context::CommandCenter, Context::History],
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+        ],
     ),
     action(
         id::HOST_NOW,
         "H",
+        &[b_char('H', "H")],
         "Host now",
         "Sample permitted local processes and collection status",
         Group::Live,
@@ -1071,75 +1395,156 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::INSPECTOR_MODE,
         "m",
+        &[b_char('m', "m")],
         "Inspector section",
         "Go to the next session section",
         Group::Review,
-        &[Context::History],
+        &[
+            Context::Overview,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
     ),
     action(
         id::INSPECTOR_SECTIONS,
         "Tab / Shift+Tab · ←/→",
+        &[
+            b_code(KeyCode::Tab, "Tab"),
+            legacy(b_code(KeyCode::BackTab, "Shift+Tab")),
+        ],
         "Switch session section",
-        "Switch between Overview, Prompts, Changes, Activity and Usage; specialists open from Inspect",
+        "Switch between Review, Prompts, Changes and Activity; specialists open from Inspect",
         Group::Review,
-        &[Context::History],
+        &[
+            Context::Overview,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+        ],
+    ),
+    action(
+        id::MOVE,
+        "↑↓",
+        &[b_code(KeyCode::Up, "↑"), b_code(KeyCode::Down, "↓")],
+        "Select or scroll",
+        "Move the current selection or scroll the focused reader",
+        Group::Page,
+        &[
+            Context::CommandCenter,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+            Context::Workbench,
+            Context::Investigation,
+            Context::Prompts,
+        ],
     ),
     action(
         id::INSPECT,
         "Enter",
-        "Inspect selection",
+        &[b_code(KeyCode::Enter, "Enter")],
+        "Open selected item",
         "Open the exact selected session, row or control",
         Group::Page,
         &[
             Context::CommandCenter,
-            Context::History,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
             Context::Workbench,
-            Context::Investigation,
         ],
     ),
     action(
         id::STORAGE_SETTINGS,
         "",
+        &[],
         "Storage settings",
         "Review storage profile, measured usage and a dry-run cleanup preview",
         Group::Settings,
-        Context::every(),
+        ALL_CONTEXTS,
     ),
     action(
         id::BACK,
         "Esc",
+        &[b_code(KeyCode::Esc, "Esc")],
         "Back one layer",
         "A chooser owns Escape before its enclosing screen",
         Group::Page,
-        Context::every(),
+        BACK_CONTEXTS,
     ),
     action(
         id::QUIT,
         "q",
+        &[b_char('q', "q")],
         "Quit",
         "Quit from the cockpit; text fields keep ordinary typing",
         Group::System,
         &[
             Context::CommandCenter,
-            Context::History,
+            Context::Overview,
+            Context::Review,
+            Context::Activity,
+            Context::Changes,
+            Context::Evidence,
+            Context::Prompts,
             Context::Workbench,
-            Context::Investigation,
         ],
     ),
 ];
-
 pub(crate) fn find_action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|action| action.id == id)
 }
 
 /// Actions that have a documented key but no unambiguous palette command
 /// (modifier-plus-direction combinations stay on their control).
-pub(crate) const PALETTE_EXCLUDED: &[&str] = &[id::FAMILY];
+pub(crate) const PALETTE_EXCLUDED: &[&str] = &[id::FAMILY, id::MOVE];
 
 pub(crate) fn actions(context: Context) -> impl Iterator<Item = &'static Action> {
     ACTIONS
         .iter()
         .filter(move |action| action.contexts.contains(&context))
+}
+
+/// The advertised action owning this key in this context. Legacy aliases are
+/// deliberately excluded; they remain reachable through their own handlers.
+pub(crate) fn action_for_key(context: Context, key: KeyEvent) -> Option<&'static Action> {
+    actions(context).find(|action| {
+        action
+            .bindings
+            .iter()
+            .any(|binding| binding.advertised && binding.key.matches(key))
+    })
+}
+
+/// First advertised key label for an action, used by compact footer hints.
+pub(crate) fn key_label(id: &str) -> &'static str {
+    find_action(id)
+        .and_then(|action| {
+            action
+                .bindings
+                .iter()
+                .find(|binding| binding.advertised)
+                .map(|binding| binding.label)
+        })
+        .or_else(|| find_action(id).map(|action| action.keys))
+        .unwrap_or("")
+}
+
+/// A specific advertised label for an action (for compact footers that show
+/// an alias such as the colon palette hint).
+pub(crate) fn key_label_matching(id: &str, label: &str) -> Option<&'static str> {
+    find_action(id).and_then(|action| {
+        action
+            .bindings
+            .iter()
+            .find(|binding| binding.advertised && binding.label == label)
+            .map(|binding| binding.label)
+    })
 }
 
 /// Deterministic footer text for a set of inventory identifiers.
@@ -1367,8 +1772,170 @@ mod tests {
     #[test]
     fn footer_hints_come_from_the_inventory() {
         let hint = hint(&[id::GO_AGENTS, id::THEMES, id::HELP]);
-        assert!(hint.contains("1 All agents"));
+        assert!(hint.contains("1 Agents"));
         assert!(hint.contains("F2 Themes"));
         assert!(hint.contains("F1 / ? Contextual help"));
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn primary_contract_keys_are_registered_in_their_contexts() {
+        for (context, key, expected) in [
+            (
+                Context::CommandCenter,
+                key(KeyCode::Char('c')),
+                id::SESSION_CHANGES,
+            ),
+            (
+                Context::CommandCenter,
+                key(KeyCode::Char('s')),
+                id::SESSION_ACTIVITY,
+            ),
+            (
+                Context::CommandCenter,
+                key(KeyCode::Char(' ')),
+                id::MARK_REVIEWED,
+            ),
+            (Context::Overview, key(KeyCode::Char('r')), id::REPLY),
+            (
+                Context::Overview,
+                key(KeyCode::Char('c')),
+                id::SESSION_CHANGES,
+            ),
+            (
+                Context::Overview,
+                key(KeyCode::Char('s')),
+                id::SESSION_ACTIVITY,
+            ),
+            (
+                Context::Overview,
+                key(KeyCode::Char('a')),
+                id::MANAGE_REPLY_ACCESS,
+            ),
+            (
+                Context::Overview,
+                key(KeyCode::Char(' ')),
+                id::MARK_REVIEWED,
+            ),
+            (Context::Review, key(KeyCode::Char(' ')), id::MARK_REVIEWED),
+            (
+                Context::Review,
+                key(KeyCode::Char('c')),
+                id::SESSION_CHANGES,
+            ),
+            (
+                Context::Review,
+                key(KeyCode::Char('s')),
+                id::SESSION_ACTIVITY,
+            ),
+            (
+                Context::Activity,
+                key(KeyCode::Char('c')),
+                id::SESSION_CHANGES,
+            ),
+            (
+                Context::Changes,
+                key(KeyCode::Char('s')),
+                id::SESSION_ACTIVITY,
+            ),
+            (
+                Context::Evidence,
+                key(KeyCode::Char('c')),
+                id::SESSION_CHANGES,
+            ),
+            (Context::Overview, key(KeyCode::Char('?')), id::HELP),
+            (Context::Overview, ctrl('p'), id::PALETTE),
+            (Context::Overview, key(KeyCode::Char('q')), id::QUIT),
+            (Context::Overview, key(KeyCode::Esc), id::BACK),
+            (Context::Overview, key(KeyCode::Enter), id::INSPECT),
+            (Context::Overview, key(KeyCode::Up), id::MOVE),
+            (Context::Overview, key(KeyCode::Down), id::MOVE),
+            (Context::Review, key(KeyCode::Tab), id::REVIEW_CONTROLS),
+            (Context::Overview, key(KeyCode::Tab), id::INSPECTOR_SECTIONS),
+        ] {
+            assert_eq!(
+                action_for_key(context, key).map(|action| action.id),
+                Some(expected),
+                "{context:?} {key:?}"
+            );
+        }
+        // Legacy aliases stay reachable but are not advertised.
+        assert!(
+            find_action(id::SESSION_ACTIVITY)
+                .unwrap()
+                .bindings
+                .iter()
+                .any(|binding| !binding.advertised
+                    && matches!(binding.key, KeyPattern::Plain(KeyCode::Char('A'))))
+        );
+        assert!(
+            find_action(id::MARK_REVIEWED)
+                .unwrap()
+                .bindings
+                .iter()
+                .any(|binding| !binding.advertised
+                    && matches!(binding.key, KeyPattern::Plain(KeyCode::Char('y'))))
+        );
+        assert!(action_for_key(Context::Overview, key(KeyCode::Char('y'))).is_none());
+    }
+
+    #[test]
+    fn advertised_bindings_are_unique_per_context_and_declare_display_keys() {
+        use std::collections::BTreeSet;
+        for context in Context::every() {
+            if *context == Context::Workbench {
+                // Workflow, tasks and handoffs are stateful subviews; their
+                // availability is resolved at runtime and tested in workspace.
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            for action in actions(*context) {
+                for binding in action.bindings.iter().filter(|binding| binding.advertised) {
+                    let token = format!("{:?}", binding.key);
+                    assert!(
+                        seen.insert(token.clone()),
+                        "duplicate key {token} in {context:?} for {}",
+                        action.id
+                    );
+                    assert!(
+                        !action.keys.is_empty(),
+                        "{} advertises a binding with no display key",
+                        action.id
+                    );
+                }
+                assert!(!action.label.is_empty());
+                assert!(!action.detail.is_empty());
+                assert!(find_action(action.id).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_id_is_handled_by_the_palette_and_has_one_context() {
+        use std::collections::BTreeSet;
+        let mut handled = BTreeSet::new();
+        for action in ACTIONS {
+            assert!(
+                handled.insert(action.id),
+                "duplicate action id {}",
+                action.id
+            );
+            assert!(!action.contexts.is_empty(), "{} has no context", action.id);
+            let palette_allowed =
+                action.id != id::PALETTE && !PALETTE_EXCLUDED.contains(&action.id);
+            if palette_allowed {
+                assert!(!action.label.is_empty() && !action.detail.is_empty());
+            }
+            if !action.bindings.is_empty() {
+                assert!(action.bindings.iter().any(|binding| binding.advertised));
+            }
+        }
     }
 }

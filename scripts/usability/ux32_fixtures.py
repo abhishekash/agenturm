@@ -31,6 +31,15 @@ from pathlib import Path
 from fixture import CANARY, Fixture
 
 ROOT = Path(__file__).resolve().parents[2]
+# UX34 Review renders the authorized user request as its REQUEST section.
+# Keep requests synthetic but non-secret; CANARY stays in tool output, edit
+# payloads and diagnostic noise so every canary assertion still guards private
+# recorded payloads.
+OVERVIEW_REQUEST = "Check the delegated checkout review."
+WORKER_REQUEST = "Review the delegated worker task."
+OVERVIEW_FAILURE_REQUEST = "Inspect the checkout verification failure."
+CLASSIC_REQUEST = "Review the historical checkout run."
+WORK_LOG_REQUEST = "Run the checkout tests and build."
 OPENCODE_SCHEMA = (
     ROOT / "crates/test-support/fixtures/native_review/opencode-2.2.5.synthetic.json"
 )
@@ -182,7 +191,7 @@ def build_overview(root, binaries, *, now: datetime | None = None):
         )
     rows.extend(
         [
-            _pi(base, 60, "ux32-overview-request", "user", content=CANARY),
+            _pi(base, 60, "ux32-overview-request", "user", content=OVERVIEW_REQUEST),
             _pi(
                 base,
                 61,
@@ -235,7 +244,7 @@ def build_overview(root, binaries, *, now: datetime | None = None):
             parentSessionId=session,
             agentId="review-worker",
         ),
-        _pi(base, 31, "ux32-overview-worker-request", "user", content=CANARY),
+        _pi(base, 31, "ux32-overview-worker-request", "user", content=WORKER_REQUEST),
         _pi(base, 32, "ux32-overview-worker-complete", "assistant", stopReason="stop", content=[]),
     ]
     config = _configure(
@@ -276,7 +285,7 @@ def build_overview_failure(root, binaries, *, now: datetime | None = None):
     session = "ux32-overview-failure-session"
     rows = [
         _pi_header(base, 0, session, project),
-        _pi(base, 10, "ux32-failure-request", "user", content=CANARY),
+        _pi(base, 10, "ux32-failure-request", "user", content=OVERVIEW_FAILURE_REQUEST),
         _pi(
             base,
             20,
@@ -367,7 +376,7 @@ def build_classic(root, binaries, *, now: datetime | None = None):
                             10,
                             created,
                             created,
-                            json.dumps({"text": CANARY}),
+                            json.dumps({"text": CLASSIC_REQUEST}),
                         ),
                         (
                             f"msg_{index:02d}_idle",
@@ -475,7 +484,7 @@ def _opencode_database(path: Path, base: datetime, session: str, project: Path) 
                 )
             )
 
-        message("msg_ux32_user", "user", 10, 0, {"text": CANARY})
+        message("msg_ux32_user", "user", 10, 0, {"text": WORK_LOG_REQUEST})
         message("msg_ux32_noise_1", "system", 11, 10, {"private": CANARY})
         for index, (seq, offset) in enumerate([(20, 20), (30, 30), (40, 40)], start=1):
             message(

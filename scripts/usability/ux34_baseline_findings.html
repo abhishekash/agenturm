@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UX34 baseline usability findings</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 70rem;
+       background: #f6f7f9; color: #111; }
+main { background: #fff; padding: 2rem; border-radius: 0.75rem; box-shadow: 0 1px 6px #0002; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+pre { overflow-x: auto; padding: 0.4rem; background: #f0f2f5; border-radius: 0.3rem; }
+h1, h2 { line-height: 1.2; } li { margin: 0.25rem 0; }
+@media (prefers-color-scheme: dark) {
+  body { background: #11151a; color: #e6e9ef; }
+  main { background: #171c23; box-shadow: none; }
+  pre { background: #222a33; }
+}
+</style></head><body><main>
+<h1>UX34 baseline findings — previous CI-qualified candidate</h1>
+<ul>
+<li>**Binary:** `/home/abhishekash/abhi-codes/agentic/agenturm-ux33/repair739/candidate-bin/agenturm`</li>
+<li>**SHA-256:** `79baa7667142ca61a3d128ee250dc16c3d61f9c3d37d82d33b0d1be20a05d2f8`</li>
+<li>**Captured:** automated offscreen Linux VTE, 2027-01-02 UTC</li>
+<li>**Fixtures:** disposable synthetic histories only; no personal/operator histories read</li>
+<li>**Artifacts:** `/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline/`</li>
+</ul>
+<p>  (`manifest.json`, `findings.json`, `findings.md`, `findings.html`, 120 frames, 470 key tests, 9 fixture-metadata files)</p>
+<ul>
+<li>**Command:** `python3 scripts/usability/ux34_baseline.py --out /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline --overwrite`</li>
+</ul>
+<h2>Verification</h2>
+<p>Agents, opened Overview and opened Review frames exist for **all 9 workflows × all 4 sizes**</p>
+<p>(160x45, 120x36, 80x24, 60x18): 120 frames, 0 missing. The binary SHA-256 matched before capture.</p>
+<h2>Workflows captured</h2>
+<p>`review-no-checks`, `implementation`, `failed-verification`, `research-no-checks`,</p>
+<p>`live-updating` (static active/no-completion-boundary snapshot), `delegated-worker-failure`,</p>
+<p>`long-reply-conclusion`, `permission-denied` (no assistant grant), and</p>
+<p>`generic-operation-labels` (named file/shell work).</p>
+<h2>Baseline usability failures captured</h2>
+<p>1. **Generic operation labels instead of named work.** Review/no-check, research and</p>
+<p>   generic-operation workflows show `Last action read succeeded` or `edit succeeded`,</p>
+<p>   `Action Enter · Open Work log · operation`, and Review rows `Tool file · succeeded` /</p>
+<p>   `Tool shell · succeeded`, hiding the known file path and test command.</p>
+<p>2. **Delegated worker failure is not surfaced on the parent.** The roster shows the parent</p>
+<p>   `Delegated failure review` as `◇ Ready` and the failed worker as a separate `× Failed` row;</p>
+<p>   the parent Overview has no worker-failure attention item or link to the failed child.</p>
+<p>3. **Live/updating state lacks concrete current work.** Active fixture renders `● Working`,</p>
+<p>   `Current work Running · no current operation recorded`, `Last action read succeeded` and</p>
+<p>   a generic request/work-log action while showing `Duration 1m 15s so far`.</p>
+<p>4. **Long reply is shown as a technical byte-bound excerpt.** Overview replaces the report</p>
+<p>   with `[Truncated excerpt: first 7.8 KiB of 9.6 KiB; preview limit 8 KiB, source limit</p>
+<p>   16 KiB. Open Work log for the recorded source record.]`; full reply requires `r`.</p>
+<p>5. **Permission-denied state requires vault-style access jargon.** Overview shows</p>
+<p>   `Latest reply Permission required · Agent reply needs separate content approval for this</p>
+<p>   source`, `Reply access Not shared ... a inspect and approve`; reply body stays hidden and</p>
+<p>   `r` is not advertised.</p>
+<p>6. **Failed verification uses generic outcome wording.** `Failed operation cargo test failed`,</p>
+<p>   `Reported outcome Failed`, and `Action Enter · Open Work log · failed operation` are shown;</p>
+<p>   the failure is reachable but not described as a verification outcome.</p>
+<p>7. **Small screens clip content vertically.** At 60x18, Overview omits `Duration`/`Action`</p>
+<p>   rows for several workflows and truncates long-reply text earlier; footer hints wrap.</p>
+<p>8. **Key destinations mostly work; no dead advertised destination found.** `Up/Down`</p>
+<p>   selection works with multiple rows; `Enter`, `Esc`, `Tab`, `/`, `r`, `c`, `s`, `a`, `?`,</p>
+<p>   `Ctrl+P`, `F2`, `P`, `N`, `I`, `u`, `t`, `Ctrl+R` open visible destinations; `q` quits.</p>
+<p>   Advertised `1 Agents` has no visible change because Agents is already the current view.</p>
+<p>   `r` on permission-denied is not advertised and produces no visible change (expected).</p>
+<h2>Limitations</h2>
+<p>Automated offscreen VTE captures, not a human study; static synthetic live-style fixture, not</p>
+<p>a running collector; key tests cover 80x24 for every workflow plus all four sizes for</p>
+<p>`review-no-checks`; baseline candidate only, no product edits.</p>
+</main></body></html>

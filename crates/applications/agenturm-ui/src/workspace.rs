@@ -8,14 +8,15 @@ use crate::decision_refresh::{
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{
-    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
-    ConversationPartState, PromptKind, PromptReceiver, ReplyEntry, ReplyFinality, WorkInput,
-    Workbench, prompt_channel,
+    ConversationAccess, ConversationPage, ConversationPartState, PromptKind, PromptReceiver,
+    ReplyEntry, WorkInput, Workbench, prompt_channel,
 };
+#[cfg(test)]
+use crate::workbench::{ConversationPart, ConversationPartKind, ReplyFinality};
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
 use agenturm_kernel::{
-    BackfillPhase, BackfillProgress, BackfillState, ObservationKind, ReadSnapshot, RelationshipKind,
+    BackfillPhase, BackfillProgress, BackfillState, ReadSnapshot, RelationshipKind,
 };
 use ratatui::buffer::CellWidth;
 use ratatui::widgets::{Row, Table, TableState};
@@ -27,8 +28,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(super) mod agents_outcome;
 mod analytics;
-mod assistant_access;
+pub(crate) mod assistant_access;
+#[cfg(test)]
+mod async_input_tests;
 #[cfg(test)]
 mod attention_ux32_tests;
 pub mod changes;
@@ -39,6 +43,8 @@ mod command_center_visual_tests;
 #[cfg(test)]
 mod conversation_ux33_tests;
 mod inspector;
+#[cfg(test)]
+mod key_contract_ux34_tests;
 mod mcp;
 pub(super) mod navigation;
 mod permissions;
@@ -48,7 +54,10 @@ mod reader;
 mod reader_interaction_tests;
 #[cfg(test)]
 mod repair739_tests;
+mod review;
 pub(crate) mod review_visibility;
+#[cfg(test)]
+mod reviewed_resurface_tests;
 #[cfg(test)]
 mod roster_filter_tests;
 mod terminal;
@@ -163,6 +172,9 @@ pub struct WorkerOutcome {
 pub struct HomeEvidence {
     pub review: Option<Box<HomeReview>>,
     pub working_at_unix_ns: Option<u64>,
+    /// Display-safe observed outcome facts produced by provider-neutral evidence
+    /// projection for the shared Agents/Review outcome contract.
+    pub observed: Option<Box<crate::outcome::ObservedOutcome>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -399,6 +411,7 @@ enum Filter {
 }
 
 impl Filter {
+    /// Full legacy inventory retained for the older filter-count projection.
     const ORDER: [Self; 6] = [
         Self::All,
         Self::Attention,
@@ -408,20 +421,24 @@ impl Filter {
         Self::ToReview,
     ];
 
+    /// The outcome-first Agents screen exposes four condition filters.
+    pub(super) const PRIMARY: [Self; 4] =
+        [Self::All, Self::Attention, Self::Active, Self::Finished];
+
     fn next(self) -> Self {
-        Self::ORDER[(self as usize + 1) % Self::ORDER.len()]
+        Self::PRIMARY[(self as usize + 1) % Self::PRIMARY.len()]
     }
 
     fn previous(self) -> Self {
-        Self::ORDER[(self as usize + Self::ORDER.len() - 1) % Self::ORDER.len()]
+        Self::PRIMARY[(self as usize + Self::PRIMARY.len() - 1) % Self::PRIMARY.len()]
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Active => "Working",
-            Self::Attention => "Attention",
-            Self::Finished => "Ready",
+            Self::Attention => "Needs attention",
+            Self::Finished => "Completed",
             Self::Inactive => "Inactive",
             Self::ToReview => "To review",
         }
@@ -431,39 +448,30 @@ impl Filter {
         let state = session.state.as_deref();
         match self {
             Self::All => true,
+            Self::Attention => crate::outcome::agent_outcome(session).is_attention(),
             Self::Active => {
+                let outcome = crate::outcome::agent_outcome(session);
+                let lifecycle = crate::lifecycle::assess_session(session);
                 session.pending_status_known
-                    && !Self::Attention.accepts(session)
                     && !command_center::stale_working(session)
-                    && matches!(state, Some("running" | "started" | "restored"))
-            }
-            Self::Attention => {
-                !session.pending_requests.is_empty()
-                    || !session.worker_failures.is_empty()
-                    || session.worker_failures_truncated
-                    || matches!(state, Some("failed" | "interrupted" | "blocked"))
+                    && lifecycle.state == crate::lifecycle::LifecycleState::Working
+                    && outcome.is_working()
             }
             Self::Finished => {
+                let outcome = crate::outcome::agent_outcome(session);
+                let lifecycle = crate::lifecycle::assess_session(session);
                 session.pending_status_known
-                    && !Self::Attention.accepts(session)
-                    && matches!(state, Some("completed" | "ended"))
+                    && lifecycle.state != crate::lifecycle::LifecycleState::Working
+                    && outcome.is_completed()
             }
             Self::Inactive => {
                 session.pending_status_known
-                    && !Self::Attention.accepts(session)
                     && matches!(
                         state,
                         Some("paused" | "idle" | "stopped" | "cancelled" | "canceled" | "closed")
                     )
             }
-            Self::ToReview => {
-                session.review_status_known
-                    && !session.reviewed
-                    && matches!(
-                        state,
-                        Some("completed" | "ended" | "failed" | "interrupted")
-                    )
-            }
+            Self::ToReview => crate::reviewed::needs_review(session),
         }
     }
 }
@@ -473,6 +481,7 @@ struct AgentRow {
     index: usize,
     depth: usize,
     has_children: bool,
+    #[allow(dead_code)]
     status_rank: u8,
 }
 
@@ -492,6 +501,10 @@ struct AgentList {
     wheel_scrolling: bool,
     catalog_labels: command_center::CatalogLabels,
     roster: command_center::Roster,
+    /// Outcome contract rows aligned with the current catalog's sessions.
+    outcome_rows: Vec<crate::outcome::AgentOutcome>,
+    /// Section counts for the loaded page after search/scope/time filters.
+    outcome_counts: crate::outcome::OutcomeCounts,
     home_sections: HomeSections,
     home_revision: u64,
     paused: bool,
@@ -541,52 +554,59 @@ impl AgentList {
         self.catalog.as_ref()?.sessions.get(position)
     }
 
+    /// Semantic top-row anchor: exact task identity plus its offset from the
+    /// first displayed task (0 when the top row is the task itself, 1 when a
+    /// preceding group heading is visible).
+    fn roster_scroll_anchor(&self) -> Option<RosterScrollAnchor> {
+        let catalog = self.catalog.as_ref()?;
+        let rows = &self.roster.rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let offset = self.display_offset.min(rows.len().saturating_sub(1));
+        let (row_index, task_position) =
+            rows.iter()
+                .enumerate()
+                .skip(offset)
+                .find_map(|(row, display)| match display {
+                    command_center::DisplayRow::Task { position, .. } => Some((row, *position)),
+                    _ => None,
+                })?;
+        let task = self.visible.get(task_position)?;
+        let session = catalog.sessions.get(task.index)?;
+        Some((scroll_identity(session), row_index.saturating_sub(offset)))
+    }
+
+    fn resolve_roster_scroll_anchor(&self, anchor: &RosterScrollAnchor) -> Option<usize> {
+        let catalog = self.catalog.as_ref()?;
+        let position = self.visible.iter().position(|task| {
+            catalog
+                .sessions
+                .get(task.index)
+                .is_some_and(|session| scroll_identity(session) == anchor.0)
+        })?;
+        let row = *self.roster.task_rows.get(position)?;
+        let rows = self.roster.rows.len().saturating_sub(1);
+        Some(row.saturating_sub(anchor.1).min(rows))
+    }
+
     /// Returns true when a prior identity disappeared from the new page.
     fn update(&mut self, catalog: SessionCatalog) -> bool {
+        let scroll_anchor = self.roster_scroll_anchor();
         let identity = self
             .current()
-            .map(|row| (row.harness_id.clone(), row.session_id.clone()));
-        let previous_identities = self
-            .catalog
-            .as_ref()
-            .map(|catalog| {
-                catalog
-                    .sessions
-                    .iter()
-                    .map(session_key)
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        // Fold new parents once, preserving explicit expansions on refresh.
-        if !self.flat {
-            let parents: BTreeSet<_> = catalog
-                .sessions
-                .iter()
-                .filter(|row| row.relationship_kind == Some(RelationshipKind::Delegated))
-                .filter_map(|row| {
-                    Some((
-                        source_family(&row.harness_id),
-                        row.parent_session_id.as_deref()?,
-                    ))
-                })
-                .collect();
-            for row in &catalog.sessions {
-                let has_delegate =
-                    parents.contains(&(source_family(&row.harness_id), row.session_id.as_str()));
-                let key = session_key(row);
-                if has_delegate
-                    && !previous_identities.contains(&key)
-                    && !self.collapsed.contains(&key)
-                {
-                    self.collapsed.insert(key);
-                }
-            }
-        }
+            .map(crate::outcome::OutcomeIdentity::from_session);
         self.catalog_labels.update(&catalog.sessions);
         self.home_sections = HomeSections::from_catalog(Some(&catalog));
         self.home_revision = self.home_revision.wrapping_add(1);
         self.catalog = Some(catalog);
-        self.apply_filters(identity.as_ref());
+        self.apply_filters_identity(identity.as_ref());
+        if let Some(offset) = scroll_anchor
+            .as_ref()
+            .and_then(|anchor| self.resolve_roster_scroll_anchor(anchor))
+        {
+            self.display_offset = offset;
+        }
         self.lost_selection
     }
 
@@ -630,21 +650,19 @@ impl AgentList {
             return false;
         }
         // A local MarkReviewed can complete while metadata is being read.
-        // For the same evidence version it must not be undone by that read.
-        let reviewed: std::collections::HashMap<_, _> = page
+        // Preserve it only for the exact source/session/worker/turn and
+        // evidence receipt; a newer revision or other identity must not be
+        // acknowledged by an older local acknowledgement.
+        let reviewed: Vec<RecordedSession> = page
             .sessions
             .iter()
             .filter(|row| row.reviewed)
-            .map(|row| {
-                (
-                    (row.harness_id.as_str(), row.session_id.as_str()),
-                    &row.review_version,
-                )
-            })
+            .cloned()
             .collect();
         for enriched in &mut catalog.sessions {
-            if reviewed.get(&(enriched.harness_id.as_str(), enriched.session_id.as_str()))
-                == Some(&&enriched.review_version)
+            if reviewed
+                .iter()
+                .any(|prior| crate::reviewed::same_review_target(prior, enriched))
             {
                 enriched.reviewed = true;
                 enriched.review_status_known = true;
@@ -696,6 +714,14 @@ impl AgentList {
             || matches(&self.catalog_labels.session_name(row))
             || command_center::roster_activity(row)
                 .is_some_and(|action| matches(action) || matches(&format!("Last: {action}")))
+            || {
+                let outcome = crate::outcome::agent_outcome(row);
+                matches(&outcome.title)
+                    || matches(&outcome.status_label)
+                    || matches(&outcome.detail)
+                    || outcome.attention_reason.as_deref().is_some_and(matches)
+                    || outcome.observed.lines().iter().any(|line| matches(line))
+            }
     }
 
     /// Recomputes the exact-agent or evidence-backed subtree membership once
@@ -722,61 +748,33 @@ impl AgentList {
     }
 
     fn apply_filters(&mut self, identity: Option<&(String, String)>) {
+        let identity = identity.map(|(source, session)| {
+            if let Some(current) = self.current()
+                && current.harness_id == *source
+                && current.session_id == *session
+            {
+                return crate::outcome::OutcomeIdentity::from_session(current);
+            }
+            let worker_id = self.catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .sessions
+                    .iter()
+                    .find(|row| row.harness_id == *source && row.session_id == *session)
+                    .and_then(|row| row.worker_id.clone())
+            });
+            crate::outcome::OutcomeIdentity {
+                source_id: source.clone(),
+                session_id: session.clone(),
+                worker_id,
+            }
+        });
+        self.apply_filters_identity(identity.as_ref());
+    }
+
+    fn apply_filters_identity(&mut self, identity: Option<&crate::outcome::OutcomeIdentity>) {
         self.wheel_scrolling = false;
         self.refresh_scope_members();
-        let previous = self.selection.selected().unwrap_or_default();
-        let (counts, matching) = self
-            .catalog
-            .as_ref()
-            .map(|catalog| command_center::FilterCounts::project(self, catalog))
-            .unwrap_or_default();
-        self.visible = self.catalog.as_ref().map_or_else(Vec::new, |catalog| {
-            agent_rows(&catalog.sessions, &matching, self.flat, &self.collapsed)
-        });
-        if let Some(catalog) = &self.catalog {
-            let mut newest = std::collections::BTreeMap::<(u8, &str), u64>::new();
-            for item in &self.visible {
-                let row = &catalog.sessions[item.index];
-                let key = (item.status_rank, command_center::group(row, self.grouping));
-                newest
-                    .entry(key)
-                    .and_modify(|time| *time = (*time).max(row.updated_at_unix_ns))
-                    .or_insert(row.updated_at_unix_ns);
-            }
-            self.visible.sort_by(|a, b| {
-                let left = &catalog.sessions[a.index];
-                let right = &catalog.sessions[b.index];
-                let left_group = command_center::group(left, self.grouping);
-                let right_group = command_center::group(right, self.grouping);
-                let left_section = (a.status_rank, left_group);
-                let right_section = (b.status_rank, right_group);
-                b.status_rank
-                    .cmp(&a.status_rank)
-                    .then_with(|| newest[&right_section].cmp(&newest[&left_section]))
-                    .then_with(|| left_group.cmp(right_group))
-                    .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
-                    .then_with(|| a.depth.cmp(&b.depth))
-                    .then_with(|| left.harness_id.cmp(&right.harness_id))
-                    .then_with(|| left.session_id.cmp(&right.session_id))
-            });
-        }
-        self.show_more_selected = false;
-        let selected = identity.and_then(|identity| {
-            self.visible.iter().position(|item| {
-                let row = &self
-                    .catalog
-                    .as_ref()
-                    .expect("visible rows have a catalog")
-                    .sessions[item.index];
-                row.harness_id == identity.0 && row.session_id == identity.1
-            })
-        });
-        self.lost_selection = identity.is_some() && selected.is_none();
-        let selected =
-            selected.unwrap_or_else(|| previous.min(self.visible.len().saturating_sub(1)));
-        self.selection
-            .select((!self.visible.is_empty()).then_some(selected));
-        self.roster = command_center::Roster::new(self, counts);
+        agents_outcome::rebuild(self, identity);
     }
 
     fn toggle_tree(&mut self) {
@@ -854,7 +852,7 @@ impl AgentList {
 
     fn scroll_roster(&mut self, down: bool, capacity: u16) -> bool {
         let offset = if down {
-            (self.display_offset + 3).min(self.roster.last_offset(capacity))
+            (self.display_offset + 3).min(agents_outcome::last_offset(self, capacity))
         } else {
             self.display_offset.saturating_sub(3)
         };
@@ -897,6 +895,7 @@ impl AgentList {
     }
 }
 
+#[allow(dead_code)]
 fn session_status_rank(row: &RecordedSession) -> u8 {
     if Filter::Active.accepts(row) {
         4
@@ -1028,6 +1027,17 @@ fn session_key(row: &RecordedSession) -> (String, String) {
     (row.harness_id.clone(), row.session_id.clone())
 }
 
+type RosterScrollAnchor = ((String, String, Option<String>), usize);
+
+/// Row identity for scroll anchoring, including the exact worker when present.
+fn scroll_identity(row: &RecordedSession) -> (String, String, Option<String>) {
+    (
+        row.harness_id.clone(),
+        row.session_id.clone(),
+        row.worker_id.clone(),
+    )
+}
+
 /// Roster facet over recorded lifecycle and worker failures.
 fn failed_or_interrupted_run(row: &RecordedSession) -> bool {
     !row.worker_failures.is_empty()
@@ -1119,6 +1129,7 @@ fn family_owners(sessions: &[RecordedSession]) -> HashMap<(&str, &str), Option<u
     identities
 }
 
+#[allow(dead_code)]
 fn agent_rows(
     sessions: &[RecordedSession],
     matching: &[usize],
@@ -1218,6 +1229,10 @@ const CACHE_LIMIT: usize = 4;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const CONVERSATION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CONVERSATION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Mirrors `content_preview::CONVERSATION_REFRESH_REQUIRED` in agenturm-app.
+const CONVERSATION_REFRESH_REQUIRED: &str =
+    "The selected conversation changed since this page loaded";
+const LEGACY_CONVERSATION_SNAPSHOT_STALE: &str = "The selected conversation snapshot changed";
 /// A durable change is coalesced until the active roster can read it.
 #[derive(Default)]
 pub struct RosterWakeSignal(Mutex<Option<Instant>>);
@@ -1272,8 +1287,6 @@ const REVIEW_CONTROLS: &[(&str, char)] = &[
 struct HistoryView {
     selection: HistorySelection,
     page: PageView,
-    lifecycle_events: Vec<(u64, String)>,
-    tool_started_at: Vec<u64>,
     newer: VecDeque<PageView>,
     analytics: Option<analytics::HistoryAnalytics>,
     permissions: Option<permissions::Browser>,
@@ -1282,19 +1295,6 @@ struct HistoryView {
 
 impl HistoryView {
     fn new(selection: HistorySelection, mut page: HistoryPage) -> Self {
-        let mut lifecycle_events = Vec::new();
-        let mut tool_started_at = Vec::new();
-        for observation in &page.snapshot.observations {
-            match &observation.kind {
-                ObservationKind::Lifecycle { state, .. } => {
-                    lifecycle_events.push((observation.observed_at_unix_ns, state.clone()))
-                }
-                ObservationKind::Tool { result, .. } if result == "started" => {
-                    tool_started_at.push(observation.observed_at_unix_ns);
-                }
-                _ => {}
-            }
-        }
         let analytics = analytics::HistoryAnalytics::take(&selection, &mut page);
         let permissions = page
             .features
@@ -1315,8 +1315,6 @@ impl HistoryView {
         Self {
             selection,
             page,
-            lifecycle_events,
-            tool_started_at,
             newer: VecDeque::new(),
             analytics,
             permissions,
@@ -1445,6 +1443,79 @@ impl Change {
                 | Self::WorkflowRetry { .. }
         )
     }
+
+    /// Navigation tied to the exact roster row must not outlive a newer
+    /// selection. Global destinations and roster refreshes are not bound.
+    fn bound_to_roster_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::Open(
+                HistorySelection::Session(_, _)
+                    | HistorySelection::ReviewEdits(_)
+                    | HistorySelection::Turn(_)
+                    | HistorySelection::TurnReview(_)
+                    | HistorySelection::PermissionTimeline(_)
+                    | HistorySelection::PermissionEvent(_)
+            ) | Self::SessionMode(_)
+        )
+    }
+
+    /// New navigation/content requests may replace an obsolete read instead
+    /// of being deferred or silently dropped while it is loading.
+    fn supersedes_pending_read(&self) -> bool {
+        matches!(
+            self,
+            Self::RefreshSessions
+                | Self::OlderSessions
+                | Self::Open(_)
+                | Self::Navigate(_)
+                | Self::NavigateHost
+                | Self::SessionMode(_)
+                | Self::OlderHistory
+                | Self::LatestHistory
+                | Self::EvidenceInbox
+                | Self::DecisionHome
+                | Self::DecisionVisit
+                | Self::ReplyReveal
+                | Self::Work(_)
+                | Self::PromptPage(_)
+                | Self::PromptText(_)
+                | Self::MoreRequests(_)
+                | Self::FindingSource { .. }
+                | Self::InvestigationMetadata { .. }
+                | Self::Investigation
+        )
+    }
+
+    /// Responses for these actions may safely be superseded by ordinary
+    /// navigation; side-effecting commands keep their ordered response slot.
+    fn supersedable_by_navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::RefreshSessions
+                | Self::OlderSessions
+                | Self::Open(_)
+                | Self::Navigate(_)
+                | Self::NavigateHost
+                | Self::SessionMode(_)
+                | Self::OlderHistory
+                | Self::LatestHistory
+                | Self::RefreshPermissions(_)
+                | Self::MetricHistory { .. }
+                | Self::EvidenceInbox
+                | Self::DecisionHome
+                | Self::DecisionVisit
+                | Self::ReplyReveal
+                | Self::Work(_)
+                | Self::PromptPage(_)
+                | Self::PromptText(_)
+                | Self::RequestLive(_)
+                | Self::MoreRequests(_)
+                | Self::FindingSource { .. }
+                | Self::InvestigationMetadata { .. }
+                | Self::Investigation
+        )
+    }
 }
 
 #[derive(PartialEq)]
@@ -1563,6 +1634,10 @@ struct Workspace {
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
     pending_since: Option<Instant>,
+    /// Ordered-lane responses already superseded by a newer request. They are
+    /// consumed in FIFO order and discarded by generation so they cannot clear
+    /// or overwrite the active request.
+    superseded_pending: VecDeque<(Change, Option<u64>)>,
     deferred_request: Option<(WorkspaceRequest, Change)>,
     message: Option<String>,
     refresh_after: Instant,
@@ -1589,8 +1664,18 @@ struct Workspace {
     conversation_generation: u64,
     conversation_pending: Option<u64>,
     conversation_refresh_after: Instant,
+    conversation_reload: bool,
+    conversation_reload_after: Instant,
+    /// Last terminal area used to decide whether the Agents split-pane
+    /// Review inspector is visible and may load the selected conversation.
+    terminal_size: (u16, u16),
+    /// Reading position of the persistent Review inspector beside Agents.
+    agents_preview_scroll: usize,
     pending_reply: Option<ReplyEntry>,
     assistant_access: assistant_access::AssistantAccess,
+    /// Prevent simulated keys from re-entering the registry while a registered
+    /// action delegates to a legacy handler.
+    suppress_registry: bool,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1643,6 +1728,7 @@ impl Workspace {
             redact_then_acknowledge: None,
             pending: None,
             pending_since: None,
+            superseded_pending: VecDeque::new(),
             deferred_request: None,
             message: None,
             refresh_after: Instant::now(),
@@ -1666,8 +1752,13 @@ impl Workspace {
             conversation_generation: 0,
             conversation_pending: None,
             conversation_refresh_after: Instant::now(),
+            conversation_reload: false,
+            conversation_reload_after: Instant::now(),
+            terminal_size: (0, 0),
+            agents_preview_scroll: 0,
             pending_reply: None,
             assistant_access: assistant_access::AssistantAccess::default(),
+            suppress_registry: false,
             generation: 0,
             pending_generation: None,
         }
@@ -1689,6 +1780,20 @@ impl Workspace {
                 (ticket, stamp)
             });
             return;
+        }
+        if self.pending.is_some()
+            && change.supersedes_pending_read()
+            && !matches!(
+                self.pending,
+                Some(Change::InvestigationMetadata { cancelled: true })
+            )
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
         }
         if self.pending.is_some() && !self.cancel_foreground_read() {
             if matches!(
@@ -1878,8 +1983,17 @@ impl Workspace {
         }
     }
 
+    fn open_session_overview(&self) -> bool {
+        self.history.last().is_some_and(|view| {
+            matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Overview)
+            )
+        })
+    }
+
     fn roster_active(&self) -> bool {
-        self.history.is_empty()
+        (self.history.is_empty() || self.open_session_overview())
             && self.request_detail.is_none()
             && self.work.is_none()
             && self.investigation.is_none()
@@ -1888,6 +2002,54 @@ impl Workspace {
             && self.pending.is_none()
             && !self.palette.is_open()
             && !self.help.is_open()
+    }
+
+    /// Adopt a fresher roster row for the open Review page. The selected
+    /// source/session/worker identity stays exact; only recorded snapshot and
+    /// display/version fields advance.
+    fn sync_open_overview_from_catalog(&mut self) -> bool {
+        let Some(view) = self.history.last() else {
+            return false;
+        };
+        let HistorySelection::Session(session, mode) = &view.selection else {
+            return false;
+        };
+        let mode = *mode;
+        let Some(fresh) = self.agents.catalog.as_ref().and_then(|catalog| {
+            catalog.sessions.iter().find(|row| {
+                row.harness_id == session.harness_id
+                    && row.session_id == session.session_id
+                    && row.worker_id == session.worker_id
+            })
+        }) else {
+            return false;
+        };
+        if fresh == session {
+            return false;
+        }
+        let fresh = fresh.clone();
+        if let Some(view) = self.history.last_mut() {
+            view.selection = HistorySelection::Session(fresh, mode);
+        }
+        true
+    }
+
+    fn maybe_reload_open_overview(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        if self.pending.is_some() || self.agents.paused || !self.open_session_overview() {
+            return false;
+        }
+        if !self.sync_open_overview_from_catalog() {
+            return false;
+        }
+        let Some(selection) = self.history.last().map(|view| view.selection.clone()) else {
+            return false;
+        };
+        self.request(
+            sender,
+            self.history_request(selection, None),
+            Change::LatestHistory,
+        );
+        true
     }
 
     fn cancel_foreground_read(&mut self) -> bool {
@@ -1899,6 +2061,83 @@ impl Workspace {
         self.pending_generation = None;
         self.finish_decision_refresh(false);
         true
+    }
+
+    /// Remove the active request so an ordinary navigation/content change can
+    /// take its place immediately. A foreground ticket is cancelled; an
+    /// ordered response is queued for FIFO discard instead of being mistaken
+    /// for the replacement response.
+    fn supersede_pending_request(&mut self) {
+        self.deferred_request = None;
+        if self.foreground_read.take().is_some() {
+            self.pending = None;
+            self.pending_since = None;
+            self.pending_generation = None;
+            self.finish_decision_refresh(false);
+            return;
+        }
+        if let Some(change) = self.pending.take() {
+            let generation = self.pending_generation.take();
+            self.pending_since = None;
+            // A superseded private delivery must not surface on the new view.
+            self.prompt_receiver = None;
+            self.pending_reply = None;
+            self.queued_prompt = None;
+            let decision_home = matches!(change, Change::DecisionHome);
+            self.superseded_pending.push_back((change, generation));
+            if decision_home {
+                self.finish_decision_refresh(false);
+            }
+        }
+    }
+
+    /// Begin an ordinary navigation/content change: bump the generation so
+    /// any late result is fenced, then make room for the new request.
+    fn begin_navigation_change(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
+    }
+
+    /// Escape cancels a pending navigation/content read instead of waiting
+    /// for it or silently ignoring the key. Side-effecting commands keep
+    /// their response slot.
+    fn cancel_pending_read(&mut self) -> bool {
+        if self.cancel_foreground_read() {
+            return true;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+            return true;
+        }
+        false
+    }
+
+    /// Roster selection changes are safe immediately. Only navigation already
+    /// bound to the previous row is superseded; a background roster refresh
+    /// keeps running and preserves the new selection on acceptance.
+    fn roster_selection_changed(
+        &mut self,
+        previous: Option<(String, String)>,
+        current: Option<(String, String)>,
+    ) {
+        if previous == current {
+            return;
+        }
+        self.agents_preview_scroll = 0;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::bound_to_roster_selection)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+            self.message = None;
+        }
     }
 
     fn reconcile_reads(&mut self) {
@@ -1969,7 +2208,7 @@ impl Workspace {
             return true;
         }
         self.foreground_read = None;
-        self.finish(completion.result);
+        self.finish_active(completion.result);
         true
     }
 
@@ -2174,22 +2413,40 @@ impl Workspace {
         }
     }
 
+    /// Consume an ordered-lane response. Superseded responses still arrive
+    /// before the replacement in FIFO order; popping one must never clear or
+    /// apply to the active request.
     fn finish(&mut self, result: Result<WorkspaceResponse, String>) {
-        if matches!(&result, Ok(WorkspaceResponse::History(_))) {
-            self.reset_conversation();
+        if let Some((change, generation)) = self.superseded_pending.pop_front() {
+            self.finish_detached(change, generation, result);
+            return;
         }
+        self.finish_active(result);
+    }
+
+    /// Consume the response for the active foreground/ordered request.
+    fn finish_active(&mut self, result: Result<WorkspaceResponse, String>) {
         let Some(change) = self.pending.take() else {
             return;
         };
         self.pending_since = None;
         let generation = self.pending_generation.take();
+        self.finish_detached(change, generation, result);
+    }
+
+    fn finish_detached(
+        &mut self,
+        change: Change,
+        generation: Option<u64>,
+        result: Result<WorkspaceResponse, String>,
+    ) {
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         if matches!(change, Change::InvestigationMetadata { cancelled: true }) {
             return;
         }
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
-            if matches!(change, Change::DecisionHome) {
+            if matches!(change, Change::DecisionHome) && self.pending.is_none() {
                 self.finish_decision_refresh(false);
             }
             if !matches!(
@@ -2197,11 +2454,15 @@ impl Workspace {
                 Change::RequestLive(_)
                     | Change::RequestHandoff { .. }
                     | Change::RefreshPermissions(_)
-            ) {
+            ) && self.pending.is_none()
+            {
                 self.message =
                     Some("Discarded a late response for a closed or superseded view".into());
             }
             return;
+        }
+        if matches!(&result, Ok(WorkspaceResponse::History(_))) {
+            self.reset_conversation();
         }
         if change.is_work() && std::mem::take(&mut self.discard_work_result) {
             return;
@@ -2380,8 +2641,7 @@ impl Workspace {
                 }
                 if jump_failed {
                     self.message = Some(
-                        "Selected evidence is not on this recorded page · stayed on Overview"
-                            .into(),
+                        "Selected evidence is not on this recorded page · stayed on Review".into(),
                     );
                 } else {
                     if matches!(next.selection, HistorySelection::McpSearch { .. })
@@ -2490,27 +2750,25 @@ impl Workspace {
             }
             (Change::MarkReviewed(session), Ok(WorkspaceResponse::ReviewSaved)) => {
                 let identity = session_key(&session);
-                if let Some(catalog) = &mut self.agents.catalog
-                    && let Some(row) = catalog.sessions.iter_mut().find(|row| {
-                        row.harness_id == session.harness_id
-                            && row.session_id == session.session_id
-                            && row.worker_id == session.worker_id
-                            && row.review_version == session.review_version
-                    })
-                {
-                    row.reviewed = true;
-                    row.review_status_known = true;
-                    self.agents.apply_filters(Some(&identity));
+                let mut updated = false;
+                if let Some(catalog) = &mut self.agents.catalog {
+                    for row in &mut catalog.sessions {
+                        if crate::reviewed::mark_reviewed_if_current(&session, row) {
+                            updated = true;
+                        }
+                    }
                 }
                 if let Some(view) = self.history.last_mut()
                     && let HistorySelection::Session(row, _) = &mut view.selection
-                    && row.harness_id == session.harness_id
-                    && row.session_id == session.session_id
-                    && row.worker_id == session.worker_id
-                    && row.review_version == session.review_version
                 {
-                    row.reviewed = true;
-                    row.review_status_known = true;
+                    crate::reviewed::mark_reviewed_if_current(&session, row);
+                }
+                if updated {
+                    // Home For review is derived from the catalog. Remove the
+                    // just-acknowledged row without changing its outcome.
+                    self.agents.home_sections =
+                        HomeSections::from_catalog(self.agents.catalog.as_ref());
+                    self.agents.apply_filters(Some(&identity));
                 }
                 self.message = Some("Review saved for this evidence".into());
             }
@@ -2760,23 +3018,47 @@ impl Workspace {
         }
     }
 
+    fn agents_preview_wide(&self) -> bool {
+        self.terminal_size.0 >= 118 && self.terminal_size.1 >= 24
+    }
+
     fn current_overview_conversation(&self) -> Option<(WorkAnchor, ReadSnapshot, Option<String>)> {
-        let view = self.history.last()?;
-        let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+        if let Some(view) = self.history.last() {
+            let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+                return None;
+            };
+            return Some((
+                WorkAnchor {
+                    source: session.harness_id.clone(),
+                    session: session.session_id.clone(),
+                    worker: session.worker_id.clone(),
+                    // Overview preserves the earliest assignment across the
+                    // selected session/worker; exact turn inspection carries
+                    // an explicit turn only in its own scoped request.
+                    turn: None,
+                },
+                view.page.snapshot_id,
+                view.page.history_identity.clone(),
+            ));
+        }
+        if self.home.active
+            || !self.agents_preview_wide()
+            || self.work.is_some()
+            || self.investigation.is_some()
+            || self.request_detail.is_some()
+        {
             return None;
-        };
+        }
+        let session = self.agents.current()?;
         Some((
             WorkAnchor {
                 source: session.harness_id.clone(),
                 session: session.session_id.clone(),
                 worker: session.worker_id.clone(),
-                // Overview preserves the earliest assignment across the
-                // selected session/worker; exact turn inspection carries an
-                // explicit turn only in its own scoped request.
                 turn: None,
             },
-            view.page.snapshot_id,
-            view.page.history_identity.clone(),
+            session.snapshot_id,
+            session.history_identity.clone(),
         ))
     }
 
@@ -2797,22 +3079,43 @@ impl Workspace {
         }
     }
 
+    /// Escape on a pending reply read closes the excerpt/reader layer without
+    /// popping the underlying history page and fences its late delivery.
+    fn cancel_pending_reply(&mut self) -> bool {
+        let pending = self.pending_reply.is_some()
+            || self
+                .prompt_receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.kind == PromptKind::AgentReply);
+        if !pending {
+            return false;
+        }
+        self.close_agent_reply_display(None);
+        if matches!(self.pending, Some(Change::ReplyReveal)) {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
+        true
+    }
+
     fn drop_conversation_cache(&mut self, reason: Option<&str>) {
         self.close_agent_reply_display(reason);
         self.clear_conversation_ui();
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
+        self.conversation_reload = false;
         self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.conversation_refresh_after = Instant::now();
     }
 
     fn reset_conversation(&mut self) {
+        self.close_agent_reply_display(None);
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
-        self.pending_reply = None;
+        self.conversation_reload = false;
         self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.conversation_refresh_after = Instant::now();
@@ -2849,11 +3152,49 @@ impl Workspace {
     /// While Overview is visible, a lightweight metadata refresh detects
     /// external revocation without a per-frame database read.
     fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        if matches!(self.pending, Some(Change::LatestHistory))
+            || self.prompt.is_some()
+            || self.prompt_nav.is_some()
+        {
+            return false;
+        }
+        if self.conversation_reload {
+            if self.pending.is_some()
+                || Instant::now() < self.conversation_reload_after
+                || self.history.is_empty()
+            {
+                return false;
+            }
+            self.conversation_reload = false;
+            self.conversation_reload_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            if self.open_session_overview() && !self.sync_open_overview_from_catalog() {
+                // The roster has not observed the source advance yet.
+                // Refresh it, then reload the open page on the next pass.
+                self.request(
+                    sender,
+                    WorkspaceRequest::Sessions(None),
+                    Change::RefreshSessions,
+                );
+                return true;
+            }
+            let selection = self.history.last().unwrap().selection.clone();
+            // Ordinary snapshot advances reload the selected page once instead
+            // of painting stale placeholders until a manual refresh.
+            self.request(
+                sender,
+                self.history_request(selection, None),
+                Change::LatestHistory,
+            );
+            return true;
+        }
         let current = self.current_overview_conversation();
         if current.as_ref() != self.conversation_key.as_ref() {
             self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
             self.conversation = None;
             self.conversation_pending = None;
+            self.conversation_reload = false;
+            self.agents_preview_scroll = 0;
             self.assistant_access.close();
             self.close_agent_reply_display(None);
             self.clear_conversation_ui();
@@ -2866,7 +3207,10 @@ impl Workspace {
         let Some((anchor, snapshot_id, history_identity)) = current else {
             return false;
         };
-        if self.conversation_pending.is_some() || Instant::now() < self.conversation_refresh_after {
+        if self.conversation_pending.is_some()
+            || self.pending.is_some()
+            || Instant::now() < self.conversation_refresh_after
+        {
             return false;
         }
         // Periodic permission refresh must not force an idle redraw by itself;
@@ -2917,6 +3261,12 @@ impl Workspace {
         {
             return false;
         }
+        if conversation_page_requires_reload(&page) {
+            self.conversation_pending = None;
+            self.conversation_reload = true;
+            self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            return true;
+        }
         self.conversation_pending = None;
         self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
         let old = self.conversation.take();
@@ -2962,15 +3312,13 @@ impl Workspace {
         if old.is_some() && access_changed {
             self.assistant_access.close();
         }
-        let pending_display = self
-            .history
-            .last()
-            .map(|view| pending_reply_display(view, &page))
-            .unwrap_or(PendingReplyDisplay::NoReplyCaptured);
-        let (rows, reply_available) = compose_conversation_rows(&page, pending_display);
-        let reply_key = reply_available && page.reply_entry.is_some();
+        let reply_key = page_reply_available(&page);
         if let Some(view) = self.history.last_mut() {
-            view.page.ui.set_overview_conversation(rows, reply_key);
+            // Review reads the exact conversation page directly; no legacy
+            // metadata rows are composed for the Overview pane.
+            view.page
+                .ui
+                .set_overview_conversation(Vec::new(), reply_key);
         }
         self.conversation = Some(page);
         old.is_none() || display_changed
@@ -2978,6 +3326,9 @@ impl Workspace {
 
     fn current_reply_entry(&self) -> Option<ReplyEntry> {
         let page = self.conversation.as_ref()?;
+        if page.pending_question.is_some() {
+            return None;
+        }
         let current = self.current_overview_conversation()?;
         if current.0 != page.anchor
             || current.1 != page.snapshot_id
@@ -3010,6 +3361,14 @@ impl Workspace {
         source_id: String,
         grant: bool,
     ) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -3021,9 +3380,10 @@ impl Workspace {
     }
 
     fn open_reply(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, entry: ReplyEntry) {
-        if self.pending.is_some() {
-            return;
-        }
+        // Opening the selected reply supersedes an obsolete content read; a
+        // late delivery for an earlier selection is fenced by the generation.
+        self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
         let (delivery, receiver) = prompt_channel(PromptKind::AgentReply);
         self.prompt_receiver = Some(receiver);
         self.pending_reply = Some(entry.clone());
@@ -3048,6 +3408,8 @@ impl Workspace {
         }
         self.pending_overview_jump = None;
         self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.request(
             sender,
             self.history_request(selection.clone(), None),
@@ -3056,12 +3418,18 @@ impl Workspace {
     }
 
     fn switch_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
-        if self.work.as_ref().is_some_and(Workbench::is_host_view) {
-            if destination == Destination::Host || self.pending.is_some() {
+        if let Some(work) = self.work.as_ref() {
+            if work.is_host_view() {
+                if destination == Destination::Host || self.pending.is_some() {
+                    return;
+                }
+            } else if work.editing() {
                 return;
             }
             self.work = None;
+            self.message = None;
             self.history.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
         if self.pending.is_none()
             && let Some(HistoryView {
@@ -3078,6 +3446,8 @@ impl Workspace {
     fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
         self.close_prompts();
         self.request_detail = None;
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         let view = match destination {
             Destination::Home | Destination::Agents => {
                 let home = destination == Destination::Home;
@@ -3085,7 +3455,6 @@ impl Workspace {
                 self.home.browsing_requests = false;
                 self.home.frame_revision = None;
                 self.history.clear();
-                self.generation = self.generation.wrapping_add(1);
                 self.inbox_state = None;
                 self.decision_home = None;
                 self.decision_health = None;
@@ -3228,9 +3597,6 @@ impl Workspace {
     }
 
     fn home_open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, index: usize) {
-        if self.pending.is_some() {
-            return;
-        }
         let Some(row) = self.home_select(index) else {
             return;
         };
@@ -3241,6 +3607,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|catalog| catalog.request_continuation.clone())
             {
+                self.begin_navigation_change();
                 self.request(
                     sender,
                     WorkspaceRequest::MoreRequests(cursor.clone()),
@@ -3286,6 +3653,7 @@ impl Workspace {
         caller: RequestCaller,
     ) {
         self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
         self.request_detail = Some(RequestDetail {
             request,
             scroll: 0,
@@ -3860,6 +4228,9 @@ impl Workspace {
         mode: SessionView,
     ) {
         let selection = HistorySelection::Session(session, mode);
+        self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.request(
             sender,
             self.history_request(selection.clone(), None),
@@ -3997,9 +4368,6 @@ impl Workspace {
         anchor: WorkAnchor,
         direct: bool,
     ) {
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         self.deferred_prompt_read = None;
         self.prompt_cursor = None;
         self.prompt_retry_cursor = None;
@@ -4012,6 +4380,7 @@ impl Workspace {
         }
         let token = nav.begin_load();
         self.prompt_nav = Some(nav);
+        self.begin_navigation_change();
         self.request(
             sender,
             WorkspaceRequest::Work(WorkCommand::Prompts(anchor)),
@@ -4027,7 +4396,7 @@ impl Workspace {
             self.pending,
             Some(Change::PromptPage(_) | Change::PromptText(_))
         ) {
-            self.cancel_foreground_read();
+            self.supersede_pending_request();
         }
         self.deferred_prompt_read = None;
         self.generation = self.generation.wrapping_add(1);
@@ -4052,9 +4421,6 @@ impl Workspace {
         let Some((session, current)) = self.inspector_session() else {
             return;
         };
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         if next == self.inspector_tab()
             && (self.prompt_nav.is_some() || self.pending.is_some() || next.view() == Some(current))
         {
@@ -4068,29 +4434,38 @@ impl Workspace {
         }
         let session = session.clone();
         self.close_prompts();
-        self.cancel_foreground_read();
         self.message = None;
         match next.view() {
             Some(view) if view != current => {
                 // Reuse sections projected from this pinned page when possible.
                 // MCP and moves off an older page use a fresh read.
-                if let Some(history) = self.history.last_mut()
-                    && history.page.review_before.is_none()
-                    && history.newer.is_empty()
-                    && let Some((_, id)) = history
-                        .page
-                        .inspector_panes
-                        .iter()
-                        .find(|(mode, _)| *mode == view)
-                    && let Some(index) = history
-                        .page
-                        .ui
-                        .panes
-                        .iter()
-                        .position(|pane| pane.id.as_ref() == Some(id))
-                {
+                let cached = self.history.last().and_then(|history| {
+                    if history.page.review_before.is_none() && history.newer.is_empty() {
+                        history
+                            .page
+                            .inspector_panes
+                            .iter()
+                            .find(|(mode, _)| *mode == view)
+                            .and_then(|(_, id)| {
+                                let index = history
+                                    .page
+                                    .ui
+                                    .panes
+                                    .iter()
+                                    .position(|pane| pane.id.as_ref() == Some(id))?;
+                                let restored = history.page.ui.pane_position_saved(id);
+                                Some((index, restored))
+                            })
+                    } else {
+                        None
+                    }
+                });
+                if let Some((index, restored)) = cached {
+                    self.begin_navigation_change();
+                    self.drop_conversation_cache(None);
+                    let history = self.history.last_mut().expect("inspector history exists");
                     history.page.ui.select_pane(index);
-                    if view == SessionView::Activity {
+                    if view == SessionView::Activity && !restored {
                         history.page.ui.select_latest_action();
                     }
                     history.selection = HistorySelection::Session(session, view);
@@ -4098,7 +4473,9 @@ impl Workspace {
                 }
                 self.select_session_mode(sender, session, view);
             }
-            _ => {}
+            _ => {
+                self.cancel_foreground_read();
+            }
         }
     }
 
@@ -4114,9 +4491,6 @@ impl Workspace {
         let Some(session) = self.selected_session().cloned() else {
             return;
         };
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         self.close_prompts();
         self.select_session_mode(sender, session, view);
     }
@@ -4158,7 +4532,7 @@ impl Workspace {
             && session.worker_id == target.worker_id;
         if !same_scope || !target.matches_snapshot(view.page.snapshot_id) {
             self.message = Some(
-                "That evidence no longer matches this recorded page · stayed on Overview".into(),
+                "That evidence no longer matches this recorded page · stayed on Review".into(),
             );
             return;
         }
@@ -4176,11 +4550,13 @@ impl Workspace {
             });
         if !found {
             self.message =
-                Some("Selected evidence is not on this recorded page · stayed on Overview".into());
+                Some("Selected evidence is not on this recorded page · stayed on Review".into());
             return;
         }
         let session = session.clone();
         self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.message = action.local_reason.map(str::to_owned);
         self.pending_overview_jump = Some(target.clone());
         let selection = HistorySelection::Session(session, SessionView::Activity);
@@ -4241,17 +4617,13 @@ impl Workspace {
                 let Some(action) = action else {
                     return false;
                 };
-                if self.pending.is_none() {
-                    self.open_overview_action(sender, action);
-                }
+                self.open_overview_action(sender, action);
             }
             KeyCode::Char('r') if self.inspector_tab() == inspector::Tab::Overview => {
                 let Some(entry) = self.current_reply_entry() else {
                     return false;
                 };
-                if self.pending.is_none() {
-                    self.open_reply(sender, entry);
-                }
+                self.open_reply(sender, entry);
             }
             KeyCode::Char('a') if self.inspector_tab() == inspector::Tab::Overview => {
                 let Some(access) = self.current_overview_access() else {
@@ -4266,6 +4638,27 @@ impl Workspace {
             _ => return false,
         }
         true
+    }
+
+    fn open_primary_session_view(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        view: SessionView,
+        label: &str,
+    ) -> bool {
+        let Some(session) = self.selected_session().cloned() else {
+            self.message = Some("Select an exact session first".into());
+            return false;
+        };
+        if self.inspector_session().is_some_and(|(row, current)| {
+            session_key(row) == session_key(&session) && current == view
+        }) {
+            self.message = Some(format!("Already showing {label} for this session"));
+            return false;
+        }
+        self.message = None;
+        self.select_session_mode(sender, session, view);
+        false
     }
 
     fn toggle_pause(&mut self) {
@@ -4314,7 +4707,8 @@ impl Workspace {
             prompt::PromptInput::ReaderClosed => {
                 self.deferred_prompt_read = None;
                 if matches!(self.pending, Some(Change::PromptText(_))) {
-                    self.cancel_foreground_read();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.supersede_pending_request();
                 }
                 true
             }
@@ -4467,6 +4861,14 @@ impl Workspace {
     }
 
     fn load_prompt_page(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, older: bool) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -4637,14 +5039,14 @@ impl Workspace {
         // draft owns text (work_log_available checks editing state).
         if view.page.ui.work_log_available() {
             if key == KeyCode::Esc && view.page.ui.clear_work_log_filter().is_some() {
-                self.message = Some("Work log · All · loaded actions only".into());
+                self.message = Some("Activity · All · loaded actions only".into());
                 return true;
             }
             match key {
                 KeyCode::Char('f') => {
                     if let Some(filter) = view.page.ui.cycle_work_log_filter() {
                         self.message = Some(format!(
-                            "Work log · {} · loaded actions only",
+                            "Activity · {} · loaded actions only",
                             filter.label()
                         ));
                     }
@@ -4653,7 +5055,7 @@ impl Workspace {
                 KeyCode::Char('#') => {
                     if let Some(shown) = view.page.ui.toggle_work_log_references() {
                         self.message = Some(format!(
-                            "Work log references {}",
+                            "Activity references {}",
                             if shown { "shown" } else { "hidden" }
                         ));
                     }
@@ -4846,15 +5248,6 @@ impl Workspace {
             }
             return false;
         }
-        if self.prompt.is_none()
-            && self
-                .prompt_nav
-                .as_ref()
-                .is_some_and(|nav| nav.search_editing())
-        {
-            self.prompt_nav_key(sender, key);
-            return false;
-        }
         if self.help.is_open() {
             let outcome = self.help.key(key);
             return self.prompt.is_none() && outcome == help::HelpOutcome::Quit;
@@ -4882,6 +5275,21 @@ impl Workspace {
             && (self.home.active || self.privacy.details_open())
             && self.privacy.handle_key(key)
         {
+            return false;
+        }
+        // An inline prompt search draft owns text before home/global shortcuts
+        // but yields to an already-open modal overlay above it.
+        if self.prompt.is_none()
+            && self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.search_editing())
+        {
+            if key.code == KeyCode::F(1) {
+                self.open_help();
+                return false;
+            }
+            self.prompt_nav_key(sender, key);
             return false;
         }
         // Explicit shell navigation must remain available while an inline
@@ -5193,6 +5601,33 @@ impl Workspace {
         if self.metadata_filter_key(sender, code) {
             return false;
         }
+        // Analytics views own their local keys (including s/t/v/n) before the
+        // global action registry can claim them for a session-only action.
+        if self.analytics_key(sender, key, code) {
+            return false;
+        }
+        if !self.suppress_registry
+            && self.prompt.is_none()
+            && self.prompt_nav.is_none()
+            && self.investigation.is_none()
+            && self.work.is_none()
+            && self.request_detail.is_none()
+            && self.view_io.form.is_none()
+            && self.view_io.review_form.is_none()
+            && !focus.text_entry()
+            && !focus.chooser()
+            && !focus.prompt_reader()
+            && !matches!(
+                focus,
+                keymap::Focus::EvidenceInspection
+                    | keymap::Focus::HistoryChooser
+                    | keymap::Focus::ExportForm
+                    | keymap::Focus::WorkbenchEditor
+            )
+            && let Some(result) = self.registered_action_key(sender, key)
+        {
+            return result;
+        }
         if let Some(quit) = self.review_io_key(sender, key) {
             return quit;
         }
@@ -5241,7 +5676,6 @@ impl Workspace {
             return false;
         }
         if matches!(focus, keymap::Focus::Workbench)
-            && self.work.as_ref().is_some_and(Workbench::is_host_view)
             && let Some(destination) = keymap::destination(code)
         {
             self.switch_view(sender, destination);
@@ -5379,6 +5813,9 @@ impl Workspace {
         }
         if self.prompt_nav.is_some() {
             let _ = self.prompt_nav_key(sender, key);
+            return false;
+        }
+        if code == KeyCode::Esc && self.cancel_pending_reply() {
             return false;
         }
         if key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL {
@@ -5646,8 +6083,43 @@ impl Workspace {
             return false;
         }
 
-        if self.analytics_key(sender, key, code) {
-            return false;
+        if code == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
+            let failure_request = self.history.last().and_then(|view| {
+                if view.page.ui.evidence_filter_editing()
+                    || !view
+                        .page
+                        .ui
+                        .selected_evidence()
+                        .is_some_and(EvidenceTable::is_work_log)
+                {
+                    return None;
+                }
+                Some(view.page.ui.selected_work_log_failure().map(|entry| {
+                    (
+                        WorkAnchor {
+                            source: entry.id.source_id.clone(),
+                            session: entry.id.session_id.clone(),
+                            worker: entry.id.worker_id.clone(),
+                            turn: entry.id.turn_id.clone(),
+                        },
+                        view.page.snapshot_id,
+                        view.page.history_identity.clone(),
+                    )
+                }))
+            });
+            if let Some(failure) = failure_request {
+                if let Some((anchor, snapshot_id, history_identity)) = failure {
+                    self.open_work_log_failure_evidence(
+                        sender,
+                        anchor,
+                        snapshot_id,
+                        history_identity,
+                    );
+                } else {
+                    self.message = Some("Selected Activity row is not a failed operation".into());
+                }
+                return false;
+            }
         }
         let view = self.history.last_mut().expect("history exists");
         if keymap::back(key) {
@@ -6031,7 +6503,7 @@ impl Workspace {
                 .and_then(|table| table.work_log.get(view.page.ui.evidence_actual_row()?))
                 .and_then(|entry| entry.detail.as_ref())
             {
-                // Work log reveal: preselect the exact occurrence behind
+                // Activity reveal: preselect the exact occurrence behind
                 // the selected entry (worker included); never fall back
                 // to another operation's detail.
                 let matched = view
@@ -6113,7 +6585,7 @@ impl Workspace {
             }
             KeyCode::Char('y') if view.page.reviewing() => {
                 if let HistorySelection::Session(session, _) = &view.selection
-                    && !session.reviewed
+                    && crate::reviewed::can_mark_reviewed(session)
                 {
                     let session = session.clone();
                     self.request(
@@ -6121,6 +6593,9 @@ impl Workspace {
                         WorkspaceRequest::MarkReviewed(session.clone()),
                         Change::MarkReviewed(session),
                     );
+                    if self.pending.is_some() {
+                        self.message = Some("Marking reviewed…".into());
+                    }
                 }
             }
             KeyCode::Char('n') if view.page.reviewing() => {
@@ -6178,6 +6653,18 @@ impl Workspace {
         sender: &mpsc::Sender<WorkspaceRequest>,
         kind: InvestigationKind,
     ) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+            && !matches!(
+                self.pending,
+                Some(Change::InvestigationMetadata { cancelled: true })
+            )
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -6233,14 +6720,28 @@ impl Workspace {
     }
 
     fn open_recorded_failures(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        if self.pending.is_some()
-            && self.foreground_read.is_none()
-            && !matches!(
-                self.pending,
-                Some(Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true })
-            )
-        {
-            return;
+        if self.pending.is_some() {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(Change::supersedable_by_navigation)
+                && !matches!(
+                    self.pending,
+                    Some(Change::InvestigationMetadata { cancelled: true })
+                )
+            {
+                self.generation = self.generation.wrapping_add(1);
+                self.supersede_pending_request();
+            } else if self.foreground_read.is_none()
+                && !matches!(
+                    self.pending,
+                    Some(
+                        Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true }
+                    )
+                )
+            {
+                return;
+            }
         }
         let Some(row) = self.agents.current() else {
             self.message = Some("Select an Agents row first".into());
@@ -6250,6 +6751,40 @@ impl Workspace {
             WorkAnchor::from(row),
             row.history_identity.clone(),
             row.snapshot_id,
+            self.agents
+                .catalog
+                .as_ref()
+                .and_then(|page| page.local_history_file),
+        );
+        self.cancel_foreground_read();
+        self.roster_refresh = None;
+        self.enriching_roster = None;
+        self.start_investigation(sender, investigation);
+    }
+
+    /// Open recorded failure evidence for the exact failed Activity scope.
+    /// Selection, scroll, filter and detail state of the Activity view stay
+    /// untouched underneath, so Esc/Back returns to the same row.
+    fn open_work_log_failure_evidence(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        anchor: WorkAnchor,
+        snapshot_id: ReadSnapshot,
+        history_identity: Option<String>,
+    ) {
+        if self.pending.is_some()
+            && self.foreground_read.is_none()
+            && !matches!(
+                self.pending,
+                Some(Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true })
+            )
+        {
+            return;
+        }
+        let investigation = Investigation::recorded_failures(
+            anchor,
+            history_identity,
+            snapshot_id,
             self.agents
                 .catalog
                 .as_ref()
@@ -6338,10 +6873,20 @@ impl Workspace {
             keymap::Context::Workbench
         } else if self.investigation.is_some() {
             keymap::Context::Investigation
-        } else if self.view_io.form.is_some() {
+        } else if self.view_io.form.is_some() || self.view_io.review_form.is_some() {
             keymap::Context::Form
-        } else if !self.history.is_empty() {
-            keymap::Context::History
+        } else if self.prompt_nav.is_some() {
+            keymap::Context::Prompts
+        } else if let Some(view) = self.history.last() {
+            match &view.selection {
+                HistorySelection::Session(_, SessionView::Overview) => keymap::Context::Overview,
+                HistorySelection::Session(_, SessionView::Review)
+                | HistorySelection::TurnReview(_) => keymap::Context::Review,
+                HistorySelection::Session(_, SessionView::Activity)
+                | HistorySelection::All(WorkspaceView::Activity) => keymap::Context::Activity,
+                HistorySelection::Session(_, SessionView::Changes) => keymap::Context::Changes,
+                _ => keymap::Context::Evidence,
+            }
         } else {
             keymap::Context::CommandCenter
         }
@@ -6586,19 +7131,12 @@ impl Workspace {
         } else if self.inspect_picker.is_open() {
             "Inspect destinations"
         } else {
-            match context {
-                keymap::Context::CommandCenter => "Command center",
-                keymap::Context::History => "Session history and inspector",
-                keymap::Context::Workbench => "Workbench",
-                keymap::Context::Investigation => "Retained history investigation",
-                keymap::Context::Form => "Export form",
-            }
+            context.title()
         };
         let mut sections = {
             let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
-            model.help_sections()
+            model.available_help_sections()
         };
-        sections.push(decision_commands::decision_routes_section());
         let mut current = Vec::new();
         if self.home.active && self.inbox_state.is_some() {
             current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
@@ -6608,11 +7146,11 @@ impl Workspace {
             current.push("Decision Home: ↑↓ select · Enter open · Esc back · w View changes · m Mark reviewed · u Undo · R refresh · # references · f or 0-4 filter · i privacy details".into());
         }
         if self.backfill.is_some() {
-            current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
+            current.push("Activity shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Activity table. History keeps previously collected evidence indefinitely.".into());
         }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
-            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles Failed/interrupted runs. Esc clears a finished search; a resets all roster filters.".into());
+            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles Failed/interrupted runs. Esc clears a finished search; A resets all roster filters.".into());
             current.push("Last state: an open request takes priority. With incomplete request history, Running or Completed is the last reported lifecycle, not a claim that the agent is working or ready now. A dash (—) means no state to summarize.".into());
             current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
@@ -6656,20 +7194,28 @@ impl Workspace {
         }
         if let Some(view) = self.history.last() {
             if let HistorySelection::Session(session, mode) = &view.selection {
+                let mode_label = match mode {
+                    SessionView::Overview => "Review",
+                    SessionView::Details => "Details",
+                    SessionView::Activity => "Activity",
+                    SessionView::Mcp => "MCP",
+                    SessionView::Tools => "Operations",
+                    SessionView::Review => "Review",
+                    SessionView::Permissions => "Permissions",
+                    SessionView::Metrics => "Metrics",
+                    SessionView::Usage => "Usage",
+                    SessionView::Traces => "Traces",
+                    SessionView::Changes => "Changes",
+                };
                 current.push(format!(
-                    "Session {} · {:?}",
+                    "Session {} · {mode_label}",
                     visible_text(&self.agents.catalog_labels.session_name(session)),
-                    mode
                 ));
                 if inspector::Tab::from_view(*mode).is_some() {
                     current.push(format!(
                         "Session section {} · Tab / Shift+Tab or ←/→ switch · ↑↓ read · Esc back",
                         self.inspector_tab().label()
                     ));
-                    current.push(
-                        "Overview links: s Activity · Ctrl+R Review · t Selected session traces · u Usage · K All-source Metrics · P Prompts"
-                            .into(),
-                    );
                     current.push(
                         "Recorded lifecycle describes stored evidence, not live process state."
                             .into(),
@@ -6696,7 +7242,11 @@ impl Workspace {
             }
             if view.page.reviewing() || matches!(view.selection, HistorySelection::TurnReview(_)) {
                 current.push(
-                    "Review actions: c copy receipt · x export · s save task · o excerpts · d draft · R re-read · Tab controls · y acknowledge · n decisions · e edits"
+                    "Review controls: Tab / Shift+Tab moves visible controls and Enter or Space activates the focused one."
+                        .into(),
+                );
+                current.push(
+                    "Review findings, excerpts, decisions and copy/export actions are listed under KEY ACTIONS with current availability."
                         .into(),
                 );
                 current.push(
@@ -6743,10 +7293,16 @@ impl Workspace {
         }
         if matches!(
             context,
-            keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
+            keymap::Context::CommandCenter
+                | keymap::Context::Overview
+                | keymap::Context::Review
+                | keymap::Context::Activity
+                | keymap::Context::Changes
+                | keymap::Context::Evidence
+                | keymap::Context::Workbench
         ) {
             current.push(
-                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
+                "Primary navigation · 1 Agents · Enter Review · 2 Activity · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
             );
         }
         if self.inspect_picker.is_open() {
@@ -6756,7 +7312,12 @@ impl Workspace {
         }
         let priority = match context {
             keymap::Context::CommandCenter => Some("SESSION"),
-            keymap::Context::History => Some("REVIEW AND PROMPTS"),
+            keymap::Context::Overview | keymap::Context::Review | keymap::Context::Prompts => {
+                Some("REVIEW AND PROMPTS")
+            }
+            keymap::Context::Activity | keymap::Context::Changes | keymap::Context::Evidence => {
+                Some("SEARCH")
+            }
             keymap::Context::Workbench => Some("WORKFLOW AND SAVED WORK"),
             keymap::Context::Investigation => Some("SEARCH"),
             keymap::Context::Form => Some("SYSTEM"),
@@ -6965,10 +7526,22 @@ impl Workspace {
                 id::PALETTE,
                 id::GO_ACTIVITY,
             ],
-            Context::History if self.inspector_session().is_some() => {
-                &[id::TRACES, id::SESSION_METRICS, id::BACK]
-            }
-            Context::History => &[id::BACK, id::INSPECT, id::PALETTE],
+            Context::Overview => &[id::TRACES, id::SESSION_METRICS, id::BACK],
+            Context::Review => &[
+                id::MARK_REVIEWED,
+                id::SESSION_CHANGES,
+                id::SESSION_ACTIVITY,
+                id::REVIEW_CONTROLS,
+                id::BACK,
+            ],
+            Context::Activity => &[id::SEARCH, id::ACTIVITY_REQUESTS, id::BACK, id::PALETTE],
+            Context::Changes | Context::Evidence => &[id::SEARCH, id::INSPECT, id::BACK],
+            Context::Prompts => &[
+                id::PROMPT_READ,
+                id::PROMPT_OLDER,
+                id::PROMPT_NEWER,
+                id::PROMPT_BACK,
+            ],
             Context::Workbench if self.work.as_ref().is_some_and(Workbench::decisions_visible) => {
                 &[id::TASK_DECISION_ADD, id::TASK_DECISION_SUPERSEDE, id::BACK]
             }
@@ -7144,6 +7717,33 @@ impl Workspace {
         self.decision_loaded = true;
     }
 
+    fn pending_reply_pending(&self) -> bool {
+        self.pending_reply.is_some() || matches!(self.pending, Some(Change::ReplyReveal))
+    }
+
+    fn search_available(&mut self) -> bool {
+        if self.prompt_nav.is_some() {
+            return true;
+        }
+        if self.history.is_empty() {
+            return self.agents.catalog.is_some();
+        }
+        let Some(view) = self.history.last_mut() else {
+            return false;
+        };
+        if view.page.ui.help {
+            return false;
+        }
+        view.page.ui.selected_evidence().is_some()
+            || view.page.operation_table.active(&view.page.ui).is_some()
+            || view.page.active_findings().is_some()
+            || matches!(
+                view.active_analytics(),
+                Some(analytics::HistoryAnalytics::Metrics(_))
+            )
+            || view.page.ui.work_log_available()
+    }
+
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
         if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
             return Some("No decision version is selected");
@@ -7192,15 +7792,58 @@ impl Workspace {
             keymap::id::REVIEW | keymap::id::PROMPTS => {
                 (!anchor).then_some("Select an exact session or turn first")
             }
-            keymap::id::REVIEW_NOTES | keymap::id::MARK_REVIEWED => {
-                (!session).then_some("Select an exact session first")
+            keymap::id::REVIEW_NOTES => {
+                (!self.review_controls_focused()).then_some("Open a session or turn Review first")
             }
-            keymap::id::TRACES => (!session
-                && !matches!(
-                    self.history.last().map(|view| &view.selection),
-                    Some(HistorySelection::Turn(_) | HistorySelection::McpTraces { .. })
-                ))
-            .then_some("Select a session or recorded turn first"),
+            keymap::id::MARK_REVIEWED => match self.selected_session() {
+                None => Some("Select an exact session first"),
+                Some(row) if row.reviewed => {
+                    Some("Review already acknowledged for this exact version")
+                }
+                Some(row) if !row.review_status_known => {
+                    Some("Review state is unknown for this selection")
+                }
+                Some(_) => None,
+            },
+            keymap::id::REPLY => {
+                if self.current_reply_entry().is_some() {
+                    None
+                } else if self.pending_reply.is_some() || self.pending_reply_pending() {
+                    Some("Agent reply is loading; wait for the current read")
+                } else if self
+                    .conversation
+                    .as_ref()
+                    .and_then(|page| page.access.as_ref())
+                    .is_some_and(|access| !access.granted)
+                {
+                    Some("Agent reply needs permission · press a to manage reply access")
+                } else if self.conversation_pending.is_some() {
+                    Some("Agent reply is still loading")
+                } else if self.history.is_empty() && !self.agents_preview_wide() {
+                    Some("Open Review with Enter to read agent replies")
+                } else {
+                    Some("No visible agent reply for this selection")
+                }
+            }
+            keymap::id::MANAGE_REPLY_ACCESS => {
+                if self.current_overview_access().is_some() {
+                    None
+                } else if self.history.is_empty() && !self.agents_preview_wide() {
+                    Some("Open Review with Enter to manage reply access")
+                } else {
+                    Some("Reply access metadata is unavailable for this selection")
+                }
+            }
+            keymap::id::TRACES => {
+                let mcp_trace = self.history.last_mut().is_some_and(|view| {
+                    view.page
+                        .operation_table
+                        .active(&view.page.ui)
+                        .and_then(|table| table.selected_row())
+                        .is_some_and(|row| row.mcp_event.is_some())
+                });
+                (!session && !mcp_trace).then_some("Select an exact session first")
+            }
             keymap::id::TURN => (!history
                 || !self
                     .history
@@ -7217,10 +7860,13 @@ impl Workspace {
             .then_some("No retained MCP payload on this page"),
             keymap::id::FILE_EDITS => (!history
                 || !self.history.last().is_some_and(|view| {
-                    view.page
-                        .operation_details
-                        .iter()
-                        .any(|entry| entry.kind == OperationDetailKind::Edit)
+                    view.page.reviewing()
+                        || view.page.ui.in_turn
+                        || view
+                            .page
+                            .operation_details
+                            .iter()
+                            .any(|entry| entry.kind == OperationDetailKind::Edit)
                 }))
             .then_some("No retained file edit in this context"),
             keymap::id::OLDER_PAGE => {
@@ -7269,6 +7915,7 @@ impl Workspace {
             | keymap::id::HOST_NOW => (!catalog_ready).then_some("No session page is loaded"),
             keymap::id::OVERVIEW
             | keymap::id::SESSION_ACTIVITY
+            | keymap::id::SESSION_CHANGES
             | keymap::id::SESSION_PERMISSIONS
             | keymap::id::SESSION_USAGE
             | keymap::id::SESSION_METRICS => (!session).then_some("Select an exact session first"),
@@ -7286,7 +7933,9 @@ impl Workspace {
             | keymap::id::REVIEW_MAP => {
                 (!self.review_controls_focused()).then_some("Open a session or turn Review first")
             }
-            keymap::id::WORKFLOW_INCIDENTS => None,
+            keymap::id::WORKFLOW_INCIDENTS => (self.work.is_some()
+                && !self.work.as_ref().is_some_and(Workbench::workflow_visible))
+            .then_some("Open the Workflow inbox first"),
             keymap::id::WORKFLOW_SEEN
             | keymap::id::WORKFLOW_LOCATE
             | keymap::id::WORKFLOW_RESUME
@@ -7312,7 +7961,9 @@ impl Workspace {
                 (!self.work.as_ref().is_some_and(Workbench::handoffs_visible))
                     .then_some("Open Handoffs first")
             }
-            keymap::id::TASK_SEARCH => None,
+            keymap::id::TASK_SEARCH => (self.work.is_some()
+                && !self.work.as_ref().is_some_and(Workbench::tasks_visible))
+            .then_some("Open Saved tasks first"),
             keymap::id::PROMPT_EARLIER_PAGE => self
                 .prompt_cursor
                 .is_none()
@@ -7340,6 +7991,35 @@ impl Workspace {
             | keymap::id::EVIDENCE_PAGE => {
                 (!history).then_some("Open a retained evidence page first")
             }
+            keymap::id::COMMAND_PAYLOAD => (!history
+                || !self.history.last().is_some_and(|view| {
+                    view.page
+                        .operation_details
+                        .iter()
+                        .any(|entry| entry.kind == OperationDetailKind::Command)
+                }))
+            .then_some("No recorded command detail on this page"),
+            keymap::id::WORK_LOG_KIND | keymap::id::WORK_LOG_WORKER => (!history
+                || !self
+                    .history
+                    .last()
+                    .is_some_and(|view| view.page.ui.work_log_available()))
+            .then_some("Open Activity first"),
+            keymap::id::WORK_LOG_REFERENCES => (!history
+                || !self.history.last_mut().is_some_and(|view| {
+                    view.page.ui.selected_evidence_has_references()
+                        || view.page.ui.work_log_available()
+                        || (matches!(
+                            view.selection,
+                            HistorySelection::Session(_, SessionView::Details)
+                        ) && view.page.session_references.is_some())
+                        || view
+                            .page
+                            .active_findings()
+                            .and_then(|browser| browser.inspected_occurrence())
+                            .is_some()
+                }))
+            .then_some("No references for the selected row"),
             keymap::id::ACTIVITY_REQUESTS => self
                 .history
                 .last()
@@ -7347,8 +8027,15 @@ impl Workspace {
                 .then_some("Select the Activity pane first"),
             keymap::id::SEARCH => {
                 let focus = self.focus();
-                (focus.text_entry() || focus.chooser())
-                    .then_some("A text or chooser control owns this key")
+                if focus.text_entry() || focus.chooser() {
+                    Some("A text or chooser control owns this key")
+                } else if self.search_available() {
+                    None
+                } else if self.history.is_empty() {
+                    Some("No session page is loaded")
+                } else {
+                    Some("No list search on this screen")
+                }
             }
             keymap::id::INSPECT if self.request_detail.is_some() => {
                 Some("Already inspecting a request")
@@ -7391,7 +8078,7 @@ impl Workspace {
         let context = self.context();
         let paused = self.agents.paused;
         let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
-        model.palette_entries_with(
+        let mut entries = model.palette_entries_with(
             |command| {
                 if command.id() == keymap::id::LIVE_PAUSE && paused {
                     "Resume live updates".to_owned()
@@ -7407,7 +8094,33 @@ impl Workspace {
                     "Settings",
                 )
             }),
-        )
+        );
+        if context == keymap::Context::CommandCenter {
+            for id in [keymap::id::TASK_SEARCH, keymap::id::WORKFLOW_INCIDENTS] {
+                if let Some(action) = keymap::find_action(id)
+                    && !entries.iter().any(|entry| entry.key == id)
+                {
+                    entries.push(match self.command_state(id) {
+                        decision_commands::CommandState::Enabled => palette::Entry::command(
+                            id,
+                            action.label,
+                            action.detail,
+                            action.group.label(),
+                        ),
+                        decision_commands::CommandState::Disabled(reason) => {
+                            palette::Entry::unavailable(
+                                id,
+                                action.label,
+                                reason,
+                                action.group.label(),
+                            )
+                        }
+                        decision_commands::CommandState::Hidden => continue,
+                    });
+                }
+            }
+        }
+        entries
     }
 
     fn open_palette(&mut self) {
@@ -7473,11 +8186,13 @@ impl Workspace {
     }
 
     fn choose_session(&mut self, choice: &str) {
+        let before = self.agents.current().map(session_key);
         if choice == "session|all" {
             self.agents.session_scope = None;
             self.agents.subtree_scope = false;
-            let identity = self.agents.current().map(session_key);
+            let identity = before.clone();
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             self.message = Some("Agent scope cleared · other filters kept".into());
             return;
         }
@@ -7495,9 +8210,10 @@ impl Workspace {
         self.agents.session_scope = Some(identity.clone());
         self.agents.subtree_scope = false;
         self.agents.apply_filters(Some(&identity));
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         if self.agents.visible.is_empty() {
             self.message =
-                Some("Chosen agent hidden by another roster filter · a resets all".into());
+                Some("Chosen agent hidden by another roster filter · A resets all".into());
         } else if self.agents.lost_selection {
             self.message =
                 Some("The chosen session left the current page · kept the nearest row".into());
@@ -7513,25 +8229,31 @@ impl Workspace {
     }
 
     fn set_time_scope(&mut self, scope: TimeScope) {
-        let identity = self.agents.current().map(session_key);
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.time_scope = scope;
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         self.message = None;
     }
 
     fn set_filter(&mut self, filter: Filter) {
         if self.agents.filter != filter {
-            let identity = self.agents.current().map(session_key);
+            let before = self.agents.current().map(session_key);
+            let identity = before.clone();
             self.agents.filter = filter;
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             self.message = None;
         }
     }
 
     fn toggle_failed_runs(&mut self) {
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.failed_runs_only = !self.agents.failed_runs_only;
-        let identity = self.agents.current().map(session_key);
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         self.message = None;
     }
 
@@ -7540,9 +8262,11 @@ impl Workspace {
             self.message = Some("Choose an agent session before selecting a subtree scope".into());
             return;
         }
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.subtree_scope = !self.agents.subtree_scope;
-        let identity = self.agents.current().map(session_key);
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         let mut message = if self.agents.subtree_scope {
             "Evidence scope: exact agent + confirmed delegated descendants".to_owned()
         } else {
@@ -7579,6 +8303,28 @@ impl Workspace {
                 sender,
                 event::KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE),
             );
+        } else if self.open_session_overview() {
+            // Refresh the roster/snapshot first; maybe_reload_open_overview
+            // then reloads the open Review page at the new snapshot.
+            if self.sync_open_overview_from_catalog() && self.pending.is_none() {
+                let selection = self
+                    .history
+                    .last()
+                    .expect("history exists")
+                    .selection
+                    .clone();
+                self.request(
+                    sender,
+                    self.history_request(selection, None),
+                    Change::LatestHistory,
+                );
+            } else {
+                self.request(
+                    sender,
+                    WorkspaceRequest::Sessions(None),
+                    Change::RefreshSessions,
+                );
+            }
         } else if !self.history.is_empty() {
             let selection = self
                 .history
@@ -7670,10 +8416,27 @@ impl Workspace {
                 self.open_investigation(sender, InvestigationKind::FailedCommand)
             }
             keymap::id::REVIEW => {
-                return self.send_key(
-                    sender,
-                    event::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-                );
+                let selection = match self.history.last().map(|view| &view.selection) {
+                    Some(HistorySelection::Session(session, _)) => Some(HistorySelection::Session(
+                        session.clone(),
+                        SessionView::Review,
+                    )),
+                    Some(HistorySelection::Turn(turn)) => {
+                        Some(HistorySelection::TurnReview(Box::new(turn.clone())))
+                    }
+                    Some(_) => None,
+                    None => self
+                        .agents
+                        .current()
+                        .cloned()
+                        .map(|session| HistorySelection::Session(session, SessionView::Review)),
+                };
+                if let Some(selection) = selection {
+                    self.message = None;
+                    self.open(sender, selection);
+                } else {
+                    self.message = Some("Select an exact session or turn first".into());
+                }
             }
             keymap::id::REVIEW_REFRESH => return self.send_key(sender, plain_key('R')),
             keymap::id::REVIEW_CONTROLS => {
@@ -7690,9 +8453,19 @@ impl Workspace {
                     self.message = Some("Open a Review to use its control order".into());
                 }
             }
-            keymap::id::REVIEW_SAVE_TASK => return self.send_key(sender, plain_key('s')),
+            keymap::id::REVIEW_SAVE_TASK => {
+                if let Some(quit) = self.review_io_key(sender, plain_key('s')) {
+                    return quit;
+                }
+                self.message = Some("Open a session or turn Review first".into());
+            }
             keymap::id::REVIEW_EXCERPT => return self.send_key(sender, plain_key('o')),
-            keymap::id::REVIEW_DRAFT => return self.send_key(sender, plain_key('d')),
+            keymap::id::REVIEW_DRAFT => {
+                if let Some(quit) = self.review_io_key(sender, plain_key('d')) {
+                    return quit;
+                }
+                self.message = Some("Open a session or turn Review first".into());
+            }
             keymap::id::REVIEW_GIT => return self.send_key(sender, plain_key('g')),
             keymap::id::REVIEW_MAP => return self.send_key(sender, plain_key('m')),
             keymap::id::WORKFLOW_INCIDENTS => {
@@ -7742,6 +8515,10 @@ impl Workspace {
             keymap::id::HANDOFF_COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EVIDENCE_FILTER => return self.send_key(sender, plain_key('/')),
             keymap::id::ACTIVITY_REQUESTS => return self.send_key(sender, plain_key('F')),
+            keymap::id::COMMAND_PAYLOAD => return self.send_key(sender, plain_key('C')),
+            keymap::id::WORK_LOG_KIND => return self.send_key(sender, plain_key('f')),
+            keymap::id::WORK_LOG_REFERENCES => return self.send_key(sender, plain_key('#')),
+            keymap::id::WORK_LOG_WORKER => return self.send_key(sender, plain_key('W')),
             keymap::id::EVIDENCE_HOME_END => {
                 return self.send_key(sender, plain_code(KeyCode::Home));
             }
@@ -7765,21 +8542,57 @@ impl Workspace {
                 return self.send_key(sender, plain_code(KeyCode::PageUp));
             }
             keymap::id::PROMPT_RETRY => return self.send_key(sender, plain_key('R')),
-            keymap::id::PROMPTS => return self.send_key(sender, plain_key('P')),
+            keymap::id::PROMPTS => {
+                if let Some(anchor) = self.current_anchor() {
+                    self.message = None;
+                    self.open_prompts(sender, anchor);
+                } else {
+                    self.message = Some("Select an exact session or turn first".into());
+                }
+            }
             keymap::id::TRACES => return self.send_key(sender, plain_key('t')),
             keymap::id::TURN => return self.send_key(sender, plain_key('T')),
             keymap::id::MCP_PAYLOAD => return self.send_key(sender, plain_key('M')),
             keymap::id::FILE_EDITS => return self.send_key(sender, plain_key('e')),
             keymap::id::REVIEW_NOTES => return self.send_key(sender, plain_key('n')),
-            keymap::id::MARK_REVIEWED => return self.send_key(sender, plain_key('y')),
             keymap::id::OLDER_PAGE => return self.send_key(sender, plain_code(keymap::OLDER)),
             keymap::id::NEWER_PAGE => return self.send_key(sender, plain_code(keymap::NEWER)),
             keymap::id::LATEST_PAGE => return self.send_key(sender, plain_code(keymap::LATEST)),
             keymap::id::COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EXPORT => return self.send_key(sender, plain_key('x')),
             keymap::id::INTERNAL_REVIEWS => return self.send_key(sender, plain_key('v')),
-            keymap::id::WORKFLOW => return self.send_key(sender, plain_key('w')),
-            keymap::id::TASKS => return self.send_key(sender, plain_key('b')),
+            keymap::id::WORKFLOW => {
+                let anchor = self
+                    .history
+                    .last()
+                    .and_then(|view| match &view.selection {
+                        HistorySelection::Session(session, _) => Some(WorkAnchor::from(session)),
+                        _ => None,
+                    })
+                    .or_else(|| self.agents.current().map(WorkAnchor::from));
+                self.message = None;
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::Workflow),
+                    Change::Work(anchor),
+                );
+            }
+            keymap::id::TASKS => {
+                let anchor = self
+                    .history
+                    .last()
+                    .and_then(|view| match &view.selection {
+                        HistorySelection::Session(session, _) => Some(WorkAnchor::from(session)),
+                        _ => None,
+                    })
+                    .or_else(|| self.agents.current().map(WorkAnchor::from));
+                self.message = None;
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::Tasks(None)),
+                    Change::Work(anchor),
+                );
+            }
             keymap::id::ATTENTION => {
                 self.navigate(sender, Destination::Agents);
                 return self.send_key(sender, plain_key('!'));
@@ -7789,16 +8602,67 @@ impl Workspace {
             keymap::id::GROUP => return self.send_key(sender, plain_key('G')),
             keymap::id::TREE => return self.send_key(sender, plain_key('f')),
             keymap::id::RESET => return self.send_key(sender, plain_key('a')),
-            keymap::id::OVERVIEW => return self.send_key(sender, plain_key('g')),
-            keymap::id::SESSION_ACTIVITY => {
-                if let Some(session) = self.selected_session().cloned() {
-                    self.select_session_mode(sender, session, SessionView::Activity);
+            keymap::id::OVERVIEW => {
+                return self.open_primary_session_view(sender, SessionView::Overview, "Review");
+            }
+            keymap::id::REPLY => {
+                if let Some(entry) = self.current_reply_entry() {
+                    if self.pending.is_some() {
+                        self.message = Some("Wait for the current read to finish".into());
+                    } else {
+                        self.message = None;
+                        self.open_reply(sender, entry);
+                    }
+                } else {
+                    self.message = Some("No visible agent reply for this selection".into());
                 }
             }
-            keymap::id::SESSION_CHANGES => return self.send_key(sender, plain_key('c')),
-            keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
-            keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
-            keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
+            keymap::id::MANAGE_REPLY_ACCESS => {
+                if let Some(access) = self.current_overview_access() {
+                    self.message = None;
+                    self.assistant_access.open_review(access);
+                } else {
+                    self.message = Some("Reply access is unavailable for this selection".into());
+                }
+            }
+            keymap::id::MARK_REVIEWED => {
+                if let Some(session) = self.selected_session().cloned() {
+                    if session.reviewed {
+                        self.message =
+                            Some("Review is already acknowledged for this exact version".into());
+                    } else if !crate::reviewed::can_mark_reviewed(&session) {
+                        self.message = Some("Selected work is not awaiting review".into());
+                    } else {
+                        self.message = None;
+                        self.request(
+                            sender,
+                            WorkspaceRequest::MarkReviewed(session.clone()),
+                            Change::MarkReviewed(session),
+                        );
+                    }
+                } else {
+                    self.message = Some("Select an exact session first".into());
+                }
+            }
+            keymap::id::SESSION_ACTIVITY => {
+                return self.open_primary_session_view(sender, SessionView::Activity, "Activity");
+            }
+            keymap::id::SESSION_CHANGES => {
+                return self.open_primary_session_view(sender, SessionView::Changes, "Changes");
+            }
+            keymap::id::SESSION_USAGE => {
+                return self.open_primary_session_view(sender, SessionView::Usage, "Usage");
+            }
+            keymap::id::SESSION_METRICS => {
+                return self.open_primary_session_view(sender, SessionView::Metrics, "Metrics");
+            }
+            keymap::id::SESSION_PERMISSIONS => {
+                return self.open_primary_session_view(
+                    sender,
+                    SessionView::Permissions,
+                    "Permissions",
+                );
+            }
             keymap::id::HOST_NOW => return self.send_key(sender, plain_key('H')),
             keymap::id::INSPECTOR_MODE => return self.send_key(sender, plain_key('m')),
             keymap::id::INSPECTOR_SECTIONS => self.move_inspector_tab(sender, true),
@@ -7812,7 +8676,127 @@ impl Workspace {
     }
 
     fn send_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, key: event::KeyEvent) -> bool {
-        self.key(sender, key)
+        let previous = self.suppress_registry;
+        self.suppress_registry = true;
+        let quit = self.key(sender, key);
+        self.suppress_registry = previous;
+        quit
+    }
+
+    /// Resolve an advertised key through the one keyboard registry before
+    /// legacy view-specific handlers. Structural navigation/layer keys keep
+    /// their existing handlers; unavailable actions explain themselves.
+    fn registered_action_key(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        key: event::KeyEvent,
+    ) -> Option<bool> {
+        let context = self.context();
+        let plain_code = keymap::plain(key).unwrap_or(KeyCode::Null);
+        // The findings browser and the selected MCP call own `s` / `t` for
+        // their exact source and linked-trace routes before shell actions.
+        if self
+            .history
+            .last_mut()
+            .is_some_and(|view| match plain_code {
+                KeyCode::Char('s') => view
+                    .page
+                    .active_findings()
+                    .and_then(|browser| browser.inspected_occurrence())
+                    .is_some(),
+                KeyCode::Char('t') => view
+                    .page
+                    .operation_table
+                    .active(&view.page.ui)
+                    .and_then(|table| table.selected_row())
+                    .is_some_and(|row| row.mcp_event.is_some()),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let Some(action) = keymap::action_for_key(context, key) else {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            let message = match (context, code) {
+                (_, KeyCode::Char('r'))
+                    if matches!(
+                        context,
+                        keymap::Context::CommandCenter
+                            | keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some("Agent reply is opened from the session Review when a reply is available")
+                }
+                (_, KeyCode::Char('a'))
+                    if matches!(
+                        context,
+                        keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some("Reply access is managed from the session Review")
+                }
+                (_, KeyCode::Char('/'))
+                    if matches!(
+                        context,
+                        keymap::Context::Overview
+                            | keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some("No list search on this screen")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                self.message = Some(message.into());
+                return Some(false);
+            }
+            return None;
+        };
+        if action.id == keymap::id::SEARCH {
+            if let Some(reason) = self.action_unavailable(action.id) {
+                self.message = Some(reason.into());
+                return Some(false);
+            }
+            return None;
+        }
+        if matches!(
+            action.id,
+            keymap::id::MOVE
+                | keymap::id::BACK
+                | keymap::id::INSPECT
+                | keymap::id::QUIT
+                | keymap::id::THEMES
+                | keymap::id::HELP
+                | keymap::id::PALETTE
+                | keymap::id::INSPECTOR_SECTIONS
+                | keymap::id::REVIEW_CONTROLS
+                | keymap::id::FAMILY
+        ) {
+            return None;
+        }
+        if matches!(keymap::plain(key), Some(KeyCode::Char(' ')))
+            && self.review_controls_focused()
+            && self
+                .history
+                .last()
+                .is_some_and(|view| view.page.review_control.is_some())
+        {
+            return None;
+        }
+        if let Some(reason) = self.action_unavailable(action.id) {
+            self.message = Some(reason.into());
+            return Some(false);
+        }
+        Some(self.run_action(sender, action.id))
     }
 
     fn agent_key(
@@ -7822,7 +8806,8 @@ impl Workspace {
     ) -> bool {
         let key = keymap::plain(event).unwrap_or(KeyCode::Null);
         if self.agents.editing {
-            let identity = self.agents.current().map(session_key);
+            let before = self.agents.current().map(session_key);
+            let identity = before.clone();
             match key {
                 KeyCode::Enter | KeyCode::Esc => self.agents.editing = false,
                 KeyCode::Char(c)
@@ -7836,6 +8821,7 @@ impl Workspace {
                 _ => return false,
             }
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             return false;
         }
         if key == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
@@ -7846,7 +8832,9 @@ impl Workspace {
         if event.modifiers == KeyModifiers::ALT
             && matches!(event.code, KeyCode::Up | KeyCode::Down | KeyCode::Right)
         {
+            let before = self.agents.current().map(session_key);
             self.agents.inspect_relative(event.code);
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             return false;
         }
         if keymap::review(event) {
@@ -7864,30 +8852,65 @@ impl Workspace {
         }
         match key {
             KeyCode::Char('q') => return true,
+            KeyCode::PageDown | KeyCode::PageUp
+                if self.history.is_empty() && self.agents_preview_wide() && !self.home.active =>
+            {
+                let page = (self.terminal_size.1 / 2).max(1) as usize;
+                self.agents_preview_scroll = if key == KeyCode::PageDown {
+                    self.agents_preview_scroll.saturating_add(page)
+                } else {
+                    self.agents_preview_scroll.saturating_sub(page)
+                };
+            }
             KeyCode::Esc if !self.agents.search.is_empty() => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.search.clear();
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
                 self.message = None;
             }
-            KeyCode::Esc if self.cancel_foreground_read() => {
+            KeyCode::Esc if self.cancel_pending_read() => {
                 self.message = None;
             }
-            KeyCode::Down | KeyCode::Char('j') => self.agents.move_selection(true),
-            KeyCode::Up | KeyCode::Char('k') => self.agents.move_selection(false),
+            KeyCode::Down | KeyCode::Char('j') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.move_selection(true);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.move_selection(false);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('/') => self.agents.editing = true,
-            KeyCode::Char('f' | 'h') => self.agents.toggle_tree(),
+            KeyCode::Char('f' | 'h') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.toggle_tree();
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('d' | 'D') => self.open_collection_diagnostics(),
             KeyCode::Char('G') => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.grouping = self.agents.grouping.next();
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
             }
-            KeyCode::Left => self.agents.expand(false),
-            KeyCode::Right => self.agents.expand(true),
+            KeyCode::Left => {
+                let before = self.agents.current().map(session_key);
+                self.agents.expand(false);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
+            KeyCode::Right => {
+                let before = self.agents.current().map(session_key);
+                self.agents.expand(true);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('!') => self.set_filter(Filter::Attention),
             KeyCode::Char('a') => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.search.clear();
                 self.agents.filter = Filter::All;
                 self.agents.time_scope = TimeScope::History;
@@ -7895,6 +8918,7 @@ impl Workspace {
                 self.agents.session_scope = None;
                 self.agents.subtree_scope = false;
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
                 self.message = None;
             }
             KeyCode::Char('T') => self.set_time_scope(TimeScope::Today),
@@ -7964,6 +8988,22 @@ impl Workspace {
                     _ => WorkspaceView::Overview,
                 };
                 self.open(sender, HistorySelection::All(view));
+            }
+            KeyCode::Char(' ') if self.pending.is_none() => {
+                if let Some(session) = self.agents.current().cloned()
+                    && crate::reviewed::can_mark_reviewed(&session)
+                {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::MarkReviewed(session.clone()),
+                        Change::MarkReviewed(session),
+                    );
+                    if self.pending.is_some() {
+                        self.message = Some("Marking reviewed…".into());
+                    }
+                } else if self.agents.current().is_some() {
+                    self.message = Some("Selected work is not awaiting review".into());
+                }
             }
             KeyCode::Enter if self.agents.show_more_selected => {
                 if let Some(cursor) = self.agents.catalog.as_ref().and_then(|c| c.older.clone()) {
@@ -8395,7 +9435,9 @@ fn run_workspace_internal(
                         &result,
                         Ok(WorkspaceResponse::Work(WorkResult::Conversation(_)))
                     );
-                    if conversation_result || workspace.pending.is_none() {
+                    if conversation_result
+                        || (workspace.pending.is_none() && workspace.superseded_pending.is_empty())
+                    {
                         dirty |= workspace.finish_conversation_result(result);
                     } else {
                         if matches!(workspace.pending, Some(Change::RefreshSessions)) {
@@ -8416,6 +9458,7 @@ fn run_workspace_internal(
                         dirty = true;
                     }
                 }
+                dirty |= workspace.maybe_reload_open_overview(&request);
                 dirty |= workspace.maybe_request_conversation(&request);
                 workspace.start_deferred_prompt_read(&request);
                 if workspace.pending.is_none()
@@ -8683,7 +9726,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
     match selection {
         HistorySelection::ReviewEdits(_) => Some(("Review file edits", "Retained edit evidence")),
         HistorySelection::Session(_, SessionView::Overview) => {
-            Some(("Session inspector", "Session overview"))
+            Some(("Session inspector", "Review"))
         }
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
@@ -8695,7 +9738,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
             Some(("Session inspector", "Permissions"))
         }
         HistorySelection::All(WorkspaceView::Activity)
-        | HistorySelection::Session(_, SessionView::Activity) => Some(("Work log", "Event detail")),
+        | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
         HistorySelection::All(WorkspaceView::Mcp) => Some(("MCP", "Tool call")),
         HistorySelection::All(WorkspaceView::Findings) => Some(("Findings", "Evidence inspector")),
         HistorySelection::All(WorkspaceView::Host) => Some(("Host now", "Collection status")),
@@ -8826,6 +9869,7 @@ fn private_session_query(workspace: &Workspace) -> bool {
 }
 
 fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
+    workspace.terminal_size = (frame.area().width, frame.area().height);
     workspace.pointer.clear_frame();
     if let Some(nav) = &mut workspace.prompt_nav {
         nav.clear_pointer();
@@ -8895,263 +9939,35 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
     );
 }
 
-fn page_reply_available(page: &ConversationPage) -> bool {
-    page.reply.as_ref().is_some_and(|reply| {
-        reply.state == ConversationPartState::Available && reply.excerpt.is_some()
-    }) && page.reply_entry.is_some()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingReplyDisplay {
-    Waiting,
-    NoReplyCaptured,
-}
-
-/// Require active evidence before calling an unanswered request "Waiting".
-/// A completed run (or a merely running control without an active operation
-/// after the request) is reported as "No reply captured", never as waiting.
-fn pending_reply_display(view: &HistoryView, page: &ConversationPage) -> PendingReplyDisplay {
-    let Some(pending) = page.pending_question.as_ref() else {
-        return PendingReplyDisplay::NoReplyCaptured;
+fn conversation_page_requires_reload(page: &ConversationPage) -> bool {
+    let recoverable = |reason: &str| {
+        reason == CONVERSATION_REFRESH_REQUIRED || reason == LEGACY_CONVERSATION_SNAPSHOT_STALE
     };
-    let active_state = match &view.selection {
-        HistorySelection::Session(session, _) => matches!(
-            session.state.as_deref(),
-            Some("running" | "working" | "active" | "in_progress")
-        ),
-        _ => false,
-    };
-    let mut latest_lifecycle: Option<&str> = None;
-    let mut active_tool = false;
-    let mut timeline: Vec<(u64, Option<&str>)> = Vec::new();
-    for (at, state) in &view.lifecycle_events {
-        if *at >= pending.timestamp {
-            timeline.push((*at, Some(state.as_str())));
-        }
+    if page.notice.as_deref().is_some_and(recoverable) {
+        return true;
     }
-    for at in &view.tool_started_at {
-        if *at >= pending.timestamp {
-            timeline.push((*at, None));
-        }
-    }
-    timeline.sort_by_key(|(at, _)| *at);
-    for (_, event) in timeline {
-        match event {
-            Some(state) => {
-                latest_lifecycle = Some(state);
-                if matches!(state, "running" | "working" | "active" | "in_progress") {
-                    active_tool = false;
-                }
-            }
-            None => active_tool = true,
-        }
-    }
-    if let Some(state) = latest_lifecycle {
-        return if matches!(state, "running" | "working" | "active" | "in_progress") {
-            PendingReplyDisplay::Waiting
-        } else {
-            PendingReplyDisplay::NoReplyCaptured
-        };
-    }
-    if active_tool && active_state {
-        PendingReplyDisplay::Waiting
-    } else {
-        PendingReplyDisplay::NoReplyCaptured
-    }
-}
-
-fn clean_conversation_excerpt(text: &str, limit: usize) -> Option<String> {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() {
-        return None;
-    }
-    if joined.chars().count() <= limit {
-        return Some(joined);
-    }
-    let mut bounded: String = joined.chars().take(limit.saturating_sub(1)).collect();
-    bounded.push('…');
-    Some(bounded)
-}
-
-fn clean_conversation_status(reason: &str) -> String {
-    let joined = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() {
-        return "unavailable".into();
-    }
-    if joined.chars().count() <= 140 {
-        joined
-    } else {
-        joined.chars().take(139).collect::<String>() + "…"
-    }
-}
-
-fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> Option<MetricRow> {
-    let value = match &part.state {
-        ConversationPartState::Available => match part
-            .excerpt
-            .as_deref()
-            .and_then(|text| clean_conversation_excerpt(text, limit))
-        {
-            Some(value) => value,
-            None => "Unavailable · no verified excerpt".into(),
-        },
-        ConversationPartState::PermissionRequired(reason) => {
-            format!(
-                "Permission required · {}",
-                clean_conversation_status(reason)
-            )
-        }
-        ConversationPartState::Denied(reason) => {
-            format!("Denied · {}", clean_conversation_status(reason))
-        }
-        ConversationPartState::Unavailable(reason) => {
-            format!("Unavailable · {}", clean_conversation_status(reason))
-        }
-        ConversationPartState::Stale(reason) => {
-            format!("Stale · {}", clean_conversation_status(reason))
-        }
-    };
-    Some(MetricRow {
-        label: label.into(),
-        value,
+    [
+        page.request.as_ref(),
+        page.latest_instruction.as_ref(),
+        page.pending_question.as_ref(),
+        page.reply.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|part| {
+        matches!(
+            &part.state,
+            ConversationPartState::Stale(reason) if recoverable(reason)
+        )
     })
 }
 
-fn same_conversation_part(left: &ConversationPart, right: &ConversationPart) -> bool {
-    left.event_id == right.event_id
-        && left.revision == right.revision
-        && left.turn_id == right.turn_id
-}
-
-fn access_row(access: &ConversationAccess) -> MetricRow {
-    let value = if access.granted {
-        format!(
-            "Shared for {} · a inspect or revoke",
-            visible_text(&access.source_id)
-        )
-    } else if access.can_grant {
-        format!(
-            "Not shared for {} · a inspect and approve",
-            visible_text(&access.source_id)
-        )
-    } else {
-        let limit = if access.grant_hint.trim().is_empty() {
-            access.revoke_hint.as_str()
-        } else {
-            access.grant_hint.as_str()
-        };
-        format!(
-            "Unavailable for {} · {}",
-            visible_text(&access.source_id),
-            visible_text(limit)
-        )
-    };
-    MetricRow {
-        label: "Reply access".into(),
-        value,
-    }
-}
-
-/// Compose the compact Overview's transient conversation rows above observed
-/// work. The agent reply is attributed and the largest section; pending
-/// questions never display a previous reply; permission, denial and limit
-/// states carry no private body and are never silently hidden.
-fn compose_conversation_rows(
-    page: &ConversationPage,
-    pending_display: PendingReplyDisplay,
-) -> (Vec<MetricRow>, bool) {
-    let mut rows = Vec::new();
-    if let Some(request) = &page.request
-        && let Some(row) = conversation_part_row(request, "You asked", 180)
-    {
-        rows.push(row);
-    }
-    if let Some(pending) = &page.pending_question {
-        let shown_as_request = page
-            .request
-            .as_ref()
-            .is_some_and(|request| same_conversation_part(request, pending));
-        let shown_as_instruction = page
-            .latest_instruction
-            .as_ref()
-            .is_some_and(|instruction| same_conversation_part(instruction, pending));
-        if !shown_as_request
-            && !shown_as_instruction
-            && let Some(row) = conversation_part_row(pending, "Latest request", 180)
-        {
-            rows.push(row);
-        }
-    }
-    if let Some(instruction) = &page.latest_instruction
-        && page
-            .request
-            .as_ref()
-            .is_none_or(|request| !same_conversation_part(request, instruction))
-        && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
-    {
-        rows.push(row);
-    }
-    if page.pending_question.is_some() {
-        rows.push(MetricRow {
-            label: "Agent reply".into(),
-            value: match pending_display {
-                PendingReplyDisplay::Waiting => {
-                    "Waiting for a reply · this question is not paired with an earlier answer"
-                        .into()
-                }
-                PendingReplyDisplay::NoReplyCaptured => "No reply captured for this turn".into(),
-            },
-        });
-        if let Some(access) = &page.access {
-            rows.push(access_row(access));
-        }
-        return (rows, false);
-    }
-    let mut reply_available = false;
-    if let Some(reply) = &page.reply {
-        let complete = reply.finality == Some(ReplyFinality::Complete);
-        let label = if reply.kind == ConversationPartKind::Reply {
-            if complete {
-                "Agent reported"
-            } else {
-                "Latest reply"
-            }
-        } else {
-            "Agent reply"
-        };
-        if let Some(row) = conversation_part_row(reply, label, 520) {
-            if reply.state == ConversationPartState::Available && reply.excerpt.is_some() {
-                reply_available = page.reply_entry.is_some();
-            }
-            rows.push(row);
-        }
-    } else {
-        let value = match &page.access {
-            Some(access) if !access.granted && access.can_grant => {
-                "Not shared · see Reply access for approval".into()
-            }
-            Some(access) if !access.granted && !access.can_grant => {
-                "Unavailable · assistant reply capability is not supported for this source".into()
-            }
-            _ => "No reply captured for this turn".into(),
-        };
-        rows.push(MetricRow {
-            label: "Agent reply".into(),
-            value,
-        });
-    }
-    if let Some(access) = &page.access {
-        rows.push(access_row(access));
-    }
-    if let Some(notice) = &page.notice
-        && !notice.trim().is_empty()
-    {
-        rows.push(MetricRow {
-            label: "Conversation".into(),
-            value: clean_conversation_status(notice),
-        });
-    }
-    (rows, reply_available)
+fn page_reply_available(page: &ConversationPage) -> bool {
+    page.pending_question.is_none()
+        && page.reply.as_ref().is_some_and(|reply| {
+            reply.state == ConversationPartState::Available && reply.excerpt.is_some()
+        })
+        && page.reply_entry.is_some()
 }
 
 fn merge_status_line(base: &str, overlay: &str) -> String {
@@ -9871,12 +10687,25 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             && let HistorySelection::Session(_, session_view) = &view.selection
             && inspector::Tab::from_view(*session_view).is_some()
         {
-            view.page.ui.set_viewport(area.width, area.height);
+            if matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Overview)
+            ) && matches!(
+                view.page.ui.selected_title(),
+                Some("Review" | "Session overview")
+            ) {
+                view.page
+                    .ui
+                    .set_viewport_preserving_scroll(area.width, area.height);
+            } else {
+                view.page.ui.set_viewport(area.width, area.height);
+            }
             inspector::draw(
                 frame,
                 area,
                 view,
                 tab,
+                workspace.conversation.as_ref(),
                 inspector::Presentation {
                     labels: &workspace.agents.catalog_labels,
                     pending: workspace.pending.is_some(),
@@ -10024,6 +10853,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             };
             frame.render_widget(Paragraph::new(crate::components::legend(hint, keys)), keys);
         } else {
+            let evidence_footer = view.page.ui.selected_evidence().is_some();
             draw_at(
                 frame,
                 area,
@@ -10037,10 +10867,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
             // The generic pane footer occupies two rows; this shell draws one
-            // status row below. Clear both rows so no stale footer line
-            // remains beside or behind the status line.
+            // status row below. Evidence views keep their state/filter row so
+            // a search draft stays visible while typing. Clear only the rows
+            // this shell is about to replace.
             if area.height >= 2 {
-                let stale = Rect::new(area.x, area.bottom() - 2, area.width, 2);
+                let stale_height = if evidence_footer { 1 } else { 2 };
+                let stale = Rect::new(
+                    area.x,
+                    area.bottom() - stale_height,
+                    area.width,
+                    stale_height,
+                );
                 frame.render_widget(ratatui::widgets::Clear, stale);
             }
         }
@@ -10174,7 +11011,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             {
                 format!("B chart / series · {status}")
             } else {
-                visible_text(&status)
+                let failure = if workspace.message.is_none()
+                    && workspace.pending.is_none()
+                    && view.page.ui.selected_work_log_failure().is_some()
+                {
+                    " · N failure evidence"
+                } else {
+                    ""
+                };
+                format!("{status}{failure}")
             };
             if draw_findings && workspace.message.is_none() && workspace.pending.is_none() {
                 // The findings browser owns its hint row; a second back/page
@@ -10258,12 +11103,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         );
         return;
     }
-    command_center::draw(
+    command_center::draw_with_review(
         frame,
         &mut workspace.agents,
         workspace.pending.is_some() || workspace.roster_refresh.is_some(),
         message.as_deref(),
         &mut workspace.pointer,
+        workspace.conversation.as_ref(),
+        &mut workspace.agents_preview_scroll,
     );
 }
 
@@ -12625,7 +13472,7 @@ mod tests {
         assert!(!workspace.agents.paused);
         assert!(requests.try_recv().is_err());
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('A')));
 
         let (_delivery, receiver) = prompt_channel(PromptKind::User);
         workspace.prompt = Some(PromptScreen::new(
@@ -12743,17 +13590,18 @@ mod tests {
         assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
-        for mode in [
-            SessionView::Activity,
-            SessionView::Usage,
-            SessionView::Overview,
-        ] {
+        for mode in [SessionView::Activity, SessionView::Overview] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
             assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, selected), ..
             }) if row.session_id == "selected" && selected == mode));
             workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         }
+        // Usage stays reachable as a specialist through its direct key.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('u')));
+        assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(row, selected), ..
+        }) if row.session_id == "selected" && selected == SessionView::Usage));
     }
 
     #[test]
@@ -12820,12 +13668,10 @@ mod tests {
         }
         press(&mut workspace, &sender, KeyCode::Tab);
         assert!(matches!(
-            requests.try_recv(),
-            Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Usage),
-                ..
-            })
+            &workspace.history[0].selection,
+            HistorySelection::Session(selected, SessionView::Overview) if selected == &row
         ));
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -12852,12 +13698,14 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            assert!(text.contains("Tasks"), "{text}");
+            assert!(text.contains("AGENTURM"), "{text}");
             assert!(text.contains("tracing and verify"), "{text}");
             if width == 60 {
                 assert!(text.contains('…'), "{text}");
             }
-            assert!(text.contains("Codex"), "{text}");
+            if width >= 120 {
+                assert!(text.contains("Review ─"), "{text}");
+            }
             assert!(text.contains("Pi session"), "{text}");
         }
     }
@@ -12901,7 +13749,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for expected in ["Release checks", "Session 1", "Session 2", "agenturm"] {
+            for expected in ["Release checks", "Session 1", "Session 2"] {
                 assert!(
                     text.contains(expected),
                     "{width}x{height}: {expected}: {text}"
@@ -12913,11 +13761,14 @@ mod tests {
             );
             assert!(!text.contains("Same name"), "{width}x{height}: {text}");
             if width >= 120 {
-                // Worker context moved from a second roster line into the
-                // selected-task pane so the roster stays one line per task.
-                assert!(text.contains("Agent Mira"), "{width}x{height}: {text}");
+                // The persistent split pane is the target Review surface.
+                assert!(text.contains("Review ─"), "{width}x{height}: {text}");
+                assert!(
+                    text.contains("No outcome recorded"),
+                    "{width}x{height}: {text}"
+                );
             }
-            assert!(text.contains("● Working"), "{width}x{height}: {text}");
+            assert!(text.contains("Working"), "{width}x{height}: {text}");
             assert!(!text.contains('○'), "{width}x{height}: {text}");
             assert!(!text.contains("! "), "{width}x{height}: {text}");
             assert!(
@@ -12956,22 +13807,19 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         for expected in [
-            "Tasks",
-            "Last state",
-            "Updated",
+            "AGENTURM",
+            "WORKING",
             "Repair retry handling",
-            "Selected task",
-            "Project",
-            "/work/agenturm",
-            "Permission history",
-            "Prompt history",
-            "Session activity",
-            "Recent activity",
+            "Review ─",
+            "OBSERVED WORK",
+            "Activity",
             "Recorded shell activity",
+            "Next",
+            "Open Activity",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
-        assert_eq!(text.matches("Repair retry handling").count(), 2, "{text}");
+        assert_eq!(text.matches("Repair retry handling").count(), 1, "{text}");
         assert!(!text.contains("private-session-id"), "{text}");
     }
 
@@ -13001,7 +13849,7 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(text.contains("Keep title readable"), "{width}: {text}");
-            assert_eq!(text.contains("Selected task"), split, "{width}: {text}");
+            assert_eq!(text.contains("Review ─"), split, "{width}: {text}");
         }
     }
 
@@ -13089,14 +13937,21 @@ mod tests {
                         .contains("Second task")
                 })
                 .expect("the second task is visible");
-            let row_text = (0..width)
-                .map(|x| buffer[(x, row)].symbol())
-                .collect::<String>();
-            let status = (0..width)
-                .find(|&x| buffer[(x, row)].symbol() == "R")
-                .unwrap_or_else(|| panic!("no Ready status at {width}x{height}: {row_text:?}"));
-            assert_eq!(buffer[(8, row)].bg, buffer[(status, row)].bg);
-            assert_eq!(buffer[(8, row)].bg, buffer[(8, row + 1)].bg);
+            let line: String = (0..width).map(|x| buffer[(x, row)].symbol()).collect();
+            let title_x = line
+                .find("Second task")
+                .map(|index| line[..index].cell_width())
+                .unwrap();
+            let status_x = line
+                .rfind("Completed")
+                .map(|index| line[..index].cell_width())
+                .unwrap_or_else(|| panic!("no Completed status at {width}x{height}: {line:?}"));
+            assert_eq!(buffer[(title_x, row)].bg, buffer[(status_x, row)].bg);
+            assert_eq!(
+                buffer[(title_x, row)].bg,
+                buffer[(title_x, row + 1)].bg,
+                "{width}x{height}: second line shares the row background"
+            );
         }
     }
 
@@ -13150,7 +14005,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bands_precede_group_recency_and_collapsed_delegates_do_not_promote() {
+    fn sections_precede_group_recency_and_delegates_group_under_parent() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -13180,27 +14035,53 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // The folded Working child does not promote its Ready parent.
-        assert_eq!(ids(&agents), ["other", "parent"]);
-        assert!(agents.collapsed.contains(&session_key(&parent)));
-        let identity = session_key(&other);
-        agents.grouping = command_center::Grouping::None;
-        agents.apply_filters(Some(&identity));
-        assert_eq!(ids(&agents), ["other", "parent"]);
-        agents.collapsed.remove(&session_key(&parent));
-        agents.apply_filters(Some(&identity));
+        // Actionable Working work precedes Completed work; delegates start
+        // expanded and remain independently inspectable.
         assert_eq!(ids(&agents), ["child", "other", "parent"]);
+        let identity = session_key(&other);
+        agents.apply_filters(Some(&identity));
         assert_eq!(session_key(agents.current().unwrap()), identity);
 
-        agents.grouping = command_center::Grouping::Source;
-        agents.apply_filters(Some(&identity));
-        assert_eq!(agents.current().unwrap().session_id, "other");
+        // Same-section delegates group under their parent regardless of the
+        // child's newer timestamp; explicit collapse hides only the subtree.
+        let mut same_parent = session("harness.codex", "same-parent", "running", None);
+        same_parent.updated_at_unix_ns = now - 100_000_000_000;
+        let mut same_child = session(
+            "harness.codex",
+            "same-child",
+            "running",
+            Some("same-parent"),
+        );
+        same_child.updated_at_unix_ns = now - 20_000_000_000;
+        let mut third = session("harness.pi", "third", "running", None);
+        third.updated_at_unix_ns = now - 50_000_000_000;
+        agents.update(catalog(vec![same_parent, same_child, third]));
+        assert_eq!(ids(&agents), ["third", "same-parent", "same-child"]);
+        let parent_pos = agents
+            .visible
+            .iter()
+            .position(|item| {
+                agents.catalog.as_ref().unwrap().sessions[item.index].session_id == "same-parent"
+            })
+            .unwrap();
+        agents.selection.select(Some(parent_pos));
+        agents.expand(false);
+        assert_eq!(ids(&agents), ["third", "same-parent"]);
+        assert!(
+            agents
+                .collapsed
+                .contains(&("harness.codex".into(), "same-parent".into()))
+        );
+        agents.expand(true);
+        assert_eq!(ids(&agents), ["third", "same-parent", "same-child"]);
 
+        // A state transition preserves the selected identity while moving it
+        // into the correct target section.
         let mut reprioritized = other;
         reprioritized.updated_at_unix_ns = now;
         reprioritized.state = Some("completed".into());
         agents.update(catalog(vec![child, reprioritized, parent]));
-        assert_eq!(agents.current().unwrap().session_id, "other");
+        assert_eq!(session_key(agents.current().unwrap()), identity);
     }
 
     #[test]
@@ -13509,7 +14390,7 @@ mod tests {
         assert!(!press(&mut workspace, KeyCode::Esc));
         assert_eq!(workspace.agents.visible.len(), 2);
         assert_eq!(workspace.agents.current(), Some(&selected));
-        assert!(!press(&mut workspace, KeyCode::Char('a')));
+        assert!(!press(&mut workspace, KeyCode::Char('A')));
         assert_eq!(workspace.agents.visible.len(), 3);
         assert_eq!(workspace.agents.current(), Some(&selected));
         assert!(!press(&mut workspace, KeyCode::Enter));
@@ -13542,17 +14423,8 @@ mod tests {
                 .iter()
                 .map(|row| (row.index, row.depth))
                 .collect::<Vec<_>>(),
-            [(1, 0), (2, 0)],
-            "delegated child starts collapsed"
-        );
-        agents.expand(true);
-        assert_eq!(
-            agents
-                .visible
-                .iter()
-                .map(|row| (row.index, row.depth))
-                .collect::<Vec<_>>(),
-            [(1, 0), (2, 0), (0, 1)]
+            [(1, 0), (0, 1), (2, 0)],
+            "delegated child starts expanded under its unambiguous parent"
         );
         agents.expand(false);
         assert_eq!(
@@ -13600,7 +14472,10 @@ mod tests {
         let blocked = session("harness.codex", "blocked", "blocked", None);
 
         assert!(Filter::Attention.accepts(&open));
-        assert!(!Filter::Attention.accepts(&waiting));
+        assert!(
+            Filter::Attention.accepts(&waiting),
+            "the shared lifecycle treats recorded waiting as a response wait"
+        );
         assert!(Filter::Attention.accepts(&failed));
         assert!(Filter::Attention.accepts(&interrupted));
         assert!(Filter::Attention.accepts(&blocked));
@@ -13723,12 +14598,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for text in [
-                "Agenturm command center",
-                "Codex session",
-                "Interrupt",
-                "Enter inspect",
-            ] {
+            for text in ["AGENTURM", "Codex session", "Interrupted", "Enter Review"] {
                 assert!(screen.contains(text), "{text} missing at {width} columns");
             }
             assert!(!screen.contains("Session inspector"));
@@ -13826,7 +14696,36 @@ mod tests {
     }
 
     #[test]
-    fn command_center_groups_projects_and_counts_only_evidenced_states() {
+    fn finished_filter_excludes_older_terminal_when_newer_turn_is_active() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut row = session("harness.fixture", "older-terminal", "completed", None);
+        row.turn_id = Some("turn-1".into());
+        row.updated_at_unix_ns = now;
+        row.home_evidence.review = Some(Box::new(HomeReview {
+            turn: RecordedTurn {
+                harness_id: row.harness_id.clone(),
+                session_id: row.session_id.clone(),
+                turn_id: "turn-2".into(),
+                worker_id: None,
+                snapshot_id: row.snapshot_id,
+                observed_at_unix_ns: now + 1,
+                lifecycle: Some(("running".into(), None)),
+            },
+            changed_at_unix_ns: now + 1,
+            summary: Some("Newer turn is active".into()),
+        }));
+        let assessment = crate::lifecycle::assess_session(&row);
+        assert_eq!(assessment.state, crate::lifecycle::LifecycleState::Working);
+        assert!(!Filter::Finished.accepts(&row));
+        assert!(Filter::Active.accepts(&row));
+        assert_eq!(crate::outcome::agent_outcome(&row).status_label, "Working");
+    }
+
+    #[test]
+    fn command_center_sections_and_counts_only_evidenced_states() {
         let mut first = session("harness.codex", "a-session", "running", None);
         first.task_title = Some("Implement checkpoint ordering".into());
         first.project_path = Some("/projects/alpha".into());
@@ -13860,13 +14759,14 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             for expected in [
-                "Agenturm command center",
-                "Group: Project",
-                "All 5",
-                "alpha · 1",
+                "AGENTURM",
+                "1 needs attention · 1 working · 3 completed",
+                "NEEDS ATTENTION",
+                "WORKING",
+                "COMPLETED",
                 "Implement checkpoint ordering",
-                "Working",
-                "recorded states",
+                "Inactive",
+                "Unconfirmed",
             ] {
                 assert!(
                     text.contains(expected),
@@ -13874,19 +14774,13 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["All 5", "Needs attention 1", "Working 1", "Completed 3"] {
                     assert!(text.contains(count), "{text}");
                 }
-                assert!(!text.contains("Attention 0"), "{text}");
-                for group in ["beta · 1", "No recorded project"] {
-                    assert!(text.contains(group), "{text}");
-                }
-                assert!(!text.contains("Unknown"), "{text}");
+                assert!(text.contains("Review ─"), "{text}");
             }
-            assert!(text.contains("Tab filter"), "{text}");
-            assert!(text.contains("Recorded failures"), "{text}");
-            assert!(!text.contains("Session inspector"));
-            assert_eq!(agents.current().unwrap().session_id, "a-session");
+            assert!(!text.contains("Unknown"), "{text}");
+            assert!(!text.contains("Session inspector"), "{text}");
         }
     }
 
@@ -13936,20 +14830,27 @@ mod tests {
         token: &str,
         kind: event::MouseEventKind,
     ) -> bool {
-        let (row, prefix) = screen
-            .lines()
-            .enumerate()
-            .find_map(|(row, line)| line.find(token).map(|column| (row, &line[..column])))
-            .unwrap_or_else(|| panic!("{token:?} missing:\n{screen}"));
-        workspace.mouse(
-            sender,
-            event::MouseEvent {
-                kind,
-                column: prefix.cell_width(),
-                row: row as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-        )
+        let mut occurrences = screen.lines().enumerate().flat_map(|(row, line)| {
+            line.match_indices(token)
+                .map(move |(column, _)| (row as u16, line[..column].cell_width()))
+        });
+        let mut found = false;
+        for (row, column) in occurrences.by_ref() {
+            found = true;
+            if workspace.mouse(
+                sender,
+                event::MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            ) {
+                return true;
+            }
+        }
+        assert!(found, "{token:?} missing:\n{screen}");
+        false
     }
 
     #[test]
@@ -14395,7 +15296,7 @@ mod tests {
     }
 
     #[test]
-    fn cockpit_clicks_follow_rendered_tabs_filters_and_task_rows() {
+    fn cockpit_clicks_follow_rendered_filters_and_task_rows() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (sender, receiver) = mpsc::channel();
         let click = MouseEventKind::Down(MouseButton::Left);
@@ -14410,24 +15311,31 @@ mod tests {
                 .update(catalog(vec![first, target.clone()]));
 
             let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "T Today", click));
-            assert_eq!(workspace.agents.time_scope, TimeScope::Today);
+            assert!(
+                mouse_at(&mut workspace, &sender, &screen, "Completed", click),
+                "filter click missing at {width}x{height}:\n{screen}"
+            );
+            assert_eq!(workspace.agents.filter, Filter::Finished);
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(
+                mouse_at(
+                    &mut workspace,
+                    &sender,
+                    &screen,
+                    "Verify chart totals",
+                    click
+                ),
+                "row click missing at {width}x{height}:\n{screen}"
+            );
+            assert!(receiver.try_recv().is_err(), "a first click only selects");
             let screen = workspace_text(&mut workspace, width, height);
             assert!(mouse_at(
                 &mut workspace,
                 &sender,
                 &screen,
-                "O History",
+                "Verify chart totals",
                 click
             ));
-            assert_eq!(workspace.agents.time_scope, TimeScope::History);
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "Ready 1", click));
-            assert_eq!(workspace.agents.filter, Filter::Finished);
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
-            assert!(receiver.try_recv().is_err(), "a first click only selects");
-            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
             assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, SessionView::Overview), ..
             }) if row == target));
@@ -14459,6 +15367,28 @@ mod tests {
     }
 
     #[test]
+    fn cockpit_search_click_focuses_the_filter_and_owns_typing() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, _receiver) = mpsc::channel();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let mut workspace = Workspace::new();
+        let mut row = session("harness.codex", "search-me", "completed", None);
+        row.task_title = Some("Search target".into());
+        workspace.agents.update(catalog(vec![row]));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(
+            mouse_at(&mut workspace, &sender, &screen, "Search", click),
+            "rendered search control owns its click target:\n{screen}"
+        );
+        assert!(workspace.agents.editing);
+        for ch in "target".chars() {
+            assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+        }
+        assert_eq!(workspace.agents.search, "target");
+        assert_eq!(workspace.agents.visible.len(), 1);
+    }
+
+    #[test]
     fn pending_workspace_navigation_shows_the_destination_loading_state() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (sender, receiver) = mpsc::channel();
@@ -14471,7 +15401,7 @@ mod tests {
             None,
         )]));
         let roster = workspace_text(&mut workspace, 120, 32);
-        assert!(roster.contains("command center"), "{roster}");
+        assert!(roster.contains("AGENTURM"), "{roster}");
         assert!(mouse_at(&mut workspace, &sender, &roster, "Inspect", click));
         let picker = workspace_text(&mut workspace, 120, 32);
         assert!(mouse_at(&mut workspace, &sender, &picker, "Traces", click));
@@ -14485,7 +15415,8 @@ mod tests {
         // The click must visibly select Traces and show its loading panes
         // instead of leaving the roster in place for the whole read.
         let fresh = workspace_text(&mut workspace, 120, 32);
-        assert!(!fresh.contains("command center"), "{fresh}");
+        assert!(!fresh.contains("AGENTURM"), "{fresh}");
+        assert!(!fresh.contains("Needs attention"), "{fresh}");
         assert!(fresh.contains("Agenturm / Traces"), "{fresh}");
         assert!(!fresh.contains("Loading history"), "{fresh}");
         workspace.pending_since = Some(
@@ -14536,7 +15467,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "2 Work log",
+            "2 Activity",
             MouseEventKind::Down(MouseButton::Left)
         ));
         assert!(receiver.try_recv().is_err());
@@ -14851,7 +15782,7 @@ mod tests {
         let selected = workspace.agents.current().cloned();
         assert!(!workspace.key(&sender, plain_code(KeyCode::F(1))));
         assert!(workspace.help.is_open());
-        assert_eq!(workspace.help.title(), "Command center");
+        assert_eq!(workspace.help.title(), "Agents");
         assert!(
             workspace
                 .help
@@ -15184,7 +16115,7 @@ mod tests {
         for expected in [
             "Home",
             "1",
-            "All agents",
+            "Agents",
             "7",
             "Findings",
             "9",
@@ -15539,11 +16470,11 @@ mod tests {
             page,
         ));
         let screen = workspace_text(&mut workspace, 120, 36);
-        for expected in ["Overview", "Prompts", "Changes", "Activity", "Usage"] {
+        for expected in ["Review", "Prompts", "Changes", "Activity"] {
             assert!(screen.contains(expected), "missing {expected}: {screen}");
         }
         let early: String = screen.lines().take(8).collect::<Vec<_>>().join("\n");
-        for specialist in ["Details", "MCP", "Tools", "Permissions"] {
+        for specialist in ["Usage", "Details", "MCP", "Tools", "Permissions"] {
             assert!(
                 !early.contains(specialist),
                 "{specialist} in primary strip:\n{early}"
@@ -15559,6 +16490,7 @@ mod tests {
             "Permissions",
             "Review",
             "Metrics",
+            "Usage",
             "Traces",
         ] {
             assert!(
@@ -15673,14 +16605,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        for expected in [
-            "Overview",
-            "Prompts",
-            "Changes",
-            "Activity",
-            "Usage",
-            "Codex session",
-        ] {
+        for expected in ["Review", "Prompts", "Changes", "Activity", "Codex session"] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
 
@@ -15721,8 +16646,7 @@ mod tests {
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
-            (SessionView::Activity, "Work log"),
-            (SessionView::Usage, "Usage"),
+            (SessionView::Activity, "Activity"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));
@@ -15818,7 +16742,7 @@ mod tests {
             review_page(),
         ));
         let (sender, requests) = mpsc::channel();
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('c')));
+        assert!(!workspace.run_action(&sender, keymap::id::COPY));
         let WorkspaceRequest::Work(WorkCommand::ReviewReceipt(request)) =
             requests.try_recv().unwrap()
         else {
@@ -15884,7 +16808,7 @@ mod tests {
         })));
         assert!(workspace.view_io.review_form.is_none());
 
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('s')));
+        assert!(!workspace.run_action(&sender, keymap::id::REVIEW_SAVE_TASK));
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::Work(WorkCommand::DraftReviewTask { anchor, .. }))
@@ -17646,7 +18570,7 @@ mod decision_route_tests {
     #[test]
     fn decision_review_work_log_opens_exact_worker_and_back_restores_review_state() {
         let (mut workspace, pi, codex, sender, receiver) = route_fixture();
-        // Give Decision Review state that must survive the trip to Work log.
+        // Give Decision Review state that must survive the trip to Activity.
         workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
         let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
             scope: ExceptionScope {
@@ -17726,7 +18650,7 @@ mod decision_route_tests {
             &sender,
             event::KeyEvent::new(event::KeyCode::Char('2'), event::KeyModifiers::NONE),
         ));
-        let request = receiver.try_recv().expect("work log request");
+        let request = receiver.try_recv().expect("activity request");
         assert!(matches!(
             request,
             WorkspaceRequest::History {
@@ -17893,5 +18817,342 @@ mod workspace_overview_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod ux34_activity_tests {
+    use super::*;
+    use crate::work_log::{WorkActor, WorkLogAction, WorkLogEntry, WorkLogEntryId, WorkLogResult};
+    use crate::{EvidenceRow, EvidenceSpec};
+    use agenturm_kernel::ObservationPosition;
+
+    use super::tests::press;
+
+    fn work_entry(
+        sequence: u64,
+        action: WorkLogAction,
+        result: WorkLogResult,
+        label: &str,
+        operation: Option<&str>,
+    ) -> WorkLogEntry {
+        let observed_at_unix_ns = sequence * 1_000_000_000;
+        WorkLogEntry {
+            id: WorkLogEntryId {
+                source_id: "harness.opencode".into(),
+                session_id: "ses-activity".into(),
+                worker_id: Some("worker-a".into()),
+                turn_id: Some("turn-a".into()),
+                operation_id: Some(format!("op-{sequence}")),
+                invocation: ObservationPosition {
+                    observed_at_unix_ns,
+                    harness_id: "harness.opencode".into(),
+                    event_id: format!("event-{sequence}"),
+                    revision: 0,
+                    snapshot_id: ReadSnapshot::from(7),
+                },
+                result: Some(ObservationPosition {
+                    observed_at_unix_ns: observed_at_unix_ns + 500_000_000,
+                    harness_id: "harness.opencode".into(),
+                    event_id: format!("event-result-{sequence}"),
+                    revision: 0,
+                    snapshot_id: ReadSnapshot::from(7),
+                }),
+            },
+            observed_at_unix_ns,
+            actor: WorkActor::Worker {
+                display_name: "worker-a".into(),
+            },
+            action,
+            result,
+            label: label.into(),
+            operation: operation.map(str::to_owned),
+            reported_files: None,
+            group: None,
+            target: Some("test".into()),
+            command: None,
+            directory: None,
+            exit_code: None,
+            duration_ns: None,
+            mcp_server: None,
+            mcp_tool: None,
+            check_category: Some("test".into()),
+            edit_counts: None,
+            result_reason: None,
+            detail: None,
+        }
+    }
+
+    fn activity_table() -> crate::EvidenceTable {
+        let entries = vec![
+            work_entry(
+                1,
+                WorkLogAction::Command,
+                WorkLogResult::Succeeded,
+                "git status",
+                Some("git status"),
+            ),
+            work_entry(
+                2,
+                WorkLogAction::Check,
+                WorkLogResult::Failed,
+                "cargo test · failed",
+                Some("cargo test"),
+            ),
+            work_entry(
+                3,
+                WorkLogAction::FileOperation,
+                WorkLogResult::Succeeded,
+                "read",
+                Some("read"),
+            ),
+        ];
+        let spec = EvidenceSpec {
+            title: "Activity",
+            inspector: "Selected operation",
+            columns: &[("Time", 3), ("Action", 6), ("Result", 2)],
+            empty: "No recorded work on this page.",
+        };
+        let mut table = spec.table(
+            entries
+                .iter()
+                .map(|entry| EvidenceRow {
+                    cells: vec![
+                        crate::work_log::clock_label(entry.observed_at_unix_ns),
+                        entry.action_label(),
+                        entry.result.label().into(),
+                    ],
+                    details: vec![MetricRow {
+                        label: "Operation".into(),
+                        value: entry.operation.clone().unwrap_or_default(),
+                    }],
+                })
+                .collect(),
+        );
+        table.work_log = entries;
+        table
+    }
+
+    fn activity_page() -> HistoryPage {
+        let id = ExtensionId::parse("app.workspace-activity").unwrap();
+        let mut page = tests::empty_history_page();
+        page.snapshot = Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                agenturm_kernel::PaneModel {
+                    title: "Activity".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            history_snapshot_id: ReadSnapshot::from(7),
+            ..Snapshot::default()
+        };
+        page.history_identity = Some("activity-history".into());
+        page.initial_pane = Some(id.clone());
+        page.evidence_tables.insert(id, activity_table());
+        page
+    }
+
+    fn prepared_activity(workspace: &mut Workspace) {
+        let mut view = HistoryView::new(
+            HistorySelection::All(WorkspaceView::Activity),
+            activity_page(),
+        );
+        view.page.ui.set_viewport(120, 32);
+        view.page.ui.scroll = 1;
+        workspace.history.push(view);
+    }
+
+    #[test]
+    fn activity_failed_outcome_n_navigates_to_exact_scope_and_back_restores_selection_and_detail() {
+        let (sender, requests) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        prepared_activity(&mut workspace);
+        let screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(
+            screen.contains("cargo test") && screen.contains("Failed"),
+            "{screen}"
+        );
+        assert!(screen.contains("N failure evidence"), "{screen}");
+
+        // Enter expands the selected failed operation detail. The detail has
+        // exact identity and preserves its row; N is the second action to the
+        // exact recorded failure scope.
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(
+            workspace
+                .history
+                .last()
+                .unwrap()
+                .page
+                .ui
+                .evidence_inspection
+                .is_some()
+        );
+        let detail = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(detail.contains("N failure evidence"), "{detail}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('N')));
+        let request = requests.try_recv().expect("failure evidence request");
+        let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = request else {
+            panic!("expected scoped failure investigation");
+        };
+        assert_eq!(read.kind, InvestigationKind::Failures);
+        assert_eq!(
+            read.owner,
+            Some(WorkAnchor {
+                source: "harness.opencode".into(),
+                session: "ses-activity".into(),
+                worker: Some("worker-a".into()),
+                turn: Some("turn-a".into()),
+            })
+        );
+        assert_eq!(read.snapshot_id, Some(ReadSnapshot::from(7)));
+        assert_eq!(read.history_identity.as_deref(), Some("activity-history"));
+        assert!(read.selected_history.is_some());
+
+        workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Investigation(
+            Box::new(InvestigationPage {
+                rows: vec![InvestigationMatch {
+                    position: ObservationPosition {
+                        observed_at_unix_ns: 2_500_000_000,
+                        harness_id: "harness.opencode".into(),
+                        event_id: "event-result-2".into(),
+                        revision: 0,
+                        snapshot_id: ReadSnapshot::from(7),
+                    },
+                    session: Some("ses-activity".into()),
+                    turn: Some("turn-a".into()),
+                    worker: Some("worker-a".into()),
+                    operation: Some("op-2".into()),
+                    label: "Check failed",
+                    action: Some("cargo test".into()),
+                    source_reference: None,
+                }],
+                history_identity: Some("activity-history".into()),
+                snapshot_id: ReadSnapshot::from(7),
+                inspected: 0,
+                verified: None,
+                unavailable: 0,
+                next_cursor: None,
+                failure_mode: None,
+                failure_incidents: Vec::new(),
+            }),
+        ))));
+        assert!(workspace.investigation.is_some());
+        let failure_screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(failure_screen.contains("cargo test"), "{failure_screen}");
+        assert!(workspace.history.len() == 1);
+
+        // Esc returns to the same expanded Activity row and scroll.
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert!(workspace.investigation.is_none());
+        let view = workspace.history.last().unwrap();
+        assert_eq!(view.page.ui.scroll, 1);
+        assert!(view.page.ui.evidence_inspection.is_some());
+        assert_eq!(view.page.ui.selected_title(), Some("Activity"));
+        // Esc again collapses detail without moving selection or scroll.
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        let view = workspace.history.last().unwrap();
+        assert!(view.page.ui.evidence_inspection.is_none());
+        assert_eq!(view.page.ui.scroll, 1);
+        let selected = view
+            .page
+            .ui
+            .selected_evidence()
+            .unwrap()
+            .work_log
+            .get(view.page.ui.evidence_actual_row().unwrap())
+            .unwrap();
+        assert_eq!(selected.result, WorkLogResult::Failed);
+        assert_eq!(selected.operation.as_deref(), Some("cargo test"));
+    }
+
+    #[test]
+    fn switching_inspector_tabs_restores_activity_selection_and_scroll() {
+        let session = tests::session("harness.opencode", "ses-scroll", "completed", None);
+        let activity_id = ExtensionId::parse("app.session-activity").unwrap();
+        let overview_id = ExtensionId::parse("app.session-overview").unwrap();
+        let mut page = tests::empty_history_page();
+        page.snapshot = Snapshot {
+            panes: BTreeMap::from([
+                (
+                    activity_id.clone(),
+                    agenturm_kernel::PaneModel {
+                        title: "Activity".into(),
+                        rows: Vec::new(),
+                    },
+                ),
+                (
+                    overview_id.clone(),
+                    agenturm_kernel::PaneModel {
+                        title: "Session overview".into(),
+                        rows: Vec::new(),
+                    },
+                ),
+            ]),
+            ..Snapshot::default()
+        };
+        page.features.inspector_panes = Box::new([
+            (SessionView::Activity, activity_id.clone()),
+            (SessionView::Overview, overview_id),
+        ]);
+        page.initial_pane = Some(activity_id.clone());
+        page.evidence_tables.insert(activity_id, activity_table());
+        let mut workspace = Workspace::new();
+        let mut view = HistoryView::new(
+            HistorySelection::Session(session, SessionView::Activity),
+            page,
+        );
+        view.page.ui.set_viewport(120, 32);
+        view.page.ui.scroll = 1;
+        workspace.history.push(view);
+        let (sender, requests) = mpsc::channel();
+
+        // Tab moves to Review; BackTab returns to Activity at the same row.
+        assert!(!press(&mut workspace, &sender, KeyCode::Tab));
+        let review = workspace.history.last().unwrap();
+        assert!(matches!(
+            review.selection,
+            HistorySelection::Session(_, SessionView::Overview)
+        ));
+        assert_eq!(review.page.ui.selected_title(), Some("Session overview"));
+        assert!(!press(&mut workspace, &sender, KeyCode::BackTab));
+        let activity = workspace.history.last().unwrap();
+        assert!(matches!(
+            activity.selection,
+            HistorySelection::Session(_, SessionView::Activity)
+        ));
+        assert_eq!(activity.page.ui.selected_title(), Some("Activity"));
+        assert_eq!(activity.page.ui.scroll, 1);
+        let selected = activity
+            .page
+            .ui
+            .selected_evidence()
+            .unwrap()
+            .work_log
+            .get(activity.page.ui.evidence_actual_row().unwrap())
+            .unwrap();
+        assert_eq!(selected.operation.as_deref(), Some("cargo test"));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn activity_header_and_footer_use_plain_activity_vocabulary() {
+        let mut workspace = Workspace::new();
+        prepared_activity(&mut workspace);
+        let screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(screen.contains(" Activity "), "{screen}");
+        assert!(screen.contains(" Activity ─"), "{screen}");
+        assert!(screen.contains("Activity · loaded actions"), "{screen}");
+        assert!(screen.contains("N failure evidence"), "{screen}");
+        for stale in [
+            "Work log",
+            "Session overview",
+            "C command",
+            "W worker",
+            "# references hidden",
+        ] {
+            assert!(!screen.contains(stale), "stale {stale:?}: {screen}");
+        }
     }
 }

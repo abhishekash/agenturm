@@ -106,11 +106,21 @@ fn overview_prefix_puts_attributed_report_above_compact_work_and_never_marks_it_
         ),
     );
     let text = workspace_text(&mut workspace, 80, 24);
-    assert!(text.contains("You asked"), "{text}");
+    // Review uses the shared uppercase hierarchy: REQUEST then AGENT REPORTED.
+    assert!(text.contains("REQUEST"), "{text}");
     assert!(text.contains("Review the checkout retry path"), "{text}");
-    assert!(text.contains("Agent reported"), "{text}");
+    assert!(text.contains("AGENT REPORTED"), "{text}");
     assert!(text.contains("Reviewed the checkout retry path"), "{text}");
+    assert!(
+        text.find("REQUEST").unwrap() < text.find("AGENT REPORTED").unwrap(),
+        "{text}"
+    );
+    assert!(
+        text.contains("Next") && text.contains("Read agent reply"),
+        "{text}"
+    );
     assert!(!text.contains("Observed: Agent reported"), "{text}");
+    assert!(!text.contains("harness.opencode.review"), "{text}");
     assert!(workspace.current_reply_entry().is_some());
 }
 
@@ -134,8 +144,14 @@ fn latest_reply_is_marked_when_completion_is_unknown() {
     item.reply_entry.as_mut().unwrap().finality = ReplyFinality::Latest;
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
+    // The section keeps the neutral Agent reported heading and marks an
+    // unknown completion boundary as Latest reply rather than Final.
+    assert!(text.contains("AGENT REPORTED"), "{text}");
     assert!(text.contains("Latest reply"), "{text}");
-    assert!(!text.contains("Agent reported"), "{text}");
+    assert!(
+        !text.contains("Final answer") && !text.contains("Final reply"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -144,7 +160,11 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
     workspace.maybe_request_conversation(&mpsc::channel().0);
     let current = workspace.conversation_generation;
     let mut item = page("harness.opencode.review", "ses-review", current, None);
-    item.request = None;
+    item.latest_instruction = Some(part(
+        ConversationPartKind::LatestInstruction,
+        "question-3",
+        "Third: is the settlement ledger updated?",
+    ));
     item.pending_question = Some(part(
         ConversationPartKind::PendingQuestion,
         "question-3",
@@ -155,6 +175,20 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
         "reply-old",
         "OLD_REPLY_MUST_NOT_APPEAR",
     ));
+    item.reply_entry = item.reply.as_ref().map(|_| ReplyEntry {
+        anchor: WorkAnchor {
+            source: "harness.opencode.review".into(),
+            session: "ses-review".into(),
+            worker: None,
+            turn: None,
+        },
+        event_id: "reply-old".into(),
+        revision: 0,
+        timestamp: 1_800_000_000_000_000_000,
+        snapshot_id: Some(9.into()),
+        history_identity: None,
+        finality: ReplyFinality::Complete,
+    });
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(
@@ -164,7 +198,7 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
     assert!(text.contains("No reply captured"), "{text}");
     assert!(!text.contains("Waiting for a reply"), "{text}");
     assert!(!text.contains("OLD_REPLY_MUST_NOT_APPEAR"), "{text}");
-    assert!(!text.contains("Agent reported"), "{text}");
+    assert!(!text.contains("r read agent reply"), "{text}");
     assert!(workspace.current_reply_entry().is_none());
 }
 
@@ -187,7 +221,10 @@ fn denied_reply_keeps_no_preview_and_no_reply_shortcut() {
     item.reply_entry = None;
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
-    assert!(text.contains("Permission required"), "{text}");
+    // The concise first-use state replaces the old metadata/CLI row.
+    assert!(text.contains("Agent reply hidden"), "{text}");
+    assert!(!text.contains("Permission required"), "{text}");
+    assert!(!text.contains("Reply access"), "{text}");
     assert!(!text.contains("PRIVATE_REPLY_CANARY"), "{text}");
     assert!(!text.contains("r read agent reply"), "{text}");
     let (sender, requests) = mpsc::channel();
@@ -445,8 +482,21 @@ fn reply_reader_denial_revocation_and_rapid_worker_switches_never_paint_old_bodi
 }
 
 #[test]
-fn relevant_failure_leads_before_assignment_report_and_observed_work() {
+fn failure_is_separated_after_assignment_report_and_observed_work() {
     let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    // Use the shared observed-outcome contract rather than old pane rows.
+    if let Some(HistoryView {
+        selection: HistorySelection::Session(session, _),
+        ..
+    }) = workspace.history.last_mut()
+    {
+        session.home_evidence.observed = Some(Box::new(crate::outcome::ObservedOutcome {
+            changes: vec!["Updated src/checkout.rs".into()],
+            checks: vec!["cargo test failed".into()],
+            git: Vec::new(),
+            failures: vec!["cargo test failed".into()],
+        }));
+    }
     workspace.maybe_request_conversation(&mpsc::channel().0);
     let current = workspace.conversation_generation;
     authorize(
@@ -462,37 +512,118 @@ fn relevant_failure_leads_before_assignment_report_and_observed_work() {
             )),
         ),
     );
-    // Emulate C's observed-work projection with a failure lead first.
-    {
-        let pane = workspace
-            .history
-            .last_mut()
-            .unwrap()
-            .page
-            .ui
-            .panes
-            .iter_mut()
-            .find(|pane| pane.title == "Session overview")
-            .unwrap();
-        pane.rows = vec![
-            MetricRow {
-                label: "Failed operation".into(),
-                value: "cargo test failed".into(),
-            },
-            MetricRow {
-                label: "Checks".into(),
-                value: "cargo test failed".into(),
-            },
-        ];
-        workspace.history.last_mut().unwrap().page.ui.wrapped_pane = None;
-        workspace.history.last_mut().unwrap().page.ui.scroll = 0;
-    }
-    let text = workspace_text(&mut workspace, 80, 24);
-    let failure = text.find("Failed operation").unwrap();
-    let request = text.find("You asked").unwrap();
-    let report = text.find("Agent reported").unwrap();
-    assert!(failure < request && request < report, "{text}");
+    let text = workspace_text(&mut workspace, 120, 36);
+    let request = text.find("REQUEST").unwrap();
+    let report = text.find("AGENT REPORTED").unwrap();
+    let observed = text.find("OBSERVED WORK").unwrap();
+    let attention = text.find("NEEDS ATTENTION").unwrap();
+    assert!(
+        request < report && report < observed && observed < attention,
+        "{text}"
+    );
     assert!(text.contains("All checkout checks pass."), "{text}");
-    let observed = text.find("Checks  cargo test failed").unwrap();
-    assert!(report < observed, "{text}");
+    assert!(text.contains("Updated src/checkout.rs"), "{text}");
+    assert_eq!(text.matches("cargo test failed").count(), 1, "{text}");
+    assert!(!text.contains("Failed operation"), "{text}");
+}
+
+#[test]
+fn recoverable_stale_page_reloads_selected_history_then_requests_fresh_conversation() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    let (sender, requests) = mpsc::channel();
+    assert!(workspace.maybe_request_conversation(&sender));
+    let first_generation = workspace.conversation_generation;
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { .. }))
+    ));
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            first_generation,
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                "Previously verified reply stays until the page reloads.",
+            )),
+        ),
+    );
+    workspace.conversation_refresh_after = Instant::now();
+    assert!(!workspace.maybe_request_conversation(&sender));
+    let refresh_generation = workspace.conversation_generation;
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { .. }))
+    ));
+
+    let mut stale = page(
+        "harness.opencode.review",
+        "ses-review",
+        refresh_generation,
+        None,
+    );
+    stale.request = Some(ConversationPart {
+        kind: ConversationPartKind::Request,
+        event_id: "request-1".into(),
+        revision: 0,
+        turn_id: "turn-1".into(),
+        timestamp: 1_800_000_000_000_000_000,
+        finality: None,
+        excerpt: None,
+        state: ConversationPartState::Stale(CONVERSATION_REFRESH_REQUIRED.into()),
+    });
+    stale.notice = Some(CONVERSATION_REFRESH_REQUIRED.into());
+    assert!(workspace.accept_conversation_page(stale));
+    assert!(workspace.conversation_reload);
+    assert!(workspace.conversation_pending.is_none());
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(!text.contains("Stale ·"), "{text}");
+    assert!(
+        text.contains("Previously verified reply stays until the page reloads."),
+        "{text}"
+    );
+
+    assert!(workspace.maybe_request_conversation(&sender));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Sessions(None))
+    ));
+    assert!(matches!(workspace.pending, Some(Change::RefreshSessions)));
+
+    let mut refreshed_row = session("harness.opencode.review", "ses-review", "completed", None);
+    refreshed_row.snapshot_id = 10.into();
+    workspace.finish(Ok(WorkspaceResponse::Sessions(super::tests::catalog(
+        vec![refreshed_row],
+    ))));
+    assert!(workspace.maybe_reload_open_overview(&sender));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(row, SessionView::Overview),
+            before: None,
+            ..
+        }) if row.session_id == "ses-review" && row.snapshot_id == 10.into()
+    ));
+    assert!(matches!(workspace.pending, Some(Change::LatestHistory)));
+
+    let mut refreshed = session_history_page(&["Session overview"]);
+    refreshed.snapshot.history_snapshot_id = 10.into();
+    workspace.finish(Ok(WorkspaceResponse::History(refreshed)));
+    assert_eq!(
+        workspace.history.last().unwrap().page.snapshot_id,
+        10.into()
+    );
+    assert!(workspace.maybe_request_conversation(&sender));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { snapshot_id, .. }))
+            if snapshot_id == 10.into()
+    ));
+    assert!(matches!(
+        &workspace.history.last().unwrap().selection,
+        HistorySelection::Session(row, SessionView::Overview)
+            if row.session_id == "ses-review"
+    ));
 }

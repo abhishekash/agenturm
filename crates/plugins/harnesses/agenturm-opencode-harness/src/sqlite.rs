@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
@@ -825,84 +826,529 @@ fn patch_part_facts(
 fn category(name: &str) -> &'static str {
     if name.starts_with("mcp__") {
         "mcp"
-    } else if matches!(
-        name.to_ascii_lowercase().as_str(),
-        "shell" | "bash" | "exec" | "run"
-    ) {
+    } else if is_shell_tool(name) {
         "shell"
-    } else if matches!(
-        name.to_ascii_lowercase().as_str(),
-        "read" | "write" | "edit" | "patch"
-    ) {
+    } else if file_operation(name).is_some() {
         "file"
     } else {
         "other"
     }
 }
 
+fn is_shell_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "shell"
+            | "bash"
+            | "exec"
+            | "run"
+            | "sh"
+            | "zsh"
+            | "command"
+            | "terminal"
+            | "execute"
+            | "git"
+    )
+}
+
+/// Bounded safe operation labels for the closed OpenCode file-tool names.
+/// Native paths, inputs and outputs never enter this mapping.
 fn file_operation(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
-        "read" => Some("read"),
-        "write" => Some("write"),
-        "edit" => Some("edit"),
-        "patch" => Some("patch"),
+        "read" | "read_file" | "readfile" | "view" | "view_file" => Some("read"),
+        "write" | "write_file" | "writefile" | "create_file" => Some("write"),
+        "edit" | "edit_file" | "editfile" | "multiedit" | "multi_edit" | "str_replace"
+        | "replace" => Some("edit"),
+        "patch" | "apply_patch" | "applypatch" => Some("patch"),
+        "grep" | "rg" | "search" | "grep_search" => Some("grep"),
+        "glob" | "list" | "list_files" | "find_files" => Some("list"),
         _ => None,
     }
 }
 
-fn check_invocation(command: &str) -> Option<(&'static str, &'static str)> {
-    // Recognize a bounded direct invocation. Shell quoting, expansion,
-    // redirection, pipelines and chained commands can change what ran.
-    if command.len() > 160
-        || !command
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b" \t._/:-=,@+".contains(&byte))
-    {
+/// Closed allowlist of non-shell/non-file OpenCode tool names that still carry
+/// a meaningful bounded operation label. Unknown tool names remain generic.
+fn other_operation(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "webfetch" => Some("webfetch"),
+        "websearch" => Some("websearch"),
+        "codesearch" => Some("codesearch"),
+        "task" => Some("task"),
+        "todowrite" => Some("todowrite"),
+        "todoread" => Some("todoread"),
+        "question" => Some("question"),
+        "skill" => Some("skill"),
+        "lsp" => Some("lsp"),
+        _ => None,
+    }
+}
+
+const MAX_SHELL_COMMAND_BYTES: usize = 4096;
+const MAX_SHELL_WORDS: usize = 128;
+
+/// Direct commands whose program name alone is safe to retain as an operation
+/// label. Arguments, paths, redirects and free-form command text never cross.
+const SAFE_SHELL_PROGRAMS: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "ls",
+    "pwd",
+    "find",
+    "grep",
+    "rg",
+    "cat",
+    "head",
+    "tail",
+    "sed",
+    "awk",
+    "wc",
+    "sort",
+    "uniq",
+    "diff",
+    "tree",
+    "file",
+    "stat",
+    "which",
+    "env",
+    "make",
+    "cmake",
+    "ninja",
+    "just",
+    "node",
+    "deno",
+    "bun",
+    "python",
+    "python3",
+    "pip",
+    "pip3",
+    "uv",
+    "npm",
+    "pnpm",
+    "yarn",
+    "cargo",
+    "rustc",
+    "rustup",
+    "rustfmt",
+    "golangci-lint",
+    "eslint",
+    "tsc",
+    "prettier",
+    "biome",
+    "mypy",
+    "pyright",
+    "flake8",
+    "pylint",
+    "jest",
+    "vitest",
+    "gh",
+    "docker",
+    "kubectl",
+    "helm",
+    "terraform",
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "rsync",
+    "tar",
+    "zip",
+    "unzip",
+    "mkdir",
+    "cp",
+    "mv",
+    "rm",
+    "touch",
+    "chmod",
+    "ln",
+    "echo",
+    "printf",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ShellInvocation {
+    operation: &'static str,
+    check: Option<&'static str>,
+}
+
+impl ShellInvocation {
+    const fn new(operation: &'static str, check: Option<&'static str>) -> Self {
+        Self { operation, check }
+    }
+}
+
+fn executable_name(value: &str) -> Option<&str> {
+    let name = value.rsplit('/').next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn flag_name(argument: &str) -> &str {
+    argument.split_once('=').map_or(argument, |(name, _)| name)
+}
+
+fn informational_flag(words: &[String]) -> bool {
+    words.iter().skip(1).any(|word| {
+        matches!(
+            flag_name(word),
+            "-h" | "--help" | "--version" | "-V" | "--dry-run"
+        )
+    })
+}
+
+fn check_informational_flag(words: &[String]) -> bool {
+    words.iter().skip(1).any(|word| {
+        matches!(
+            flag_name(word),
+            "--list" | "--no-run" | "--collect-only" | "--co" | "--if-present"
+        )
+    })
+}
+
+fn check_like_program(program: &str) -> bool {
+    matches!(
+        program,
+        "pytest" | "cargo" | "go" | "ruff" | "python" | "python3" | "npm" | "pnpm" | "yarn" | "bun"
+    )
+}
+
+/// Splits a bounded direct command into shell words without executing or
+/// retaining anything. Quotes group literal arguments, while expansions,
+/// substitutions, redirections, pipelines and command chains are rejected so
+/// an operation label cannot describe something other than the direct call.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    if command.is_empty() || command.len() > MAX_SHELL_COMMAND_BYTES {
         return None;
     }
-    let mut words = command.split_ascii_whitespace();
-    let first = words.next()?;
-    let second = words.next();
-    let (category, operation) = match (first, second) {
-        ("pytest", _) => ("test", "pytest"),
-        ("cargo", Some("test")) => ("test", "cargo test"),
-        ("cargo", Some("build")) => ("build", "cargo build"),
-        ("cargo", Some("clippy")) => ("lint", "cargo clippy"),
-        ("go", Some("test")) => ("test", "go test"),
-        ("go", Some("build")) => ("build", "go build"),
-        ("ruff", Some("check")) => ("lint", "ruff check"),
-        ("python" | "python3", Some("-m")) => {
-            let label = match (first, words.next()) {
-                ("python", Some("pytest")) => "python -m pytest",
-                ("python", Some("unittest")) => "python -m unittest",
-                ("python3", Some("pytest")) => "python3 -m pytest",
-                ("python3", Some("unittest")) => "python3 -m unittest",
-                _ => return None,
-            };
-            ("test", label)
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if ch.is_control() && ch != '\t' {
+            return None;
         }
+        match quote {
+            None => match ch {
+                ' ' | '\t' => {
+                    if in_word {
+                        if words.len() >= MAX_SHELL_WORDS {
+                            return None;
+                        }
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' => {
+                    return None;
+                }
+                _ => {
+                    word.push(ch);
+                    in_word = true;
+                }
+            },
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else if matches!(ch, '$' | '`') {
+                    return None;
+                } else {
+                    word.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if matches!(ch, '$' | '`' | '\\') {
+                    return None;
+                } else {
+                    word.push(ch);
+                }
+            }
+            _ => unreachable!("quote state is closed"),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        if words.len() >= MAX_SHELL_WORDS {
+            return None;
+        }
+        words.push(word);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+fn git_operation(subcommand: &str) -> Option<&'static str> {
+    match subcommand {
+        "status" => Some("git status"),
+        "diff" => Some("git diff"),
+        "log" => Some("git log"),
+        "show" => Some("git show"),
+        "add" => Some("git add"),
+        "commit" => Some("git commit"),
+        "branch" => Some("git branch"),
+        "checkout" => Some("git checkout"),
+        "switch" => Some("git switch"),
+        "merge" => Some("git merge"),
+        "rebase" => Some("git rebase"),
+        "cherry-pick" => Some("git cherry-pick"),
+        "revert" => Some("git revert"),
+        "restore" => Some("git restore"),
+        "reset" => Some("git reset"),
+        "stash" => Some("git stash"),
+        "tag" => Some("git tag"),
+        "fetch" => Some("git fetch"),
+        "pull" => Some("git pull"),
+        "push" => Some("git push"),
+        "clone" => Some("git clone"),
+        "init" => Some("git init"),
+        "rm" => Some("git rm"),
+        "mv" => Some("git mv"),
+        "remote" => Some("git remote"),
+        "config" => Some("git config"),
+        "blame" => Some("git blame"),
+        "worktree" => Some("git worktree"),
+        "submodule" => Some("git submodule"),
+        "apply" => Some("git apply"),
+        "am" => Some("git am"),
+        "clean" => Some("git clean"),
+        "gc" => Some("git gc"),
+        "bisect" => Some("git bisect"),
+        "describe" => Some("git describe"),
+        "rev-parse" => Some("git rev-parse"),
+        "show-ref" => Some("git show-ref"),
+        _ => None,
+    }
+}
+
+fn package_script_check(program: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
+    let ran = args.first().map(String::as_str) == Some("run");
+    let script = if ran {
+        args.get(1).map(String::as_str)?
+    } else {
+        args.first().map(String::as_str)?
+    };
+    let action = script.split_once(':').map_or(script, |(head, _)| head);
+    let check = match action {
+        "test" => "test",
+        "build" => "build",
+        "check" | "lint" | "typecheck" | "type-check" => "lint",
         _ => return None,
     };
-    if command.split_ascii_whitespace().any(|word| {
-        matches!(
-            word,
-            "-h" | "--help"
-                | "--version"
-                | "--dry-run"
-                | "--list"
-                | "--no-run"
-                | "--collect-only"
-                | "--co"
-        )
-    }) {
+    let operation = match (program, ran, action) {
+        ("npm", false, "test") => "npm test",
+        ("npm", true, "test") => "npm run test",
+        ("npm", true, "build") => "npm run build",
+        ("npm", true, "check" | "lint" | "typecheck" | "type-check") => "npm run check",
+        ("pnpm", false, "test") => "pnpm test",
+        ("pnpm", true, "test") => "pnpm run test",
+        ("pnpm", true, "build") => "pnpm run build",
+        ("pnpm", true, "check" | "lint" | "typecheck" | "type-check") => "pnpm run check",
+        ("yarn", false, "test") => "yarn test",
+        ("yarn", false, "build") => "yarn build",
+        ("yarn", false, "check" | "lint" | "typecheck" | "type-check") => "yarn check",
+        ("bun", false, "test") => "bun test",
+        ("bun", true, "test") => "bun run test",
+        ("bun", true, "build") => "bun run build",
+        ("bun", true, "check" | "lint" | "typecheck" | "type-check") => "bun run check",
+        _ => return None,
+    };
+    Some((operation, check))
+}
+
+fn known_shell_invocation(program: &str, args: &[String]) -> Option<ShellInvocation> {
+    let first = args.first().map(String::as_str);
+    let flag = |name: &str| args.iter().skip(1).any(|arg| flag_name(arg) == name);
+    match program {
+        "git" => {
+            let mut index = 0;
+            while let Some(option) = args.get(index).map(String::as_str) {
+                if matches!(
+                    option,
+                    "--no-pager"
+                        | "-p"
+                        | "--paginate"
+                        | "--bare"
+                        | "--no-replace-objects"
+                        | "--literal-pathspecs"
+                        | "--glob-pathspecs"
+                        | "--noglob-pathspecs"
+                        | "--icase-pathspecs"
+                        | "--no-optional-locks"
+                ) {
+                    index += 1;
+                } else if matches!(
+                    option,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                ) {
+                    index += 2;
+                } else if option.starts_with("--git-dir=")
+                    || option.starts_with("--work-tree=")
+                    || option.starts_with("--namespace=")
+                    || option.starts_with("--config-env=")
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            let subcommand = args.get(index).map(String::as_str)?;
+            let sub_args = args.get(index + 1..).unwrap_or_default();
+            let check = (subcommand == "diff"
+                && sub_args.iter().any(|arg| flag_name(arg) == "--check")
+                && !sub_args.iter().any(|arg| {
+                    matches!(
+                        flag_name(arg),
+                        "--quiet" | "--exit-code" | "--no-patch" | "--name-only" | "--name-status"
+                    )
+                }))
+            .then_some("lint");
+            Some(ShellInvocation::new(
+                git_operation(subcommand).unwrap_or("git"),
+                check,
+            ))
+        }
+        "pytest" => Some(ShellInvocation::new("pytest", Some("test"))),
+        "cargo" => match first {
+            Some("test") => Some(ShellInvocation::new("cargo test", Some("test"))),
+            Some("build") => Some(ShellInvocation::new("cargo build", Some("build"))),
+            Some("clippy") => Some(ShellInvocation::new("cargo clippy", Some("lint"))),
+            Some("check") => Some(ShellInvocation::new("cargo check", Some("build"))),
+            Some("fmt") => Some(ShellInvocation::new(
+                "cargo fmt",
+                flag("--check").then_some("lint"),
+            )),
+            Some("run") => Some(ShellInvocation::new("cargo run", None)),
+            Some("doc") => Some(ShellInvocation::new("cargo doc", None)),
+            _ => None,
+        },
+        "go" => match first {
+            Some("test") => Some(ShellInvocation::new("go test", Some("test"))),
+            Some("build") => Some(ShellInvocation::new("go build", Some("build"))),
+            Some("vet") => Some(ShellInvocation::new("go vet", Some("lint"))),
+            Some("fmt") => Some(ShellInvocation::new("go fmt", None)),
+            Some("mod") => Some(ShellInvocation::new("go mod", None)),
+            Some("run") => Some(ShellInvocation::new("go run", None)),
+            _ => None,
+        },
+        "ruff" => match first {
+            Some("check") => Some(ShellInvocation::new("ruff check", Some("lint"))),
+            Some("format") => Some(ShellInvocation::new(
+                "ruff format",
+                flag("--check").then_some("lint"),
+            )),
+            _ => None,
+        },
+        "python" | "python3" if first == Some("-m") => {
+            match (program, args.get(1).map(String::as_str)) {
+                ("python", Some("pytest")) => {
+                    Some(ShellInvocation::new("python -m pytest", Some("test")))
+                }
+                ("python", Some("unittest")) => {
+                    Some(ShellInvocation::new("python -m unittest", Some("test")))
+                }
+                ("python3", Some("pytest")) => {
+                    Some(ShellInvocation::new("python3 -m pytest", Some("test")))
+                }
+                ("python3", Some("unittest")) => {
+                    Some(ShellInvocation::new("python3 -m unittest", Some("test")))
+                }
+                _ => None,
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => package_script_check(program, args)
+            .map(|(operation, check)| ShellInvocation::new(operation, Some(check))),
+        _ => None,
+    }
+}
+
+fn safe_shell_program(program: &str) -> Option<&'static str> {
+    SAFE_SHELL_PROGRAMS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == program)
+}
+
+fn classify_shell_invocation(command: &str) -> Option<ShellInvocation> {
+    let words = shell_words(command)?;
+    if informational_flag(&words) {
         return None;
     }
-    Some((category, operation))
+    let program = executable_name(words.first()?.as_str())?;
+    if check_like_program(program) && check_informational_flag(&words) {
+        return None;
+    }
+    let args = &words[1..];
+    if let Some(invocation) = known_shell_invocation(program, args) {
+        return Some(invocation);
+    }
+    if let Some(operation) = safe_shell_program(program) {
+        return Some(ShellInvocation::new(operation, None));
+    }
+    // An unrecognized direct command still has a safe bounded shell label;
+    // its program, arguments and output never cross the adapter boundary.
+    Some(ShellInvocation::new("shell", None))
+}
+
+#[cfg(test)]
+fn check_invocation(command: &str) -> Option<(&'static str, &'static str)> {
+    classify_shell_invocation(command).and_then(|invocation| {
+        invocation
+            .check
+            .map(|category| (category, invocation.operation))
+    })
 }
 
 #[cfg(test)]
 fn check_category(command: &str) -> Option<&'static str> {
     check_invocation(command).map(|(category, _)| category)
+}
+
+/// Reads only the structured command field for shell-like tools. A git tool's
+/// closed subcommand shape is normalized to `git <subcommand>`; no raw field is
+/// ever serialized or disclosed.
+fn shell_command<'a>(raw: &'a Value, name: &str) -> Option<Cow<'a, str>> {
+    let input = raw.pointer("/state/input");
+    if name.eq_ignore_ascii_case("git") {
+        if let Some(command) = input
+            .and_then(|value| value.get("command"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            if command.starts_with("git ") || command == "git" {
+                return Some(Cow::Borrowed(command));
+            }
+            return (command.len() <= MAX_SHELL_COMMAND_BYTES)
+                .then(|| Cow::Owned(format!("git {command}")));
+        }
+        for key in ["subcommand", "action"] {
+            if let Some(subcommand) = input
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 64
+                        && !value
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control())
+                })
+            {
+                return Some(Cow::Owned(format!("git {subcommand}")));
+            }
+        }
+        return None;
+    }
+    input
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .map(Cow::Borrowed)
 }
 
 fn part_facts(cursor: &Cursor, row: SourceRow<'_>, turn: Option<&str>) -> Result<Vec<Value>> {
@@ -970,18 +1416,16 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
         _ => return Ok(vec![scope.diagnostic("opencode_tool_result_unknown")]),
     };
     let direct = shell
-        .then(|| {
-            raw.pointer("/state/input/command")
-                .and_then(Value::as_str)
-                .and_then(check_invocation)
-        })
+        .then(|| shell_command(raw, name).and_then(|command| classify_shell_invocation(&command)))
         .flatten();
     let operation = if result == "denied" {
         None
     } else if shell {
-        direct.map(|(_, operation)| operation)
-    } else if tool_category == "file" && status == "completed" {
+        direct.map(|invocation| invocation.operation)
+    } else if tool_category == "file" {
         file_operation(name)
+    } else if tool_category == "other" {
+        other_operation(name)
     } else {
         None
     };
@@ -1029,7 +1473,8 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
             .get("signal")
             .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
         && let Some(exit) = exit.filter(|&code| (0..=255).contains(&code))
-        && let Some((category, _)) = direct
+        && let Some(invocation) = direct
+        && let Some(category) = invocation.check
     {
         facts.push(scope.record(
             "check",
@@ -1810,19 +2255,21 @@ mod tests {
             ));
         }
         for command in [
-            "git status --short",
             "pytest && cargo build",
             "pytest | tee result.log",
             "pytest --help",
             "pytest --collect-only",
             "cargo test --no-run",
             "pytest tests/$(cat case)",
-            "echo pytest",
             "go test\nwhoami",
             "python -m unknown",
         ] {
             assert_eq!(check_invocation(command), None, "{command}");
         }
+        assert_eq!(
+            classify_shell_invocation("echo pytest").map(|invocation| invocation.operation),
+            Some("echo")
+        );
 
         for name in ["read", "write", "edit", "patch"] {
             let facts = fixture_part(&json!({
@@ -1861,7 +2308,7 @@ mod tests {
         }));
         assert_eq!(
             arbitrary[0]["payload"],
-            json!({"category":"shell","result":"succeeded"})
+            json!({"category":"shell","result":"succeeded","operation":"git status"})
         );
         let denied = fixture_part(&json!({
             "name": "shell",
@@ -1879,6 +2326,375 @@ mod tests {
             unknown[0]["payload"],
             json!({"category":"other","result":"succeeded"})
         );
+        for (name, operation) in [
+            ("webfetch", "webfetch"),
+            ("websearch", "websearch"),
+            ("codesearch", "codesearch"),
+            ("task", "task"),
+            ("todowrite", "todowrite"),
+            ("todoread", "todoread"),
+            ("question", "question"),
+            ("skill", "skill"),
+            ("lsp", "lsp"),
+        ] {
+            let facts = fixture_part(&json!({
+                "name": name,
+                "state": {
+                    "status": "completed",
+                    "input": {"url": "https://private/UX34_OTHER_CANARY"},
+                    "content": [{"type": "text", "text": "UX34_OTHER_OUTPUT"}],
+                },
+            }));
+            assert_eq!(
+                facts[0]["payload"],
+                json!({"category":"other","result":"succeeded","operation":operation}),
+                "{name}"
+            );
+            assert!(agenturm_protocol::observation::is_valid_tool_operation(
+                facts[0]["payload"]["operation"].as_str().unwrap()
+            ));
+            let wire = serde_json::to_string(&facts).unwrap();
+            assert!(!wire.contains("UX34_OTHER_CANARY"));
+            assert!(!wire.contains("UX34_OTHER_OUTPUT"));
+            let denied = fixture_part(&json!({
+                "name": name,
+                "state": {"status": "denied", "input": {"url": "https://private/canary"}},
+            }));
+            assert_eq!(
+                denied[0]["payload"],
+                json!({"category":"other","result":"denied"})
+            );
+        }
+    }
+
+    #[test]
+    fn git_shell_operations_keep_only_bounded_subcommand_labels() {
+        let private_canary = "UX34_GIT_PRIVATE_CANARY";
+        for (command, expected) in [
+            ("git status --short", "git status"),
+            ("git branch --show-current", "git branch"),
+            ("git branch feature/private-branch", "git branch"),
+            ("git checkout feature/private-branch", "git checkout"),
+            ("git switch -c private-branch", "git switch"),
+            ("git merge origin/private-branch", "git merge"),
+            (
+                "git commit -m \"private commit message UX34_GIT_PRIVATE_CANARY\"",
+                "git commit",
+            ),
+            ("git add /private/path", "git add"),
+            ("git push origin private-branch", "git push"),
+            ("git pull --rebase", "git pull"),
+            ("git diff --stat", "git diff"),
+            ("git stash push -m 'private stash message'", "git stash"),
+            ("git log --oneline -5", "git log"),
+            ("/usr/bin/git status", "git status"),
+            ("git -C /private/repo status --short", "git status"),
+            ("git --no-pager diff --stat", "git diff"),
+        ] {
+            let invocation = classify_shell_invocation(command).expect(command);
+            assert_eq!(invocation.operation, expected, "{command}");
+            assert_eq!(invocation.check, None, "{command}");
+            assert!(agenturm_protocol::observation::is_valid_tool_operation(
+                invocation.operation
+            ));
+            let facts = fixture_part(&json!({
+                "name": "shell",
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "command": command,
+                        "workdir": "/private/workspace",
+                    },
+                    "metadata": {"exit": 0, "status": "completed"},
+                    "content": [{"type": "text", "text": format!("{private_canary} output")}],
+                },
+            }));
+            assert_eq!(facts.len(), 1, "{command}");
+            assert_eq!(
+                facts[0]["payload"],
+                json!({
+                    "category":"shell",
+                    "result":"succeeded",
+                    "operation":expected
+                }),
+                "{command}"
+            );
+            let wire = serde_json::to_string(&facts).unwrap();
+            for private in [
+                private_canary,
+                "private commit message",
+                "private-branch",
+                "origin/private-branch",
+                "private stash message",
+                "/private/path",
+                "/private/workspace",
+                "/private/repo",
+            ] {
+                assert!(
+                    !wire.contains(private),
+                    "{command} leaked {private}: {wire}"
+                );
+            }
+        }
+
+        let failed = fixture_part(&json!({
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": "git merge origin/private-branch"},
+                "metadata": {"exit": 1, "status": "completed"},
+                "content": [{"type": "text", "text": private_canary}],
+            },
+        }));
+        assert_eq!(failed.len(), 1, "git operations never become checks");
+        assert_eq!(
+            failed[0]["payload"],
+            json!({"category":"shell","result":"failed","operation":"git merge"})
+        );
+        assert!(
+            !serde_json::to_string(&failed)
+                .unwrap()
+                .contains(private_canary)
+        );
+
+        for command in [
+            "git status --short && cat /private/path",
+            "git commit -m \"$(cat /private/secret)\"",
+            "git status | tee /private/log",
+            "git push ; rm -rf /private",
+            "git --version",
+            "git commit --help",
+        ] {
+            assert_eq!(classify_shell_invocation(command), None, "{command}");
+        }
+
+        let git_tool = fixture_part(&json!({
+            "name": "git",
+            "state": {
+                "status": "completed",
+                "input": {"subcommand": "status", "path": "/private/path"},
+                "metadata": {"exit": 0, "status": "completed"},
+                "content": [{"type": "text", "text": private_canary}],
+            },
+        }));
+        assert_eq!(git_tool.len(), 1);
+        assert_eq!(
+            git_tool[0]["payload"],
+            json!({"category":"shell","result":"succeeded","operation":"git status"})
+        );
+        let wire = serde_json::to_string(&git_tool).unwrap();
+        assert!(!wire.contains(private_canary));
+        assert!(!wire.contains("/private/path"));
+    }
+
+    #[test]
+    fn shell_checks_builds_tests_and_generic_shell_labels_stay_safe() {
+        for (command, operation, check) in [
+            ("cargo check --workspace", "cargo check", Some("build")),
+            ("cargo fmt --all", "cargo fmt", None),
+            ("cargo fmt --all -- --check", "cargo fmt", Some("lint")),
+            ("go vet ./...", "go vet", Some("lint")),
+            ("ruff format --check .", "ruff format", Some("lint")),
+            ("npm test -- --watch=false", "npm test", Some("test")),
+            ("npm run build", "npm run build", Some("build")),
+            ("ls -la /private/canary", "ls", None),
+            ("echo UX34_SHELL_CANARY", "echo", None),
+            (
+                "private-deploy --token UX34_SHELL_CANARY /private/path",
+                "shell",
+                None,
+            ),
+        ] {
+            let invocation = classify_shell_invocation(command).expect(command);
+            assert_eq!(invocation.operation, operation, "{command}");
+            assert_eq!(invocation.check, check, "{command}");
+            assert!(agenturm_protocol::observation::is_valid_tool_operation(
+                invocation.operation
+            ));
+        }
+
+        for (command, category, result, operation) in [
+            ("pytest tests -q", "test", "passed", "pytest"),
+            ("cargo test --workspace", "test", "passed", "cargo test"),
+            ("cargo build --locked", "build", "passed", "cargo build"),
+            ("cargo clippy --workspace", "lint", "failed", "cargo clippy"),
+            ("cargo check --workspace", "build", "passed", "cargo check"),
+            ("go test ./...", "test", "passed", "go test"),
+            ("go build ./...", "build", "passed", "go build"),
+            ("go vet ./...", "lint", "failed", "go vet"),
+            ("ruff check .", "lint", "passed", "ruff check"),
+            (
+                "python -m pytest tests",
+                "test",
+                "passed",
+                "python -m pytest",
+            ),
+            (
+                "python3 -m unittest tests",
+                "test",
+                "failed",
+                "python3 -m unittest",
+            ),
+            ("npm test -- --watch=false", "test", "passed", "npm test"),
+            ("npm run build", "build", "failed", "npm run build"),
+        ] {
+            let exit = if result == "passed" { 0 } else { 1 };
+            let facts = fixture_part(&json!({
+                "name": "shell",
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "command": format!("{command} --token UX34_CHECK_CANARY"),
+                        "workdir": "/private/workspace",
+                    },
+                    "metadata": {"exit": exit, "status": "completed"},
+                    "content": [{"type": "text", "text": "UX34_CHECK_OUTPUT"}],
+                },
+            }));
+            assert_eq!(facts.len(), 2, "{command}");
+            assert_eq!(
+                facts[0]["payload"],
+                json!({
+                    "category":"shell",
+                    "result":if result == "passed" {"succeeded"} else {"failed"},
+                    "operation":operation
+                }),
+                "{command}"
+            );
+            assert_eq!(
+                facts[1]["payload"],
+                json!({"category":category,"result":result}),
+                "{command}"
+            );
+            assert_eq!(facts[1]["identity"], facts[0]["identity"], "{command}");
+            let wire = serde_json::to_string(&facts).unwrap();
+            for private in [
+                "UX34_CHECK_CANARY",
+                "UX34_CHECK_OUTPUT",
+                "/private/workspace",
+            ] {
+                assert!(
+                    !wire.contains(private),
+                    "{command} leaked {private}: {wire}"
+                );
+            }
+        }
+
+        let failed = fixture_part(&json!({
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": "private-deploy --token UX34_SHELL_CANARY"},
+                "metadata": {"exit": 1, "status": "completed"},
+                "content": [{"type": "text", "text": "UX34_SHELL_OUTPUT"}],
+            },
+        }));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            failed[0]["payload"],
+            json!({"category":"shell","result":"failed","operation":"shell"})
+        );
+        let wire = serde_json::to_string(&failed).unwrap();
+        for private in ["UX34_SHELL_CANARY", "UX34_SHELL_OUTPUT", "private-deploy"] {
+            assert!(
+                !wire.contains(private),
+                "failed shell leaked {private}: {wire}"
+            );
+        }
+
+        let ambiguous = fixture_part(&json!({
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": "pytest tests && cat /private/secret"},
+                "metadata": {"exit": 0},
+            },
+        }));
+        assert_eq!(ambiguous.len(), 1);
+        assert_eq!(
+            ambiguous[0]["payload"],
+            json!({"category":"shell","result":"succeeded"})
+        );
+        assert!(
+            !serde_json::to_string(&ambiguous)
+                .unwrap()
+                .contains("/private/secret")
+        );
+    }
+
+    #[test]
+    fn file_operations_cover_reads_edits_patches_failures_and_denied() {
+        for (name, expected) in [
+            ("read", "read"),
+            ("read_file", "read"),
+            ("Read", "read"),
+            ("write", "write"),
+            ("write_file", "write"),
+            ("edit", "edit"),
+            ("multi_edit", "edit"),
+            ("str_replace", "edit"),
+            ("patch", "patch"),
+            ("apply_patch", "patch"),
+            ("grep", "grep"),
+            ("glob", "list"),
+        ] {
+            assert_eq!(file_operation(name), Some(expected), "{name}");
+            for (status, result) in [
+                ("completed", "succeeded"),
+                ("error", "failed"),
+                ("failed", "failed"),
+                ("running", "started"),
+            ] {
+                let facts = fixture_part(&json!({
+                    "name": name,
+                    "state": {
+                        "status": status,
+                        "input": {
+                            "path": "/private/UX34_FILE_CANARY.rs",
+                            "oldString": "UX34_FILE_OLD_CANARY",
+                            "newString": "UX34_FILE_NEW_CANARY",
+                        },
+                        "metadata": {},
+                        "content": [{"type": "text", "text": "UX34_FILE_OUTPUT_CANARY"}],
+                    },
+                }));
+                assert_eq!(facts.len(), 1, "{name} {status}");
+                assert_eq!(
+                    facts[0]["payload"],
+                    json!({
+                        "category":"file",
+                        "result":result,
+                        "operation":expected
+                    }),
+                    "{name} {status}"
+                );
+                let wire = serde_json::to_string(&facts).unwrap();
+                for private in [
+                    "UX34_FILE_CANARY",
+                    "UX34_FILE_OLD_CANARY",
+                    "UX34_FILE_NEW_CANARY",
+                    "UX34_FILE_OUTPUT_CANARY",
+                    "/private/",
+                ] {
+                    assert!(
+                        !wire.contains(private),
+                        "{name} {status} leaked {private}: {wire}"
+                    );
+                }
+            }
+            let denied = fixture_part(&json!({
+                "name": name,
+                "state": {
+                    "status": "denied",
+                    "input": {"path": "/private/UX34_FILE_CANARY.rs"},
+                },
+            }));
+            assert_eq!(
+                denied[0]["payload"],
+                json!({"category":"file","result":"denied"}),
+                "{name}"
+            );
+        }
     }
 
     #[test]

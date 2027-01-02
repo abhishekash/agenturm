@@ -76,7 +76,7 @@ pub struct OverviewAction {
     pub local_reason: Option<&'static str>,
 }
 
-/// Match one Work log row against an Overview action target.
+/// Match one Activity row against an Overview action target.
 ///
 /// Rank 0 is an exact source/session/worker + event/revision match (optionally
 /// confirming operation identity); rank 1 is the conservative operation+turn

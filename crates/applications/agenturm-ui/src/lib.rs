@@ -19,14 +19,17 @@ mod findings;
 pub mod first_visit;
 mod help;
 mod keymap;
+pub mod lifecycle;
 mod live_receiver;
 mod loaded_view;
 pub mod metric_history;
 mod operation_table;
+pub mod outcome;
 mod overview_action;
 mod palette;
 mod pane_filter;
 mod permission_timeline;
+pub mod reviewed;
 mod theme;
 pub mod time_format;
 pub mod tracing_setup;
@@ -152,6 +155,9 @@ struct WrappedPane {
 struct WrappedLine {
     text: String,
     label_end: Option<usize>,
+    /// Logical source row within the pane (including the Overview prefix),
+    /// used to preserve the reading position across resize reflow.
+    source: usize,
 }
 
 /// Keyboard and selection state for a rendered kernel snapshot.
@@ -176,13 +182,22 @@ pub struct UiModel {
     /// exact worker. Derived from loaded evidence (see coverage note).
     work_log_worker: BTreeMap<ExtensionId, Option<String>>,
     work_log_anchor: BTreeMap<ExtensionId, WorkLogEntryId>,
+    /// Last reading position per evidence pane, so switching inspector tabs
+    /// and returning restores the prior selection/scroll instead of the latest row.
+    pane_scroll: BTreeMap<ExtensionId, usize>,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
     scroll_limit: usize,
+    scroll_page: usize,
     viewport_width: u16,
     viewport_height: u16,
     wrapped_pane: Option<WrappedPane>,
+    /// Preferred reading anchor across viewport changes: (source row, wrapped
+    /// offset within that row). Cleared by ordinary scrolling or page changes.
+    scroll_anchor: Option<(usize, usize)>,
+    /// Preferred detail-reading offset across viewport changes.
+    inspection_resize_anchor: Option<usize>,
     /// Transient, exact-identity conversation rows for the overview pane.
     /// Cleared whenever a new page replaces this model or identity changes.
     overview_prefix: Vec<MetricRow>,
@@ -259,13 +274,17 @@ impl UiModel {
             work_log_filter: BTreeMap::new(),
             work_log_worker: BTreeMap::new(),
             work_log_anchor: BTreeMap::new(),
+            pane_scroll: BTreeMap::new(),
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
             scroll_limit: 0,
+            scroll_page: 0,
             viewport_width: 0,
             viewport_height: 0,
             wrapped_pane: None,
+            scroll_anchor: None,
+            inspection_resize_anchor: None,
             overview_prefix: Vec::new(),
             overview_reply_available: false,
             observations: snapshot.observations.len(),
@@ -279,16 +298,20 @@ impl UiModel {
 
     /// Replace the transient conversation prefix above the observed-work
     /// rows of the Session overview pane. The observed rows are preserved.
+    /// Review keeps its own reading position across periodic conversation
+    /// refreshes; the renderer clamps against its own layout.
     pub(crate) fn set_overview_conversation(
         &mut self,
         rows: Vec<MetricRow>,
         reply_available: bool,
     ) {
+        let changed =
+            self.overview_prefix != rows || self.overview_reply_available != reply_available;
         self.overview_prefix = rows;
         self.overview_reply_available = reply_available;
-        self.wrapped_pane = None;
-        self.scroll = 0;
-        self.update_scroll_limit();
+        if changed {
+            self.wrapped_pane = None;
+        }
     }
 
     pub(crate) fn clear_overview_conversation(&mut self) {
@@ -298,6 +321,7 @@ impl UiModel {
         self.overview_prefix.clear();
         self.overview_reply_available = false;
         self.wrapped_pane = None;
+        self.scroll_anchor = None;
         self.scroll = self.scroll.min(self.scroll_limit);
     }
 
@@ -320,6 +344,8 @@ impl UiModel {
     /// nearest deterministic row and reports that the prior pane is gone.
     pub(crate) fn restore_view(&mut self, title: Option<&str>, scroll: usize) -> bool {
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
+        self.scroll_anchor = None;
         let Some(title) = title else {
             self.scroll = 0;
             self.update_scroll_limit();
@@ -351,10 +377,24 @@ impl UiModel {
     }
 
     fn select_pane(&mut self, index: usize) {
+        if let Some(previous) = self.selected_evidence_id()
+            && self.evidence.contains_key(&previous)
+        {
+            self.pane_scroll.insert(previous, self.scroll);
+        }
+        let target = self.panes.get(index).and_then(|pane| pane.id.clone());
         self.selected = index;
         self.evidence_inspection = None;
-        self.scroll = 0;
+        self.inspection_resize_anchor = None;
+        self.scroll_anchor = None;
+        self.scroll = target
+            .and_then(|id| self.pane_scroll.get(&id).copied())
+            .unwrap_or(0);
         self.update_scroll_limit();
+    }
+
+    pub(crate) fn pane_position_saved(&self, id: &ExtensionId) -> bool {
+        self.pane_scroll.contains_key(id)
     }
 
     fn select_latest_action(&mut self) {
@@ -363,20 +403,104 @@ impl UiModel {
             .is_some_and(EvidenceTable::is_work_log)
         {
             self.update_scroll_limit();
+            self.scroll_anchor = None;
             self.scroll = self.scroll_limit;
         }
     }
 
+    /// Selected Activity row when it is a failed operation with retained
+    /// failure evidence available through the shared failure investigation.
+    pub(crate) fn selected_work_log_failure(&self) -> Option<&WorkLogEntry> {
+        let table = self.selected_evidence()?;
+        if !table.is_work_log() {
+            return None;
+        }
+        let actual = self.evidence_actual_row()?;
+        let entry = table.work_log.get(actual)?;
+        entry.failure_evidence_available().then_some(entry)
+    }
+
     pub fn set_viewport(&mut self, width: u16, height: u16) {
         let resized = (width, height) != (self.viewport_width, self.viewport_height);
+        let evidence_selected = self.selected_evidence().is_some();
+        if resized
+            && !evidence_selected
+            && self.viewport_width > 0
+            && self.viewport_height > 0
+            && self.scroll_anchor.is_none()
+        {
+            self.scroll_anchor = self.capture_scroll_anchor();
+        }
         self.viewport_width = width;
         self.viewport_height = height;
         self.update_scroll_limit();
-        if resized && self.evidence_inspection.is_some() {
-            let (_, limit) = self.evidence_inspection_bounds();
-            if let Some(inspection) = &mut self.evidence_inspection {
-                inspection.clamp(limit);
+        if resized {
+            if evidence_selected {
+                self.scroll_anchor = None;
+            } else if let Some(anchor) = self.scroll_anchor
+                && let Some(line) = self.wrapped_line_for_anchor(anchor)
+            {
+                self.scroll = line.min(self.scroll_limit);
             }
+            if self.evidence_inspection.is_some() {
+                let (_, limit) = self.evidence_inspection_bounds();
+                if let Some(inspection) = &mut self.evidence_inspection {
+                    let preferred = self.inspection_resize_anchor.unwrap_or(inspection.offset);
+                    self.inspection_resize_anchor = Some(preferred);
+                    inspection.offset = preferred.min(limit);
+                }
+            }
+        }
+    }
+
+    fn capture_scroll_anchor(&self) -> Option<(usize, usize)> {
+        let wrapped = self.wrapped_pane.as_ref()?;
+        if wrapped.pane != self.selected {
+            return None;
+        }
+        let line = wrapped.lines.get(self.scroll)?;
+        let start = wrapped
+            .lines
+            .iter()
+            .position(|candidate| candidate.source == line.source)?;
+        Some((line.source, self.scroll.saturating_sub(start)))
+    }
+
+    fn wrapped_line_for_anchor(&self, anchor: (usize, usize)) -> Option<usize> {
+        let wrapped = self.wrapped_pane.as_ref()?;
+        if wrapped.pane != self.selected {
+            return None;
+        }
+        let start = wrapped
+            .lines
+            .iter()
+            .position(|line| line.source == anchor.0)
+            .or_else(|| wrapped.lines.iter().position(|line| line.source > anchor.0))
+            .unwrap_or_else(|| wrapped.lines.len().saturating_sub(1));
+        let source = wrapped.lines.get(start)?.source;
+        let count = wrapped
+            .lines
+            .iter()
+            .filter(|line| line.source == source)
+            .count();
+        let within = if source == anchor.0 {
+            anchor.1.min(count.saturating_sub(1))
+        } else {
+            0
+        };
+        Some(start.saturating_add(within))
+    }
+
+    /// Update terminal dimensions without recomputing the generic pane limit.
+    /// The Review renderer sets its own wrapped-line limit during draw, so a
+    /// resize preserves the reader's scroll instead of clamping it to the old
+    /// pane projection.
+    pub(crate) fn set_viewport_preserving_scroll(&mut self, width: u16, height: u16) {
+        let resized = (width, height) != (self.viewport_width, self.viewport_height);
+        self.viewport_width = width;
+        self.viewport_height = height;
+        if resized {
+            self.wrapped_pane = None;
         }
     }
 
@@ -515,27 +639,31 @@ impl UiModel {
                 .is_some_and(EvidenceTable::is_work_log)
     }
 
-    /// Footer/status label for the active work-log scope, e.g.
-    /// `Work log · Commands · loaded actions · W worker: all loaded`.
+    /// Concise status label for the active Activity scope, showing only
+    /// non-default filters and retained reference state.
     pub(crate) fn work_log_scope_label(&self) -> Option<String> {
         if !self.work_log_available() {
             return None;
         }
         let id = self.selected_evidence_id()?;
         let kind = self.work_log_filter.get(&id).copied().unwrap_or_default();
-        let worker = match self.work_log_worker.get(&id) {
-            None => "all workers on this page".to_owned(),
-            Some(None) => "main agent only".to_owned(),
-            Some(Some(_)) => "one worker".to_owned(),
+        let mut label = if kind == WorkLogFilter::All {
+            "Activity · loaded actions".to_owned()
+        } else {
+            format!("Activity · {} · loaded actions", kind.label())
         };
-        let refs = self
+        match self.work_log_worker.get(&id) {
+            Some(None) => label.push_str(" · main agent only"),
+            Some(Some(_)) => label.push_str(" · one worker"),
+            None => {}
+        }
+        if self
             .selected_evidence()
-            .is_some_and(|table| table.show_references);
-        Some(format!(
-            "Work log · {} · loaded actions · worker: {worker} · # references {}",
-            kind.label(),
-            if refs { "shown" } else { "hidden" }
-        ))
+            .is_some_and(|table| table.show_references)
+        {
+            label.push_str(" · references shown");
+        }
+        Some(label)
     }
 
     fn reselect_after_projection_change(
@@ -592,7 +720,7 @@ impl UiModel {
         self.update_scroll_limit();
     }
 
-    /// Select the exact local Work log row behind an Overview action target.
+    /// Select the exact local Activity row behind an Overview action target.
     /// Exact technical references are shown for the selected row; private
     /// payload detail is never revealed by this navigation.
     pub(crate) fn focus_work_log_target(&mut self, target: &OverviewActionTarget) -> bool {
@@ -682,6 +810,7 @@ impl UiModel {
         self.evidence_filter.remove(&id);
         self.activity_requests_only = false;
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
         self.work_log_anchor.insert(id.clone(), anchor);
         self.refresh_evidence_projection(&id);
         self.scroll = match self.evidence_visible() {
@@ -788,7 +917,7 @@ impl UiModel {
         let options = self.work_log_worker_options(&id);
         if options.len() <= 1 {
             return Some(
-                "Work log worker · only the main agent appears on this page · workers derived from loaded evidence"
+                "Activity worker · only the main agent appears on this page · workers derived from loaded evidence"
                     .into(),
             );
         }
@@ -818,7 +947,7 @@ impl UiModel {
             Some(Some(_)) => "one worker".to_owned(),
         };
         Some(format!(
-            "Work log worker · {label} · derived from loaded evidence{}",
+            "Activity worker · {label} · derived from loaded evidence{}",
             if partial {
                 " · partial page, earlier workers may be missing"
             } else {
@@ -881,6 +1010,7 @@ impl UiModel {
                 };
                 self.update_scroll_limit();
                 self.evidence_inspection = None;
+                self.inspection_resize_anchor = None;
                 true
             }
         }
@@ -890,6 +1020,7 @@ impl UiModel {
     /// exist. A draft is deliberately not carried: only an applied query is
     /// part of the retained page identity.
     fn inherit_evidence_filters(&mut self, previous: &Self) {
+        self.scroll_anchor = None;
         self.activity_requests_only = previous.activity_requests_only;
         for (id, filter) in &previous.evidence_filter {
             if self.evidence.contains_key(id) {
@@ -912,16 +1043,21 @@ impl UiModel {
         // Preserve the selected operation by stable entry identity across
         // a refresh, never by raw index: a new latest page must not move
         // the reader to a different operation.
-        if let (Some(previous_id), Some(previous_actual), Some(previous_entry)) = (
-            previous.selected_evidence_id(),
-            previous.evidence_actual_row(),
+        let previous_id = previous.selected_evidence_id();
+        let previous_actual = previous.evidence_actual_row();
+        let previous_row = previous
+            .selected_evidence()
+            .zip(previous_actual)
+            .and_then(|(table, actual)| table.rows.get(actual))
+            .cloned();
+        let mut restored = false;
+        if let (Some(previous_id), Some(previous_entry)) = (
+            previous_id.as_ref(),
             previous
                 .selected_evidence()
+                .filter(|table| table.is_work_log())
                 .and_then(|table| table.work_log.get(previous.evidence_actual_row()?)),
-        ) && previous
-            .selected_evidence()
-            .is_some_and(EvidenceTable::is_work_log)
-            && let Some(table) = self.evidence.get(&previous_id)
+        ) && let Some(table) = self.evidence.get(previous_id)
             && table.is_work_log()
             && let Some(position) = table
                 .work_log
@@ -931,13 +1067,30 @@ impl UiModel {
             self.selected = self
                 .panes
                 .iter()
-                .position(|pane| pane.id.as_ref() == Some(&previous_id))
+                .position(|pane| pane.id.as_ref() == Some(previous_id))
                 .unwrap_or(self.selected);
             self.scroll = match self.evidence_visible() {
                 Some(visible) => visible.binary_search(&position).unwrap_or(0),
                 None => position,
             };
-            let _ = previous_actual;
+            restored = true;
+        }
+        if !restored
+            && let (Some(previous_id), Some(previous_row)) = (previous_id.as_ref(), previous_row)
+            && let Some(table) = self.evidence.get(previous_id)
+            && let Some(position) = table.rows.iter().position(|row| {
+                row.cells == previous_row.cells && row.details == previous_row.details
+            })
+        {
+            self.selected = self
+                .panes
+                .iter()
+                .position(|pane| pane.id.as_ref() == Some(previous_id))
+                .unwrap_or(self.selected);
+            self.scroll = match self.evidence_visible() {
+                Some(visible) => visible.binary_search(&position).unwrap_or(0),
+                None => position,
+            };
         }
         self.update_scroll_limit();
     }
@@ -997,6 +1150,7 @@ impl UiModel {
         self.selected = index;
         self.scroll = 0;
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
         self.update_scroll_limit();
         true
     }
@@ -1033,6 +1187,7 @@ impl UiModel {
             }
             return self.evidence_inspection.is_some();
         }
+        self.inspection_resize_anchor = None;
         match key {
             KeyCode::Esc => self.evidence_inspection = None,
             KeyCode::Char('q' | '?') | KeyCode::F(1) => return false,
@@ -1065,6 +1220,7 @@ impl UiModel {
                 .map_or(table.rows.len(), <[usize]>::len);
             self.wrapped_pane = None;
             self.scroll_limit = visible.saturating_sub(1);
+            self.scroll_page = usize::from(self.viewport_height.saturating_sub(8).max(1));
             self.scroll = self.scroll.min(self.scroll_limit);
             return;
         }
@@ -1072,6 +1228,7 @@ impl UiModel {
             self.wrapped_pane = None;
             self.scroll = 0;
             self.scroll_limit = 0;
+            self.scroll_page = 0;
             return;
         };
         let width = self.viewport_width.saturating_sub(2).max(1);
@@ -1087,6 +1244,7 @@ impl UiModel {
             });
         }
         let visible_lines = usize::from(self.viewport_height.saturating_sub(8).max(1));
+        self.scroll_page = visible_lines;
         self.scroll_limit = wrapped
             .as_ref()
             .unwrap()
@@ -1098,10 +1256,12 @@ impl UiModel {
     }
 
     fn scroll_down(&mut self) {
+        self.scroll_anchor = None;
         self.scroll = self.scroll.saturating_add(1).min(self.scroll_limit);
     }
 
     fn scroll_up(&mut self) {
+        self.scroll_anchor = None;
         self.scroll = self.scroll.saturating_sub(1);
     }
 
@@ -1118,6 +1278,7 @@ impl UiModel {
                 });
                 self.panes.len() - 1
             });
+        self.scroll_anchor = None;
         self.scroll = 0;
         self.update_scroll_limit();
     }
@@ -1152,11 +1313,23 @@ impl UiModel {
                 self.scroll_up();
                 false
             }
+            KeyCode::PageDown => {
+                let page = self.scroll_page.max(1);
+                self.scroll = self.scroll.saturating_add(page).min(self.scroll_limit);
+                false
+            }
+            KeyCode::PageUp => {
+                let page = self.scroll_page.max(1);
+                self.scroll = self.scroll.saturating_sub(page);
+                false
+            }
             KeyCode::Home => {
+                self.scroll_anchor = None;
                 self.scroll = 0;
                 false
             }
             KeyCode::End => {
+                self.scroll_anchor = None;
                 self.scroll = self.scroll_limit;
                 false
             }
@@ -1641,18 +1814,17 @@ fn draw_at(
         } else {
             ""
         };
+        let failure_hint = if model.selected_work_log_failure().is_some() {
+            " · N failure evidence"
+        } else {
+            ""
+        };
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
-            format!("↑↓ scroll · PgUp/PgDn page{refs} · Esc back")
+            format!("↑↓ scroll{refs}{failure_hint} · Esc back")
         } else if table.is_work_log() {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · ? help"
-                .to_owned()
-        } else if table.spec.title == "Activity" {
-            table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            format!(
-                "↑↓ select · Enter inspect · / filter{refs} · F requests only · ←/→ panes · ? help"
-            )
+            format!("↑↓ select · Enter detail · / filter · f kind{failure_hint} · Esc back")
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() == 1)
@@ -1946,15 +2118,21 @@ fn overview_lead_row(label: &str) -> bool {
 fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine> {
     let width = usize::from(width);
     let mut output = Vec::new();
+    let mut source = 0usize;
     let mut push_row = |row: &MetricRow| {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
         for (index, text) in wrap_display_words(&text, width).into_iter().enumerate() {
             let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
-            output.push(WrappedLine { text, label_end });
+            output.push(WrappedLine {
+                text,
+                label_end,
+                source,
+            });
         }
+        source += 1;
     };
-    if pane.title == "Session overview" && !prefix.is_empty() {
+    if matches!(pane.title.as_str(), "Review" | "Session overview") && !prefix.is_empty() {
         let mut rows = pane.rows.as_slice();
         if rows
             .first()
@@ -1978,6 +2156,7 @@ fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine>
         return vec![WrappedLine {
             text: "No data in this view yet".into(),
             label_end: None,
+            source: 0,
         }];
     }
     output

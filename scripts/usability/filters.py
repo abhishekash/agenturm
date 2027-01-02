@@ -49,7 +49,18 @@ def dated_roster(root, binaries):
 
 
 def replay_roster(fixture, size):
-    failed_runs = "E Failed/interrupted runs"
+    failed_runs = "Failed/interrupted runs"
+    counts_all = "3 need attention · 2 working · 1 completed"
+    counts_today = "1 needs attention · 1 working · 1 completed"
+    counts_failed = "2 need attention · 0 working · 0 completed"
+    counts_failed_today = "1 needs attention · 0 working · 0 completed"
+
+    def active_chip(label, count):
+        return f"[{label} {count}]" if size[0] >= 80 else f"[{label}]"
+
+    def selected(screen, title):
+        return any("›" in row and title in row for row in screen.splitlines())
+
     with terminal(fixture, *size, classic=True) as send:
         def frame(*tokens, absent=()):
             return send("wait", present=tokens, absent=absent)
@@ -62,61 +73,108 @@ def replay_roster(fixture, size):
             x = wcswidth(line.split(label)[0]) + 1
             key(f"\x1b[<0;{x};{y+1}M\x1b[<0;{x};{y+1}m")
 
-        # Counts and selected chips alone aren't sufficient: check actual
-        # task labels, the selection marker and (when present) the detail pane.
-        screen = frame("[O History 6]", "T Today 3", "6 shown", "Ship fix")
-        click(screen, "T Today")
-        today = frame("[T Today 3]", "3 shown", "New worker", "Ship fix", "Retry bill",
-                      absent=["Old worker", "Old stop", "Old approval"])
-        key("O")
-        frame("[O History 6]", "6 shown")
+        # Counts and active chips alone aren't sufficient: check actual task
+        # labels, the selection marker and the selected-session preview.
+        screen = frame(
+            "AGENTURM", counts_all, "6 shown", "NEEDS ATTENTION", "New worker", "Old worker",
+            absent=["Refreshing…", "Loading run states"],
+        )
+        require(selected(screen, "New worker"), "initial selection lost")
         key("T")
-        frame("[T Today 3]", "3 shown", absent=["Old worker", "Old stop"])
-        if "Ready 1" in today:
-            click(today, "Ready 1")
-            ready = frame("[Ready 1]", "Ship fix", absent=["New worker", "Retry bill"])
-            click(ready, "All 3")
-        else:
-            click(today, "Tab filter")
-            frame("[Attention 1]", "Retry bill", absent=["New worker", "Ship fix"])
-            key("\x1b[Z")
-        frame("[All 3]", "3 shown")
-        expected = [("Attention", 1), ("Working", 1), ("Ready", 1), ("Inactive", 0), ("To review", 2), ("All", 3)]
-        for label, n in expected:
+        today = frame(
+            "AGENTURM", counts_today, "3 shown · Today", "Retry bill", "New worker", "Ship fix",
+            absent=["Old worker", "Old stop", "Old approval"],
+        )
+        require(selected(today, "New worker"), "Today filter lost the selected row")
+        key("O")
+        history = frame(
+            "AGENTURM", counts_all, "6 shown", "Old approval", "New worker",
+            absent=["Today"],
+        )
+        # Mouse filter chip selection and All reset.
+        click(history, "Needs attention")
+        attention_screen = frame(
+            "AGENTURM", counts_all, "3 shown", active_chip("Needs attention", 3),
+            "Retry bill", "Old stop", "Old approval",
+            absent=["New worker", "Old worker", "Ship fix", "Today"],
+        )
+        click(attention_screen, "All")
+        frame(
+            "AGENTURM", counts_all, "6 shown", active_chip("All", 6),
+            "Retry bill", "Old approval", "New worker",
+        )
+        # Tab/Shift+Tab cycle the four outcome filters and keep the scope counts.
+        expected = [
+            ("Needs attention", 3, 3, ["Old stop", "Old approval", "Retry bill"]),
+            ("Working", 2, 1, ["New worker"]),
+            ("Completed", 1, 1, ["Ship fix"]),
+            ("All", 6, 6, []),
+        ]
+        for label, count, shown, names in expected:
             key("\t")
-            frame(f"[{label} {n}]", f"{n} shown")
+            frame(
+                "AGENTURM", counts_all, f"{shown} shown", active_chip(label, count), *names,
+                absent=["Old worker"] if label == "Working" else [],
+            )
         key("\x1b[Z")
-        frame("[To review 2]", "Ship fix", "Retry bill", absent=["New worker", "Old stop"])
-        key("a")
-        history = frame("[All 6]", "[O History 6]")
-        click(history, failed_runs)
-        narrowed = frame(f"[{failed_runs} 2]", "T Today 1", "[O History 2]", "Old stop", "Retry bill",
-                         absent=["Ship fix", "New worker", "Old worker"])
-        click(narrowed, "T Today")
-        only = frame("[T Today 1]", f"[{failed_runs} 1]", "1 shown", "Retry bill", absent=["Old stop"])
-        require(any("›" in row and "Retry bill" in row for row in only.splitlines()), "wrong highlighted task")
-        if size[0] >= 118:
-            require(only.count("Retry bill") == 2 and "Selected task" in only, "stale selected task")
+        frame(
+            "AGENTURM", counts_all, "1 shown", active_chip("Completed", 1), "Ship fix",
+            absent=["New worker"],
+        )
+        key("A")
+        frame(
+            "AGENTURM", counts_all, "6 shown", active_chip("All", 6), "Ship fix",
+            absent=["Today", "Failed/interrupted runs"],
+        )
+        # Failed/interrupted runs toggle combined with Today/History.
+        key("E")
+        frame(
+            "AGENTURM", counts_failed, f"2 shown · {failed_runs}", "Old stop", "Retry bill",
+            absent=["Old approval", "New worker", "Old worker", "Ship fix", "Today"],
+        )
+        key("T")
+        narrowed = frame(
+            "AGENTURM", counts_failed_today, f"1 shown · Today · {failed_runs}", "Retry bill",
+            absent=["Old stop", "Old approval", "New worker", "Old worker", "Ship fix"],
+        )
+        require(selected(narrowed, "Retry bill"), "wrong highlighted task")
         key("R")
-        frame("[T Today 1]", f"[{failed_runs} 1]", "Retry bill", absent=["Old stop", "Loading session evidence"])
+        frame(
+            "AGENTURM", counts_failed_today, f"1 shown · Today · {failed_runs}", "Retry bill",
+            absent=["Old stop", "Loading session evidence"],
+        )
         key("/unmatched-text\r")
         frame("0 shown", "No sessions match", absent=["Retry bill", "Selected task"])
         key("\x1b")
-        frame("1 shown", f"[{failed_runs} 1]", "Retry bill")
-        key("a")
-        frame("[O History 6]", "[All 6]", "6 shown")
+        restored = frame(
+            "AGENTURM", counts_failed_today, f"1 shown · Today · {failed_runs}", "Retry bill",
+            absent=["Old stop", "No sessions match"],
+        )
+        require(selected(restored, "Retry bill"), "search clear lost the filtered selection")
+        key("O")
+        frame("AGENTURM", counts_failed, f"2 shown · {failed_runs}", "Old stop", "Retry bill")
+        key("E")
+        frame(
+            "AGENTURM", counts_all, "6 shown", active_chip("All", 6), "Old stop",
+            absent=[failed_runs],
+        )
         key("!")
-        frame("[Attention 3]", "Old approval", "Old stop", "Retry bill")
+        frame(
+            "AGENTURM", counts_all, "3 shown", active_chip("Needs attention", 3),
+            "Old approval", "Old stop", "Retry bill",
+        )
         if size[0] >= 118:
             key("2")
-            frame("Action")
+            frame("Activity", "Action", "Approval requested", "approval")
             key("F")
             frame(
                 "Agent requests only", "Approval requested", "approval",
                 absent=["Turn started", "Turn interrupted"],
             )
-        require("[All 3]" in today, "time chip did not change the All count")
-    print(f"{size[0]}×{size[1]}: Today/History by click and key; all six state filters; failed/interrupted runs, refresh, search, reset")
+            key("F")
+            frame("Approval requested", absent=["Agent requests only"])
+        require("3 shown · Today" in today, "Today filter count mismatch")
+    print(f"{size[0]}×{size[1]}: Today/History, mouse and Tab outcome filters; failed/interrupted runs, refresh, search, reset")
 
 
 def replay_evidence(fixture):
@@ -128,9 +186,9 @@ def replay_evidence(fixture):
         def wait(*tokens, absent=()):
             return send("wait", present=tokens, absent=absent)
 
-        wait("Checkout review")
+        wait("AGENTURM", "Checkout review")
         key("2")
-        wait("Work log", "User request", "Action")
+        wait("Activity", "User request", "Action", "Result")
         key("F")
         wait(
             "Agent requests only", "No recorded work on this page.",
@@ -183,7 +241,7 @@ def replay_evidence(fixture):
         key("t")
         wait("Output tokens")
         key("1")
-        wait("Checkout review")
+        wait("AGENTURM", "Checkout review")
         key("b")
         wait("Saved tasks", "Checkout review")
         key("/no-match-fixture\r")
@@ -191,22 +249,24 @@ def replay_evidence(fixture):
         key("\x1b")
         wait("Checkout review")
         key("\x1b")
-        wait("Agenturm command center")
+        wait("AGENTURM", "Checkout review")
         key(":")
         wait("Command palette")
-        key("Investigate failures\r")
+        key("Investigate failures")
+        key("\r")
         wait("Recorded failures", "No recorded failure", absent=["All authorized sources"])
         key("s")
         wait("All authorized sources")
         key("\t")
         wait("Literal instruction phrase", "Press Enter to search.", absent=["All authorized sources"])
         key("\x1b")
-        wait("Agenturm command center")
+        wait("AGENTURM", "Checkout review")
         key("w")
         wait("Workflow")
         key("\t")
         wait("Workflow incidents", "Run completed", "Completed ·", absent=["h older"])
-    print("120×36: Work log, MCP, Traces, Metrics, Findings, Operations, Usage, Saved tasks, investigation scope and incident age")
+    print("120×36: Activity, MCP, Traces, Metrics, Findings, Operations, Usage, Saved tasks, investigation scope and incident age")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

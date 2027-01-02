@@ -77,9 +77,9 @@ def capture(binary, fixture, arm, mode, cols, rows, output):
         label = getattr(token, "__name__", repr(token))
         raise RuntimeError(f"{arm} {mode} {cols}×{rows}: missing {label}")
     def inspector_open(text):
-        # Navigation state, not a fixed risk heading: the session inspector
-        # exposes its tabs once opened from the command center.
-        return "Overview" in text and "Prompts" in text and "command center" not in text
+        # Navigation state, not a fixed risk heading: UX34 opens the selected
+        # session's Review with the shared section tabs.
+        return "Review" in text and "Prompts" in text and "AGENTURM" not in text
     def save(label):
         if CANARY in term.get_text_format(Vte.Format.TEXT):
             raise RuntimeError("private payload canary visible; refusing capture")
@@ -92,11 +92,11 @@ def capture(binary, fixture, arm, mode, cols, rows, output):
         save("agents")
         if mode == "direct" and (cols, rows) == (80, 24):
             for keys, token, name in [
-                (":", "Command palette", "palette"), ("\x1b", "command center", None),
-                ("\x1bOQ", "Appearance", "appearance"), ("\x1b", "command center", None),
-                ("?", "Help · Command center", "help"), ("\x1b", "command center", None),
-                ("\r", inspector_open, "inspector"), ("1", "command center", None),
-                ("P", "Inspect the checkout screenshot", "reader"), ("\x1b", "command center", None),
+                (":", "Command palette", "palette"), ("\x1b", "AGENTURM", None),
+                ("\x1bOQ", "Appearance", "appearance"), ("\x1b", "AGENTURM", None),
+                ("?", "Help · Agents", "help"), ("\x1b", "AGENTURM", None),
+                ("\r", inspector_open, "inspector"), ("1", "AGENTURM", None),
+                ("P", "Inspect the checkout screenshot", "reader"), ("\x1b", "AGENTURM", None),
                 ("b", "Saved tasks", "saved"), ("\x1b[3~", "Confirm deletion", "confirmation"),
                 ("\x1b", "Saved tasks", None),
             ]:

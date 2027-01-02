@@ -11,13 +11,33 @@ use agenturm_store::Store;
 use agenturm_ui::{OperationDetailKind, ReviewEditSelection};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use serde::Serialize;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|opencode.assistant_text|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
+
+/// Recoverable stale signal when the selected conversation moved beyond the
+/// page snapshot the reader requested. The UI refreshes the selected page so
+/// ordinary live updates recover without manual action.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const CONVERSATION_REFRESH_REQUIRED: &str =
+    "The selected conversation changed since this page loaded";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONVERSATION_CACHE_TTL: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONVERSATION_CACHE_CAPACITY: usize = 32;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONVERSATION_SOURCE_ENTRY_LIMIT: usize = 64;
 
 /// The configuration that supplied the local source, resolved independently
 /// of the writer's source selection and ingestion queue.
@@ -341,6 +361,7 @@ pub(crate) enum ConversationPartFailure {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone)]
 pub(crate) struct ConversationExcerpt {
     pub(crate) text: String,
     pub(crate) grant_binding: Option<[u8; 32]>,
@@ -396,6 +417,7 @@ pub(crate) struct AssistantAccessInfo {
 /// exist only where the independent permission/proof succeeded.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct ConversationOverview {
     pub(crate) scope: conversation::ConversationScope,
     pub(crate) selection: conversation::ConversationSelection,
@@ -783,6 +805,543 @@ fn read_request_excerpt(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConversationCacheKey {
+    db: PathBuf,
+    history_identity: String,
+    source_id: ExtensionId,
+    session_id: String,
+    worker_id: Option<String>,
+    turn_id: Option<String>,
+    expected_snapshot: ReadSnapshot,
+    expected_history_identity: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone)]
+struct CachedConversationOverview {
+    key: ConversationCacheKey,
+    fingerprint: [u8; 32],
+    overview: ConversationOverview,
+    checked_at: Instant,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn conversation_cache() -> &'static Mutex<Vec<CachedConversationOverview>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedConversationOverview>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hash_field(hasher, value.as_bytes());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_path(hasher: &mut Sha256, path: &Path) {
+    hash_field(hasher, path.as_os_str().to_string_lossy().as_bytes());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_metadata(hasher: &mut Sha256, metadata: &std::fs::Metadata) {
+    hash_field(hasher, &metadata.len().to_be_bytes());
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        hash_field(hasher, &duration.as_secs().to_be_bytes());
+        hash_field(hasher, &duration.subsec_nanos().to_be_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash_field(hasher, &metadata.dev().to_be_bytes());
+        hash_field(hasher, &metadata.ino().to_be_bytes());
+        hash_field(hasher, &metadata.mtime().to_be_bytes());
+        hash_field(hasher, &metadata.mtime_nsec().to_be_bytes());
+        hash_field(hasher, &metadata.ctime().to_be_bytes());
+        hash_field(hasher, &metadata.ctime_nsec().to_be_bytes());
+    }
+}
+
+/// Cheap stat-based stamp for configured source and provider inputs. It never
+/// reads source bodies; any missing or large directory disables the cache.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_path_stamp(hasher: &mut Sha256, path: &Path) -> Option<()> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            hash_str(hasher, "missing");
+            return Some(());
+        }
+    };
+    if metadata.is_dir() {
+        hash_str(hasher, "dir");
+        hash_metadata(hasher, &metadata);
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let metadata = entry.metadata().ok()?;
+            entries.push((name, metadata));
+            if entries.len() > CONVERSATION_SOURCE_ENTRY_LIMIT {
+                return None;
+            }
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        hash_field(hasher, &(entries.len() as u64).to_be_bytes());
+        for (name, metadata) in entries {
+            hash_str(hasher, &name);
+            hash_str(
+                hasher,
+                if metadata.is_dir() {
+                    "dir"
+                } else if metadata.is_file() {
+                    "file"
+                } else {
+                    "other"
+                },
+            );
+            hash_metadata(hasher, &metadata);
+        }
+    } else if metadata.is_file() {
+        hash_str(hasher, "file");
+        hash_metadata(hasher, &metadata);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match std::fs::metadata(PathBuf::from(sidecar)) {
+                Ok(metadata) => {
+                    hash_str(hasher, "sidecar");
+                    hash_metadata(hasher, &metadata);
+                }
+                Err(_) => hash_str(hasher, "no-sidecar"),
+            }
+        }
+    } else {
+        hash_str(hasher, "other");
+        hash_metadata(hasher, &metadata);
+    }
+    Some(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_permission(hasher: &mut Sha256, label: &str, permission: &ConversationPermission) {
+    hash_str(hasher, label);
+    match permission {
+        ConversationPermission::Granted => hash_str(hasher, "granted"),
+        ConversationPermission::ApprovalRequired(reason) => {
+            hash_str(hasher, "approval-required");
+            hash_str(hasher, reason);
+        }
+        ConversationPermission::Denied(reason) => {
+            hash_str(hasher, "denied");
+            hash_str(hasher, reason);
+        }
+        ConversationPermission::Unsupported(reason) => {
+            hash_str(hasher, "unsupported");
+            hash_str(hasher, reason);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_access(hasher: &mut Sha256, access: &AssistantAccessInfo) {
+    hash_str(hasher, &access.content_kind);
+    hash_str(hasher, &access.source_label);
+    hash_str(hasher, &access.permits);
+    hash_str(hasher, &access.revoke_hint);
+    hash_str(
+        hasher,
+        if access.can_grant {
+            "grantable"
+        } else {
+            "fixed"
+        },
+    );
+    hash_str(
+        hasher,
+        if access.granted {
+            "granted"
+        } else {
+            "not-granted"
+        },
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_reference_rows(
+    hasher: &mut Sha256,
+    label: &str,
+    refs: &[(String, agenturm_store::UserTextEvidence)],
+) {
+    hash_str(hasher, label);
+    hash_field(hasher, &(refs.len() as u64).to_be_bytes());
+    for (event_id, row) in refs {
+        hash_str(hasher, event_id);
+        hash_str(hasher, &row.session_id);
+        hash_str(hasher, row.worker_id.as_deref().unwrap_or("\0main"));
+        hash_str(hasher, &row.turn_id);
+        hash_field(hasher, &row.observed_at_unix_ns.to_be_bytes());
+        hash_field(hasher, &row.revision.to_be_bytes());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn conversation_metadata_fingerprint(
+    config: &(impl ContentSourceConfig + ?Sized),
+    store: &Store,
+    scope: &conversation::ConversationScope,
+    expected_snapshot: ReadSnapshot,
+    actual_history: &str,
+    permissions: &ConversationPermissions,
+    access: &AssistantAccessInfo,
+) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, "agenturm-conversation-metadata/1");
+    hash_str(&mut hasher, scope.source_id.as_str());
+    hash_str(&mut hasher, &scope.session_id);
+    hash_str(&mut hasher, scope.worker_id.as_deref().unwrap_or("\0main"));
+    hash_str(&mut hasher, scope.turn_id.as_deref().unwrap_or("\0session"));
+    hash_str(&mut hasher, &format!("{expected_snapshot:?}"));
+    hash_str(&mut hasher, actual_history);
+    hash_permission(&mut hasher, "request", &permissions.request);
+    hash_permission(&mut hasher, "reply", &permissions.reply);
+    hash_access(&mut hasher, access);
+    let registry = config.content_provider_registry();
+    let resolver = source_resolver(config);
+    match config.resolve_content_source(&scope.source_id) {
+        Ok(resolved) => {
+            hash_str(&mut hasher, &resolved.source_id);
+            hash_str(&mut hasher, &resolved.plugin_id);
+            hash_path(&mut hasher, &resolved.plugin_host);
+            hash_path(&mut hasher, &resolved.adapter);
+            hash_str(
+                &mut hasher,
+                resolved.artifact_sha256.as_deref().unwrap_or("\0none"),
+            );
+            for feature in resolved.features.as_deref().unwrap_or_default() {
+                hash_str(&mut hasher, feature);
+            }
+            hash_path(&mut hasher, &resolved.source_root);
+            hash_path_stamp(&mut hasher, &resolved.plugin_host)?;
+            hash_path_stamp(&mut hasher, &resolved.adapter)?;
+            hash_path_stamp(&mut hasher, &resolved.source_root)?;
+        }
+        Err(error) => {
+            hash_str(&mut hasher, "resolve-error");
+            hash_str(&mut hasher, &error);
+        }
+    }
+    if matches!(permissions.request, ConversationPermission::Granted) {
+        let bound =
+            agenturm_content::bind_with_registry(&registry, &resolver, &scope.source_id, None)
+                .ok()?;
+        hash_field(&mut hasher, &bound.scope().source_fingerprint());
+        let refs = store
+            .current_user_text_references(
+                bound.scope(),
+                &scope.session_id,
+                scope.worker_id.as_deref(),
+            )
+            .ok()?;
+        hash_reference_rows(&mut hasher, "prompts", &refs);
+    }
+    if matches!(
+        permissions.reply,
+        ConversationPermission::Granted | ConversationPermission::ApprovalRequired(_)
+    ) {
+        let bound =
+            agenturm_content::bind_assistant_with_registry(&registry, &resolver, &scope.source_id)
+                .ok()?;
+        hash_field(&mut hasher, &bound.scope().source_fingerprint());
+        match store.current_content_grant(bound.scope()) {
+            Ok(Some(grant)) => hash_field(&mut hasher, &grant.binding_fingerprint()),
+            Ok(None) => hash_str(&mut hasher, "no-grant"),
+            Err(_) => return None,
+        }
+        let refs = store
+            .current_assistant_text_references(
+                bound.scope(),
+                &scope.session_id,
+                scope.worker_id.as_deref(),
+            )
+            .ok()?;
+        hash_str(&mut hasher, "assistant");
+        hash_field(&mut hasher, &(refs.len() as u64).to_be_bytes());
+        for (event_id, row) in refs {
+            hash_str(&mut hasher, &event_id);
+            hash_str(&mut hasher, &row.session_id);
+            hash_str(&mut hasher, row.worker_id.as_deref().unwrap_or("\0main"));
+            hash_str(&mut hasher, &row.turn_id);
+            hash_field(&mut hasher, &row.observed_at_unix_ns.to_be_bytes());
+            hash_field(&mut hasher, &row.revision.to_be_bytes());
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn conversation_cache_key(
+    db: &Path,
+    history_identity: String,
+    scope: &conversation::ConversationScope,
+    expected_snapshot: ReadSnapshot,
+    expected_history_identity: Option<&str>,
+) -> ConversationCacheKey {
+    ConversationCacheKey {
+        db: std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf()),
+        history_identity,
+        source_id: scope.source_id.clone(),
+        session_id: scope.session_id.clone(),
+        worker_id: scope.worker_id.clone(),
+        turn_id: scope.turn_id.clone(),
+        expected_snapshot,
+        expected_history_identity: expected_history_identity.map(str::to_owned),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SnapshotPresence {
+    Present,
+    Missing,
+    Invalid,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn snapshot_presence(
+    store: &Store,
+    source_id: &ExtensionId,
+    message: &conversation::ConversationMessageRef,
+    expected_snapshot: ReadSnapshot,
+    cache: &mut BTreeMap<(String, u32), SnapshotPresence>,
+) -> SnapshotPresence {
+    let key = (message.event_id.clone(), message.revision);
+    if let Some(presence) = cache.get(&key) {
+        return *presence;
+    }
+    let presence = match store.contains_observation_at_snapshot(
+        source_id,
+        &message.event_id,
+        message.revision,
+        expected_snapshot,
+    ) {
+        Ok(true) => SnapshotPresence::Present,
+        Ok(false) => SnapshotPresence::Missing,
+        Err(_) => SnapshotPresence::Invalid,
+    };
+    cache.insert(key, presence);
+    presence
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn selected_messages(
+    selection: &conversation::ConversationSelection,
+) -> Vec<&conversation::ConversationMessageRef> {
+    let mut messages = Vec::new();
+    if let Some(message) = &selection.original_request {
+        messages.push(message);
+    }
+    if let Some(message) = &selection.latest_instruction {
+        messages.push(message);
+    }
+    if let Some(message) = &selection.pending_question {
+        messages.push(message);
+    }
+    if let Some(reply) = &selection.reply {
+        messages.push(&reply.message);
+    }
+    messages
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn conversation_selection_coherent(
+    store: &Store,
+    overview: &ConversationOverview,
+    expected_snapshot: ReadSnapshot,
+) -> Result<bool, String> {
+    let source_id = &overview.scope.source_id;
+    let mut presence = BTreeMap::new();
+    for message in selected_messages(&overview.selection) {
+        if snapshot_presence(store, source_id, message, expected_snapshot, &mut presence)
+            != SnapshotPresence::Present
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cached_conversation_overview(
+    key: &ConversationCacheKey,
+    fingerprint: [u8; 32],
+    store: &Store,
+    expected_snapshot: ReadSnapshot,
+) -> Option<ConversationOverview> {
+    let now = Instant::now();
+    let mut cache = conversation_cache().lock().ok()?;
+    cache.retain(|entry| now.duration_since(entry.checked_at) < CONVERSATION_CACHE_TTL);
+    let index = cache
+        .iter()
+        .position(|entry| &entry.key == key && entry.fingerprint == fingerprint)?;
+    let overview = cache[index].overview.clone();
+    match conversation_selection_coherent(store, &overview, expected_snapshot) {
+        Ok(true) => {
+            cache[index].checked_at = now;
+            Some(overview)
+        }
+        _ => {
+            cache.remove(index);
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn store_conversation_overview(
+    key: ConversationCacheKey,
+    fingerprint: [u8; 32],
+    overview: &ConversationOverview,
+) {
+    if overview.stale.is_some() {
+        return;
+    }
+    let Ok(mut cache) = conversation_cache().lock() else {
+        return;
+    };
+    let now = Instant::now();
+    cache.retain(|entry| {
+        now.duration_since(entry.checked_at) < CONVERSATION_CACHE_TTL
+            && !(entry.key.db == key.db && entry.key.source_id == key.source_id)
+    });
+    cache.push(CachedConversationOverview {
+        key,
+        fingerprint,
+        overview: overview.clone(),
+        checked_at: now,
+    });
+    if cache.len() > CONVERSATION_CACHE_CAPACITY {
+        let overflow = cache.len() - CONVERSATION_CACHE_CAPACITY;
+        cache.drain(0..overflow);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_request_excerpt_for_message(
+    store: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+    message: &conversation::ConversationMessageRef,
+    expected_snapshot: ReadSnapshot,
+    actual_history: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    read_request_excerpt(
+        store,
+        config,
+        source_id,
+        message,
+        Some(expected_snapshot),
+        Some(actual_history),
+        cancel,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assistant_selection_for<'a>(
+    message: &'a conversation::ConversationMessageRef,
+    snapshot: ReadSnapshot,
+    history: &'a str,
+) -> AssistantSelection<'a> {
+    AssistantSelection {
+        session_id: &message.session_id,
+        worker_id: message.worker_id.as_deref(),
+        turn_id: &message.turn_id,
+        event_id: &message.event_id,
+        revision: message.revision,
+        snapshot_id: Some(snapshot),
+        history_identity: Some(history),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn read_assistant_reply_for_message(
+    db: &Path,
+    config: &(impl ContentSourceConfig + ?Sized),
+    store: &Store,
+    source_id: &ExtensionId,
+    reply_ref: &conversation::ConversationReplyRef,
+    metadata: Option<(Option<ReadSnapshot>, Option<String>)>,
+    expected_snapshot: ReadSnapshot,
+    expected_history_identity: Option<&str>,
+    actual_history: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<AuthorizedAssistantExcerpt, String> {
+    let message = &reply_ref.message;
+    let snapshot = expected_snapshot;
+    let history = metadata
+        .as_ref()
+        .and_then(|(_, history)| history.as_deref())
+        .or(expected_history_identity)
+        .unwrap_or(actual_history);
+    match read_assistant_reply_excerpt_cancellable(
+        db,
+        config,
+        source_id,
+        assistant_selection_for(message, snapshot, history),
+        Some(store),
+        cancel,
+    ) {
+        Ok(excerpt) => Ok(excerpt),
+        Err(error) => {
+            // A concurrent ordinary update can advance the store snapshot
+            // between metadata listing and proof. Refresh only the exact
+            // reference metadata once; every proof check still runs.
+            if !error.contains("selected revision is unavailable in the current source commit") {
+                return Err(error);
+            }
+            let references = list_assistant_references_cancellable(
+                db,
+                config,
+                source_id,
+                &message.session_id,
+                message.worker_id.as_deref(),
+                Some(store),
+                cancel,
+            )?;
+            let Some(fresh) = references.iter().find(|reference| {
+                reference.event_id == message.event_id
+                    && reference.revision == message.revision
+                    && reference.turn_id == message.turn_id
+            }) else {
+                return Err(error);
+            };
+            let identity = store
+                .history_identity()
+                .map_err(|error| error.to_string())?;
+            let history = fresh.history_identity.as_deref().unwrap_or(&identity);
+            read_assistant_reply_excerpt_cancellable(
+                db,
+                config,
+                source_id,
+                assistant_selection_for(message, expected_snapshot, history),
+                Some(store),
+                cancel,
+            )
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn load_conversation_overview(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
@@ -807,17 +1366,38 @@ pub(crate) fn load_conversation_overview(
         request: request_permission.clone(),
         reply: reply_permission.clone(),
     };
-    let mut stale: Option<String> = None;
-    if let Some(expected) = expected_history_identity {
-        let actual = store
-            .history_identity()
-            .map_err(|error| error.to_string())?;
-        if expected != actual {
-            stale = Some("The selected conversation history changed".into());
-        }
+    let actual_history = store
+        .history_identity()
+        .map_err(|error| error.to_string())?;
+    let history_changed =
+        expected_history_identity.is_some_and(|expected| expected != actual_history);
+    let cache_key = conversation_cache_key(
+        db,
+        actual_history.clone(),
+        &scope,
+        expected_snapshot,
+        expected_history_identity,
+    );
+    let metadata_fingerprint = (!history_changed)
+        .then(|| {
+            conversation_metadata_fingerprint(
+                config,
+                store,
+                &scope,
+                expected_snapshot,
+                &actual_history,
+                &permissions,
+                &access,
+            )
+        })
+        .flatten();
+    if let Some(fingerprint) = metadata_fingerprint
+        && let Some(cached) =
+            cached_conversation_overview(&cache_key, fingerprint, store, expected_snapshot)
+    {
+        return Ok(cached);
     }
 
-    let mut prompt_meta = BTreeMap::new();
     let mut request_refs = Vec::new();
     let mut request_list_failure = None;
     if matches!(request_permission, ConversationPermission::Granted) {
@@ -832,10 +1412,13 @@ pub(crate) fn load_conversation_overview(
         ) {
             Ok(references) => {
                 for reference in &references {
-                    prompt_meta.insert(
-                        (reference.event_id.clone(), reference.revision),
-                        (reference.snapshot_id, reference.history_identity.clone()),
-                    );
+                    if reference
+                        .history_identity
+                        .as_deref()
+                        .is_some_and(|history| history != actual_history)
+                    {
+                        continue;
+                    }
                     request_refs.push(conversation::ConversationMessageRef {
                         source_id: scope.source_id.clone(),
                         session_id: scope.session_id.clone(),
@@ -875,6 +1458,13 @@ pub(crate) fn load_conversation_overview(
         ) {
             Ok(references) => {
                 for reference in &references {
+                    if reference
+                        .history_identity
+                        .as_deref()
+                        .is_some_and(|history| history != actual_history)
+                    {
+                        continue;
+                    }
                     assistant_meta.insert(
                         (reference.event_id.clone(), reference.revision),
                         (reference.snapshot_id, reference.history_identity.clone()),
@@ -912,17 +1502,6 @@ pub(crate) fn load_conversation_overview(
     access.granted = matches!(effective_reply_permission, ConversationPermission::Granted);
     let replies_truncated = reply_refs.len() >= agenturm_store::MAX_ASSISTANT_REFERENCES;
 
-    if stale.is_none()
-        && (prompt_meta
-            .values()
-            .any(|(snapshot, _)| snapshot.is_some_and(|snapshot| snapshot != expected_snapshot))
-            || assistant_meta.values().any(|(snapshot, _)| {
-                snapshot.is_some_and(|snapshot| snapshot != expected_snapshot)
-            }))
-    {
-        stale = Some("The selected conversation snapshot changed".into());
-    }
-
     let references = conversation::ConversationReferences {
         requests: request_refs,
         replies: reply_refs,
@@ -939,35 +1518,52 @@ pub(crate) fn load_conversation_overview(
     if (reply_list_failure.is_some() || reply_metadata_unavailable) && selection.reply.is_none() {
         selection.pending_question = None;
     }
+    let mut presence = BTreeMap::new();
+    let selected_available =
+        |message: &conversation::ConversationMessageRef,
+         presence: &mut BTreeMap<(String, u32), SnapshotPresence>| {
+            snapshot_presence(
+                store,
+                &scope.source_id,
+                message,
+                expected_snapshot,
+                presence,
+            ) == SnapshotPresence::Present
+        };
+    let request_available = !history_changed
+        && selection
+            .original_request
+            .as_ref()
+            .is_none_or(|message| selected_available(message, &mut presence));
+    let latest_available = !history_changed
+        && selection
+            .latest_instruction
+            .as_ref()
+            .is_none_or(|message| selected_available(message, &mut presence));
+    let pending_available = !history_changed
+        && selection
+            .pending_question
+            .as_ref()
+            .is_none_or(|message| selected_available(message, &mut presence));
+    let reply_available = !history_changed
+        && selection
+            .reply
+            .as_ref()
+            .is_none_or(|reply| selected_available(&reply.message, &mut presence));
+    let stale = (history_changed
+        || !request_available
+        || !latest_available
+        || !pending_available
+        || !reply_available)
+        .then(|| CONVERSATION_REFRESH_REQUIRED.to_owned());
     let truncated = selection.truncated;
-    let notice = if truncated {
+    let notice = if let Some(reason) = &stale {
+        Some(reason.clone())
+    } else if truncated {
         Some("Older conversation references were truncated".into())
     } else {
         None
     };
-    if let Some(reason) = stale.clone() {
-        let failure =
-            |present: bool| present.then(|| ConversationPartFailure::Stale(reason.clone()));
-        return Ok(ConversationOverview {
-            scope,
-            permissions,
-            access,
-            request: None,
-            latest_instruction: None,
-            pending_question: None,
-            reply: None,
-            reply_identity: None,
-            reply_finality: None,
-            request_failure: failure(selection.original_request.is_some()),
-            latest_instruction_failure: failure(selection.latest_instruction.is_some()),
-            pending_question_failure: failure(selection.pending_question.is_some()),
-            reply_failure: failure(selection.reply.is_some()),
-            stale: Some(reason.clone()),
-            truncated,
-            notice: Some(reason),
-            selection,
-        });
-    }
 
     let same_ref = |left: &conversation::ConversationMessageRef,
                     right: &conversation::ConversationMessageRef| {
@@ -982,18 +1578,18 @@ pub(crate) fn load_conversation_overview(
     let mut request = None;
     let mut request_failure = request_list_failure.clone();
     if let Some(message) = selection.original_request.as_ref() {
-        if matches!(request_permission, ConversationPermission::Granted) {
-            let (snapshot, history) = prompt_meta
-                .get(&(message.event_id.clone(), message.revision))
-                .cloned()
-                .unwrap_or((None, None));
-            match read_request_excerpt(
+        if !request_available {
+            request_failure = Some(ConversationPartFailure::Stale(
+                CONVERSATION_REFRESH_REQUIRED.into(),
+            ));
+        } else if matches!(request_permission, ConversationPermission::Granted) {
+            match read_request_excerpt_for_message(
                 store,
                 config,
                 &scope.source_id,
                 message,
-                snapshot,
-                history.as_deref(),
+                expected_snapshot,
+                &actual_history,
                 cancel,
             ) {
                 Ok(text) => {
@@ -1022,18 +1618,18 @@ pub(crate) fn load_conversation_overview(
                 grant_binding: None,
             });
             latest_instruction_failure = request_failure.clone();
+        } else if !latest_available {
+            latest_instruction_failure = Some(ConversationPartFailure::Stale(
+                CONVERSATION_REFRESH_REQUIRED.into(),
+            ));
         } else if matches!(request_permission, ConversationPermission::Granted) {
-            let (snapshot, history) = prompt_meta
-                .get(&(message.event_id.clone(), message.revision))
-                .cloned()
-                .unwrap_or((None, None));
-            match read_request_excerpt(
+            match read_request_excerpt_for_message(
                 store,
                 config,
                 &scope.source_id,
                 message,
-                snapshot,
-                history.as_deref(),
+                expected_snapshot,
+                &actual_history,
                 cancel,
             ) {
                 Ok(text) => {
@@ -1072,18 +1668,18 @@ pub(crate) fn load_conversation_overview(
                     grant_binding: None,
                 });
             pending_question_failure = latest_instruction_failure.clone();
+        } else if !pending_available {
+            pending_question_failure = Some(ConversationPartFailure::Stale(
+                CONVERSATION_REFRESH_REQUIRED.into(),
+            ));
         } else if matches!(request_permission, ConversationPermission::Granted) {
-            let (snapshot, history) = prompt_meta
-                .get(&(message.event_id.clone(), message.revision))
-                .cloned()
-                .unwrap_or((None, None));
-            match read_request_excerpt(
+            match read_request_excerpt_for_message(
                 store,
                 config,
                 &scope.source_id,
                 message,
-                snapshot,
-                history.as_deref(),
+                expected_snapshot,
+                &actual_history,
                 cancel,
             ) {
                 Ok(text) => {
@@ -1105,63 +1701,87 @@ pub(crate) fn load_conversation_overview(
     let mut reply_identity = None;
     let mut reply_finality = None;
     let mut reply_failure = reply_list_failure.clone();
-    if let Some(reply_ref) = selection.reply.as_ref() {
-        match &effective_reply_permission {
-            ConversationPermission::Granted => {
-                let (snapshot, history) = assistant_meta
-                    .get(&(
-                        reply_ref.message.event_id.clone(),
-                        reply_ref.message.revision,
-                    ))
-                    .cloned()
-                    .unwrap_or((None, None));
-                let selection = AssistantSelection {
-                    session_id: &reply_ref.message.session_id,
-                    worker_id: reply_ref.message.worker_id.as_deref(),
-                    turn_id: &reply_ref.message.turn_id,
-                    event_id: &reply_ref.message.event_id,
-                    revision: reply_ref.message.revision,
-                    snapshot_id: snapshot,
-                    history_identity: history.as_deref(),
-                };
-                match read_assistant_reply_excerpt_cancellable(
-                    db,
-                    config,
-                    &scope.source_id,
-                    selection,
-                    Some(store),
-                    cancel,
-                ) {
-                    Ok(excerpt) => {
-                        reply_finality = Some(excerpt.finality);
-                        reply_identity = Some(excerpt.identity);
-                        reply = Some(ConversationExcerpt {
-                            text: excerpt.text,
-                            grant_binding: Some(excerpt.grant_binding),
-                        });
+    if selection.reply.is_some() {
+        if !reply_available {
+            reply_failure = Some(ConversationPartFailure::Stale(
+                CONVERSATION_REFRESH_REQUIRED.into(),
+            ));
+        } else {
+            match &effective_reply_permission {
+                ConversationPermission::Granted => {
+                    let mut candidates = conversation::reply_candidates(&selection, &references);
+                    if candidates.is_empty()
+                        && let Some(current) = selection.reply.clone()
+                    {
+                        candidates.push(current);
                     }
-                    Err(error) => {
-                        if agenturm_content::requires_content_approval(&error) {
-                            access.can_grant = true;
-                            access.granted = false;
+                    let mut failure: Option<String> = None;
+                    for (index, candidate) in candidates.iter().enumerate() {
+                        let metadata = assistant_meta
+                            .get(&(
+                                candidate.message.event_id.clone(),
+                                candidate.message.revision,
+                            ))
+                            .cloned();
+                        match read_assistant_reply_for_message(
+                            db,
+                            config,
+                            store,
+                            &scope.source_id,
+                            candidate,
+                            metadata,
+                            expected_snapshot,
+                            expected_history_identity,
+                            &actual_history,
+                            cancel,
+                        ) {
+                            Ok(excerpt) => {
+                                reply_finality = Some(excerpt.finality);
+                                reply_identity = Some(excerpt.identity);
+                                reply = Some(ConversationExcerpt {
+                                    text: excerpt.text,
+                                    grant_binding: Some(excerpt.grant_binding),
+                                });
+                                selection.reply = Some(candidate.clone());
+                                selection.reply_finality = Some(excerpt.finality);
+                                selection.reply_absence = conversation::ReplyAbsence::None;
+                                failure = None;
+                                break;
+                            }
+                            Err(error) => {
+                                if agenturm_content::requires_content_approval(&error) {
+                                    access.can_grant = true;
+                                    access.granted = false;
+                                }
+                                let more = index + 1 < candidates.len();
+                                if more && agenturm_content::assistant_text_unavailable(&error) {
+                                    failure = Some(error);
+                                    continue;
+                                }
+                                failure = Some(error);
+                                break;
+                            }
                         }
+                    }
+                    if let Some(error) = failure {
                         reply_failure = Some(classify_conversation_error(&error, false));
                     }
                 }
-            }
-            ConversationPermission::ApprovalRequired(reason) => {
-                reply_failure = Some(ConversationPartFailure::PermissionRequired(reason.clone()));
-            }
-            ConversationPermission::Unsupported(reason) => {
-                reply_failure = Some(ConversationPartFailure::Unavailable(reason.clone()));
-            }
-            ConversationPermission::Denied(reason) => {
-                reply_failure = Some(classify_conversation_error(reason, false));
+                ConversationPermission::ApprovalRequired(reason) => {
+                    reply_failure =
+                        Some(ConversationPartFailure::PermissionRequired(reason.clone()));
+                }
+                ConversationPermission::Unsupported(reason) => {
+                    reply_failure = Some(ConversationPartFailure::Unavailable(reason.clone()));
+                }
+                ConversationPermission::Denied(reason) => {
+                    reply_failure = Some(classify_conversation_error(reason, false));
+                }
             }
         }
     }
 
-    Ok(ConversationOverview {
+    let overview = ConversationOverview {
         scope,
         selection,
         permissions: ConversationPermissions {
@@ -1179,10 +1799,16 @@ pub(crate) fn load_conversation_overview(
         latest_instruction_failure,
         pending_question_failure,
         reply_failure,
-        stale: None,
+        stale,
         truncated,
         notice,
-    })
+    };
+    if let Some(fingerprint) = metadata_fingerprint
+        && !history_changed
+    {
+        store_conversation_overview(cache_key, fingerprint, &overview);
+    }
+    Ok(overview)
 }
 
 /// Exact identity for one temporary preview result. Every component that can

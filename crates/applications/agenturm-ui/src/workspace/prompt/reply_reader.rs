@@ -808,6 +808,44 @@ mod tests {
     }
 
     #[test]
+    fn long_excerpt_reader_marks_truncated_and_scrolls_to_verified_ending() {
+        let identity = identity("reply-long-excerpt");
+        let start = Instant::now();
+        let mut state = ReplyReaderState::default();
+        let token = state.request(identity.clone());
+        let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);
+        let opening = (0..12)
+            .map(|index| format!("Beginning paragraph {index}: verified opening context."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let text = format!(
+            "[Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB. Open Activity for the recorded source record.]\n\n{opening}\n\n[... omission: 2.4 KiB (2450 bytes) omitted between beginning and ending ...]\n\nConclusion: Do not deploy."
+        );
+        assert!(text.len() <= 8 * 1024);
+        state.open(token, &identity, text, receiver, start).unwrap();
+        assert!(state.screen().unwrap().truncated());
+        let top = frame(&mut state, 80, 24);
+        assert!(top.contains("Truncated excerpt"), "{top}");
+        assert!(top.contains("Beginning paragraph 0"), "{top}");
+        assert!(
+            top.contains("Truncated excerpt · reader limit"),
+            "footer must keep excerpt incompleteness explicit: {top}"
+        );
+        assert!(matches!(state.key(KeyCode::End), ReplyInput::Handled));
+        let end = frame(&mut state, 80, 24);
+        assert!(end.contains("omission"), "{end}");
+        assert!(end.contains("Do not deploy"), "{end}");
+        assert!(matches!(state.key(KeyCode::Home), ReplyInput::Handled));
+        let home = frame(&mut state, 80, 24);
+        assert!(home.contains("Beginning paragraph 0"), "{home}");
+        let ReplyInput::Close(closed) = state.key(KeyCode::Esc) else {
+            panic!("Escape closes the reply reader");
+        };
+        assert_eq!(closed.identity, identity);
+        assert!(!state.is_open());
+    }
+
+    #[test]
     fn agent_reply_reader_is_persistent_and_keeps_protected_guard_semantics() {
         let start = Instant::now();
         let (_delivery, receiver) = prompt_channel(PromptKind::AgentReply);

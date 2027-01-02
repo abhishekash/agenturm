@@ -81,11 +81,12 @@ impl PromptPresentation {
     /// delivered text is already the readable reply; prose wraps once in the
     /// shared reader while fenced code keeps its recorded line breaks.
     pub(crate) fn agent_reply(text: String) -> Self {
+        let truncated = agent_reply_is_truncated(&text);
         Self {
             original: text.clone(),
             readable: Some(text),
             hidden_context: 0,
-            truncated: false,
+            truncated,
         }
     }
 
@@ -265,6 +266,10 @@ fn presentation_matches(presentation: &PromptPresentation, query_lower: &str) ->
             .is_some_and(|text| text.to_lowercase().contains(query_lower))
 }
 
+fn agent_reply_is_truncated(text: &str) -> bool {
+    text.starts_with("[Truncated excerpt:") || text.contains("\n\n[... omission:")
+}
+
 fn title_from(text: &str) -> Option<String> {
     let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let first = first.trim_start_matches('#').trim_start();
@@ -296,6 +301,8 @@ pub(crate) struct PromptBody {
     width: usize,
     lines: Vec<RenderedLine>,
     layout: Option<PromptLayoutContext>,
+    /// Preserved reading anchor across viewport changes; cleared by a key.
+    resize_anchor: Option<(usize, usize)>,
 }
 
 impl PromptBody {
@@ -326,6 +333,7 @@ impl PromptBody {
             width: 0,
             lines: Vec::new(),
             layout,
+            resize_anchor: None,
         }
     }
 
@@ -353,6 +361,7 @@ impl PromptBody {
         if self.kind == PromptKind::User && self.original != original {
             self.original = original;
             self.lines.clear();
+            self.resize_anchor = None;
         }
     }
 
@@ -371,6 +380,7 @@ impl PromptBody {
     /// One reader key. Request selection belongs to the navigator: these keys
     /// only move the visible text.
     pub(crate) fn key(&mut self, code: KeyCode) {
+        self.resize_anchor = None;
         let max_row = self.max_row;
         let page = self.page.max(1);
         let row = self.row_mut();
@@ -492,8 +502,10 @@ impl PromptBody {
     /// to unrelated text when wrapping changes.
     fn viewport(&mut self, width: usize, height: usize) {
         let width = width.max(1);
-        let anchor = if width != self.width && !self.lines.is_empty() {
-            self.anchor()
+        let height = height.max(1);
+        let resized = width != self.width || height != self.page;
+        let anchor = if resized && !self.lines.is_empty() {
+            self.resize_anchor.or_else(|| self.anchor())
         } else {
             None
         };
@@ -532,10 +544,11 @@ impl PromptBody {
                 }
             }
         }
-        self.page = height.max(1);
+        self.page = height;
         self.max_row = self.lines.len().saturating_sub(self.page);
         if let Some((source, within)) = anchor {
             self.restore_anchor(source, within);
+            self.resize_anchor = Some((source, within));
         }
         let max_row = self.max_row;
         let row = self.row_mut();
@@ -693,7 +706,11 @@ impl PromptScreen {
         let status = if self.body.kind == PromptKind::User && self.body.original {
             format!("Column {} · local source", self.body.column + 1)
         } else if self.body.truncated() {
-            "Reader limit: text clipped · open Work log for the captured record".into()
+            if self.body.kind == PromptKind::AgentReply {
+                "Truncated excerpt · reader limit · open Activity for the full record".into()
+            } else {
+                "Reader limit: text clipped · open Activity for the captured record".into()
+            }
         } else if self.body.hidden_context() == 1 {
             "1 runtime context block hidden".into()
         } else if self.body.hidden_context() > 1 {
@@ -876,7 +893,7 @@ impl PromptStatus {
                 if *limited && !*earlier_available
                     && let Some(cap) = retained_cap
                 {
-                    return format!("Retained window cap {cap} · older history in Work log");
+                    return format!("Retained window cap {cap} · older history in Activity");
                 }
                 String::new()
             }
@@ -885,7 +902,7 @@ impl PromptStatus {
             Self::MissingIdentity => "Prompt history needs a session or agent ID.".into(),
             Self::Denied(reason) => format!("Could not read prompt source · {reason}"),
             Self::MissingCapture => {
-                "The selected request is no longer in the captured source · older history is in Work log."
+                "The selected request is no longer in the captured source · older history is in Activity."
                     .into()
             }
             Self::OutOfScope(reason) => format!("That read is outside the selected request · {reason}"),
@@ -2293,7 +2310,7 @@ impl PromptNavigator {
             PromptStatus::CaptureDisabled => {
                 lines.push(Line::from("Content capture is disabled for this source."));
                 lines.push(Line::styled(
-                    "Recorded metadata remains in Work log.",
+                    "Recorded metadata remains in Activity.",
                     theme::muted(),
                 ));
             }
@@ -2302,7 +2319,7 @@ impl PromptNavigator {
                     "No user prompts were captured for this session.",
                 ));
                 lines.push(Line::styled(
-                    "Recorded events remain available in Work log.",
+                    "Recorded events remain available in Activity.",
                     theme::muted(),
                 ));
             }
@@ -2322,7 +2339,7 @@ impl PromptNavigator {
             _ => {
                 lines.push(Line::from("Prompt text is unavailable for this session."));
                 lines.push(Line::styled(
-                    "Check the status below or return to Work log.",
+                    "Check the status below or return to Activity.",
                     theme::muted(),
                 ));
             }
@@ -2775,7 +2792,7 @@ mod tests {
             let rendered = draw(&mut navigator, width, height);
             assert!(rendered.contains("Prompt history"));
             assert!(rendered.contains("No user prompts were captured for this session."));
-            assert!(rendered.contains("Recorded events remain available in Work log."));
+            assert!(rendered.contains("Recorded events remain available in Activity."));
             assert!(!rendered.contains("Requests ·"));
             assert!(!rendered.contains("Prompt  "));
         }
@@ -3098,7 +3115,7 @@ mod tests {
         assert!(
             navigator
                 .status_line()
-                .contains("older history in Work log")
+                .contains("older history in Activity")
         );
 
         // A superseded page response never replaces the current page.

@@ -104,6 +104,8 @@ pub(crate) struct ConversationSelection {
     /// Earliest request in scope (or in the explicit turn). `None` when request
     /// metadata is truncated because the true original cannot be proven.
     pub(crate) original_request: Option<ConversationMessageRef>,
+    /// Newest request in the resolved turn.
+    pub(crate) latest_request: Option<ConversationMessageRef>,
     /// Newest request when it is distinct from `original_request`. `None` when
     /// request metadata is truncated because distinctness cannot be proven.
     pub(crate) latest_instruction: Option<ConversationMessageRef>,
@@ -137,6 +139,27 @@ fn message_order(message: &ConversationMessageRef, assistant: bool) -> (u64, u8,
     )
 }
 
+fn compare_message_order(
+    left: &ConversationMessageRef,
+    right: &ConversationMessageRef,
+    assistant: bool,
+) -> std::cmp::Ordering {
+    (
+        left.observed_at_unix_ns,
+        u8::from(assistant),
+        left.revision,
+        left.event_id.as_str(),
+        left.turn_id.as_str(),
+    )
+        .cmp(&(
+            right.observed_at_unix_ns,
+            u8::from(assistant),
+            right.revision,
+            right.event_id.as_str(),
+            right.turn_id.as_str(),
+        ))
+}
+
 fn same_message(left: &ConversationMessageRef, right: &ConversationMessageRef) -> bool {
     left.source_id == right.source_id
         && left.session_id == right.session_id
@@ -144,6 +167,49 @@ fn same_message(left: &ConversationMessageRef, right: &ConversationMessageRef) -
         && left.turn_id == right.turn_id
         && left.event_id == right.event_id
         && left.revision == right.revision
+}
+
+fn matching_replies(
+    scope: &ConversationScope,
+    references: &ConversationReferences,
+    instruction: &ConversationMessageRef,
+    turn: &str,
+) -> Vec<ConversationReplyRef> {
+    let instruction_order = message_order(instruction, false);
+    references
+        .replies
+        .iter()
+        .filter(|reply| in_scope(&reply.message, scope))
+        .filter(|reply| reply.message.turn_id == turn)
+        .filter(|reply| reply.visibility == ReplyVisibility::Visible)
+        .filter(|reply| message_order(&reply.message, true) > instruction_order)
+        .filter(|reply| {
+            reply
+                .in_reply_to
+                .as_deref()
+                .is_none_or(|target| target == instruction.event_id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Authorized-reply candidates for the selected latest request, newest first.
+/// Selection may probe an earlier candidate when a newer assistant row is an
+/// incidental progress/tool-only step that cannot prove a visible final answer.
+pub(crate) fn reply_candidates(
+    selection: &ConversationSelection,
+    references: &ConversationReferences,
+) -> Vec<ConversationReplyRef> {
+    let Some(instruction) = selection.latest_request.as_ref() else {
+        return Vec::new();
+    };
+    let Some(turn) = selection.turn_id.as_deref() else {
+        return Vec::new();
+    };
+    let mut replies = matching_replies(&selection.scope, references, instruction, turn);
+    replies.sort_by(|left, right| compare_message_order(&left.message, &right.message, true));
+    replies.reverse();
+    replies
 }
 
 /// Pure selector for one exact scope. See module documentation for ordering,
@@ -199,23 +265,10 @@ pub(crate) fn select_conversation(
     let latest_instruction_is_distinct = latest_instruction.is_some();
 
     let reply = latest_request.as_ref().and_then(|instruction| {
-        let instruction_order = message_order(instruction, false);
         let turn = resolved_turn.as_deref()?;
-        references
-            .replies
-            .iter()
-            .filter(|reply| in_scope(&reply.message, scope))
-            .filter(|reply| reply.message.turn_id == turn)
-            .filter(|reply| reply.visibility == ReplyVisibility::Visible)
-            .filter(|reply| message_order(&reply.message, true) > instruction_order)
-            .filter(|reply| {
-                reply
-                    .in_reply_to
-                    .as_deref()
-                    .is_none_or(|target| target == instruction.event_id)
-            })
-            .max_by_key(|reply| message_order(&reply.message, true))
-            .cloned()
+        matching_replies(scope, references, instruction, turn)
+            .into_iter()
+            .max_by(|left, right| compare_message_order(&left.message, &right.message, true))
     });
     let reply_finality = reply.as_ref().map(|reply| match reply.finality {
         Some(ReplyFinality::Complete) => ReplyFinality::Complete,
@@ -229,7 +282,7 @@ pub(crate) fn select_conversation(
         ReplyAbsence::UnansweredRequest
     };
     let pending_question = if reply_absence == ReplyAbsence::UnansweredRequest {
-        latest_request
+        latest_request.clone()
     } else {
         None
     };
@@ -240,6 +293,7 @@ pub(crate) fn select_conversation(
         coverage,
         truncated,
         original_request,
+        latest_request,
         latest_instruction,
         latest_instruction_is_distinct,
         pending_question,

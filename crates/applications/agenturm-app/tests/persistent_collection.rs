@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SOURCE: &str = "harness.service-fixture";
 // This source has no registered display name. The roster must show a human
 // fallback; the exact source and cursor are checked via the durable store.
-const NATIVE_ROSTER_ROW: &str = "›   Agent session";
+const NATIVE_ROSTER_ROW: &str = "› Agent session";
 
 struct Fixture(PathBuf);
 
