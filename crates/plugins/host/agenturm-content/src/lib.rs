@@ -1089,7 +1089,6 @@ pub fn with_selected_assistant_reply_with_registry_cancellable<T>(
                     row.session_id == session_id
                         && row.turn_id == turn_id
                         && row.worker_id.as_deref() == worker_id
-                        && row.snapshot_id == snapshot_id
                 })
                 .ok_or(NO_EVIDENCE)?;
             check_cancel(cancel)?;

@@ -1221,6 +1221,10 @@ const CACHE_LIMIT: usize = 4;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const CONVERSATION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CONVERSATION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Mirrors `content_preview::CONVERSATION_REFRESH_REQUIRED` in agenturm-app.
+const CONVERSATION_REFRESH_REQUIRED: &str =
+    "The selected conversation changed since this page loaded";
+const LEGACY_CONVERSATION_SNAPSHOT_STALE: &str = "The selected conversation snapshot changed";
 /// A durable change is coalesced until the active roster can read it.
 #[derive(Default)]
 pub struct RosterWakeSignal(Mutex<Option<Instant>>);
@@ -1592,6 +1596,8 @@ struct Workspace {
     conversation_generation: u64,
     conversation_pending: Option<u64>,
     conversation_refresh_after: Instant,
+    conversation_reload: bool,
+    conversation_reload_after: Instant,
     pending_reply: Option<ReplyEntry>,
     assistant_access: assistant_access::AssistantAccess,
     generation: u64,
@@ -1669,6 +1675,8 @@ impl Workspace {
             conversation_generation: 0,
             conversation_pending: None,
             conversation_refresh_after: Instant::now(),
+            conversation_reload: false,
+            conversation_reload_after: Instant::now(),
             pending_reply: None,
             assistant_access: assistant_access::AssistantAccess::default(),
             generation: 0,
@@ -2806,6 +2814,7 @@ impl Workspace {
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
+        self.conversation_reload = false;
         self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.conversation_refresh_after = Instant::now();
@@ -2815,6 +2824,7 @@ impl Workspace {
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
+        self.conversation_reload = false;
         self.pending_reply = None;
         self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
@@ -2852,11 +2862,32 @@ impl Workspace {
     /// While Overview is visible, a lightweight metadata refresh detects
     /// external revocation without a per-frame database read.
     fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        if self.conversation_reload {
+            if self.pending.is_some()
+                || Instant::now() < self.conversation_reload_after
+                || self.history.is_empty()
+            {
+                return false;
+            }
+            let selection = self.history.last().unwrap().selection.clone();
+            self.conversation_reload = false;
+            self.conversation_reload_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            // Ordinary snapshot advances reload the selected page once instead
+            // of painting stale placeholders until a manual refresh.
+            self.request(
+                sender,
+                self.history_request(selection, None),
+                Change::LatestHistory,
+            );
+            return true;
+        }
         let current = self.current_overview_conversation();
         if current.as_ref() != self.conversation_key.as_ref() {
             self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
             self.conversation = None;
             self.conversation_pending = None;
+            self.conversation_reload = false;
             self.assistant_access.close();
             self.close_agent_reply_display(None);
             self.clear_conversation_ui();
@@ -2869,7 +2900,10 @@ impl Workspace {
         let Some((anchor, snapshot_id, history_identity)) = current else {
             return false;
         };
-        if self.conversation_pending.is_some() || Instant::now() < self.conversation_refresh_after {
+        if self.conversation_pending.is_some()
+            || self.pending.is_some()
+            || Instant::now() < self.conversation_refresh_after
+        {
             return false;
         }
         // Periodic permission refresh must not force an idle redraw by itself;
@@ -2919,6 +2953,12 @@ impl Workspace {
             || current.2 != page.history_identity
         {
             return false;
+        }
+        if conversation_page_requires_reload(&page) {
+            self.conversation_pending = None;
+            self.conversation_reload = true;
+            self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            return true;
         }
         self.conversation_pending = None;
         self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
@@ -8896,6 +8936,29 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
         .style(surface(theme::palette().surface)),
         area,
     );
+}
+
+fn conversation_page_requires_reload(page: &ConversationPage) -> bool {
+    let recoverable = |reason: &str| {
+        reason == CONVERSATION_REFRESH_REQUIRED || reason == LEGACY_CONVERSATION_SNAPSHOT_STALE
+    };
+    if page.notice.as_deref().is_some_and(recoverable) {
+        return true;
+    }
+    [
+        page.request.as_ref(),
+        page.latest_instruction.as_ref(),
+        page.pending_question.as_ref(),
+        page.reply.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|part| {
+        matches!(
+            &part.state,
+            ConversationPartState::Stale(reason) if recoverable(reason)
+        )
+    })
 }
 
 fn page_reply_available(page: &ConversationPage) -> bool {
