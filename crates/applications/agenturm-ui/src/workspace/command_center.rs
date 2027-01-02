@@ -1635,19 +1635,25 @@ fn draw_with_window(
         )
     });
     let compact_hints = [
-        ("P", "Prompt history"),
-        ("N", keymap::RECORDED_FAILURES_LABEL),
-        ("Enter", "inspect"),
+        (keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+        (
+            keymap::key_label(keymap::id::RECORDED_FAILURES),
+            keymap::RECORDED_FAILURES_LABEL,
+        ),
+        (keymap::key_label(keymap::id::INSPECT), "inspect"),
         if agents
             .current()
             .and_then(super::locatable_request)
             .is_some()
         {
-            ("L", "locate terminal")
+            (
+                keymap::key_label(keymap::id::ROSTER_LOCATE),
+                "locate terminal",
+            )
         } else {
-            ("/", "search")
+            (keymap::key_label(keymap::id::SEARCH), "search")
         },
-        ("?", "help"),
+        (keymap::key_label(keymap::id::HELP), "help"),
     ];
     let hints: &[(&str, &str)] = if agents.editing {
         &[("Enter / Esc", "keep search"), ("Backspace", "edit")]
@@ -1656,11 +1662,14 @@ fn draw_with_window(
             &compact_hints
         } else {
             &[
-                ("P", "Prompt history"),
-                ("N", keymap::RECORDED_FAILURES_LABEL),
-                ("Esc", "clear search"),
-                ("Enter", "inspect"),
-                ("?", "help"),
+                (keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+                (
+                    keymap::key_label(keymap::id::RECORDED_FAILURES),
+                    keymap::RECORDED_FAILURES_LABEL,
+                ),
+                (keymap::key_label(keymap::id::BACK), "clear search"),
+                (keymap::key_label(keymap::id::INSPECT), "inspect"),
+                (keymap::key_label(keymap::id::HELP), "help"),
             ]
         }
     } else if agents
@@ -1669,26 +1678,36 @@ fn draw_with_window(
         .is_some()
     {
         &[
-            ("Enter", "inspect"),
-            ("L", "locate terminal"),
-            ("/", "search"),
-            ("?", "help"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (
+                keymap::key_label(keymap::id::ROSTER_LOCATE),
+                "locate terminal",
+            ),
+            (keymap::key_label(keymap::id::SEARCH), "search"),
+            (keymap::key_label(keymap::id::HELP), "help"),
         ]
     } else if !agents.search.is_empty() {
         &[
-            ("Enter", "inspect"),
-            ("/", "edit"),
-            ("Esc", "clear search"),
-            ("a", "reset all"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (keymap::key_label(keymap::id::SEARCH), "edit"),
+            (keymap::key_label(keymap::id::BACK), "clear search"),
+            (keymap::key_label(keymap::id::RESET), "reset all"),
         ]
     } else {
         &[
             ("↑↓", "select"),
-            ("Enter", "inspect"),
-            ("/", "search"),
-            ("M", "permissions"),
-            (":", "commands"),
-            ("?", "help"),
+            (keymap::key_label(keymap::id::INSPECT), "inspect"),
+            (keymap::key_label(keymap::id::SEARCH), "search"),
+            (
+                keymap::key_label(keymap::id::SESSION_PERMISSIONS),
+                "permissions",
+            ),
+            (
+                keymap::key_label_matching(keymap::id::PALETTE, ":")
+                    .unwrap_or_else(|| keymap::key_label(keymap::id::PALETTE)),
+                "commands",
+            ),
+            (keymap::key_label(keymap::id::HELP), "help"),
         ]
     };
     let hint_area = Rect::new(footer.x, footer.y + 1, footer.width, 1);
@@ -2118,14 +2137,26 @@ fn draw_task_detail(
     }
     frame.render_widget(
         Paragraph::new(vec![
-            action_hint("M", "Permission history"),
-            action_hint("Enter", "Session details"),
-            action_hint("P", "Prompt history"),
-            action_hint("N", keymap::RECORDED_FAILURES_LABEL),
+            action_hint(
+                keymap::key_label(keymap::id::SESSION_PERMISSIONS),
+                "Permission history",
+            ),
+            action_hint(keymap::key_label(keymap::id::INSPECT), "Session details"),
+            action_hint(keymap::key_label(keymap::id::PROMPTS), "Prompt history"),
+            action_hint(
+                keymap::key_label(keymap::id::RECORDED_FAILURES),
+                keymap::RECORDED_FAILURES_LABEL,
+            ),
             if super::locatable_request(session).is_some() {
-                action_hint("L", "Locate terminal")
+                action_hint(
+                    keymap::key_label(keymap::id::ROSTER_LOCATE),
+                    "Locate terminal",
+                )
             } else {
-                action_hint("s", "Session activity")
+                action_hint(
+                    keymap::key_label(keymap::id::SESSION_ACTIVITY),
+                    "Session activity",
+                )
             },
         ]),
         actions,

@@ -223,21 +223,28 @@ pub(super) fn draw(
                 }
                 .into(),
             ),
-            Tab::Overview => Some(overview_content_hint(ui, body)),
+            Tab::Overview => Some(overview_content_hint(ui, body, session.reviewed)),
             _ => None,
         }
     };
 
+    let filter = ui
+        .selected_evidence_id()
+        .and_then(|id| ui.evidence_filter.get(&id));
+    let filter_field = filter.and_then(|filter| {
+        let label = if ui.activity_requests_only() {
+            "Agent requests only · Filter page:"
+        } else {
+            "Filter page:"
+        };
+        filter.field(label, footer.width)
+    });
+    let filter_keys = filter.and_then(|filter| filter.keys());
     let content = content_hint
         .as_deref()
         .unwrap_or("↑↓ read · Esc back · P prompts · ? help");
     let hints = format!("Tab/←→ sections · {content}");
     let mut footer_lines = Vec::new();
-    let filter_field = page
-        .ui
-        .selected_evidence_id()
-        .and_then(|id| page.ui.evidence_filter.get(&id))
-        .and_then(|filter| filter.field("Filter page:", footer.width));
     if let Some(field) = filter_field {
         footer_lines.push(field);
     } else if let Some(error) = message {
@@ -255,7 +262,11 @@ pub(super) fn draw(
     if !pages.is_empty() {
         pages.push_str("l latest · ");
     }
-    let keys = format!("{pages}{hints}");
+    let keys = if let Some(filter_keys) = filter_keys {
+        format!("{pages}{filter_keys}")
+    } else {
+        format!("{pages}{hints}")
+    };
     // Build the styled legend without silently dropping shortcuts on narrow
     // terminals; the wrapping footer paragraph breaks it at word boundaries
     // within the three reserved rows.
@@ -456,7 +467,7 @@ fn from_overview_body_metrics(ui: &crate::UiModel, body: Rect) -> Option<()> {
     (body.width >= 2 && body.height > 2).then_some(())
 }
 
-fn overview_content_hint(ui: &crate::UiModel, body: Rect) -> String {
+fn overview_content_hint(ui: &crate::UiModel, body: Rect, reviewed: bool) -> String {
     let mut parts = Vec::new();
     if overview_action_available(ui)
         && !overview_action_visible(ui, body)
@@ -467,7 +478,13 @@ fn overview_content_hint(ui: &crate::UiModel, body: Rect) -> String {
     if ui.overview_reply_available() {
         parts.push("r read agent reply".to_owned());
     }
-    parts.push("P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".to_owned());
+    if !reviewed {
+        parts.push("Space mark reviewed".to_owned());
+    }
+    parts.push(
+        "P prompts · s work log · c changes · Ctrl+R review · u usage · t traces · Esc back"
+            .to_owned(),
+    );
     parts.join(" · ")
 }
 
@@ -630,7 +647,7 @@ mod tests {
         let mut model = crate::UiModel::from_snapshot(snapshot);
         model.set_overview_conversation(Vec::new(), true);
         // Visible Action row: footer does not repeat the Enter instruction.
-        let visible = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
+        let visible = overview_content_hint(&model, Rect::new(0, 0, 80, 24), false);
         assert!(!visible.contains("Enter "), "{visible}");
         assert!(!visible.contains("exact evidence"), "{visible}");
         assert!(visible.contains("r read agent reply"), "{visible}");
@@ -647,7 +664,7 @@ mod tests {
         // Scrolled past the Action row: footer advertises the actual key and
         // destination from the pane rather than a hardcoded generic phrase.
         model.scroll = 5;
-        let scrolled = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
+        let scrolled = overview_content_hint(&model, Rect::new(0, 0, 80, 24), false);
         assert!(
             scrolled.contains("Enter Open Work log · failed operation"),
             "{scrolled}"
@@ -655,7 +672,7 @@ mod tests {
         assert!(scrolled.contains("r read agent reply"), "{scrolled}");
         assert!(!scrolled.contains("exact evidence"), "{scrolled}");
         for (width, height) in [(60u16, 18u16), (80, 24), (120, 36)] {
-            let hint = overview_content_hint(&model, Rect::new(0, 0, width, height));
+            let hint = overview_content_hint(&model, Rect::new(0, 0, width, height), false);
             assert!(hint.contains("Enter Open Work log · failed operation"));
             assert!(hint.contains("Esc back"));
         }

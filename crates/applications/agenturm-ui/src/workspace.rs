@@ -42,6 +42,8 @@ mod command_center_visual_tests;
 #[cfg(test)]
 mod conversation_ux33_tests;
 mod inspector;
+#[cfg(test)]
+mod key_contract_ux34_tests;
 mod mcp;
 pub(super) mod navigation;
 mod permissions;
@@ -1669,6 +1671,9 @@ struct Workspace {
     conversation_reload_after: Instant,
     pending_reply: Option<ReplyEntry>,
     assistant_access: assistant_access::AssistantAccess,
+    /// Prevent simulated keys from re-entering the registry while a registered
+    /// action delegates to a legacy handler.
+    suppress_registry: bool,
     generation: u64,
     pending_generation: Option<u64>,
 }
@@ -1749,6 +1754,7 @@ impl Workspace {
             conversation_reload_after: Instant::now(),
             pending_reply: None,
             assistant_access: assistant_access::AssistantAccess::default(),
+            suppress_registry: false,
             generation: 0,
             pending_generation: None,
         }
@@ -3309,12 +3315,18 @@ impl Workspace {
     }
 
     fn switch_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
-        if self.work.as_ref().is_some_and(Workbench::is_host_view) {
-            if destination == Destination::Host {
+        if let Some(work) = self.work.as_ref() {
+            if work.is_host_view() {
+                if destination == Destination::Host || self.pending.is_some() {
+                    return;
+                }
+            } else if work.editing() {
                 return;
             }
             self.work = None;
+            self.message = None;
             self.history.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
         if self.pending.is_none()
             && let Some(HistoryView {
@@ -4525,6 +4537,27 @@ impl Workspace {
         true
     }
 
+    fn open_primary_session_view(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        view: SessionView,
+        label: &str,
+    ) -> bool {
+        let Some(session) = self.selected_session().cloned() else {
+            self.message = Some("Select an exact session first".into());
+            return false;
+        };
+        if self.inspector_session().is_some_and(|(row, current)| {
+            session_key(row) == session_key(&session) && current == view
+        }) {
+            self.message = Some(format!("Already showing {label} for this session"));
+            return false;
+        }
+        self.message = None;
+        self.select_session_mode(sender, session, view);
+        false
+    }
+
     fn toggle_pause(&mut self) {
         self.agents.paused = !self.agents.paused;
         if self.agents.paused {
@@ -5465,6 +5498,28 @@ impl Workspace {
         if self.metadata_filter_key(sender, code) {
             return false;
         }
+        if !self.suppress_registry
+            && self.prompt.is_none()
+            && self.prompt_nav.is_none()
+            && self.investigation.is_none()
+            && self.work.is_none()
+            && self.request_detail.is_none()
+            && self.view_io.form.is_none()
+            && self.view_io.review_form.is_none()
+            && !focus.text_entry()
+            && !focus.chooser()
+            && !focus.prompt_reader()
+            && !matches!(
+                focus,
+                keymap::Focus::EvidenceInspection
+                    | keymap::Focus::HistoryChooser
+                    | keymap::Focus::ExportForm
+                    | keymap::Focus::WorkbenchEditor
+            )
+            && let Some(result) = self.registered_action_key(sender, key)
+        {
+            return result;
+        }
         if let Some(quit) = self.review_io_key(sender, key) {
             return quit;
         }
@@ -5513,7 +5568,6 @@ impl Workspace {
             return false;
         }
         if matches!(focus, keymap::Focus::Workbench)
-            && self.work.as_ref().is_some_and(Workbench::is_host_view)
             && let Some(destination) = keymap::destination(code)
         {
             self.switch_view(sender, destination);
@@ -6714,10 +6768,20 @@ impl Workspace {
             keymap::Context::Workbench
         } else if self.investigation.is_some() {
             keymap::Context::Investigation
-        } else if self.view_io.form.is_some() {
+        } else if self.view_io.form.is_some() || self.view_io.review_form.is_some() {
             keymap::Context::Form
-        } else if !self.history.is_empty() {
-            keymap::Context::History
+        } else if self.prompt_nav.is_some() {
+            keymap::Context::Prompts
+        } else if let Some(view) = self.history.last() {
+            match &view.selection {
+                HistorySelection::Session(_, SessionView::Overview) => keymap::Context::Overview,
+                HistorySelection::Session(_, SessionView::Review)
+                | HistorySelection::TurnReview(_) => keymap::Context::Review,
+                HistorySelection::Session(_, SessionView::Activity)
+                | HistorySelection::All(WorkspaceView::Activity) => keymap::Context::Activity,
+                HistorySelection::Session(_, SessionView::Changes) => keymap::Context::Changes,
+                _ => keymap::Context::Evidence,
+            }
         } else {
             keymap::Context::CommandCenter
         }
@@ -6962,19 +7026,12 @@ impl Workspace {
         } else if self.inspect_picker.is_open() {
             "Inspect destinations"
         } else {
-            match context {
-                keymap::Context::CommandCenter => "Command center",
-                keymap::Context::History => "Session history and inspector",
-                keymap::Context::Workbench => "Workbench",
-                keymap::Context::Investigation => "Retained history investigation",
-                keymap::Context::Form => "Export form",
-            }
+            context.title()
         };
         let mut sections = {
             let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
-            model.help_sections()
+            model.available_help_sections()
         };
-        sections.push(decision_commands::decision_routes_section());
         let mut current = Vec::new();
         if self.home.active && self.inbox_state.is_some() {
             current.push("Review inbox (AGENTURM_EVIDENCE_INBOX=1 opens it directly): ↑↓ select · Enter open · Esc back to Agents · f or 0-4 filter · # notes and references · R reload. The queue shows one row per run.".into());
@@ -7043,10 +7100,6 @@ impl Workspace {
                         self.inspector_tab().label()
                     ));
                     current.push(
-                        "Overview links: s Activity · Ctrl+R Review · t Selected session traces · u Usage · K All-source Metrics · P Prompts"
-                            .into(),
-                    );
-                    current.push(
                         "Recorded lifecycle describes stored evidence, not live process state."
                             .into(),
                     );
@@ -7072,7 +7125,11 @@ impl Workspace {
             }
             if view.page.reviewing() || matches!(view.selection, HistorySelection::TurnReview(_)) {
                 current.push(
-                    "Review actions: c copy receipt · x export · s save task · o excerpts · d draft · R re-read · Tab controls · y acknowledge · n decisions · e edits"
+                    "Review controls: Tab / Shift+Tab moves visible controls and Enter or Space activates the focused one."
+                        .into(),
+                );
+                current.push(
+                    "Review findings, excerpts, decisions and copy/export actions are listed under KEY ACTIONS with current availability."
                         .into(),
                 );
                 current.push(
@@ -7119,7 +7176,13 @@ impl Workspace {
         }
         if matches!(
             context,
-            keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
+            keymap::Context::CommandCenter
+                | keymap::Context::Overview
+                | keymap::Context::Review
+                | keymap::Context::Activity
+                | keymap::Context::Changes
+                | keymap::Context::Evidence
+                | keymap::Context::Workbench
         ) {
             current.push(
                 "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
@@ -7132,7 +7195,12 @@ impl Workspace {
         }
         let priority = match context {
             keymap::Context::CommandCenter => Some("SESSION"),
-            keymap::Context::History => Some("REVIEW AND PROMPTS"),
+            keymap::Context::Overview | keymap::Context::Review | keymap::Context::Prompts => {
+                Some("REVIEW AND PROMPTS")
+            }
+            keymap::Context::Activity | keymap::Context::Changes | keymap::Context::Evidence => {
+                Some("SEARCH")
+            }
             keymap::Context::Workbench => Some("WORKFLOW AND SAVED WORK"),
             keymap::Context::Investigation => Some("SEARCH"),
             keymap::Context::Form => Some("SYSTEM"),
@@ -7341,10 +7409,22 @@ impl Workspace {
                 id::PALETTE,
                 id::GO_ACTIVITY,
             ],
-            Context::History if self.inspector_session().is_some() => {
-                &[id::TRACES, id::SESSION_METRICS, id::BACK]
-            }
-            Context::History => &[id::BACK, id::INSPECT, id::PALETTE],
+            Context::Overview => &[id::TRACES, id::SESSION_METRICS, id::BACK],
+            Context::Review => &[
+                id::MARK_REVIEWED,
+                id::SESSION_CHANGES,
+                id::SESSION_ACTIVITY,
+                id::REVIEW_CONTROLS,
+                id::BACK,
+            ],
+            Context::Activity => &[id::SEARCH, id::ACTIVITY_REQUESTS, id::BACK, id::PALETTE],
+            Context::Changes | Context::Evidence => &[id::SEARCH, id::INSPECT, id::BACK],
+            Context::Prompts => &[
+                id::PROMPT_READ,
+                id::PROMPT_OLDER,
+                id::PROMPT_NEWER,
+                id::PROMPT_BACK,
+            ],
             Context::Workbench if self.work.as_ref().is_some_and(Workbench::decisions_visible) => {
                 &[id::TASK_DECISION_ADD, id::TASK_DECISION_SUPERSEDE, id::BACK]
             }
@@ -7520,6 +7600,33 @@ impl Workspace {
         self.decision_loaded = true;
     }
 
+    fn pending_reply_pending(&self) -> bool {
+        self.pending_reply.is_some() || matches!(self.pending, Some(Change::ReplyReveal))
+    }
+
+    fn search_available(&mut self) -> bool {
+        if self.prompt_nav.is_some() {
+            return true;
+        }
+        if self.history.is_empty() {
+            return self.agents.catalog.is_some();
+        }
+        let Some(view) = self.history.last_mut() else {
+            return false;
+        };
+        if view.page.ui.help {
+            return false;
+        }
+        view.page.ui.selected_evidence().is_some()
+            || view.page.operation_table.active(&view.page.ui).is_some()
+            || view.page.active_findings().is_some()
+            || matches!(
+                view.active_analytics(),
+                Some(analytics::HistoryAnalytics::Metrics(_))
+            )
+            || view.page.ui.work_log_available()
+    }
+
     fn action_unavailable(&mut self, id: &str) -> Option<&'static str> {
         if id == keymap::id::TASK_DECISION_SUPERSEDE && self.empty_decisions() {
             return Some("No decision version is selected");
@@ -7568,15 +7675,51 @@ impl Workspace {
             keymap::id::REVIEW | keymap::id::PROMPTS => {
                 (!anchor).then_some("Select an exact session or turn first")
             }
-            keymap::id::REVIEW_NOTES | keymap::id::MARK_REVIEWED => {
-                (!session).then_some("Select an exact session first")
+            keymap::id::REVIEW_NOTES => {
+                (!self.review_controls_focused()).then_some("Open a session or turn Review first")
             }
-            keymap::id::TRACES => (!session
-                && !matches!(
-                    self.history.last().map(|view| &view.selection),
-                    Some(HistorySelection::Turn(_) | HistorySelection::McpTraces { .. })
-                ))
-            .then_some("Select a session or recorded turn first"),
+            keymap::id::MARK_REVIEWED => match self.selected_session() {
+                None => Some("Select an exact session first"),
+                Some(row) if row.reviewed => {
+                    Some("Review already acknowledged for this exact version")
+                }
+                Some(row) if !row.review_status_known => {
+                    Some("Review state is unknown for this selection")
+                }
+                Some(_) => None,
+            },
+            keymap::id::REPLY => {
+                if self.current_reply_entry().is_some() {
+                    None
+                } else if self.pending_reply.is_some() || self.pending_reply_pending() {
+                    Some("Agent reply is loading; wait for the current read")
+                } else if self
+                    .conversation
+                    .as_ref()
+                    .and_then(|page| page.access.as_ref())
+                    .is_some_and(|access| !access.granted)
+                {
+                    Some("Agent reply needs permission · press a to manage reply access")
+                } else if self.conversation_pending.is_some() {
+                    Some("Agent reply is still loading")
+                } else {
+                    Some("No visible agent reply for this selection")
+                }
+            }
+            keymap::id::MANAGE_REPLY_ACCESS => self
+                .current_overview_access()
+                .is_none()
+                .then_some("Reply access metadata is unavailable for this selection"),
+            keymap::id::TRACES => {
+                let mcp_trace = self.history.last_mut().is_some_and(|view| {
+                    view.page
+                        .operation_table
+                        .active(&view.page.ui)
+                        .and_then(|table| table.selected_row())
+                        .is_some_and(|row| row.mcp_event.is_some())
+                });
+                (!session && !mcp_trace).then_some("Select an exact session first")
+            }
             keymap::id::TURN => (!history
                 || !self
                     .history
@@ -7593,10 +7736,13 @@ impl Workspace {
             .then_some("No retained MCP payload on this page"),
             keymap::id::FILE_EDITS => (!history
                 || !self.history.last().is_some_and(|view| {
-                    view.page
-                        .operation_details
-                        .iter()
-                        .any(|entry| entry.kind == OperationDetailKind::Edit)
+                    view.page.reviewing()
+                        || view.page.ui.in_turn
+                        || view
+                            .page
+                            .operation_details
+                            .iter()
+                            .any(|entry| entry.kind == OperationDetailKind::Edit)
                 }))
             .then_some("No retained file edit in this context"),
             keymap::id::OLDER_PAGE => {
@@ -7645,6 +7791,7 @@ impl Workspace {
             | keymap::id::HOST_NOW => (!catalog_ready).then_some("No session page is loaded"),
             keymap::id::OVERVIEW
             | keymap::id::SESSION_ACTIVITY
+            | keymap::id::SESSION_CHANGES
             | keymap::id::SESSION_PERMISSIONS
             | keymap::id::SESSION_USAGE
             | keymap::id::SESSION_METRICS => (!session).then_some("Select an exact session first"),
@@ -7662,7 +7809,9 @@ impl Workspace {
             | keymap::id::REVIEW_MAP => {
                 (!self.review_controls_focused()).then_some("Open a session or turn Review first")
             }
-            keymap::id::WORKFLOW_INCIDENTS => None,
+            keymap::id::WORKFLOW_INCIDENTS => (self.work.is_some()
+                && !self.work.as_ref().is_some_and(Workbench::workflow_visible))
+            .then_some("Open the Workflow inbox first"),
             keymap::id::WORKFLOW_SEEN
             | keymap::id::WORKFLOW_LOCATE
             | keymap::id::WORKFLOW_RESUME
@@ -7688,7 +7837,9 @@ impl Workspace {
                 (!self.work.as_ref().is_some_and(Workbench::handoffs_visible))
                     .then_some("Open Handoffs first")
             }
-            keymap::id::TASK_SEARCH => None,
+            keymap::id::TASK_SEARCH => (self.work.is_some()
+                && !self.work.as_ref().is_some_and(Workbench::tasks_visible))
+            .then_some("Open Saved tasks first"),
             keymap::id::PROMPT_EARLIER_PAGE => self
                 .prompt_cursor
                 .is_none()
@@ -7716,6 +7867,35 @@ impl Workspace {
             | keymap::id::EVIDENCE_PAGE => {
                 (!history).then_some("Open a retained evidence page first")
             }
+            keymap::id::COMMAND_PAYLOAD => (!history
+                || !self.history.last().is_some_and(|view| {
+                    view.page
+                        .operation_details
+                        .iter()
+                        .any(|entry| entry.kind == OperationDetailKind::Command)
+                }))
+            .then_some("No recorded command detail on this page"),
+            keymap::id::WORK_LOG_KIND | keymap::id::WORK_LOG_WORKER => (!history
+                || !self
+                    .history
+                    .last()
+                    .is_some_and(|view| view.page.ui.work_log_available()))
+            .then_some("Open the work log first"),
+            keymap::id::WORK_LOG_REFERENCES => (!history
+                || !self.history.last_mut().is_some_and(|view| {
+                    view.page.ui.selected_evidence_has_references()
+                        || view.page.ui.work_log_available()
+                        || (matches!(
+                            view.selection,
+                            HistorySelection::Session(_, SessionView::Details)
+                        ) && view.page.session_references.is_some())
+                        || view
+                            .page
+                            .active_findings()
+                            .and_then(|browser| browser.inspected_occurrence())
+                            .is_some()
+                }))
+            .then_some("No references for the selected row"),
             keymap::id::ACTIVITY_REQUESTS => self
                 .history
                 .last()
@@ -7723,8 +7903,15 @@ impl Workspace {
                 .then_some("Select the Activity pane first"),
             keymap::id::SEARCH => {
                 let focus = self.focus();
-                (focus.text_entry() || focus.chooser())
-                    .then_some("A text or chooser control owns this key")
+                if focus.text_entry() || focus.chooser() {
+                    Some("A text or chooser control owns this key")
+                } else if self.search_available() {
+                    None
+                } else if self.history.is_empty() {
+                    Some("No session page is loaded")
+                } else {
+                    Some("No list search on this screen")
+                }
             }
             keymap::id::INSPECT if self.request_detail.is_some() => {
                 Some("Already inspecting a request")
@@ -7767,7 +7954,7 @@ impl Workspace {
         let context = self.context();
         let paused = self.agents.paused;
         let model = decision_commands::CommandModel::new(context, |id| self.command_state(id));
-        model.palette_entries_with(
+        let mut entries = model.palette_entries_with(
             |command| {
                 if command.id() == keymap::id::LIVE_PAUSE && paused {
                     "Resume live updates".to_owned()
@@ -7783,7 +7970,33 @@ impl Workspace {
                     "Settings",
                 )
             }),
-        )
+        );
+        if context == keymap::Context::CommandCenter {
+            for id in [keymap::id::TASK_SEARCH, keymap::id::WORKFLOW_INCIDENTS] {
+                if let Some(action) = keymap::find_action(id)
+                    && !entries.iter().any(|entry| entry.key == id)
+                {
+                    entries.push(match self.command_state(id) {
+                        decision_commands::CommandState::Enabled => palette::Entry::command(
+                            id,
+                            action.label,
+                            action.detail,
+                            action.group.label(),
+                        ),
+                        decision_commands::CommandState::Disabled(reason) => {
+                            palette::Entry::unavailable(
+                                id,
+                                action.label,
+                                reason,
+                                action.group.label(),
+                            )
+                        }
+                        decision_commands::CommandState::Hidden => continue,
+                    });
+                }
+            }
+        }
+        entries
     }
 
     fn open_palette(&mut self) {
@@ -8057,10 +8270,27 @@ impl Workspace {
                 self.open_investigation(sender, InvestigationKind::FailedCommand)
             }
             keymap::id::REVIEW => {
-                return self.send_key(
-                    sender,
-                    event::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-                );
+                let selection = match self.history.last().map(|view| &view.selection) {
+                    Some(HistorySelection::Session(session, _)) => Some(HistorySelection::Session(
+                        session.clone(),
+                        SessionView::Review,
+                    )),
+                    Some(HistorySelection::Turn(turn)) => {
+                        Some(HistorySelection::TurnReview(Box::new(turn.clone())))
+                    }
+                    Some(_) => None,
+                    None => self
+                        .agents
+                        .current()
+                        .cloned()
+                        .map(|session| HistorySelection::Session(session, SessionView::Review)),
+                };
+                if let Some(selection) = selection {
+                    self.message = None;
+                    self.open(sender, selection);
+                } else {
+                    self.message = Some("Select an exact session or turn first".into());
+                }
             }
             keymap::id::REVIEW_REFRESH => return self.send_key(sender, plain_key('R')),
             keymap::id::REVIEW_CONTROLS => {
@@ -8077,9 +8307,19 @@ impl Workspace {
                     self.message = Some("Open a Review to use its control order".into());
                 }
             }
-            keymap::id::REVIEW_SAVE_TASK => return self.send_key(sender, plain_key('s')),
+            keymap::id::REVIEW_SAVE_TASK => {
+                if let Some(quit) = self.review_io_key(sender, plain_key('s')) {
+                    return quit;
+                }
+                self.message = Some("Open a session or turn Review first".into());
+            }
             keymap::id::REVIEW_EXCERPT => return self.send_key(sender, plain_key('o')),
-            keymap::id::REVIEW_DRAFT => return self.send_key(sender, plain_key('d')),
+            keymap::id::REVIEW_DRAFT => {
+                if let Some(quit) = self.review_io_key(sender, plain_key('d')) {
+                    return quit;
+                }
+                self.message = Some("Open a session or turn Review first".into());
+            }
             keymap::id::REVIEW_GIT => return self.send_key(sender, plain_key('g')),
             keymap::id::REVIEW_MAP => return self.send_key(sender, plain_key('m')),
             keymap::id::WORKFLOW_INCIDENTS => {
@@ -8129,6 +8369,10 @@ impl Workspace {
             keymap::id::HANDOFF_COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EVIDENCE_FILTER => return self.send_key(sender, plain_key('/')),
             keymap::id::ACTIVITY_REQUESTS => return self.send_key(sender, plain_key('F')),
+            keymap::id::COMMAND_PAYLOAD => return self.send_key(sender, plain_key('C')),
+            keymap::id::WORK_LOG_KIND => return self.send_key(sender, plain_key('f')),
+            keymap::id::WORK_LOG_REFERENCES => return self.send_key(sender, plain_key('#')),
+            keymap::id::WORK_LOG_WORKER => return self.send_key(sender, plain_key('W')),
             keymap::id::EVIDENCE_HOME_END => {
                 return self.send_key(sender, plain_code(KeyCode::Home));
             }
@@ -8152,21 +8396,57 @@ impl Workspace {
                 return self.send_key(sender, plain_code(KeyCode::PageUp));
             }
             keymap::id::PROMPT_RETRY => return self.send_key(sender, plain_key('R')),
-            keymap::id::PROMPTS => return self.send_key(sender, plain_key('P')),
+            keymap::id::PROMPTS => {
+                if let Some(anchor) = self.current_anchor() {
+                    self.message = None;
+                    self.open_prompts(sender, anchor);
+                } else {
+                    self.message = Some("Select an exact session or turn first".into());
+                }
+            }
             keymap::id::TRACES => return self.send_key(sender, plain_key('t')),
             keymap::id::TURN => return self.send_key(sender, plain_key('T')),
             keymap::id::MCP_PAYLOAD => return self.send_key(sender, plain_key('M')),
             keymap::id::FILE_EDITS => return self.send_key(sender, plain_key('e')),
             keymap::id::REVIEW_NOTES => return self.send_key(sender, plain_key('n')),
-            keymap::id::MARK_REVIEWED => return self.send_key(sender, plain_key('y')),
             keymap::id::OLDER_PAGE => return self.send_key(sender, plain_code(keymap::OLDER)),
             keymap::id::NEWER_PAGE => return self.send_key(sender, plain_code(keymap::NEWER)),
             keymap::id::LATEST_PAGE => return self.send_key(sender, plain_code(keymap::LATEST)),
             keymap::id::COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EXPORT => return self.send_key(sender, plain_key('x')),
             keymap::id::INTERNAL_REVIEWS => return self.send_key(sender, plain_key('v')),
-            keymap::id::WORKFLOW => return self.send_key(sender, plain_key('w')),
-            keymap::id::TASKS => return self.send_key(sender, plain_key('b')),
+            keymap::id::WORKFLOW => {
+                let anchor = self
+                    .history
+                    .last()
+                    .and_then(|view| match &view.selection {
+                        HistorySelection::Session(session, _) => Some(WorkAnchor::from(session)),
+                        _ => None,
+                    })
+                    .or_else(|| self.agents.current().map(WorkAnchor::from));
+                self.message = None;
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::Workflow),
+                    Change::Work(anchor),
+                );
+            }
+            keymap::id::TASKS => {
+                let anchor = self
+                    .history
+                    .last()
+                    .and_then(|view| match &view.selection {
+                        HistorySelection::Session(session, _) => Some(WorkAnchor::from(session)),
+                        _ => None,
+                    })
+                    .or_else(|| self.agents.current().map(WorkAnchor::from));
+                self.message = None;
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::Tasks(None)),
+                    Change::Work(anchor),
+                );
+            }
             keymap::id::ATTENTION => {
                 self.navigate(sender, Destination::Agents);
                 return self.send_key(sender, plain_key('!'));
@@ -8176,16 +8456,65 @@ impl Workspace {
             keymap::id::GROUP => return self.send_key(sender, plain_key('G')),
             keymap::id::TREE => return self.send_key(sender, plain_key('f')),
             keymap::id::RESET => return self.send_key(sender, plain_key('a')),
-            keymap::id::OVERVIEW => return self.send_key(sender, plain_key('g')),
-            keymap::id::SESSION_ACTIVITY => {
-                if let Some(session) = self.selected_session().cloned() {
-                    self.select_session_mode(sender, session, SessionView::Activity);
+            keymap::id::OVERVIEW => {
+                return self.open_primary_session_view(sender, SessionView::Overview, "Overview");
+            }
+            keymap::id::REPLY => {
+                if let Some(entry) = self.current_reply_entry() {
+                    if self.pending.is_some() {
+                        self.message = Some("Wait for the current read to finish".into());
+                    } else {
+                        self.message = None;
+                        self.open_reply(sender, entry);
+                    }
+                } else {
+                    self.message = Some("No visible agent reply for this selection".into());
                 }
             }
-            keymap::id::SESSION_CHANGES => return self.send_key(sender, plain_key('c')),
-            keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
-            keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
-            keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
+            keymap::id::MANAGE_REPLY_ACCESS => {
+                if let Some(access) = self.current_overview_access() {
+                    self.message = None;
+                    self.assistant_access.open_review(access);
+                } else {
+                    self.message = Some("Reply access is unavailable for this selection".into());
+                }
+            }
+            keymap::id::MARK_REVIEWED => {
+                if let Some(session) = self.selected_session().cloned() {
+                    if session.reviewed {
+                        self.message =
+                            Some("Review is already acknowledged for this exact version".into());
+                    } else {
+                        self.message = None;
+                        self.request(
+                            sender,
+                            WorkspaceRequest::MarkReviewed(session.clone()),
+                            Change::MarkReviewed(session),
+                        );
+                    }
+                } else {
+                    self.message = Some("Select an exact session first".into());
+                }
+            }
+            keymap::id::SESSION_ACTIVITY => {
+                return self.open_primary_session_view(sender, SessionView::Activity, "Activity");
+            }
+            keymap::id::SESSION_CHANGES => {
+                return self.open_primary_session_view(sender, SessionView::Changes, "Changes");
+            }
+            keymap::id::SESSION_USAGE => {
+                return self.open_primary_session_view(sender, SessionView::Usage, "Usage");
+            }
+            keymap::id::SESSION_METRICS => {
+                return self.open_primary_session_view(sender, SessionView::Metrics, "Metrics");
+            }
+            keymap::id::SESSION_PERMISSIONS => {
+                return self.open_primary_session_view(
+                    sender,
+                    SessionView::Permissions,
+                    "Permissions",
+                );
+            }
             keymap::id::HOST_NOW => return self.send_key(sender, plain_key('H')),
             keymap::id::INSPECTOR_MODE => return self.send_key(sender, plain_key('m')),
             keymap::id::INSPECTOR_SECTIONS => self.move_inspector_tab(sender, true),
@@ -8199,7 +8528,129 @@ impl Workspace {
     }
 
     fn send_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, key: event::KeyEvent) -> bool {
-        self.key(sender, key)
+        let previous = self.suppress_registry;
+        self.suppress_registry = true;
+        let quit = self.key(sender, key);
+        self.suppress_registry = previous;
+        quit
+    }
+
+    /// Resolve an advertised key through the one keyboard registry before
+    /// legacy view-specific handlers. Structural navigation/layer keys keep
+    /// their existing handlers; unavailable actions explain themselves.
+    fn registered_action_key(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        key: event::KeyEvent,
+    ) -> Option<bool> {
+        let context = self.context();
+        let plain_code = keymap::plain(key).unwrap_or(KeyCode::Null);
+        // The findings browser and the selected MCP call own `s` / `t` for
+        // their exact source and linked-trace routes before shell actions.
+        if self
+            .history
+            .last_mut()
+            .is_some_and(|view| match plain_code {
+                KeyCode::Char('s') => view
+                    .page
+                    .active_findings()
+                    .and_then(|browser| browser.inspected_occurrence())
+                    .is_some(),
+                KeyCode::Char('t') => view
+                    .page
+                    .operation_table
+                    .active(&view.page.ui)
+                    .and_then(|table| table.selected_row())
+                    .is_some_and(|row| row.mcp_event.is_some()),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let Some(action) = keymap::action_for_key(context, key) else {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            let message = match (context, code) {
+                (_, KeyCode::Char('r'))
+                    if matches!(
+                        context,
+                        keymap::Context::CommandCenter
+                            | keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some(
+                        "Agent reply is opened from the session Overview when a reply is available",
+                    )
+                }
+                (_, KeyCode::Char('a'))
+                    if matches!(
+                        context,
+                        keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some("Reply access is managed from the session Overview")
+                }
+                (_, KeyCode::Char('/'))
+                    if matches!(
+                        context,
+                        keymap::Context::Overview
+                            | keymap::Context::Review
+                            | keymap::Context::Activity
+                            | keymap::Context::Changes
+                            | keymap::Context::Evidence
+                    ) =>
+                {
+                    Some("No list search on this screen")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                self.message = Some(message.into());
+                return Some(false);
+            }
+            return None;
+        };
+        if action.id == keymap::id::SEARCH {
+            if let Some(reason) = self.action_unavailable(action.id) {
+                self.message = Some(reason.into());
+                return Some(false);
+            }
+            return None;
+        }
+        if matches!(
+            action.id,
+            keymap::id::MOVE
+                | keymap::id::BACK
+                | keymap::id::INSPECT
+                | keymap::id::QUIT
+                | keymap::id::THEMES
+                | keymap::id::HELP
+                | keymap::id::PALETTE
+                | keymap::id::INSPECTOR_SECTIONS
+                | keymap::id::REVIEW_CONTROLS
+                | keymap::id::FAMILY
+        ) {
+            return None;
+        }
+        if matches!(keymap::plain(key), Some(KeyCode::Char(' ')))
+            && self.review_controls_focused()
+            && self
+                .history
+                .last()
+                .is_some_and(|view| view.page.review_control.is_some())
+        {
+            return None;
+        }
+        if let Some(reason) = self.action_unavailable(action.id) {
+            self.message = Some(reason.into());
+            return Some(false);
+        }
+        Some(self.run_action(sender, action.id))
     }
 
     fn agent_key(
@@ -16276,7 +16727,7 @@ mod tests {
             review_page(),
         ));
         let (sender, requests) = mpsc::channel();
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('c')));
+        assert!(!workspace.run_action(&sender, keymap::id::COPY));
         let WorkspaceRequest::Work(WorkCommand::ReviewReceipt(request)) =
             requests.try_recv().unwrap()
         else {
@@ -16342,7 +16793,7 @@ mod tests {
         })));
         assert!(workspace.view_io.review_form.is_none());
 
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('s')));
+        assert!(!workspace.run_action(&sender, keymap::id::REVIEW_SAVE_TASK));
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::Work(WorkCommand::DraftReviewTask { anchor, .. }))
