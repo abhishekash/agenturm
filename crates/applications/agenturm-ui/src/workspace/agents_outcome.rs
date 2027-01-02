@@ -570,12 +570,26 @@ fn empty_state(agents: &AgentList, pending: bool) -> Option<&'static str> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn draw(
     frame: &mut Frame,
     agents: &mut AgentList,
     pending: bool,
     message: Option<&str>,
     pointer: &mut Pointer,
+) {
+    let mut scroll = 0;
+    draw_with_review(frame, agents, pending, message, pointer, None, &mut scroll);
+}
+
+pub(super) fn draw_with_review(
+    frame: &mut Frame,
+    agents: &mut AgentList,
+    pending: bool,
+    message: Option<&str>,
+    pointer: &mut Pointer,
+    conversation: Option<&ConversationPage>,
+    preview_scroll: &mut usize,
 ) {
     let full = frame.area();
     let area = if full.width >= 80 {
@@ -943,20 +957,23 @@ pub(super) fn draw(
         let session = (!agents.show_more_selected)
             .then(|| agents.current())
             .flatten();
-        if session.is_some() {
+        if let Some(session) = session {
             pointer.add(detail_area, Target::Key(KeyCode::Enter));
-        } else if agents.show_more_selected {
-            pointer.add(detail_area, Target::Key(keymap::OLDER));
+            draw_review_preview(frame, detail_area, session, conversation, preview_scroll);
+        } else {
+            if agents.show_more_selected {
+                pointer.add(detail_area, Target::Key(keymap::OLDER));
+            }
+            command_center::draw_selected_detail(
+                frame,
+                detail_area,
+                session,
+                detail_empty,
+                agents.show_more_selected,
+                &agents.catalog_labels,
+                pointer,
+            );
         }
-        command_center::draw_selected_detail(
-            frame,
-            detail_area,
-            session,
-            detail_empty,
-            agents.show_more_selected,
-            &agents.catalog_labels,
-            pointer,
-        );
     }
 
     let loaded = agents
@@ -1057,6 +1074,39 @@ pub(super) fn draw(
         Paragraph::new(hints).style(surface(theme::palette().surface)),
         footer_hints,
     );
+}
+
+fn draw_review_preview(
+    frame: &mut Frame,
+    area: Rect,
+    session: &RecordedSession,
+    conversation: Option<&ConversationPage>,
+    scroll: &mut usize,
+) {
+    let block = panel(" Review ");
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let context = super::review::ReviewContext {
+        reply_readable: conversation.is_some_and(|page| {
+            page.pending_question.is_none()
+                && page.reply.as_ref().is_some_and(|reply| {
+                    reply.state == ConversationPartState::Available && reply.excerpt.is_some()
+                })
+                && page.reply_entry.is_some()
+        }),
+        reply_truncated: conversation.is_some_and(|page| page.truncated),
+        reply_finality: conversation
+            .and_then(|page| page.reply.as_ref())
+            .and_then(|reply| reply.finality),
+        contextual_action: None,
+        pending_question: conversation.is_some_and(|page| page.pending_question.is_some()),
+    };
+    let review = super::review::ReviewView::from_session(session, conversation, &context);
+    let rendered = review.draw(frame, inner, *scroll);
+    *scroll = rendered.scroll;
 }
 
 #[cfg(test)]

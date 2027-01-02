@@ -1654,6 +1654,11 @@ struct Workspace {
     conversation_refresh_after: Instant,
     conversation_reload: bool,
     conversation_reload_after: Instant,
+    /// Last terminal area used to decide whether the Agents split-pane
+    /// Review inspector is visible and may load the selected conversation.
+    terminal_size: (u16, u16),
+    /// Reading position of the persistent Review inspector beside Agents.
+    agents_preview_scroll: usize,
     pending_reply: Option<ReplyEntry>,
     assistant_access: assistant_access::AssistantAccess,
     /// Prevent simulated keys from re-entering the registry while a registered
@@ -1737,6 +1742,8 @@ impl Workspace {
             conversation_refresh_after: Instant::now(),
             conversation_reload: false,
             conversation_reload_after: Instant::now(),
+            terminal_size: (0, 0),
+            agents_preview_scroll: 0,
             pending_reply: None,
             assistant_access: assistant_access::AssistantAccess::default(),
             suppress_registry: false,
@@ -2052,6 +2059,7 @@ impl Workspace {
         if previous == current {
             return;
         }
+        self.agents_preview_scroll = 0;
         if self
             .pending
             .as_ref()
@@ -2942,23 +2950,49 @@ impl Workspace {
         }
     }
 
+    fn agents_preview_wide(&self) -> bool {
+        self.terminal_size.0 >= 118 && self.terminal_size.1 >= 24
+    }
+
     fn current_overview_conversation(&self) -> Option<(WorkAnchor, ReadSnapshot, Option<String>)> {
-        let view = self.history.last()?;
-        let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+        if let Some(view) = self.history.last() {
+            let HistorySelection::Session(session, SessionView::Overview) = &view.selection else {
+                return None;
+            };
+            return Some((
+                WorkAnchor {
+                    source: session.harness_id.clone(),
+                    session: session.session_id.clone(),
+                    worker: session.worker_id.clone(),
+                    // Overview preserves the earliest assignment across the
+                    // selected session/worker; exact turn inspection carries
+                    // an explicit turn only in its own scoped request.
+                    turn: None,
+                },
+                view.page.snapshot_id,
+                view.page.history_identity.clone(),
+            ));
+        }
+        if self.home.active
+            || !self.agents_preview_wide()
+            || self.work.is_some()
+            || self.investigation.is_some()
+            || self.request_detail.is_some()
+            || self.prompt.is_some()
+            || self.prompt_nav.is_some()
+        {
             return None;
-        };
+        }
+        let session = self.agents.current()?;
         Some((
             WorkAnchor {
                 source: session.harness_id.clone(),
                 session: session.session_id.clone(),
                 worker: session.worker_id.clone(),
-                // Overview preserves the earliest assignment across the
-                // selected session/worker; exact turn inspection carries an
-                // explicit turn only in its own scoped request.
                 turn: None,
             },
-            view.page.snapshot_id,
-            view.page.history_identity.clone(),
+            session.snapshot_id,
+            session.history_identity.clone(),
         ))
     }
 
@@ -3078,6 +3112,7 @@ impl Workspace {
             self.conversation = None;
             self.conversation_pending = None;
             self.conversation_reload = false;
+            self.agents_preview_scroll = 0;
             self.assistant_access.close();
             self.close_agent_reply_display(None);
             self.clear_conversation_ui();
@@ -8692,6 +8727,16 @@ impl Workspace {
         }
         match key {
             KeyCode::Char('q') => return true,
+            KeyCode::PageDown | KeyCode::PageUp
+                if self.history.is_empty() && self.agents_preview_wide() && !self.home.active =>
+            {
+                let page = (self.terminal_size.1 / 2).max(1) as usize;
+                self.agents_preview_scroll = if key == KeyCode::PageDown {
+                    self.agents_preview_scroll.saturating_add(page)
+                } else {
+                    self.agents_preview_scroll.saturating_sub(page)
+                };
+            }
             KeyCode::Esc if !self.agents.search.is_empty() => {
                 let before = self.agents.current().map(session_key);
                 let identity = before.clone();
@@ -9698,6 +9743,7 @@ fn private_session_query(workspace: &Workspace) -> bool {
 }
 
 fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
+    workspace.terminal_size = (frame.area().width, frame.area().height);
     workspace.pointer.clear_frame();
     if let Some(nav) = &mut workspace.prompt_nav {
         nav.clear_pointer();
@@ -10929,12 +10975,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         );
         return;
     }
-    command_center::draw(
+    command_center::draw_with_review(
         frame,
         &mut workspace.agents,
         workspace.pending.is_some() || workspace.roster_refresh.is_some(),
         message.as_deref(),
         &mut workspace.pointer,
+        workspace.conversation.as_ref(),
+        &mut workspace.agents_preview_scroll,
     );
 }
 

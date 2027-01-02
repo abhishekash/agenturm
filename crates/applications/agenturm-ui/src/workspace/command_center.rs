@@ -1249,6 +1249,7 @@ fn brand_line(view: &'static str) -> Line<'static> {
     ])
 }
 
+#[cfg(test)]
 pub(super) fn draw(
     frame: &mut Frame,
     agents: &mut AgentList,
@@ -1257,6 +1258,26 @@ pub(super) fn draw(
     pointer: &mut Pointer,
 ) {
     super::agents_outcome::draw(frame, agents, pending, message, pointer);
+}
+
+pub(super) fn draw_with_review(
+    frame: &mut Frame,
+    agents: &mut AgentList,
+    pending: bool,
+    message: Option<&str>,
+    pointer: &mut Pointer,
+    conversation: Option<&ConversationPage>,
+    preview_scroll: &mut usize,
+) {
+    super::agents_outcome::draw_with_review(
+        frame,
+        agents,
+        pending,
+        message,
+        pointer,
+        conversation,
+        preview_scroll,
+    );
 }
 
 #[cfg(test)]
