@@ -1049,16 +1049,16 @@ pub(crate) struct BriefAction {
 impl BriefAction {
     pub(crate) const KEY: &'static str = "Enter";
 
-    /// Name the actual destination (Work log) and the exact selected target
+    /// Name the actual destination (Activity) and the exact selected target
     /// kind instead of generic "Open exact evidence" filler.
     pub(crate) fn label_for(target: &BriefTarget) -> &'static str {
         match target.kind {
-            BriefTargetKind::Incident => "Open Work log · failed operation",
-            BriefTargetKind::Request => "Open Work log · request",
-            BriefTargetKind::Operation => "Open Work log · operation",
-            BriefTargetKind::Check => "Open Work log · check",
-            BriefTargetKind::Change => "Open Work log · change",
-            BriefTargetKind::Outcome => "Open Work log · outcome",
+            BriefTargetKind::Incident => "Open Activity · failed operation",
+            BriefTargetKind::Request => "Open Activity · request",
+            BriefTargetKind::Operation => "Open Activity · operation",
+            BriefTargetKind::Check => "Open Activity · check",
+            BriefTargetKind::Change => "Open Activity · change",
+            BriefTargetKind::Outcome => "Open Activity · outcome",
         }
     }
 
@@ -1593,7 +1593,7 @@ impl CompletionBrief {
         }
 
         // "Request Recorded" is redundant whenever the authorized request is
-        // already visible; the action row and Work log keep the exact route.
+        // already visible; the action row and Activity keep the exact route.
         let _ = &self.observed.request_fact;
         if rows.is_empty() {
             push_unique_row(
@@ -6915,7 +6915,7 @@ mod tests {
             (Some(action), Some(last)) => {
                 assert_eq!(last.label, "Action");
                 assert!(
-                    last.value.starts_with("Enter · Open Work log · "),
+                    last.value.starts_with("Enter · Open Activity · "),
                     "{last:?}"
                 );
                 assert!(!last.value.contains("exact evidence"), "{last:?}");
@@ -6954,7 +6954,7 @@ mod tests {
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("outcome action");
         assert_eq!(action.key, "Enter");
-        assert_eq!(action.label, "Open Work log · outcome");
+        assert_eq!(action.label, "Open Activity · outcome");
         assert_eq!(action.locality, BriefActionLocality::LocalMetadata);
         assert_eq!(action.target.kind, BriefTargetKind::Outcome);
         assert_eq!(action.target.event_id, "complete-only");
@@ -6966,7 +6966,7 @@ mod tests {
         );
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open Work log · outcome"
+            "Enter · Open Activity · outcome"
         );
     }
 
@@ -7120,7 +7120,7 @@ mod tests {
         assert_eq!(action.locality, BriefActionLocality::PrivateLocal);
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open Work log · change"
+            "Enter · Open Activity · change"
         );
         let references = overview
             .references
@@ -7502,7 +7502,7 @@ mod tests {
         );
         assert_eq!(
             waiting_row_value(&waiting, "Action"),
-            "Enter · Open Work log · request"
+            "Enter · Open Activity · request"
         );
         assert_no_checklist_rows(&waiting);
 
@@ -7547,7 +7547,7 @@ mod tests {
         );
         assert_eq!(
             waiting_row_value(&current, "Action"),
-            "Enter · Open Work log · operation"
+            "Enter · Open Activity · operation"
         );
         assert_no_checklist_rows(&current);
 
@@ -7960,7 +7960,7 @@ mod tests {
         assert!(row_missing(&overview, "Next action"));
         assert_eq!(
             overview_row(&overview, "Action"),
-            "Enter · Open Work log · failed operation"
+            "Enter · Open Activity · failed operation"
         );
         assert_no_checklist_rows(&overview);
         let action = overview.action.as_ref().expect("failed operation action");

@@ -2572,8 +2572,7 @@ impl Workspace {
                 }
                 if jump_failed {
                     self.message = Some(
-                        "Selected evidence is not on this recorded page · stayed on Overview"
-                            .into(),
+                        "Selected evidence is not on this recorded page · stayed on Review".into(),
                     );
                 } else {
                     if matches!(next.selection, HistorySelection::McpSearch { .. })
@@ -4450,7 +4449,7 @@ impl Workspace {
             && session.worker_id == target.worker_id;
         if !same_scope || !target.matches_snapshot(view.page.snapshot_id) {
             self.message = Some(
-                "That evidence no longer matches this recorded page · stayed on Overview".into(),
+                "That evidence no longer matches this recorded page · stayed on Review".into(),
             );
             return;
         }
@@ -4468,7 +4467,7 @@ impl Workspace {
             });
         if !found {
             self.message =
-                Some("Selected evidence is not on this recorded page · stayed on Overview".into());
+                Some("Selected evidence is not on this recorded page · stayed on Review".into());
             return;
         }
         let session = session.clone();
@@ -4957,14 +4956,14 @@ impl Workspace {
         // draft owns text (work_log_available checks editing state).
         if view.page.ui.work_log_available() {
             if key == KeyCode::Esc && view.page.ui.clear_work_log_filter().is_some() {
-                self.message = Some("Work log · All · loaded actions only".into());
+                self.message = Some("Activity · All · loaded actions only".into());
                 return true;
             }
             match key {
                 KeyCode::Char('f') => {
                     if let Some(filter) = view.page.ui.cycle_work_log_filter() {
                         self.message = Some(format!(
-                            "Work log · {} · loaded actions only",
+                            "Activity · {} · loaded actions only",
                             filter.label()
                         ));
                     }
@@ -4973,7 +4972,7 @@ impl Workspace {
                 KeyCode::Char('#') => {
                     if let Some(shown) = view.page.ui.toggle_work_log_references() {
                         self.message = Some(format!(
-                            "Work log references {}",
+                            "Activity references {}",
                             if shown { "shown" } else { "hidden" }
                         ));
                     }
@@ -6419,7 +6418,7 @@ impl Workspace {
                 .and_then(|table| table.work_log.get(view.page.ui.evidence_actual_row()?))
                 .and_then(|entry| entry.detail.as_ref())
             {
-                // Work log reveal: preselect the exact occurrence behind
+                // Activity reveal: preselect the exact occurrence behind
                 // the selected entry (worker included); never fall back
                 // to another operation's detail.
                 let matched = view
@@ -6678,7 +6677,7 @@ impl Workspace {
         self.start_investigation(sender, investigation);
     }
 
-    /// Open recorded failure evidence for the exact failed Work log scope.
+    /// Open recorded failure evidence for the exact failed Activity scope.
     /// Selection, scroll, filter and detail state of the Activity view stay
     /// untouched underneath, so Esc/Back returns to the same row.
     fn open_work_log_failure_evidence(
@@ -7062,7 +7061,7 @@ impl Workspace {
             current.push("Decision Home: ↑↓ select · Enter open · Esc back · w View changes · m Mark reviewed · u Undo · R refresh · # references · f or 0-4 filter · i privacy details".into());
         }
         if self.backfill.is_some() {
-            current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
+            current.push("Activity shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Activity table. History keeps previously collected evidence indefinitely.".into());
         }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
@@ -7110,10 +7109,22 @@ impl Workspace {
         }
         if let Some(view) = self.history.last() {
             if let HistorySelection::Session(session, mode) = &view.selection {
+                let mode_label = match mode {
+                    SessionView::Overview => "Review",
+                    SessionView::Details => "Details",
+                    SessionView::Activity => "Activity",
+                    SessionView::Mcp => "MCP",
+                    SessionView::Tools => "Operations",
+                    SessionView::Review => "Review",
+                    SessionView::Permissions => "Permissions",
+                    SessionView::Metrics => "Metrics",
+                    SessionView::Usage => "Usage",
+                    SessionView::Traces => "Traces",
+                    SessionView::Changes => "Changes",
+                };
                 current.push(format!(
-                    "Session {} · {:?}",
+                    "Session {} · {mode_label}",
                     visible_text(&self.agents.catalog_labels.session_name(session)),
-                    mode
                 ));
                 if inspector::Tab::from_view(*mode).is_some() {
                     current.push(format!(
@@ -7206,7 +7217,7 @@ impl Workspace {
                 | keymap::Context::Workbench
         ) {
             current.push(
-                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
+                "Primary navigation · 1 Agents · Enter Review · 2 Activity · I Inspect. Inspect opens MCP, Traces, Host, Metrics, Findings, Operations and Usage in one picker; numeric 1–7 mappings stay available. 7 opens recorded findings; d opens collection diagnostics.".into(),
             );
         }
         if self.inspect_picker.is_open() {
@@ -7901,7 +7912,7 @@ impl Workspace {
                     .history
                     .last()
                     .is_some_and(|view| view.page.ui.work_log_available()))
-            .then_some("Open the work log first"),
+            .then_some("Open Activity first"),
             keymap::id::WORK_LOG_REFERENCES => (!history
                 || !self.history.last_mut().is_some_and(|view| {
                     view.page.ui.selected_evidence_has_references()
@@ -8478,7 +8489,7 @@ impl Workspace {
             keymap::id::TREE => return self.send_key(sender, plain_key('f')),
             keymap::id::RESET => return self.send_key(sender, plain_key('a')),
             keymap::id::OVERVIEW => {
-                return self.open_primary_session_view(sender, SessionView::Overview, "Overview");
+                return self.open_primary_session_view(sender, SessionView::Overview, "Review");
             }
             keymap::id::REPLY => {
                 if let Some(entry) = self.current_reply_entry() {
@@ -8601,9 +8612,7 @@ impl Workspace {
                             | keymap::Context::Evidence
                     ) =>
                 {
-                    Some(
-                        "Agent reply is opened from the session Overview when a reply is available",
-                    )
+                    Some("Agent reply is opened from the session Review when a reply is available")
                 }
                 (_, KeyCode::Char('a'))
                     if matches!(
@@ -8614,7 +8623,7 @@ impl Workspace {
                             | keymap::Context::Evidence
                     ) =>
                 {
-                    Some("Reply access is managed from the session Overview")
+                    Some("Reply access is managed from the session Review")
                 }
                 (_, KeyCode::Char('/'))
                     if matches!(
@@ -9600,7 +9609,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
     match selection {
         HistorySelection::ReviewEdits(_) => Some(("Review file edits", "Retained edit evidence")),
         HistorySelection::Session(_, SessionView::Overview) => {
-            Some(("Session inspector", "Session overview"))
+            Some(("Session inspector", "Review"))
         }
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
@@ -9612,7 +9621,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
             Some(("Session inspector", "Permissions"))
         }
         HistorySelection::All(WorkspaceView::Activity)
-        | HistorySelection::Session(_, SessionView::Activity) => Some(("Work log", "Event detail")),
+        | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
         HistorySelection::All(WorkspaceView::Mcp) => Some(("MCP", "Tool call")),
         HistorySelection::All(WorkspaceView::Findings) => Some(("Findings", "Evidence inspector")),
         HistorySelection::All(WorkspaceView::Host) => Some(("Host now", "Collection status")),
@@ -10564,8 +10573,10 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             if matches!(
                 view.selection,
                 HistorySelection::Session(_, SessionView::Overview)
-            ) && view.page.ui.selected_title() == Some("Session overview")
-            {
+            ) && matches!(
+                view.page.ui.selected_title(),
+                Some("Review" | "Session overview")
+            ) {
                 view.page
                     .ui
                     .set_viewport_preserving_scroll(area.width, area.height);
@@ -13462,17 +13473,18 @@ mod tests {
         assert_eq!(workspace.inspector_tab(), inspector::Tab::Changes);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
-        for mode in [
-            SessionView::Activity,
-            SessionView::Usage,
-            SessionView::Overview,
-        ] {
+        for mode in [SessionView::Activity, SessionView::Overview] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
             assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, selected), ..
             }) if row.session_id == "selected" && selected == mode));
             workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         }
+        // Usage stays reachable as a specialist through its direct key.
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('u')));
+        assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(row, selected), ..
+        }) if row.session_id == "selected" && selected == SessionView::Usage));
     }
 
     #[test]
@@ -13539,12 +13551,10 @@ mod tests {
         }
         press(&mut workspace, &sender, KeyCode::Tab);
         assert!(matches!(
-            requests.try_recv(),
-            Ok(WorkspaceRequest::History {
-                selection: HistorySelection::Session(_, SessionView::Usage),
-                ..
-            })
+            &workspace.history[0].selection,
+            HistorySelection::Session(selected, SessionView::Overview) if selected == &row
         ));
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -15255,7 +15265,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "2 Work log",
+            "2 Activity",
             MouseEventKind::Down(MouseButton::Left)
         ));
         assert!(receiver.try_recv().is_err());
@@ -15570,7 +15580,7 @@ mod tests {
         let selected = workspace.agents.current().cloned();
         assert!(!workspace.key(&sender, plain_code(KeyCode::F(1))));
         assert!(workspace.help.is_open());
-        assert_eq!(workspace.help.title(), "Command center");
+        assert_eq!(workspace.help.title(), "Agents");
         assert!(
             workspace
                 .help
@@ -15903,7 +15913,7 @@ mod tests {
         for expected in [
             "Home",
             "1",
-            "All agents",
+            "Agents",
             "7",
             "Findings",
             "9",
@@ -16258,11 +16268,11 @@ mod tests {
             page,
         ));
         let screen = workspace_text(&mut workspace, 120, 36);
-        for expected in ["Overview", "Prompts", "Changes", "Activity", "Usage"] {
+        for expected in ["Review", "Prompts", "Changes", "Activity"] {
             assert!(screen.contains(expected), "missing {expected}: {screen}");
         }
         let early: String = screen.lines().take(8).collect::<Vec<_>>().join("\n");
-        for specialist in ["Details", "MCP", "Tools", "Permissions"] {
+        for specialist in ["Usage", "Details", "MCP", "Tools", "Permissions"] {
             assert!(
                 !early.contains(specialist),
                 "{specialist} in primary strip:\n{early}"
@@ -16278,6 +16288,7 @@ mod tests {
             "Permissions",
             "Review",
             "Metrics",
+            "Usage",
             "Traces",
         ] {
             assert!(
@@ -16392,14 +16403,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        for expected in [
-            "Overview",
-            "Prompts",
-            "Changes",
-            "Activity",
-            "Usage",
-            "Codex session",
-        ] {
+        for expected in ["Review", "Prompts", "Changes", "Activity", "Codex session"] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
 
@@ -16440,8 +16444,7 @@ mod tests {
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
-            (SessionView::Activity, "Work log"),
-            (SessionView::Usage, "Usage"),
+            (SessionView::Activity, "Activity"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));
@@ -18365,7 +18368,7 @@ mod decision_route_tests {
     #[test]
     fn decision_review_work_log_opens_exact_worker_and_back_restores_review_state() {
         let (mut workspace, pi, codex, sender, receiver) = route_fixture();
-        // Give Decision Review state that must survive the trip to Work log.
+        // Give Decision Review state that must survive the trip to Activity.
         workspace.decision_review = Some(evidence_inbox::decision_review::test_marker_state());
         let target = evidence_inbox::decision_review::DecisionReviewWorkLogTarget {
             scope: ExceptionScope {
@@ -18445,7 +18448,7 @@ mod decision_route_tests {
             &sender,
             event::KeyEvent::new(event::KeyCode::Char('2'), event::KeyModifiers::NONE),
         ));
-        let request = receiver.try_recv().expect("work log request");
+        let request = receiver.try_recv().expect("activity request");
         assert!(matches!(
             request,
             WorkspaceRequest::History {
@@ -18703,7 +18706,7 @@ mod ux34_activity_tests {
             ),
         ];
         let spec = EvidenceSpec {
-            title: "Work log",
+            title: "Activity",
             inspector: "Selected operation",
             columns: &[("Time", 3), ("Action", 6), ("Result", 2)],
             empty: "No recorded work on this page.",
@@ -18735,7 +18738,7 @@ mod ux34_activity_tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 agenturm_kernel::PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),
@@ -18844,7 +18847,7 @@ mod ux34_activity_tests {
         let view = workspace.history.last().unwrap();
         assert_eq!(view.page.ui.scroll, 1);
         assert!(view.page.ui.evidence_inspection.is_some());
-        assert_eq!(view.page.ui.selected_title(), Some("Work log"));
+        assert_eq!(view.page.ui.selected_title(), Some("Activity"));
         // Esc again collapses detail without moving selection or scroll.
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         let view = workspace.history.last().unwrap();
@@ -18866,25 +18869,22 @@ mod ux34_activity_tests {
     fn switching_inspector_tabs_restores_activity_selection_and_scroll() {
         let session = tests::session("harness.opencode", "ses-scroll", "completed", None);
         let activity_id = ExtensionId::parse("app.session-activity").unwrap();
-        let usage_id = ExtensionId::parse("app.session-usage").unwrap();
+        let overview_id = ExtensionId::parse("app.session-overview").unwrap();
         let mut page = tests::empty_history_page();
         page.snapshot = Snapshot {
             panes: BTreeMap::from([
                 (
                     activity_id.clone(),
                     agenturm_kernel::PaneModel {
-                        title: "Work log".into(),
+                        title: "Activity".into(),
                         rows: Vec::new(),
                     },
                 ),
                 (
-                    usage_id.clone(),
+                    overview_id.clone(),
                     agenturm_kernel::PaneModel {
-                        title: "Usage".into(),
-                        rows: vec![MetricRow {
-                            label: "Tokens".into(),
-                            value: "1".into(),
-                        }],
+                        title: "Session overview".into(),
+                        rows: Vec::new(),
                     },
                 ),
             ]),
@@ -18892,7 +18892,7 @@ mod ux34_activity_tests {
         };
         page.features.inspector_panes = Box::new([
             (SessionView::Activity, activity_id.clone()),
-            (SessionView::Usage, usage_id),
+            (SessionView::Overview, overview_id),
         ]);
         page.initial_pane = Some(activity_id.clone());
         page.evidence_tables.insert(activity_id, activity_table());
@@ -18906,21 +18906,21 @@ mod ux34_activity_tests {
         workspace.history.push(view);
         let (sender, requests) = mpsc::channel();
 
-        // Tab moves to Usage; BackTab returns to Activity at the same row.
+        // Tab moves to Review; BackTab returns to Activity at the same row.
         assert!(!press(&mut workspace, &sender, KeyCode::Tab));
-        let usage = workspace.history.last().unwrap();
+        let review = workspace.history.last().unwrap();
         assert!(matches!(
-            usage.selection,
-            HistorySelection::Session(_, SessionView::Usage)
+            review.selection,
+            HistorySelection::Session(_, SessionView::Overview)
         ));
-        assert_eq!(usage.page.ui.selected_title(), Some("Usage"));
+        assert_eq!(review.page.ui.selected_title(), Some("Session overview"));
         assert!(!press(&mut workspace, &sender, KeyCode::BackTab));
         let activity = workspace.history.last().unwrap();
         assert!(matches!(
             activity.selection,
             HistorySelection::Session(_, SessionView::Activity)
         ));
-        assert_eq!(activity.page.ui.selected_title(), Some("Work log"));
+        assert_eq!(activity.page.ui.selected_title(), Some("Activity"));
         assert_eq!(activity.page.ui.scroll, 1);
         let selected = activity
             .page
@@ -18932,5 +18932,25 @@ mod ux34_activity_tests {
             .unwrap();
         assert_eq!(selected.operation.as_deref(), Some("cargo test"));
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn activity_header_and_footer_use_plain_activity_vocabulary() {
+        let mut workspace = Workspace::new();
+        prepared_activity(&mut workspace);
+        let screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(screen.contains("> Activity"), "{screen}");
+        assert!(screen.contains(" Activity ─"), "{screen}");
+        assert!(screen.contains("Activity · loaded actions"), "{screen}");
+        assert!(screen.contains("N failure evidence"), "{screen}");
+        for stale in [
+            "Work log",
+            "Session overview",
+            "C command",
+            "W worker",
+            "# references hidden",
+        ] {
+            assert!(!screen.contains(stale), "stale {stale:?}: {screen}");
+        }
     }
 }

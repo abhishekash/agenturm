@@ -27,7 +27,7 @@ pub(crate) enum Destination {
 /// The seven Python 0.2.8 root destinations. `1`..`7` never move.
 pub(crate) const NAVIGATION: &[(char, Destination, &str)] = &[
     ('1', Destination::Agents, "Agents"),
-    ('2', Destination::Activity, "Work log"),
+    ('2', Destination::Activity, "Activity"),
     ('3', Destination::Mcp, "MCP"),
     ('4', Destination::Traces, "Traces"),
     ('5', Destination::Host, "Host"),
@@ -239,8 +239,8 @@ impl Context {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::CommandCenter => "Command center",
-            Self::Overview => "Session overview",
+            Self::CommandCenter => "Agents",
+            Self::Overview => "Review",
             Self::Review => "Session review",
             Self::Activity => "Activity",
             Self::Changes => "Changes",
@@ -424,8 +424,8 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::GO_AGENTS,
         "1",
         &[b_char('1', "1")],
-        "All agents",
-        "Return to the command center and the named session roster",
+        "Agents",
+        "Return to Agents and the named session roster",
         Group::Navigate,
         ALL_CONTEXTS,
     ),
@@ -433,8 +433,8 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::GO_ACTIVITY,
         "2",
         &[b_char('2', "2")],
-        "Work log",
-        "Developer work log across authorized sources. For one exact agent, choose Work log in its inspector",
+        "Activity",
+        "Recorded activity across authorized sources. For one exact agent, open Activity from its inspector",
         Group::Navigate,
         ALL_CONTEXTS,
     ),
@@ -731,7 +731,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::WORK_LOG_KIND,
         "f",
         &[b_char('f', "f")],
-        "Work log kind filter",
+        "Activity kind filter",
         "Cycle All, Files, Commands, Checks, MCP and Errors over the loaded work-log actions; the agent scope does not change",
         Group::Search,
         &[Context::Activity],
@@ -749,7 +749,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::WORK_LOG_WORKER,
         "W",
         &[b_char('W', "W")],
-        "Work log worker",
+        "Activity worker",
         "Cycle all loaded workers, main agent only, then each worker derived from the loaded page; partial pages may miss earlier workers",
         Group::Evidence,
         &[Context::Activity],
@@ -813,7 +813,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         "r",
         &[b_char('r', "r")],
         "Read agent reply",
-        "Expand the separately authorized visible agent reply for the selected Overview session; Esc returns to the same session",
+        "Expand the separately authorized visible agent reply for the selected Review session; Esc returns to the same session",
         Group::Review,
         &[Context::Overview],
     ),
@@ -1321,8 +1321,8 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::OVERVIEW,
         "g / m",
         &[b_char('g', "g"), b_char('m', "m")],
-        "Session overview",
-        "Open the exact selected session overview",
+        "Review",
+        "Open Review for the exact selected session",
         Group::Review,
         &[Context::CommandCenter],
     ),
@@ -1414,7 +1414,7 @@ pub(crate) const ACTIONS: &[Action] = &[
             legacy(b_code(KeyCode::BackTab, "Shift+Tab")),
         ],
         "Switch session section",
-        "Switch between Overview, Prompts, Changes, Activity and Usage; specialists open from Inspect",
+        "Switch between Review, Prompts, Changes and Activity; specialists open from Inspect",
         Group::Review,
         &[
             Context::Overview,
@@ -1772,7 +1772,7 @@ mod tests {
     #[test]
     fn footer_hints_come_from_the_inventory() {
         let hint = hint(&[id::GO_AGENTS, id::THEMES, id::HELP]);
-        assert!(hint.contains("1 All agents"));
+        assert!(hint.contains("1 Agents"));
         assert!(hint.contains("F2 Themes"));
         assert!(hint.contains("F1 / ? Contextual help"));
     }

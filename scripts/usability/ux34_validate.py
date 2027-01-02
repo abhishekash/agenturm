@@ -392,7 +392,9 @@ class ValidationSession:
 def is_classic_overview(text: str) -> bool:
     return (
         "Overview Prompts Changes Activity Usage" in text
-        or ("You asked" in text and "Agent reported" in text and "Overview" in text)
+        or "Review Prompts Changes Activity" in text
+        or ("You asked" in text and "Agent reported" in text and ("Overview" in text or "Review" in text))
+        or ("REQUEST" in text and "OBSERVED WORK" in text)
     )
 
 
@@ -439,7 +441,12 @@ def screen_kind(text: str) -> str:
         return "review"
     if "changes ─" in low_flat:
         return "changes"
-    if "work log ─" in low_flat or "work log  session details" in low_flat:
+    if (
+        "work log ─" in low_flat
+        or "work log  session details" in low_flat
+        or "activity ─" in low_flat
+        or "activity  session details" in low_flat
+    ):
         return "activity"
     if re.search(r"(?m)^\s*Traces\s*$", raw):
         return "traces"
@@ -479,8 +486,8 @@ def destination_of(text: str, context: str = "") -> str:
     mapping = {
         "agents": "Agents",
         "review": "Review",
-        "overview": "Overview",
-        "activity": "Activity/Work log",
+        "overview": "Review",
+        "activity": "Activity",
         "changes": "Changes",
         "usage": "Usage",
         "traces": "Traces",

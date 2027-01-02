@@ -707,9 +707,9 @@ impl PromptScreen {
             format!("Column {} · local source", self.body.column + 1)
         } else if self.body.truncated() {
             if self.body.kind == PromptKind::AgentReply {
-                "Truncated excerpt · reader limit · open Work log for the full record".into()
+                "Truncated excerpt · reader limit · open Activity for the full record".into()
             } else {
-                "Reader limit: text clipped · open Work log for the captured record".into()
+                "Reader limit: text clipped · open Activity for the captured record".into()
             }
         } else if self.body.hidden_context() == 1 {
             "1 runtime context block hidden".into()
@@ -893,7 +893,7 @@ impl PromptStatus {
                 if *limited && !*earlier_available
                     && let Some(cap) = retained_cap
                 {
-                    return format!("Retained window cap {cap} · older history in Work log");
+                    return format!("Retained window cap {cap} · older history in Activity");
                 }
                 String::new()
             }
@@ -902,7 +902,7 @@ impl PromptStatus {
             Self::MissingIdentity => "Prompt history needs a session or agent ID.".into(),
             Self::Denied(reason) => format!("Could not read prompt source · {reason}"),
             Self::MissingCapture => {
-                "The selected request is no longer in the captured source · older history is in Work log."
+                "The selected request is no longer in the captured source · older history is in Activity."
                     .into()
             }
             Self::OutOfScope(reason) => format!("That read is outside the selected request · {reason}"),
@@ -2310,7 +2310,7 @@ impl PromptNavigator {
             PromptStatus::CaptureDisabled => {
                 lines.push(Line::from("Content capture is disabled for this source."));
                 lines.push(Line::styled(
-                    "Recorded metadata remains in Work log.",
+                    "Recorded metadata remains in Activity.",
                     theme::muted(),
                 ));
             }
@@ -2319,7 +2319,7 @@ impl PromptNavigator {
                     "No user prompts were captured for this session.",
                 ));
                 lines.push(Line::styled(
-                    "Recorded events remain available in Work log.",
+                    "Recorded events remain available in Activity.",
                     theme::muted(),
                 ));
             }
@@ -2339,7 +2339,7 @@ impl PromptNavigator {
             _ => {
                 lines.push(Line::from("Prompt text is unavailable for this session."));
                 lines.push(Line::styled(
-                    "Check the status below or return to Work log.",
+                    "Check the status below or return to Activity.",
                     theme::muted(),
                 ));
             }
@@ -2792,7 +2792,7 @@ mod tests {
             let rendered = draw(&mut navigator, width, height);
             assert!(rendered.contains("Prompt history"));
             assert!(rendered.contains("No user prompts were captured for this session."));
-            assert!(rendered.contains("Recorded events remain available in Work log."));
+            assert!(rendered.contains("Recorded events remain available in Activity."));
             assert!(!rendered.contains("Requests ·"));
             assert!(!rendered.contains("Prompt  "));
         }
@@ -3115,7 +3115,7 @@ mod tests {
         assert!(
             navigator
                 .status_line()
-                .contains("older history in Work log")
+                .contains("older history in Activity")
         );
 
         // A superseded page response never replaces the current page.

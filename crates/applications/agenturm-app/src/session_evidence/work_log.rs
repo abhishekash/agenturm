@@ -30,7 +30,7 @@ use agenturm_ui::{
 use super::{metric, observation_order};
 use crate::inspector_activity::operation_detail;
 
-/// Empty states for a Work log page with no developer actions. Diagnostics
+/// Empty states for an Activity page with no developer actions. Diagnostics
 /// stay in Findings, so a diagnostics-only page still gives a concrete
 /// destination instead of a blank grid; a partial page also offers the older
 /// page action.
@@ -42,14 +42,14 @@ const EMPTY_ACTIONS_OLDER: &str = "No recorded actions on this page · coverage 
 /// Mixed-scope rows carry an actor column; a single actor scope does not
 /// repeat a role marker on every row.
 pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
-    title: "Work log",
+    title: "Activity",
     inspector: "Selected operation",
     columns: &[("Time", 4), ("Actor", 2), ("Action", 5), ("Result", 2)],
     empty: EMPTY_ACTIONS,
 };
 
 pub(super) const WORK_LOG_SINGLE: EvidenceSpec = EvidenceSpec {
-    title: "Work log",
+    title: "Activity",
     inspector: "Selected operation",
     columns: &[("Time", 4), ("Action", 5), ("Result", 2)],
     empty: EMPTY_ACTIONS,
@@ -99,7 +99,7 @@ pub(super) fn project_workspace(
     )
 }
 
-/// How one retained diagnostic participates in the default Work log. This is
+/// How one retained diagnostic participates in the default Activity. This is
 /// driven by the typed diagnostic observation fields only: no provider-name
 /// branches and no parsing of formatted labels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1252,7 +1252,7 @@ pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceT
             })
             .collect(),
     );
-    // An empty Work log keeps one pane: never show an empty detail side pane
+    // An empty Activity keeps one pane: never show an empty detail side pane
     // under an empty list.
     table.plain_empty = page.entries.is_empty();
     table.work_log = page.entries.clone();

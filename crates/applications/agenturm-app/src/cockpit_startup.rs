@@ -323,7 +323,7 @@ impl CockpitStartup {
 
     pub(super) fn notice(&self) -> Option<String> {
         match &self.live {
-            None => Some("Explicit database · saved history; discovery disabled".into()),
+            None => None,
             Some(live) => {
                 let status = live.status.lock().ok()?;
                 Some(match &status.receiver_error {

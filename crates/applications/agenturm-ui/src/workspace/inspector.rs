@@ -37,17 +37,11 @@ impl Tab {
     /// Everyday primary sections. Specialist sections (Details, MCP, Tools,
     /// Permissions, metrics, review) remain reachable through Inspect and
     /// direct keys without taking space in the primary strip.
-    pub(super) const ORDER: [Tab; 5] = [
-        Tab::Overview,
-        Tab::Prompts,
-        Tab::Changes,
-        Tab::Activity,
-        Tab::Usage,
-    ];
+    pub(super) const ORDER: [Tab; 4] = [Tab::Overview, Tab::Prompts, Tab::Changes, Tab::Activity];
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Overview => "Review",
             Self::Prompts => "Prompts",
             Self::Changes => "Changes",
             Self::Activity => "Activity",
@@ -158,7 +152,10 @@ pub(super) fn draw(
     if Tab::from_view(*mode) == Some(tab)
         && tab == Tab::Overview
         && *mode == SessionView::Overview
-        && page.ui.selected_title() == Some("Session overview")
+        && matches!(
+            page.ui.selected_title(),
+            Some("Review" | "Session overview")
+        )
     {
         let context = super::review::ReviewContext {
             reply_readable: page.ui.overview_reply_available(),
@@ -216,36 +213,16 @@ pub(super) fn draw(
         } else {
             table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
-        if table.is_work_log() && ui.evidence_inspection.is_none() {
-            let has_command = page
-                .operation_details
-                .iter()
-                .any(|entry| entry.kind == crate::OperationDetailKind::Command);
-            let refs = if ui.selected_evidence_has_references() {
-                " · # refs"
-            } else {
-                ""
-            };
-            let command = if has_command { " · C command" } else { "" };
+        if ui.evidence_inspection.is_some() {
+            Some(format!("↑↓ scroll{failure_hint} · Esc back"))
+        } else if table.rows.is_empty() {
+            Some("Esc back".into())
+        } else if table.is_work_log() {
             Some(format!(
-                "↑↓ select · Enter detail · / filter · f kind{command}{refs} · W worker{failure_hint} · Esc back"
+                "↑↓ select · Enter detail · / filter · f kind{failure_hint} · Esc back"
             ))
-        } else if ui.evidence_inspection.is_some() {
-            let refs = if ui.selected_evidence_has_references() {
-                " · # refs"
-            } else {
-                ""
-            };
-            Some(format!("↑↓ scroll{refs}{failure_hint} · Esc back"))
         } else {
-            let refs = if ui.selected_evidence_has_references() {
-                " · # refs"
-            } else {
-                ""
-            };
-            Some(format!(
-                "↑↓ select · Enter inspect · / filter{refs} · Esc back"
-            ))
+            Some("↑↓ select · Enter inspect · / filter · Esc back".into())
         }
     } else {
         crate::render_selected_pane_untitled(frame, ui, body);
@@ -431,7 +408,7 @@ pub(super) fn draw_tabs(
     let mut line = Vec::new();
     for (tab, compact) in Tab::ORDER
         .into_iter()
-        .zip(["Over", "Prompts", "Changes", "Act", "Usage"])
+        .zip(["Review", "Prompts", "Changes", "Act"])
     {
         let label = if full { tab.label() } else { compact };
         let span = crate::components::tab(label, tab == current);
@@ -448,15 +425,17 @@ pub(super) fn draw_tabs(
 /// Footer affordance for the Review inspector. The primary next action is
 /// pinned in the Review body and permission actions appear in the concise
 /// first-use line; this strip only carries secondary destinations.
-fn overview_content_hint(ui: &crate::UiModel, _body: Rect) -> String {
+fn overview_content_hint(ui: &crate::UiModel, body: Rect) -> String {
     let mut parts = Vec::new();
     if ui.overview_reply_available() {
         parts.push("r read agent reply".to_owned());
     }
-    parts.push(
-        "↑↓/PgUp/PgDn scroll · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back"
-            .to_owned(),
-    );
+    if body.width >= 70 {
+        parts.push("P prompts".to_owned());
+    }
+    parts.push("↑↓ scroll".to_owned());
+    parts.push("s Activity".to_owned());
+    parts.push("Esc back".to_owned());
     parts.join(" · ")
 }
 
@@ -529,7 +508,7 @@ mod tests {
                 .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
                 .map(|cell| cell.symbol())
                 .collect();
-            let expected = ["Over", "Prompts", "Changes", "Act", "Usage"]
+            let expected = ["Review", "Prompts", "Changes", "Act"]
                 [Tab::ORDER.iter().position(|t| *t == tab).unwrap()];
             assert_eq!(label.trim_start_matches('>'), expected);
         }
@@ -577,21 +556,17 @@ mod tests {
             !without_reply.contains("r read agent reply"),
             "{without_reply}"
         );
-        assert!(
-            without_reply.contains("↑↓/PgUp/PgDn scroll"),
-            "{without_reply}"
-        );
-        for expected in [
-            "P prompts",
-            "s work log",
-            "Ctrl+R review",
-            "u usage",
-            "t traces",
-            "Esc back",
-        ] {
+        assert!(without_reply.contains("↑↓ scroll"), "{without_reply}");
+        for expected in ["P prompts", "s Activity", "Esc back"] {
             assert!(
                 without_reply.contains(expected),
                 "missing {expected}: {without_reply}"
+            );
+        }
+        for dropped in ["Ctrl+R review", "u usage", "t traces", "PgUp/PgDn"] {
+            assert!(
+                !without_reply.contains(dropped),
+                "unexpected {dropped}: {without_reply}"
             );
         }
         model.set_overview_conversation(Vec::new(), true);
@@ -709,16 +684,17 @@ mod tests {
                 None,
             ));
             let rendered = super::super::tests::workspace_text(&mut workspace, width, height);
+            let headings = rendered.to_ascii_uppercase();
             assert!(
-                rendered.contains("Request"),
+                headings.contains("REQUEST"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                rendered.contains("Agent reported"),
+                headings.contains("AGENT REPORTED"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                rendered.contains("Observed work"),
+                headings.contains("OBSERVED WORK"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
@@ -732,7 +708,7 @@ mod tests {
                 );
             }
             assert!(
-                rendered.contains("s work log"),
+                rendered.contains("s Activity"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(

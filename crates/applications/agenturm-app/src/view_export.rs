@@ -147,7 +147,7 @@ mod tests {
         };
         let panes = crate::session_evidence::add_workspace_panes(&mut snapshot);
         let view = LoadedView {
-            title: "Work log".into(),
+            title: "Activity".into(),
             scope: "loaded snapshot".into(),
             rows: snapshot.panes[&panes.activity].rows.clone(),
             truncated: false,
@@ -258,7 +258,7 @@ mod tests {
             rows.extend(snapshot.panes[pane].rows.clone());
         }
         let view = LoadedView {
-            title: "Work log".into(),
+            title: "Activity".into(),
             scope: "loaded snapshot".into(),
             rows,
             truncated: false,

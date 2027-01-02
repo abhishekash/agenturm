@@ -659,7 +659,7 @@ mod tests {
                         "NAVIGATION",
                         vec![
                             "1  Agents  ·  Open the session roster".into(),
-                            "2  Work log  ·  Chronological recorded actions".into(),
+                            "2  Activity  ·  Chronological recorded actions".into(),
                         ],
                     ),
                     (
@@ -698,7 +698,7 @@ mod tests {
                 rendered.contains("worker") || height < 12,
                 "compact wrap keeps the last word visible: {width}: {rendered}"
             );
-            assert!(!rendered.contains("Work log"), "{width}: {rendered}");
+            assert!(!rendered.contains("Activity"), "{width}: {rendered}");
             assert!(!rendered.contains("1  Agents"), "{width}: {rendered}");
 
             // Backspace re-filters; Ctrl+U clears; Enter commits without
