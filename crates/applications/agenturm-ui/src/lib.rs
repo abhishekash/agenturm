@@ -181,6 +181,7 @@ pub struct UiModel {
     selected: usize,
     scroll: usize,
     scroll_limit: usize,
+    scroll_page: usize,
     viewport_width: u16,
     viewport_height: u16,
     wrapped_pane: Option<WrappedPane>,
@@ -264,6 +265,7 @@ impl UiModel {
             selected: 0,
             scroll: 0,
             scroll_limit: 0,
+            scroll_page: 0,
             viewport_width: 0,
             viewport_height: 0,
             wrapped_pane: None,
@@ -280,16 +282,20 @@ impl UiModel {
 
     /// Replace the transient conversation prefix above the observed-work
     /// rows of the Session overview pane. The observed rows are preserved.
+    /// Review keeps its own reading position across periodic conversation
+    /// refreshes; the renderer clamps against its own layout.
     pub(crate) fn set_overview_conversation(
         &mut self,
         rows: Vec<MetricRow>,
         reply_available: bool,
     ) {
+        let changed =
+            self.overview_prefix != rows || self.overview_reply_available != reply_available;
         self.overview_prefix = rows;
         self.overview_reply_available = reply_available;
-        self.wrapped_pane = None;
-        self.scroll = 0;
-        self.update_scroll_limit();
+        if changed {
+            self.wrapped_pane = None;
+        }
     }
 
     pub(crate) fn clear_overview_conversation(&mut self) {
@@ -378,6 +384,19 @@ impl UiModel {
             if let Some(inspection) = &mut self.evidence_inspection {
                 inspection.clamp(limit);
             }
+        }
+    }
+
+    /// Update terminal dimensions without recomputing the generic pane limit.
+    /// The Review renderer sets its own wrapped-line limit during draw, so a
+    /// resize preserves the reader's scroll instead of clamping it to the old
+    /// pane projection.
+    pub(crate) fn set_viewport_preserving_scroll(&mut self, width: u16, height: u16) {
+        let resized = (width, height) != (self.viewport_width, self.viewport_height);
+        self.viewport_width = width;
+        self.viewport_height = height;
+        if resized {
+            self.wrapped_pane = None;
         }
     }
 
@@ -1066,6 +1085,7 @@ impl UiModel {
                 .map_or(table.rows.len(), <[usize]>::len);
             self.wrapped_pane = None;
             self.scroll_limit = visible.saturating_sub(1);
+            self.scroll_page = usize::from(self.viewport_height.saturating_sub(8).max(1));
             self.scroll = self.scroll.min(self.scroll_limit);
             return;
         }
@@ -1073,6 +1093,7 @@ impl UiModel {
             self.wrapped_pane = None;
             self.scroll = 0;
             self.scroll_limit = 0;
+            self.scroll_page = 0;
             return;
         };
         let width = self.viewport_width.saturating_sub(2).max(1);
@@ -1088,6 +1109,7 @@ impl UiModel {
             });
         }
         let visible_lines = usize::from(self.viewport_height.saturating_sub(8).max(1));
+        self.scroll_page = visible_lines;
         self.scroll_limit = wrapped
             .as_ref()
             .unwrap()
@@ -1151,6 +1173,16 @@ impl UiModel {
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_up();
+                false
+            }
+            KeyCode::PageDown => {
+                let page = self.scroll_page.max(1);
+                self.scroll = self.scroll.saturating_add(page).min(self.scroll_limit);
+                false
+            }
+            KeyCode::PageUp => {
+                let page = self.scroll_page.max(1);
+                self.scroll = self.scroll.saturating_sub(page);
                 false
             }
             KeyCode::Home => {

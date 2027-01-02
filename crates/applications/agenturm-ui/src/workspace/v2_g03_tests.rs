@@ -319,12 +319,21 @@ fn v2_g03_age() {
 
 #[test]
 fn v2_g03_small() {
-    let selected = task(
+    let mut selected = task(
         "small-selected",
         "Synthetic compact task with a long descriptive title",
         "running",
         "/synthetic/v2-g03/small",
     );
+    selected.home_evidence.observed = Some(Box::new(crate::outcome::ObservedOutcome {
+        changes: vec![format!(
+            "{} synthetic-tail-token",
+            "long-detail ".repeat(40)
+        )],
+        checks: Vec::new(),
+        git: Vec::new(),
+        failures: Vec::new(),
+    }));
     let mut workspace = Workspace::new();
     workspace.agents.update(catalog(vec![selected.clone()]));
     let buffer = render_buffer(&mut workspace, 80, 24);
@@ -356,21 +365,14 @@ fn v2_g03_small() {
         ),
         _ => panic!("Enter must reach full-width detail"),
     }
-    let mut page = session_history_page(&["Session overview"]);
-    let pane = page
-        .snapshot
-        .panes
-        .values_mut()
-        .next()
-        .expect("synthetic overview pane");
-    pane.rows[0].value = format!("{} synthetic-tail-token", "long-detail ".repeat(40));
+    let page = session_history_page(&["Session overview"]);
     workspace.finish(Ok(WorkspaceResponse::History(page)));
 
     let buffer = render_buffer(&mut workspace, 80, 24);
     let detail = glyph_lines(&buffer).join("\n");
     assert!(
-        detail.contains("Overview") && detail.contains("Session overview"),
-        "full-width detail is reachable at 80x24:\n{detail}"
+        detail.contains("Overview") && detail.contains("Observed work"),
+        "full-width Review is reachable at 80x24:\n{detail}"
     );
     assert!(
         detail.contains("synthetic-tail-token"),

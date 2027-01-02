@@ -8,14 +8,15 @@ use crate::decision_refresh::{
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput, InvestigationRead};
 use crate::workbench::{
-    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
-    ConversationPartState, PromptKind, PromptReceiver, ReplyEntry, ReplyFinality, WorkInput,
-    Workbench, prompt_channel,
+    ConversationAccess, ConversationPage, ConversationPartState, PromptKind, PromptReceiver,
+    ReplyEntry, WorkInput, Workbench, prompt_channel,
 };
+#[cfg(test)]
+use crate::workbench::{ConversationPart, ConversationPartKind, ReplyFinality};
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
 use agenturm_kernel::{
-    BackfillPhase, BackfillProgress, BackfillState, ObservationKind, ReadSnapshot, RelationshipKind,
+    BackfillPhase, BackfillProgress, BackfillState, ReadSnapshot, RelationshipKind,
 };
 use ratatui::buffer::CellWidth;
 use ratatui::widgets::{Row, Table, TableState};
@@ -48,6 +49,7 @@ mod reader;
 mod reader_interaction_tests;
 #[cfg(test)]
 mod repair739_tests;
+mod review;
 pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
@@ -1275,8 +1277,6 @@ const REVIEW_CONTROLS: &[(&str, char)] = &[
 struct HistoryView {
     selection: HistorySelection,
     page: PageView,
-    lifecycle_events: Vec<(u64, String)>,
-    tool_started_at: Vec<u64>,
     newer: VecDeque<PageView>,
     analytics: Option<analytics::HistoryAnalytics>,
     permissions: Option<permissions::Browser>,
@@ -1285,19 +1285,6 @@ struct HistoryView {
 
 impl HistoryView {
     fn new(selection: HistorySelection, mut page: HistoryPage) -> Self {
-        let mut lifecycle_events = Vec::new();
-        let mut tool_started_at = Vec::new();
-        for observation in &page.snapshot.observations {
-            match &observation.kind {
-                ObservationKind::Lifecycle { state, .. } => {
-                    lifecycle_events.push((observation.observed_at_unix_ns, state.clone()))
-                }
-                ObservationKind::Tool { result, .. } if result == "started" => {
-                    tool_started_at.push(observation.observed_at_unix_ns);
-                }
-                _ => {}
-            }
-        }
         let analytics = analytics::HistoryAnalytics::take(&selection, &mut page);
         let permissions = page
             .features
@@ -1318,8 +1305,6 @@ impl HistoryView {
         Self {
             selection,
             page,
-            lifecycle_events,
-            tool_started_at,
             newer: VecDeque::new(),
             analytics,
             permissions,
@@ -2965,15 +2950,13 @@ impl Workspace {
         if old.is_some() && access_changed {
             self.assistant_access.close();
         }
-        let pending_display = self
-            .history
-            .last()
-            .map(|view| pending_reply_display(view, &page))
-            .unwrap_or(PendingReplyDisplay::NoReplyCaptured);
-        let (rows, reply_available) = compose_conversation_rows(&page, pending_display);
-        let reply_key = reply_available && page.reply_entry.is_some();
+        let reply_key = page_reply_available(&page);
         if let Some(view) = self.history.last_mut() {
-            view.page.ui.set_overview_conversation(rows, reply_key);
+            // Review reads the exact conversation page directly; no legacy
+            // metadata rows are composed for the Overview pane.
+            view.page
+                .ui
+                .set_overview_conversation(Vec::new(), reply_key);
         }
         self.conversation = Some(page);
         old.is_none() || display_changed
@@ -2981,6 +2964,9 @@ impl Workspace {
 
     fn current_reply_entry(&self) -> Option<ReplyEntry> {
         let page = self.conversation.as_ref()?;
+        if page.pending_question.is_some() {
+            return None;
+        }
         let current = self.current_overview_conversation()?;
         if current.0 != page.anchor
             || current.1 != page.snapshot_id
@@ -8899,262 +8885,11 @@ fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
 }
 
 fn page_reply_available(page: &ConversationPage) -> bool {
-    page.reply.as_ref().is_some_and(|reply| {
-        reply.state == ConversationPartState::Available && reply.excerpt.is_some()
-    }) && page.reply_entry.is_some()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingReplyDisplay {
-    Waiting,
-    NoReplyCaptured,
-}
-
-/// Require active evidence before calling an unanswered request "Waiting".
-/// A completed run (or a merely running control without an active operation
-/// after the request) is reported as "No reply captured", never as waiting.
-fn pending_reply_display(view: &HistoryView, page: &ConversationPage) -> PendingReplyDisplay {
-    let Some(pending) = page.pending_question.as_ref() else {
-        return PendingReplyDisplay::NoReplyCaptured;
-    };
-    let active_state = match &view.selection {
-        HistorySelection::Session(session, _) => matches!(
-            session.state.as_deref(),
-            Some("running" | "working" | "active" | "in_progress")
-        ),
-        _ => false,
-    };
-    let mut latest_lifecycle: Option<&str> = None;
-    let mut active_tool = false;
-    let mut timeline: Vec<(u64, Option<&str>)> = Vec::new();
-    for (at, state) in &view.lifecycle_events {
-        if *at >= pending.timestamp {
-            timeline.push((*at, Some(state.as_str())));
-        }
-    }
-    for at in &view.tool_started_at {
-        if *at >= pending.timestamp {
-            timeline.push((*at, None));
-        }
-    }
-    timeline.sort_by_key(|(at, _)| *at);
-    for (_, event) in timeline {
-        match event {
-            Some(state) => {
-                latest_lifecycle = Some(state);
-                if matches!(state, "running" | "working" | "active" | "in_progress") {
-                    active_tool = false;
-                }
-            }
-            None => active_tool = true,
-        }
-    }
-    if let Some(state) = latest_lifecycle {
-        return if matches!(state, "running" | "working" | "active" | "in_progress") {
-            PendingReplyDisplay::Waiting
-        } else {
-            PendingReplyDisplay::NoReplyCaptured
-        };
-    }
-    if active_tool && active_state {
-        PendingReplyDisplay::Waiting
-    } else {
-        PendingReplyDisplay::NoReplyCaptured
-    }
-}
-
-fn clean_conversation_excerpt(text: &str, limit: usize) -> Option<String> {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() {
-        return None;
-    }
-    if joined.chars().count() <= limit {
-        return Some(joined);
-    }
-    let mut bounded: String = joined.chars().take(limit.saturating_sub(1)).collect();
-    bounded.push('…');
-    Some(bounded)
-}
-
-fn clean_conversation_status(reason: &str) -> String {
-    let joined = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() {
-        return "unavailable".into();
-    }
-    if joined.chars().count() <= 140 {
-        joined
-    } else {
-        joined.chars().take(139).collect::<String>() + "…"
-    }
-}
-
-fn conversation_part_row(part: &ConversationPart, label: &str, limit: usize) -> Option<MetricRow> {
-    let value = match &part.state {
-        ConversationPartState::Available => match part
-            .excerpt
-            .as_deref()
-            .and_then(|text| clean_conversation_excerpt(text, limit))
-        {
-            Some(value) => value,
-            None => "Unavailable · no verified excerpt".into(),
-        },
-        ConversationPartState::PermissionRequired(reason) => {
-            format!(
-                "Permission required · {}",
-                clean_conversation_status(reason)
-            )
-        }
-        ConversationPartState::Denied(reason) => {
-            format!("Denied · {}", clean_conversation_status(reason))
-        }
-        ConversationPartState::Unavailable(reason) => {
-            format!("Unavailable · {}", clean_conversation_status(reason))
-        }
-        ConversationPartState::Stale(reason) => {
-            format!("Stale · {}", clean_conversation_status(reason))
-        }
-    };
-    Some(MetricRow {
-        label: label.into(),
-        value,
-    })
-}
-
-fn same_conversation_part(left: &ConversationPart, right: &ConversationPart) -> bool {
-    left.event_id == right.event_id
-        && left.revision == right.revision
-        && left.turn_id == right.turn_id
-}
-
-fn access_row(access: &ConversationAccess) -> MetricRow {
-    let value = if access.granted {
-        format!(
-            "Shared for {} · a inspect or revoke",
-            visible_text(&access.source_id)
-        )
-    } else if access.can_grant {
-        format!(
-            "Not shared for {} · a inspect and approve",
-            visible_text(&access.source_id)
-        )
-    } else {
-        let limit = if access.grant_hint.trim().is_empty() {
-            access.revoke_hint.as_str()
-        } else {
-            access.grant_hint.as_str()
-        };
-        format!(
-            "Unavailable for {} · {}",
-            visible_text(&access.source_id),
-            visible_text(limit)
-        )
-    };
-    MetricRow {
-        label: "Reply access".into(),
-        value,
-    }
-}
-
-/// Compose the compact Overview's transient conversation rows above observed
-/// work. The agent reply is attributed and the largest section; pending
-/// questions never display a previous reply; permission, denial and limit
-/// states carry no private body and are never silently hidden.
-fn compose_conversation_rows(
-    page: &ConversationPage,
-    pending_display: PendingReplyDisplay,
-) -> (Vec<MetricRow>, bool) {
-    let mut rows = Vec::new();
-    if let Some(request) = &page.request
-        && let Some(row) = conversation_part_row(request, "You asked", 180)
-    {
-        rows.push(row);
-    }
-    if let Some(pending) = &page.pending_question {
-        let shown_as_request = page
-            .request
-            .as_ref()
-            .is_some_and(|request| same_conversation_part(request, pending));
-        let shown_as_instruction = page
-            .latest_instruction
-            .as_ref()
-            .is_some_and(|instruction| same_conversation_part(instruction, pending));
-        if !shown_as_request
-            && !shown_as_instruction
-            && let Some(row) = conversation_part_row(pending, "Latest request", 180)
-        {
-            rows.push(row);
-        }
-    }
-    if let Some(instruction) = &page.latest_instruction
-        && page
-            .request
-            .as_ref()
-            .is_none_or(|request| !same_conversation_part(request, instruction))
-        && let Some(row) = conversation_part_row(instruction, "Latest instruction", 180)
-    {
-        rows.push(row);
-    }
-    if page.pending_question.is_some() {
-        rows.push(MetricRow {
-            label: "Agent reply".into(),
-            value: match pending_display {
-                PendingReplyDisplay::Waiting => {
-                    "Waiting for a reply · this question is not paired with an earlier answer"
-                        .into()
-                }
-                PendingReplyDisplay::NoReplyCaptured => "No reply captured for this turn".into(),
-            },
-        });
-        if let Some(access) = &page.access {
-            rows.push(access_row(access));
-        }
-        return (rows, false);
-    }
-    let mut reply_available = false;
-    if let Some(reply) = &page.reply {
-        let complete = reply.finality == Some(ReplyFinality::Complete);
-        let label = if reply.kind == ConversationPartKind::Reply {
-            if complete {
-                "Agent reported"
-            } else {
-                "Latest reply"
-            }
-        } else {
-            "Agent reply"
-        };
-        if let Some(row) = conversation_part_row(reply, label, 520) {
-            if reply.state == ConversationPartState::Available && reply.excerpt.is_some() {
-                reply_available = page.reply_entry.is_some();
-            }
-            rows.push(row);
-        }
-    } else {
-        let value = match &page.access {
-            Some(access) if !access.granted && access.can_grant => {
-                "Not shared · see Reply access for approval".into()
-            }
-            Some(access) if !access.granted && !access.can_grant => {
-                "Unavailable · assistant reply capability is not supported for this source".into()
-            }
-            _ => "No reply captured for this turn".into(),
-        };
-        rows.push(MetricRow {
-            label: "Agent reply".into(),
-            value,
-        });
-    }
-    if let Some(access) = &page.access {
-        rows.push(access_row(access));
-    }
-    if let Some(notice) = &page.notice
-        && !notice.trim().is_empty()
-    {
-        rows.push(MetricRow {
-            label: "Conversation".into(),
-            value: clean_conversation_status(notice),
-        });
-    }
-    (rows, reply_available)
+    page.pending_question.is_none()
+        && page.reply.as_ref().is_some_and(|reply| {
+            reply.state == ConversationPartState::Available && reply.excerpt.is_some()
+        })
+        && page.reply_entry.is_some()
 }
 
 fn merge_status_line(base: &str, overlay: &str) -> String {
@@ -9874,12 +9609,23 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             && let HistorySelection::Session(_, session_view) = &view.selection
             && inspector::Tab::from_view(*session_view).is_some()
         {
-            view.page.ui.set_viewport(area.width, area.height);
+            if matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Overview)
+            ) && view.page.ui.selected_title() == Some("Session overview")
+            {
+                view.page
+                    .ui
+                    .set_viewport_preserving_scroll(area.width, area.height);
+            } else {
+                view.page.ui.set_viewport(area.width, area.height);
+            }
             inspector::draw(
                 frame,
                 area,
                 view,
                 tab,
+                workspace.conversation.as_ref(),
                 inspector::Presentation {
                     labels: &workspace.agents.catalog_labels,
                     pending: workspace.pending.is_some(),

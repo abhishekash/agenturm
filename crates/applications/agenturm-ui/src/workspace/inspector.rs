@@ -15,7 +15,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
 /// The discoverable inspector sections. `Prompts` enters the shared
 /// prompt navigator rather than reimplementing a reader here.
@@ -119,6 +119,7 @@ pub(super) fn draw(
     area: Rect,
     view: &mut HistoryView,
     tab: Tab,
+    conversation: Option<&crate::workbench::ConversationPage>,
     presentation: Presentation<'_>,
     pointer: &mut Pointer,
 ) {
@@ -153,8 +154,42 @@ pub(super) fn draw(
     draw_header(frame, head, session, labels, archive, collision);
     draw_tabs(frame, tabs, tab, Some(pointer));
 
+    let mut review_hint = None;
+    if Tab::from_view(*mode) == Some(tab)
+        && tab == Tab::Overview
+        && *mode == SessionView::Overview
+        && page.ui.selected_title() == Some("Session overview")
+    {
+        let context = super::review::ReviewContext {
+            reply_readable: page.ui.overview_reply_available(),
+            reply_truncated: conversation.is_some_and(|page| page.truncated),
+            reply_finality: conversation
+                .and_then(|page| page.reply.as_ref())
+                .and_then(|reply| reply.finality),
+            contextual_action: page.overview_action.as_ref(),
+            pending_question: conversation.is_some_and(|page| page.pending_question.is_some()),
+        };
+        let review = super::review::ReviewView::from_session(session, conversation, &context);
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .padding(Padding::new(1, 1, 0, 1))
+            .border_style(theme::foreground(theme::palette().border_subtle))
+            .style(crate::surface(theme::palette().surface));
+        let inner = block.inner(body);
+        frame.render_widget(block, body);
+        if inner.width > 0 && inner.height > 0 {
+            let rendered = review.draw(frame, inner, page.ui.scroll);
+            page.ui.scroll = rendered.scroll;
+            page.ui.scroll_limit = rendered.scroll_limit;
+            page.ui.scroll_page = rendered.visible_lines.max(1);
+        }
+        review_hint = Some(overview_content_hint(&page.ui, body));
+    }
+
     let ui = &page.ui;
-    let content_hint = if Tab::from_view(*mode) != Some(tab) {
+    let content_hint = if let Some(hint) = review_hint {
+        Some(hint)
+    } else if Tab::from_view(*mode) != Some(tab) {
         frame.render_widget(
             Paragraph::new(format!("Loading {}…", tab.label())).style(theme::muted()),
             body,
@@ -387,75 +422,18 @@ pub(super) fn draw_tabs(
     frame.render_widget(Paragraph::new(Line::from(line)), area);
 }
 
-/// Actual destination named by the single Overview contextual action row, taken
-/// from the pane itself so a missing/stale target never advertises a dead key.
-fn overview_action_destination(ui: &crate::UiModel) -> Option<&str> {
-    let pane = ui
-        .panes
-        .iter()
-        .find(|pane| pane.title == "Session overview")?;
-    let value = pane
-        .rows
-        .iter()
-        .find(|row| row.label == "Action" && row.value.starts_with("Enter"))?
-        .value
-        .as_str();
-    let rest = value.strip_prefix("Enter")?.trim_start();
-    let rest = rest.strip_prefix('·').unwrap_or(rest).trim_start();
-    (!rest.is_empty()).then_some(rest)
-}
-
-/// Footer affordance for the single Overview contextual action.
-fn overview_action_available(ui: &crate::UiModel) -> bool {
-    overview_action_destination(ui).is_some()
-}
-
-/// Whether the Action row is currently inside the visible Overview body. When
-/// it is visible the footer omits its Enter hint so the pane and footer do not
-/// duplicate the same instruction.
-fn overview_action_visible(ui: &crate::UiModel, body: Rect) -> bool {
-    if from_overview_body_metrics(ui, body).is_none() {
-        return false;
-    }
-    let Some(pane) = ui
-        .panes
-        .iter()
-        .find(|pane| pane.title == "Session overview")
-    else {
-        return false;
-    };
-    let inner_width = body.width.saturating_sub(2).max(1);
-    let inner_height = usize::from(body.height.saturating_sub(2));
-    if inner_height == 0 {
-        return false;
-    }
-    let lines = crate::pane_lines(pane, inner_width, &ui.overview_prefix);
-    let Some(action_line) = lines
-        .iter()
-        .position(|line| line.label_end.is_some() && line.text.starts_with("Action"))
-    else {
-        return false;
-    };
-    action_line >= ui.scroll && action_line < ui.scroll.saturating_add(inner_height)
-}
-
-fn from_overview_body_metrics(ui: &crate::UiModel, body: Rect) -> Option<()> {
-    overview_action_destination(ui)?;
-    (body.width >= 2 && body.height > 2).then_some(())
-}
-
-fn overview_content_hint(ui: &crate::UiModel, body: Rect) -> String {
+/// Footer affordance for the Review inspector. The primary next action is
+/// pinned in the Review body and permission actions appear in the concise
+/// first-use line; this strip only carries secondary destinations.
+fn overview_content_hint(ui: &crate::UiModel, _body: Rect) -> String {
     let mut parts = Vec::new();
-    if overview_action_available(ui)
-        && !overview_action_visible(ui, body)
-        && let Some(destination) = overview_action_destination(ui)
-    {
-        parts.push(format!("Enter {destination}"));
-    }
     if ui.overview_reply_available() {
         parts.push("r read agent reply".to_owned());
     }
-    parts.push("P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back".to_owned());
+    parts.push(
+        "↑↓/PgUp/PgDn scroll · P prompts · s work log · Ctrl+R review · u usage · t traces · Esc back"
+            .to_owned(),
+    );
     parts.join(" · ")
 }
 
@@ -555,47 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_action_footer_affordance_only_exists_with_an_action_row() {
-        use agenturm_kernel::{ExtensionId, MetricRow, PaneModel, Snapshot};
-        let overview = ExtensionId::parse("app.session-overview").unwrap();
-        let mut snapshot = Snapshot::default();
-        snapshot.panes.insert(
-            overview.clone(),
-            PaneModel {
-                title: "Session overview".into(),
-                rows: vec![
-                    MetricRow {
-                        label: "Failed operation".into(),
-                        value: "An earlier operation failed. Recovery unknown.".into(),
-                    },
-                    MetricRow {
-                        label: "Next action".into(),
-                        value: "Inspect the failed operation and its cause.".into(),
-                    },
-                ],
-            },
-        );
-        let without = crate::UiModel::from_snapshot(snapshot.clone());
-        assert!(!overview_action_available(&without));
-        snapshot
-            .panes
-            .get_mut(&overview)
-            .unwrap()
-            .rows
-            .push(MetricRow {
-                label: "Action".into(),
-                value: "Enter · Open Work log · failed operation".into(),
-            });
-        let with = crate::UiModel::from_snapshot(snapshot);
-        assert!(overview_action_available(&with));
-        assert_eq!(
-            overview_action_destination(&with),
-            Some("Open Work log · failed operation")
-        );
-    }
-
-    #[test]
-    fn overview_footer_omits_duplicate_enter_and_preserves_named_destination_and_hints() {
+    fn overview_footer_hints_cover_review_scrolling_and_reply_reader() {
         use agenturm_kernel::{ExtensionId, MetricRow, PaneModel, Snapshot};
         let overview = ExtensionId::parse("app.session-overview").unwrap();
         let mut snapshot = Snapshot::default();
@@ -603,25 +541,23 @@ mod tests {
             overview,
             PaneModel {
                 title: "Session overview".into(),
-                rows: vec![
-                    MetricRow {
-                        label: "Failed operation".into(),
-                        value: "cargo test failed".into(),
-                    },
-                    MetricRow {
-                        label: "Action".into(),
-                        value: "Enter · Open Work log · failed operation".into(),
-                    },
-                ],
+                rows: vec![MetricRow {
+                    label: "Failed operation".into(),
+                    value: "cargo test failed".into(),
+                }],
             },
         );
         let mut model = crate::UiModel::from_snapshot(snapshot);
-        model.set_overview_conversation(Vec::new(), true);
-        // Visible Action row: footer does not repeat the Enter instruction.
-        let visible = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
-        assert!(!visible.contains("Enter "), "{visible}");
-        assert!(!visible.contains("exact evidence"), "{visible}");
-        assert!(visible.contains("r read agent reply"), "{visible}");
+        model.set_overview_conversation(Vec::new(), false);
+        let without_reply = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
+        assert!(
+            !without_reply.contains("r read agent reply"),
+            "{without_reply}"
+        );
+        assert!(
+            without_reply.contains("↑↓/PgUp/PgDn scroll"),
+            "{without_reply}"
+        );
         for expected in [
             "P prompts",
             "s work log",
@@ -630,29 +566,28 @@ mod tests {
             "t traces",
             "Esc back",
         ] {
-            assert!(visible.contains(expected), "missing {expected}: {visible}");
+            assert!(
+                without_reply.contains(expected),
+                "missing {expected}: {without_reply}"
+            );
         }
-        // Scrolled past the Action row: footer advertises the actual key and
-        // destination from the pane rather than a hardcoded generic phrase.
-        model.scroll = 5;
-        let scrolled = overview_content_hint(&model, Rect::new(0, 0, 80, 24));
-        assert!(
-            scrolled.contains("Enter Open Work log · failed operation"),
-            "{scrolled}"
-        );
-        assert!(scrolled.contains("r read agent reply"), "{scrolled}");
-        assert!(!scrolled.contains("exact evidence"), "{scrolled}");
+        model.set_overview_conversation(Vec::new(), true);
         for (width, height) in [(60u16, 18u16), (80, 24), (120, 36)] {
             let hint = overview_content_hint(&model, Rect::new(0, 0, width, height));
-            assert!(hint.contains("Enter Open Work log · failed operation"));
-            assert!(hint.contains("Esc back"));
+            assert!(hint.contains("r read agent reply"), "{hint}");
+            assert!(hint.contains("Esc back"), "{hint}");
+            assert!(!hint.contains("exact evidence"), "{hint}");
         }
     }
 
     #[test]
-    fn overview_inspector_renders_action_destination_without_duplicate_enter_at_review_sizes() {
-        use agenturm_kernel::{ExtensionId, MetricRow};
-        for (width, height) in [(60u16, 18u16), (80, 24), (120, 36)] {
+    fn overview_inspector_renders_review_sections_at_review_sizes() {
+        use crate::outcome::ObservedOutcome;
+        use crate::workbench::{
+            ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
+            ConversationPartState, ReplyFinality,
+        };
+        for (width, height) in [(60u16, 18u16), (80, 24), (120, 36), (160, 45)] {
             let mut row = super::super::tests::session(
                 "harness.opencode.review",
                 "ses-review",
@@ -660,26 +595,13 @@ mod tests {
                 None,
             );
             row.task_title = Some("Refund review".into());
-            let mut page = super::super::tests::session_history_page(&["Session overview"]);
-            let overview = ExtensionId::parse("app.session-0").unwrap();
-            page.snapshot.panes.get_mut(&overview).unwrap().rows = vec![
-                MetricRow {
-                    label: "Failed operation".into(),
-                    value: "cargo test failed".into(),
-                },
-                MetricRow {
-                    label: "You asked".into(),
-                    value: "Check refund handling for duplicate payments".into(),
-                },
-                MetricRow {
-                    label: "Agent reported".into(),
-                    value: "The refund flag was fixed after retrying.".into(),
-                },
-                MetricRow {
-                    label: "Action".into(),
-                    value: "Enter · Open Work log · failed operation".into(),
-                },
-            ];
+            row.home_evidence.observed = Some(Box::new(ObservedOutcome {
+                changes: vec!["Updated src/refund.rs".into()],
+                checks: vec!["cargo test passed".into()],
+                git: Vec::new(),
+                failures: Vec::new(),
+            }));
+            let page = super::super::tests::session_history_page(&["Session overview"]);
             let mut view = super::super::HistoryView::new(
                 super::super::HistorySelection::Session(
                     row.clone(),
@@ -688,34 +610,114 @@ mod tests {
                 page,
             );
             view.page.ui.set_overview_conversation(Vec::new(), true);
+            let conversation = ConversationPage {
+                anchor: super::super::WorkAnchor {
+                    source: row.harness_id.clone(),
+                    session: row.session_id.clone(),
+                    worker: None,
+                    turn: None,
+                },
+                snapshot_id: row.snapshot_id,
+                request_generation: 1,
+                history_identity: None,
+                access: Some(ConversationAccess {
+                    source_id: row.harness_id.clone(),
+                    content_kind: "opencode.assistant_text".into(),
+                    source_label: "OpenCode".into(),
+                    permits: "Visible answer text only".into(),
+                    revoke_hint: "agenturm content revoke --kind opencode.assistant_text --source-id harness.opencode.review".into(),
+                    grant_hint: String::new(),
+                    can_grant: false,
+                    granted: true,
+                }),
+                request: Some(ConversationPart {
+                    kind: ConversationPartKind::Request,
+                    event_id: "request-1".into(),
+                    revision: 0,
+                    turn_id: "turn-1".into(),
+                    timestamp: 1,
+                    finality: None,
+                    excerpt: Some("Check refund handling for duplicate payments".into()),
+                    state: ConversationPartState::Available,
+                }),
+                latest_instruction: None,
+                pending_question: None,
+                reply: Some(ConversationPart {
+                    kind: ConversationPartKind::Reply,
+                    event_id: "reply-1".into(),
+                    revision: 0,
+                    turn_id: "turn-1".into(),
+                    timestamp: 2,
+                    finality: Some(ReplyFinality::Complete),
+                    excerpt: Some("The refund flag was fixed after retrying.".into()),
+                    state: ConversationPartState::Available,
+                }),
+                reply_entry: Some(crate::ReplyEntry {
+                    anchor: super::super::WorkAnchor {
+                        source: row.harness_id.clone(),
+                        session: row.session_id.clone(),
+                        worker: None,
+                        turn: Some("turn-1".into()),
+                    },
+                    event_id: "reply-1".into(),
+                    revision: 0,
+                    timestamp: 2,
+                    snapshot_id: Some(row.snapshot_id),
+                    history_identity: None,
+                    finality: ReplyFinality::Complete,
+                }),
+                truncated: false,
+                notice: None,
+            };
             let mut workspace = super::super::Workspace::new();
             workspace
                 .agents
                 .update(super::super::tests::catalog(vec![row]));
             workspace.history.push(view);
+            workspace.conversation = Some(conversation.clone());
+            workspace.conversation_key = Some((
+                super::super::WorkAnchor {
+                    source: conversation.anchor.source.clone(),
+                    session: conversation.anchor.session.clone(),
+                    worker: None,
+                    turn: None,
+                },
+                conversation.snapshot_id,
+                None,
+            ));
             let rendered = super::super::tests::workspace_text(&mut workspace, width, height);
             assert!(
-                rendered.contains("Open Work log · failed operation"),
+                rendered.contains("Request"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                !rendered.contains("exact evidence"),
+                rendered.contains("Agent reported"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                !rendered.contains("Enter open"),
+                rendered.contains("Observed work"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                rendered.contains("r read agent reply"),
+                rendered.contains("Refund flag") || rendered.contains("refund flag"),
                 "{width}x{height}:\n{rendered}"
             );
+            if height >= 24 {
+                assert!(
+                    rendered.contains("cargo test passed"),
+                    "{width}x{height}:\n{rendered}"
+                );
+            }
             assert!(
                 rendered.contains("s work log"),
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
-                rendered.contains("Refund flag") || rendered.contains("refund flag"),
+                !rendered.contains("harness.opencode.review"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("agenturm content"),
                 "{width}x{height}:\n{rendered}"
             );
         }
