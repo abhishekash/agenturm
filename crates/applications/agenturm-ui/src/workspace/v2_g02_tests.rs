@@ -101,8 +101,13 @@ fn v2_g02_primary() {
         assert_three_primary(navigation, &format!("command center {width}×{height}"));
         let rows: Vec<_> = screen.lines().collect();
         assert!(
-            rows.get(4).is_some_and(|row| row.contains("Tasks")),
-            "task list begins on row 5 at {width}×{height}: {screen}"
+            rows.get(4).is_some_and(|row| row.contains("WORKING")),
+            "outcome list begins on row 5 at {width}×{height}: {screen}"
+        );
+        assert!(
+            rows.get(5)
+                .is_some_and(|row| row.contains("Synthetic alpha task")),
+            "selected working task is visible at {width}×{height}: {screen}"
         );
 
         let (sender, _requests) = mpsc::channel();

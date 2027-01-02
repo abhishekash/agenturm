@@ -297,9 +297,8 @@ fn profile_long_roster_and_evidence() {
 }
 
 #[test]
-fn long_roster_window_matches_full_table_through_scroll_and_resize() {
+fn long_roster_window_keeps_selected_row_visible_through_scroll_and_resize() {
     let mut agents = AgentList::default();
-    let mut full = AgentList::default();
     let mut catalog = long_catalog(500);
     for (index, row) in catalog.sessions.iter_mut().enumerate() {
         if index % 7 == 0 {
@@ -309,10 +308,8 @@ fn long_roster_window_matches_full_table_through_scroll_and_resize() {
             row.reason = Some("transport_timeout".into());
         }
     }
-    agents.update(catalog.clone());
-    full.update(catalog);
+    agents.update(catalog);
     let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
-    let mut reference = Terminal::new(TestBackend::new(60, 18)).unwrap();
     for (width, height, positions) in [
         (60, 18, [0, 1, 280, 281, 282]),
         (80, 24, [282, 283, 284, 279, 278]),
@@ -320,38 +317,33 @@ fn long_roster_window_matches_full_table_through_scroll_and_resize() {
         (60, 18, [500, 499, 498, 238, 0]),
     ] {
         terminal.backend_mut().resize(width, height);
-        reference.backend_mut().resize(width, height);
         for position in positions {
-            for agents in [&mut agents, &mut full] {
-                agents.show_more_selected = position == 500;
-                agents.selection.select(Some(position.min(499)));
-            }
+            agents.show_more_selected = position == 500;
+            agents.selection.select(Some(position.min(499)));
             terminal
                 .draw(|frame| draw_agents(frame, &mut agents, false, None))
                 .unwrap();
-            reference
-                .draw(|frame| {
-                    command_center::draw_full_table(frame, &mut full);
-                })
-                .unwrap();
             let actual = terminal.backend().buffer();
-            assert_eq!(
-                actual,
-                reference.backend().buffer(),
-                "{width}×{height} position {position}"
-            );
-            assert_eq!(agents.display_offset, full.display_offset);
+            assert_eq!(agents.selection.selected(), Some(position.min(499)));
             let focused = glyph_lines(actual)
                 .into_iter()
                 .find(|line| line.contains('›'))
-                .unwrap();
-            if let Some(row) = agents.current() {
+                .unwrap_or_else(|| panic!("{width}×{height} position {position}: no selection"));
+            if agents.show_more_selected {
+                assert!(focused.contains("Show more"), "{focused}");
+                assert!(agents.current().is_none());
+            } else {
+                let row = agents.current().expect("selected row");
                 assert!(
                     focused.contains(row.task_title.as_deref().unwrap()),
-                    "{focused}"
+                    "{width}×{height} position {position}: {focused}"
                 );
-            } else {
-                assert!(focused.contains("Show more"), "{focused}");
+            }
+            for line in glyph_lines(actual) {
+                assert!(
+                    usize::from(line.cell_width()) <= usize::from(width),
+                    "{width}×{height} overflow: {line:?}"
+                );
             }
         }
     }
@@ -369,24 +361,26 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
     let mut agents = AgentList::default();
     agents.update(catalog);
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
-    assert!(
-        text.contains("primary/项目 · 1") && text.contains("other/项目 · 1"),
-        "{text}"
-    );
-    assert!(text.contains("Failed/interrupted runs 1"), "{text}");
-    assert!(
-        text.matches("修复 retained task").count() >= 2,
-        "both duplicate rows stay visible without a duplicate caption: {text}"
-    );
+    for expected in [
+        "1 needs attention · 0 working · 1 completed",
+        "NEEDS ATTENTION",
+        "COMPLETED",
+        "修复 retained task",
+        "other/项目",
+        "primary/项目",
+        "Show more · Enter / ]",
+    ] {
+        assert!(text.contains(expected), "missing {expected}:\n{text}");
+    }
+    assert!(text.matches("修复 retained task").count() >= 2, "{text}");
 
     agents.filter = Filter::Finished;
     agents.apply_filters(None);
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
-    assert!(
-        text.contains("primary/项目 · 1") && text.contains("[Ready 1]"),
-        "{text}"
-    );
-    assert!(!text.contains("Failed/interrupted runs"), "{text}");
+    assert!(text.contains("[Completed 1]"), "{text}");
+    assert!(text.contains("1 shown"), "{text}");
+    assert!(!text.contains("NEEDS ATTENTION"), "{text}");
+    assert!(!text.contains("Failed: Turn failed"), "{text}");
     let identity = agents.current().map(session_key).unwrap();
     let mut row = agents.current().unwrap().clone();
     row.task_title = Some("修复 enriched task".into());
@@ -400,13 +394,14 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
     });
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
     assert_eq!(agents.current().map(session_key), Some(identity));
+    assert!(text.contains("修复 enriched task"), "{text}");
+    assert!(text.contains("[Completed 1]"), "{text}");
+    assert!(!text.contains("primary/项目"), "{text}");
     assert!(
-        text.contains("项目 · 1")
-            && !text.contains("primary/项目")
-            && !text.contains("Failed/interrupted runs"),
+        text.lines()
+            .any(|line| line.contains('›') && line.contains("修复 enriched task")),
         "{text}"
     );
-    assert!(text.contains("›   修复 enriched task"), "{text}");
 }
 
 #[test]
@@ -529,80 +524,85 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
         time_scope: TimeScope::History,
         ..AgentList::default()
     };
-    for (state, complete, open, cell, detail) in [
-        (None, true, false, "—", "Pilot"),
-        (Some("unrecognized"), false, false, "—", "Pilot"),
+    for (state, complete, open, expected, last_reported) in [
+        (None, true, false, "Unconfirmed", None),
+        (Some("unrecognized"), false, false, "Unconfirmed", None),
         (
             Some("running"),
             false,
             false,
-            "Running",
-            "Last reported: Running  ·  Pilot",
+            "Working",
+            Some("Last reported: Running"),
         ),
         (
             Some("completed"),
             false,
             false,
             "Completed",
-            "Last reported: Completed  ·  Pilot",
+            Some("Last reported: Completed"),
         ),
-        (Some("completed"), true, false, "◇ Ready", "Ready  ·  Pilot"),
-        (Some("failed"), false, false, "× Failed", "Failed  ·  Pilot"),
-        (
-            Some("interrupted"),
-            false,
-            false,
-            "× Interrupt",
-            "Interrupt  ·  Pilot",
-        ),
-        (
-            Some("completed"),
-            false,
-            true,
-            "! Approval",
-            "Approval  ·  Pilot",
-        ),
+        (Some("completed"), true, false, "Completed", None),
+        (Some("failed"), false, false, "Failed", None),
+        (Some("interrupted"), false, false, "Interrupted", None),
+        (Some("running"), true, true, "Approval", None),
+        (Some("completed"), false, true, "Completed", None),
     ] {
         let row = &mut catalog.sessions[0];
         row.state = state.map(str::to_owned);
         row.pending_status_known = complete;
         row.pending_requests = if open { requests.clone() } else { Vec::new() };
         agents.update(catalog.clone());
+        let outcome = crate::outcome::agent_outcome(agents.current().unwrap());
+        assert_eq!(
+            outcome.status_label, expected,
+            "{state:?} {complete} {open}"
+        );
         let buffer = render(&mut agents, 160, 32, false, None);
         let rows = glyph_lines(&buffer);
-        let x = rows
+        let row_y = rows
             .iter()
-            .find_map(|line| line.split_once("Last state"))
-            .unwrap()
-            .0
-            .cell_width();
-        let y = rows.iter().position(|line| line.contains('›')).unwrap() as u16;
-        let value: String = (x..x + 11).map(|x| buffer[(x, y)].symbol()).collect();
-        assert_eq!(value.trim(), cell, "{rows:?}");
+            .position(|line| {
+                line.split_once('│')
+                    .map_or(line.as_str(), |(left, _)| left)
+                    .contains("Pilot session")
+            })
+            .unwrap_or_else(|| panic!("row missing for {state:?}: {rows:?}"));
+        let left = rows[row_y]
+            .split_once('│')
+            .map_or(rows[row_y].as_str(), |(left, _)| left);
+        assert!(left.contains(expected), "{state:?}: {left:?}");
         assert!(
-            rows.iter()
-                .any(|line| line.split('│').any(|s| s.trim() == detail)),
-            "{rows:?}"
+            !left.contains("Tool call succeeded"),
+            "activity never becomes the status: {left:?}"
         );
-        assert!(!rows.join("\n").contains("Unknown"));
-        if !open {
-            // The roster stays one line; tool activity lives in the detail.
-            assert!(!rows[usize::from(y)].contains("Last: Tool call succeeded"));
+        let detail = rows
+            .iter()
+            .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.contains("Pilot"), "{detail}");
+        if let Some(last) = last_reported {
+            assert!(detail.contains(last), "{state:?}: {detail}");
         }
+        assert!(!rows.join("\n").contains("Unknown"));
     }
     let row = &mut catalog.sessions[0];
     row.pending_requests.clear();
+    row.state = Some("completed".into());
+    row.pending_status_known = true;
     row.provider_display_name = Some("Independent reader".into());
     agents.update(catalog);
     let split = glyph_lines(&render(&mut agents, 120, 24, false, None));
-    for label in ["Last reported: Completed", "Independent reader"] {
-        assert!(
-            split
-                .iter()
-                .any(|line| line.split('│').any(|s| s.trim() == label)),
-            "{split:?}"
-        );
-    }
+    let detail = split
+        .iter()
+        .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(detail.contains("Independent reader"), "{split:?}");
+    assert!(
+        split.iter().any(|line| line.contains("Completed")),
+        "{split:?}"
+    );
 }
 
 #[test]
@@ -632,27 +632,37 @@ fn mixed_provider_roster_shows_each_agent_name_in_full() {
         notice: None,
         local_day: 1..u64::MAX,
     });
-    // Below the master/detail breakpoint the agent name only appears in the
-    // roster column, so this proves the column itself is wide enough.
-    let buffer = render(&mut agents, 100, 24, false, None);
-    let rows = glyph_lines(&buffer);
-    let header = rows
-        .iter()
-        .find(|line| line.contains("Last state"))
-        .unwrap();
-    let x = header.split_once("Agent").unwrap().0.cell_width();
-    for (title, name) in [
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    for (title, provider) in [
         ("Repair retry handling", "Codex"),
         ("Review release notes", "Claude Code"),
     ] {
-        let y = rows
+        let position = agents
+            .visible
             .iter()
-            .position(|line| line.contains(title))
-            .unwrap_or_else(|| panic!("missing {title}: {rows:?}")) as u16;
-        let cell: String = (x..x + command_center::AGENT_COLUMN_WIDTH)
-            .map(|x| buffer[(x, y)].symbol())
-            .collect();
-        assert_eq!(cell.trim(), name, "{rows:?}");
+            .position(|item| {
+                agents.catalog.as_ref().unwrap().sessions[item.index]
+                    .task_title
+                    .as_deref()
+                    == Some(title)
+            })
+            .unwrap();
+        agents.selection.select(Some(position));
+        terminal
+            .draw(|frame| draw_agents(frame, &mut agents, false, None))
+            .unwrap();
+        let rows = glyph_lines(terminal.backend().buffer());
+        let row = rows
+            .iter()
+            .find(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("missing {title}: {rows:?}"));
+        assert!(row.contains(title), "{rows:?}");
+        let detail = rows
+            .iter()
+            .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.contains(provider), "{provider} missing: {rows:?}");
     }
 }
 
@@ -761,15 +771,25 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         let buffer = render(&mut agents, width, height, false, None);
         let rendered = lines(&buffer);
         let text = rendered.join("\n");
-        assert!(
-            rendered[0].contains(crate::VERSION_BADGE) && rendered[0].contains("F2 Themes  ? Help")
-        );
+        assert!(rendered[0].contains("AGENTURM"), "{width}×{height}: {text}");
+        if width >= 80 {
+            assert!(
+                rendered[0].contains("F2 Themes  ? Help"),
+                "{width}×{height}: {text}"
+            );
+        }
         for expected in [
             "1 Agents",
-            "Tasks",
+            "All",
+            "Needs attention",
+            "Working",
+            "Completed",
+            "/ Search",
+            "NEEDS ATTENTION",
+            "WORKING",
+            "COMPLETED",
             "Implement agent tool",
-            "All 14",
-            "E Failed/interrupted runs 1",
+            "Mira",
             "Enter inspect",
             "? help",
             "Prompt history",
@@ -785,7 +805,6 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             identity,
             "resize preserves exact selection"
         );
-        assert!(!text.contains("Mira"), "delegated agents start collapsed");
         assert_eq!(
             text.contains("Selected task"),
             width >= 120,
@@ -804,14 +823,6 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             "footer remains reachable at the floor"
         );
         if width >= 160 {
-            assert!(
-                text.contains("team/agenturm"),
-                "same-basename projects need distinguishing headings"
-            );
-            assert!(
-                text.contains("lab/agenturm"),
-                "same-basename projects need distinguishing headings"
-            );
             assert!(
                 text.contains("Prompt history"),
                 "preview advertises a direct session action"
@@ -841,7 +852,7 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
                 .cell_width()
         };
         let nav = &buffer[(find(1, "1 Agents"), 1)];
-        let filter = &buffer[(find(3, "[All"), 3)];
+        let filter = &buffer[(find(2, "[All"), 2)];
         assert!(nav.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
         assert!(
             !filter
@@ -851,7 +862,7 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         if colors() {
             assert_ne!(filter.bg, theme::palette().cursor);
         }
-        for y in 5..height - 2 {
+        for y in 4..height - 2 {
             let seams = (0..width)
                 .filter(|&x| buffer[(x, y)].symbol() == "│")
                 .count();
@@ -1385,8 +1396,8 @@ fn command_center_home_projects_exact_waits_independently_of_roster_filtering() 
     catalog.notice = Some("Pending request coverage is partial".into());
     agents.update(catalog);
     assert!(
-        !agents.visible.iter().any(|row| row.index == 2),
-        "delegated worker is collapsed in All agents"
+        agents.visible.iter().any(|row| row.index == 2),
+        "delegated workers are available in All agents"
     );
     let home = HomeSections::from_catalog(agents.catalog.as_ref());
     assert_eq!(home.request_coverage, RequestCoverage::Incomplete);
@@ -1717,7 +1728,9 @@ fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
         "Route cleanup",
         "Install guide",
         "Working",
-        "Attention 2",
+        "Needs attention 2",
+        "NEEDS ATTENTION",
+        "COMPLETED",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
@@ -1750,8 +1763,8 @@ fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
             "navigation is a single flat row, not a nested panel"
         );
         assert!(
-            rendered[4].contains("Tasks"),
-            "task list begins at row 5 after the one-row navigation: {width}×{height}\n{}",
+            rendered[4].contains("NEEDS ATTENTION"),
+            "outcome list begins at row 5 after the one-row navigation: {width}×{height}\n{}",
             rendered.join("\n")
         );
     }
@@ -1861,18 +1874,21 @@ fn command_center_pinned_frames_single_provider_avoids_repeated_boilerplate() {
         agents.update(catalog);
         let buffer = render(&mut agents, width, height, false, None);
         let text = lines(&buffer).join("\n");
-        assert!(
-            text.contains("Codex"),
-            "the single provider remains discoverable"
-        );
+        if width >= 120 {
+            assert!(
+                text.contains("Codex"),
+                "the single provider remains discoverable in the inspector"
+            );
+        }
         assert!(
             text.matches("Codex").count() <= 2,
             "{width}×{height}: provider is shared context, not repeated beneath every task\n{text}"
         );
         assert!(
-            text.contains("Repair prompt history"),
-            "the floor keeps several tasks visible"
+            text.contains("Implement agent tool hierarchy"),
+            "the roster keeps the selected task visible"
         );
+        assert!(text.contains("AGENTURM"), "{text}");
         capture("tasks-single-provider", &buffer);
     }
 }

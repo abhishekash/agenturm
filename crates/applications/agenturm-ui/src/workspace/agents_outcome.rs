@@ -132,15 +132,6 @@ fn build_visible(
     collapsed: &BTreeSet<(String, String)>,
 ) -> Vec<AgentRow> {
     let mut visible = Vec::new();
-    if flat {
-        visible.extend(matching.iter().copied().map(|index| AgentRow {
-            index,
-            depth: 0,
-            has_children: false,
-            status_rank: Section::of(outcomes[index].condition).rank(),
-        }));
-        return visible;
-    }
     let identities = family_owners(sessions);
     for section in SECTIONS {
         let subset: Vec<usize> = matching
@@ -165,6 +156,15 @@ fn build_visible(
             .iter()
             .filter_map(|row| by_identity.get(&row.identity).copied())
             .collect();
+        if flat {
+            visible.extend(ranked.into_iter().map(|index| AgentRow {
+                index,
+                depth: 0,
+                has_children: false,
+                status_rank: section.rank(),
+            }));
+            continue;
+        }
         let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut roots = Vec::new();
         for &index in &ranked {
@@ -283,8 +283,7 @@ fn has_more(agents: &AgentList) -> bool {
     agents
         .catalog
         .as_ref()
-        .is_some_and(|catalog| catalog.older.is_some())
-        && !agents.visible.is_empty()
+        .is_some_and(|catalog| catalog.older.is_some() && !catalog.sessions.is_empty())
 }
 
 fn total_lines(agents: &AgentList) -> usize {
@@ -447,7 +446,11 @@ fn row_lines(
     let detail_prefix = format!("  {indent}");
     let prefix_width = Span::raw(detail_prefix.as_str()).width();
     let detail_budget = width.saturating_sub(prefix_width);
-    let detail = theme::clip_cells(&visible_text(&detail_text(outcome)), detail_budget);
+    let mut detail_source = detail_text(outcome);
+    if super::has_opaque_reference(&detail_source) {
+        detail_source = "Outcome details unavailable".into();
+    }
+    let detail = theme::clip_cells(&visible_text(&detail_source), detail_budget);
     let detail_style = if selected { base_style } else { theme::muted() };
     let line_two = Line::styled(format!("{detail_prefix}{detail}"), detail_style);
     [line_one, line_two]
@@ -473,6 +476,7 @@ struct FilterChip {
 
 fn filter_chips(agents: &AgentList, with_counts: bool) -> Vec<FilterChip> {
     let counts = agents.outcome_counts;
+    let known = agents.catalog.is_some();
     let mut chips = Vec::new();
     for filter in Filter::PRIMARY {
         let count = match filter {
@@ -481,6 +485,11 @@ fn filter_chips(agents: &AgentList, with_counts: bool) -> Vec<FilterChip> {
             Filter::Active => counts.working,
             Filter::Finished => counts.completed,
             Filter::Inactive | Filter::ToReview => 0,
+        };
+        let count = if known {
+            count.to_string()
+        } else {
+            "—".to_owned()
         };
         let label = filter.label();
         let text = match (agents.filter == filter, with_counts) {
@@ -639,10 +648,14 @@ pub(super) fn draw_with_review(
     } else {
         "need attention"
     };
-    let counts_text = format!(
-        "  {} {attention_label} · {} working · {} completed",
-        counts.needs_attention, counts.working, counts.completed
-    );
+    let counts_text = if agents.catalog.is_some() {
+        format!(
+            "  {} {attention_label} · {} working · {} completed",
+            counts.needs_attention, counts.working, counts.completed
+        )
+    } else {
+        "  — need attention · — working · — completed".to_owned()
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -1010,6 +1023,8 @@ pub(super) fn draw_with_review(
         )
     });
     let compact_hints = [
+        ("P", "Prompt history"),
+        ("N", keymap::RECORDED_FAILURES_LABEL),
         ("Enter", "inspect"),
         if agents
             .current()
@@ -1021,8 +1036,6 @@ pub(super) fn draw_with_review(
             ("/", "search")
         },
         ("?", "help"),
-        ("P", "Prompt history"),
-        ("N", keymap::RECORDED_FAILURES_LABEL),
     ];
     let hints: &[(&str, &str)] = if agents.editing {
         &[("Enter / Esc", "keep search"), ("Backspace", "edit")]

@@ -423,10 +423,13 @@ impl UiModel {
     pub fn set_viewport(&mut self, width: u16, height: u16) {
         let resized = (width, height) != (self.viewport_width, self.viewport_height);
         let evidence_selected = self.selected_evidence().is_some();
-        if resized && !evidence_selected && self.viewport_width > 0 && self.viewport_height > 0 {
-            if self.scroll_anchor.is_none() {
-                self.scroll_anchor = self.capture_scroll_anchor();
-            }
+        if resized
+            && !evidence_selected
+            && self.viewport_width > 0
+            && self.viewport_height > 0
+            && self.scroll_anchor.is_none()
+        {
+            self.scroll_anchor = self.capture_scroll_anchor();
         }
         self.viewport_width = width;
         self.viewport_height = height;

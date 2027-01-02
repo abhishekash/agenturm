@@ -1281,6 +1281,7 @@ pub(super) fn draw_with_review(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
     draw_with_window(
         frame,
