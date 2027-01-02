@@ -23,6 +23,7 @@ mod live_receiver;
 mod loaded_view;
 pub mod metric_history;
 mod operation_table;
+pub mod outcome;
 mod overview_action;
 mod palette;
 mod pane_filter;

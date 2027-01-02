@@ -452,6 +452,7 @@ mod tests {
 
     fn recorded_review(state: &str, summary: Option<&str>, at: u64) -> HomeEvidence {
         HomeEvidence {
+            observed: None,
             review: Some(Box::new(HomeReview {
                 turn: RecordedTurn {
                     harness_id: "harness.synthetic".into(),

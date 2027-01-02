@@ -163,6 +163,9 @@ pub struct WorkerOutcome {
 pub struct HomeEvidence {
     pub review: Option<Box<HomeReview>>,
     pub working_at_unix_ns: Option<u64>,
+    /// Display-safe observed outcome facts produced by provider-neutral evidence
+    /// projection for the shared Agents/Review outcome contract.
+    pub observed: Option<Box<crate::outcome::ObservedOutcome>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
