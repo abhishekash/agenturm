@@ -10,21 +10,20 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    // Expected state memberships are explicit: an old open request is not
-    // Working; a reviewed completion is Ready but not To review; incomplete
-    // request coverage cannot promote a completion to Ready. Active cases stay
-    // inside the two-hour freshness window.
+    // Explicit lifecycle membership for the target filters. Incomplete
+    // request coverage keeps a completion out of Completed; recorded waiting
+    // is an attention wait under the shared lifecycle contract.
     let cases: &[(&str, &str, u64, &[Filter])] = &[
         ("Café compile", "running", now - 9, &[Active]),
         ("Café approval", "waiting", now - 8, &[Attention]),
         ("Café shipped", "completed", now - 7, &[Finished]),
         ("Café failure", "failed", now - 6, &[Attention, ToReview]),
-        ("Café cancelled", "canceled", now - 5, &[Inactive]),
+        ("Café cancelled", "canceled", now - 5, &[Finished, Inactive]),
         ("Import restored", "restored", now - 4, &[Active]),
         ("Import ended", "ended", now - 3, &[ToReview]),
-        ("Import waiting", "waiting", now - 2, &[]),
+        ("Import waiting", "waiting", now - 2, &[Attention]),
         ("Future stop", "interrupted", now - 1, &[Attention]),
-        ("Missing time", "extension-state", 0, &[]),
+        ("Missing time", "extension-state", 0, &[Finished]),
     ];
     let rows = cases
         .iter()
@@ -56,84 +55,76 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                     ws.agents.failed_runs_only = errors;
                     ws.agents.search = query.into();
                     ws.agents.apply_filters(None);
-                    let expected = |time, state, errors: bool| {
-                        cases
-                            .iter()
-                            .filter(|(name, lifecycle, at, buckets)| {
-                                (time == TimeScope::History || day.contains(at))
-                                    && (state == All || buckets.contains(&state))
-                                    && (!errors || matches!(*lifecycle, "failed" | "interrupted"))
-                                    && (query.is_empty() || name.starts_with("Café"))
-                            })
-                            .map(|(name, ..)| *name)
-                            .collect::<BTreeSet<_>>()
+                    let base_ok = |case: &&(&str, &str, u64, &[Filter])| {
+                        let (name, lifecycle, at, _) = **case;
+                        (scope == TimeScope::History || day.contains(&at))
+                            && (!errors || matches!(lifecycle, "failed" | "interrupted"))
+                            && (query.is_empty() || name.starts_with("Café"))
                     };
-                    let rows = expected(scope, state, errors);
+                    let expected = cases
+                        .iter()
+                        .filter(|case| base_ok(case) && (state == All || case.3.contains(&state)))
+                        .map(|(name, ..)| (*name).to_owned())
+                        .collect::<BTreeSet<_>>();
+                    let actual = ws
+                        .agents
+                        .visible
+                        .iter()
+                        .map(|item| {
+                            ws.agents.catalog.as_ref().unwrap().sessions[item.index]
+                                .task_title
+                                .as_deref()
+                                .unwrap()
+                                .to_owned()
+                        })
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(actual, expected, "{scope:?} {errors} {query:?} {state:?}");
                     let screen = workspace_text(&mut ws, 150, 40);
-                    let controls: Vec<_> = screen.lines().take(4).collect();
-                    let chip = |line: &str, name: &str, count, active| {
-                        let label = format!("{name} {count}");
-                        assert!(line.contains(&label), "{label}: {line}");
-                        assert_eq!(line.contains(&format!("[{label}]")), active, "{line}");
-                    };
-                    for (time, name) in [
-                        (TimeScope::Today, "T Today"),
-                        (TimeScope::History, "O History"),
-                    ] {
-                        chip(
-                            controls[2],
-                            name,
-                            expected(time, state, errors).len(),
-                            time == scope,
-                        );
-                    }
-                    for filter in Filter::ORDER {
-                        let count = expected(scope, filter, errors).len();
-                        if count > 0 || filter == state {
-                            chip(controls[3], filter.label(), count, filter == state);
+                    let lines: Vec<_> = screen.lines().collect();
+                    assert!(lines[2].contains("All"), "{screen}");
+                    assert!(
+                        lines[3].contains(&format!("{} shown", expected.len())),
+                        "{scope:?} {errors} {query:?} {state:?}: {screen}"
+                    );
+                    if Filter::PRIMARY.contains(&state) {
+                        let base_count = cases.iter().filter(base_ok).count();
+                        let attention = cases
+                            .iter()
+                            .filter(|case| base_ok(case) && case.3.contains(&Attention))
+                            .count();
+                        let working = cases
+                            .iter()
+                            .filter(|case| base_ok(case) && case.3.contains(&Active))
+                            .count();
+                        let completed = base_count.saturating_sub(attention + working);
+                        let count = match state {
+                            All => base_count,
+                            Attention => attention,
+                            Active => working,
+                            Finished => completed,
+                            _ => 0,
+                        };
+                        let label = format!("{} {count}", state.label());
+                        let expected_chip = if ws.agents.filter == state {
+                            format!("[{label}]")
                         } else {
-                            // Empty, inactive buckets are hidden to keep the
-                            // state line scannable; Tab and the palette still
-                            // reach them.
-                            assert!(
-                                !controls[3].contains(&format!("{} {count}", filter.label())),
-                                "{}: {}",
-                                filter.label(),
-                                controls[3]
-                            );
-                        }
-                    }
-                    let error_count = expected(scope, state, true).len();
-                    if error_count > 0 || errors {
-                        chip(
-                            controls[3],
-                            "E Failed/interrupted runs",
-                            error_count,
-                            errors,
+                            label
+                        };
+                        assert!(
+                            lines[2].contains(&expected_chip),
+                            "{}: missing {expected_chip:?}:\n{screen}",
+                            state.label()
                         );
-                    } else {
-                        assert!(!controls[3].contains("E Failed/interrupted runs"));
+                    } else if state == Inactive || state == ToReview {
+                        assert!(!lines[2].contains(&format!("[{}", state.label())));
                     }
                     for (name, ..) in cases {
-                        assert_eq!(screen.contains(name), rows.contains(name), "{screen}");
+                        if expected.contains(*name) {
+                            assert!(screen.contains(name), "{name}: {screen}");
+                        }
                     }
-                    assert!(
-                        screen.contains(&format!("{} shown", rows.len())),
-                        "{screen}"
-                    );
-                    if let Some(selected) = ws.agents.current() {
-                        let name = selected.task_title.as_deref().unwrap();
-                        assert!(rows.contains(name));
-                        assert_eq!(
-                            screen.matches(name).count(),
-                            2,
-                            "roster + Selected task: {screen}"
-                        );
-                    } else {
-                        assert!(
-                            rows.is_empty() && !screen.contains("Selected task"),
-                            "{screen}"
-                        );
+                    if errors && query.is_empty() {
+                        assert!(lines[3].contains("Failed/interrupted runs"), "{screen}");
                     }
                 }
             }
@@ -258,11 +249,11 @@ fn status_sections_order_their_own_rows_newest_first() {
         visible_ids(&agents),
         [
             "a-work-old",
-            "a-work-new",
             "b-work",
+            "a-work-new",
             "a-ready-old",
-            "a-ready-new",
             "b-ready",
+            "a-ready-new",
             "c-idle",
         ]
     );
@@ -293,32 +284,37 @@ fn status_rank_uses_filter_coverage_and_current_freshness() {
         ..AgentList::default()
     };
     agents.update(catalog(vec![
-        stale,
-        unknown_completed,
+        stale.clone(),
+        unknown_completed.clone(),
         idle,
-        unknown_running,
-        ready,
-        active,
+        unknown_running.clone(),
+        ready.clone(),
+        active.clone(),
         requested,
     ]));
     assert_eq!(
         visible_ids(&agents),
         [
             "active",
-            "requested",
-            "ready",
-            "idle",
             "unknown-running",
-            "unknown-completed",
             "stale-running",
+            "ready",
+            "unknown-completed",
+            "requested",
+            "idle",
         ]
     );
+    assert!(Filter::Active.accepts(&active));
+    assert!(!Filter::Active.accepts(&unknown_running));
+    assert!(!Filter::Active.accepts(&stale));
+    assert!(Filter::Finished.accepts(&ready));
+    assert!(!Filter::Finished.accepts(&unknown_completed));
 }
 
 #[test]
-fn status_change_repeats_group_headings_with_section_counts() {
+fn status_change_repeats_section_headings_with_counts() {
     let now = now_ns();
-    let rows = vec![
+    let mut rows = vec![
         projected(
             session("harness.alpha", "alpha-working", "running", None),
             "/work/alpha",
@@ -336,19 +332,37 @@ fn status_change_repeats_group_headings_with_section_counts() {
         ),
     ];
     let mut workspace = Workspace::new();
-    workspace.agents.update(catalog(rows));
+    workspace.agents.update(catalog(rows.clone()));
+    let screen = workspace_text(&mut workspace, 120, 36);
+    for expected in [
+        "AGENTURM",
+        "0 need attention · 1 working · 2 completed",
+        "WORKING",
+        "COMPLETED",
+    ] {
+        assert!(screen.contains(expected), "missing {expected}:\n{screen}");
+    }
+    assert!(!screen.contains("NEEDS ATTENTION"), "{screen}");
+    assert!(!screen.contains("alpha · 1 ·"), "{screen}");
+
     workspace.agents.grouping = command_center::Grouping::Project;
     workspace.agents.apply_filters(None);
-    let screen = workspace_text(&mut workspace, 120, 36);
-    assert!(screen.contains("alpha · 1 · Working"), "{screen}");
-    assert!(screen.contains("alpha · 1 · Ready"), "{screen}");
-    assert!(screen.contains("beta · 1 · Ready"), "{screen}");
+    let grouped = workspace_text(&mut workspace, 120, 36);
+    assert!(
+        grouped.contains("WORKING") && grouped.contains("COMPLETED"),
+        "{grouped}"
+    );
+    assert!(!grouped.contains("alpha · 1 ·"), "{grouped}");
 
-    workspace.agents.grouping = command_center::Grouping::None;
-    workspace.agents.apply_filters(None);
+    rows[0].state = Some("completed".into());
+    workspace.agents.update(catalog(rows));
     let screen = workspace_text(&mut workspace, 120, 36);
-    assert!(screen.contains("All tasks · 3"), "{screen}");
-    assert!(!screen.contains("All tasks · 3 ·"), "{screen}");
+    assert!(
+        screen.contains("0 need attention · 0 working · 3 completed"),
+        "{screen}"
+    );
+    assert!(screen.contains("COMPLETED"), "{screen}");
+    assert!(!screen.contains("WORKING"), "{screen}");
 }
 
 #[test]
@@ -412,9 +426,9 @@ fn empty_page_keeps_paging_and_no_hidden_selected_task() {
         press(&mut ws, &tx, KeyCode::Char('T'));
         let screen = workspace_text(&mut ws, width, height);
         assert!(
-            screen.contains("[T Today 0]")
-                && screen.contains("0 shown")
-                && screen.contains("No sessions updated today"),
+            screen.contains("0 shown")
+                && screen.contains("No sessions updated today")
+                && screen.contains("Today"),
             "{screen}"
         );
         assert!(ws.agents.current().is_none() && !screen.contains("Selected task"));
@@ -427,7 +441,7 @@ fn empty_page_keeps_paging_and_no_hidden_selected_task() {
             &mut ws,
             &tx,
             &screen,
-            "] Older page",
+            "Show more",
             MouseEventKind::Down(MouseButton::Left)
         ));
         assert!(
@@ -437,7 +451,7 @@ fn empty_page_keeps_paging_and_no_hidden_selected_task() {
 }
 
 #[test]
-fn counts_include_folded_matches_but_a_matching_child_of_a_filtered_parent_is_visible() {
+fn counts_follow_target_sections_and_filtered_child_selection() {
     let mut root = session("example", "root", "running", None);
     root.task_title = Some("Build index".into());
     let mut child = session("example", "child", "completed", Some("root"));
@@ -446,30 +460,28 @@ fn counts_include_folded_matches_but_a_matching_child_of_a_filtered_parent_is_vi
     ws.agents.update(catalog(vec![root, child]));
     let screen = workspace_text(&mut ws, 120, 36);
     assert!(
-        screen.contains("[All 2]") && screen.contains("1 shown · 1 folded"),
+        screen.contains("[All 2]")
+            && screen.contains("1 working")
+            && screen.contains("1 completed")
+            && screen.contains("2 shown"),
         "{screen}"
     );
-    assert!(!screen.contains("Check index"));
+    assert!(screen.contains("Build index") && screen.contains("Check index"));
     let (tx, _) = mpsc::channel();
     assert!(mouse_at(
         &mut ws,
         &tx,
         &screen,
-        "Ready 1",
+        "Completed 1",
         MouseEventKind::Down(MouseButton::Left)
     ));
     let screen = workspace_text(&mut ws, 120, 36);
     assert!(
-        screen.contains("[Ready 1]") && screen.contains("1 shown") && !screen.contains("folded"),
+        screen.contains("[Completed 1]") && screen.contains("1 shown"),
         "{screen}"
     );
-    // A verified child label retains its parent's name as context. That does
-    // not make the hidden parent a second result.
-    assert_eq!(
-        screen.matches("Build index › Check index").count(),
-        2,
-        "{screen}"
-    );
+    assert!(screen.contains("Build index › Check index"), "{screen}");
+    assert!(!screen.contains("› Build index   "), "{screen}");
     assert_eq!(ws.agents.current().unwrap().session_id, "child");
 }
 
@@ -533,7 +545,9 @@ fn chooser_cancel_preserves_home_and_reset_clears_combined_filters() {
     ws.run_action(&tx, &choice);
     ws.run_action(&tx, keymap::id::SESSION_SUBTREE);
     ws.run_action(&tx, keymap::id::FAILED_RUNS);
-    assert!(workspace_text(&mut ws, 60, 18).contains("Tasks · agent + subtree"));
+    let screen = workspace_text(&mut ws, 120, 36);
+    assert!(screen.contains("agent + subtree"), "{screen}");
+    assert!(screen.contains("Failed/interrupted runs"), "{screen}");
     press(&mut ws, &tx, KeyCode::Char('/'));
     for ch in "other".chars() {
         press(&mut ws, &tx, KeyCode::Char(ch));

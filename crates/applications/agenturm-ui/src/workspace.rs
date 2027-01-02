@@ -447,8 +447,21 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Attention => crate::outcome::agent_outcome(session).is_attention(),
-            Self::Active => crate::outcome::agent_outcome(session).is_working(),
-            Self::Finished => crate::outcome::agent_outcome(session).is_completed(),
+            Self::Active => {
+                let outcome = crate::outcome::agent_outcome(session);
+                let lifecycle = crate::lifecycle::assess_session(session);
+                session.pending_status_known
+                    && !command_center::stale_working(session)
+                    && lifecycle.state == crate::lifecycle::LifecycleState::Working
+                    && outcome.is_working()
+            }
+            Self::Finished => {
+                let outcome = crate::outcome::agent_outcome(session);
+                let lifecycle = crate::lifecycle::assess_session(session);
+                session.pending_status_known
+                    && lifecycle.state != crate::lifecycle::LifecycleState::Working
+                    && outcome.is_completed()
+            }
             Self::Inactive => {
                 session.pending_status_known
                     && matches!(
@@ -542,7 +555,7 @@ impl AgentList {
     /// Semantic top-row anchor: exact task identity plus its offset from the
     /// first displayed task (0 when the top row is the task itself, 1 when a
     /// preceding group heading is visible).
-    fn roster_scroll_anchor(&self) -> Option<((String, String, Option<String>), usize)> {
+    fn roster_scroll_anchor(&self) -> Option<RosterScrollAnchor> {
         let catalog = self.catalog.as_ref()?;
         let rows = &self.roster.rows;
         if rows.is_empty() {
@@ -562,10 +575,7 @@ impl AgentList {
         Some((scroll_identity(session), row_index.saturating_sub(offset)))
     }
 
-    fn resolve_roster_scroll_anchor(
-        &self,
-        anchor: &((String, String, Option<String>), usize),
-    ) -> Option<usize> {
+    fn resolve_roster_scroll_anchor(&self, anchor: &RosterScrollAnchor) -> Option<usize> {
         let catalog = self.catalog.as_ref()?;
         let position = self.visible.iter().position(|task| {
             catalog
@@ -1014,6 +1024,8 @@ fn public_diagnostic(reason: String, fallback: &str) -> String {
 fn session_key(row: &RecordedSession) -> (String, String) {
     (row.harness_id.clone(), row.session_id.clone())
 }
+
+type RosterScrollAnchor = ((String, String, Option<String>), usize);
 
 /// Row identity for scroll anchoring, including the exact worker when present.
 fn scroll_identity(row: &RecordedSession) -> (String, String, Option<String>) {
@@ -8484,6 +8496,8 @@ impl Workspace {
                     if session.reviewed {
                         self.message =
                             Some("Review is already acknowledged for this exact version".into());
+                    } else if !crate::reviewed::can_mark_reviewed(&session) {
+                        self.message = Some("Selected work is not awaiting review".into());
                     } else {
                         self.message = None;
                         self.request(
@@ -13761,12 +13775,14 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            assert!(text.contains("Tasks"), "{text}");
+            assert!(text.contains("AGENTURM"), "{text}");
             assert!(text.contains("tracing and verify"), "{text}");
             if width == 60 {
                 assert!(text.contains('…'), "{text}");
             }
-            assert!(text.contains("Codex"), "{text}");
+            if width >= 120 {
+                assert!(text.contains("Codex"), "{text}");
+            }
             assert!(text.contains("Pi session"), "{text}");
         }
     }
@@ -13810,7 +13826,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for expected in ["Release checks", "Session 1", "Session 2", "agenturm"] {
+            for expected in ["Release checks", "Session 1", "Session 2"] {
                 assert!(
                     text.contains(expected),
                     "{width}x{height}: {expected}: {text}"
@@ -13822,11 +13838,12 @@ mod tests {
             );
             assert!(!text.contains("Same name"), "{width}x{height}: {text}");
             if width >= 120 {
-                // Worker context moved from a second roster line into the
-                // selected-task pane so the roster stays one line per task.
+                // Worker context lives in the selected-task pane, not on every
+                // roster row.
                 assert!(text.contains("Agent Mira"), "{width}x{height}: {text}");
+                assert!(text.contains("/work/agenturm"), "{width}x{height}: {text}");
             }
-            assert!(text.contains("● Working"), "{width}x{height}: {text}");
+            assert!(text.contains("Working"), "{width}x{height}: {text}");
             assert!(!text.contains('○'), "{width}x{height}: {text}");
             assert!(!text.contains("! "), "{width}x{height}: {text}");
             assert!(
@@ -13865,9 +13882,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         for expected in [
-            "Tasks",
-            "Last state",
-            "Updated",
+            "AGENTURM",
+            "WORKING",
             "Repair retry handling",
             "Selected task",
             "Project",
@@ -13998,14 +14014,21 @@ mod tests {
                         .contains("Second task")
                 })
                 .expect("the second task is visible");
-            let row_text = (0..width)
-                .map(|x| buffer[(x, row)].symbol())
-                .collect::<String>();
-            let status = (0..width)
-                .find(|&x| buffer[(x, row)].symbol() == "R")
-                .unwrap_or_else(|| panic!("no Ready status at {width}x{height}: {row_text:?}"));
-            assert_eq!(buffer[(8, row)].bg, buffer[(status, row)].bg);
-            assert_eq!(buffer[(8, row)].bg, buffer[(8, row + 1)].bg);
+            let line: String = (0..width).map(|x| buffer[(x, row)].symbol()).collect();
+            let title_x = line
+                .find("Second task")
+                .map(|index| line[..index].cell_width())
+                .unwrap();
+            let status_x = line
+                .rfind("Completed")
+                .map(|index| line[..index].cell_width())
+                .unwrap_or_else(|| panic!("no Completed status at {width}x{height}: {line:?}"));
+            assert_eq!(buffer[(title_x, row)].bg, buffer[(status_x, row)].bg);
+            assert_eq!(
+                buffer[(title_x, row)].bg,
+                buffer[(title_x, row + 1)].bg,
+                "{width}x{height}: second line shares the row background"
+            );
         }
     }
 
@@ -14059,7 +14082,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bands_precede_group_recency_and_collapsed_delegates_do_not_promote() {
+    fn sections_precede_group_recency_and_delegates_group_under_parent() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -14089,27 +14112,53 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // The folded Working child does not promote its Ready parent.
-        assert_eq!(ids(&agents), ["other", "parent"]);
-        assert!(agents.collapsed.contains(&session_key(&parent)));
-        let identity = session_key(&other);
-        agents.grouping = command_center::Grouping::None;
-        agents.apply_filters(Some(&identity));
-        assert_eq!(ids(&agents), ["other", "parent"]);
-        agents.collapsed.remove(&session_key(&parent));
-        agents.apply_filters(Some(&identity));
+        // Actionable Working work precedes Completed work; delegates start
+        // expanded and remain independently inspectable.
         assert_eq!(ids(&agents), ["child", "other", "parent"]);
+        let identity = session_key(&other);
+        agents.apply_filters(Some(&identity));
         assert_eq!(session_key(agents.current().unwrap()), identity);
 
-        agents.grouping = command_center::Grouping::Source;
-        agents.apply_filters(Some(&identity));
-        assert_eq!(agents.current().unwrap().session_id, "other");
+        // Same-section delegates group under their parent regardless of the
+        // child's newer timestamp; explicit collapse hides only the subtree.
+        let mut same_parent = session("harness.codex", "same-parent", "running", None);
+        same_parent.updated_at_unix_ns = now - 100_000_000_000;
+        let mut same_child = session(
+            "harness.codex",
+            "same-child",
+            "running",
+            Some("same-parent"),
+        );
+        same_child.updated_at_unix_ns = now - 20_000_000_000;
+        let mut third = session("harness.pi", "third", "running", None);
+        third.updated_at_unix_ns = now - 50_000_000_000;
+        agents.update(catalog(vec![same_parent, same_child, third]));
+        assert_eq!(ids(&agents), ["third", "same-parent", "same-child"]);
+        let parent_pos = agents
+            .visible
+            .iter()
+            .position(|item| {
+                agents.catalog.as_ref().unwrap().sessions[item.index].session_id == "same-parent"
+            })
+            .unwrap();
+        agents.selection.select(Some(parent_pos));
+        agents.expand(false);
+        assert_eq!(ids(&agents), ["third", "same-parent"]);
+        assert!(
+            agents
+                .collapsed
+                .contains(&("harness.codex".into(), "same-parent".into()))
+        );
+        agents.expand(true);
+        assert_eq!(ids(&agents), ["third", "same-parent", "same-child"]);
 
+        // A state transition preserves the selected identity while moving it
+        // into the correct target section.
         let mut reprioritized = other;
         reprioritized.updated_at_unix_ns = now;
         reprioritized.state = Some("completed".into());
         agents.update(catalog(vec![child, reprioritized, parent]));
-        assert_eq!(agents.current().unwrap().session_id, "other");
+        assert_eq!(session_key(agents.current().unwrap()), identity);
     }
 
     #[test]
@@ -14451,17 +14500,8 @@ mod tests {
                 .iter()
                 .map(|row| (row.index, row.depth))
                 .collect::<Vec<_>>(),
-            [(1, 0), (2, 0)],
-            "delegated child starts collapsed"
-        );
-        agents.expand(true);
-        assert_eq!(
-            agents
-                .visible
-                .iter()
-                .map(|row| (row.index, row.depth))
-                .collect::<Vec<_>>(),
-            [(1, 0), (2, 0), (0, 1)]
+            [(1, 0), (0, 1), (2, 0)],
+            "delegated child starts expanded under its unambiguous parent"
         );
         agents.expand(false);
         assert_eq!(
@@ -14509,7 +14549,10 @@ mod tests {
         let blocked = session("harness.codex", "blocked", "blocked", None);
 
         assert!(Filter::Attention.accepts(&open));
-        assert!(!Filter::Attention.accepts(&waiting));
+        assert!(
+            Filter::Attention.accepts(&waiting),
+            "the shared lifecycle treats recorded waiting as a response wait"
+        );
         assert!(Filter::Attention.accepts(&failed));
         assert!(Filter::Attention.accepts(&interrupted));
         assert!(Filter::Attention.accepts(&blocked));
@@ -14632,12 +14675,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for text in [
-                "Agenturm command center",
-                "Codex session",
-                "Interrupt",
-                "Enter inspect",
-            ] {
+            for text in ["AGENTURM", "Codex session", "Interrupted", "Enter inspect"] {
                 assert!(screen.contains(text), "{text} missing at {width} columns");
             }
             assert!(!screen.contains("Session inspector"));
@@ -14735,7 +14773,36 @@ mod tests {
     }
 
     #[test]
-    fn command_center_groups_projects_and_counts_only_evidenced_states() {
+    fn finished_filter_excludes_older_terminal_when_newer_turn_is_active() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut row = session("harness.fixture", "older-terminal", "completed", None);
+        row.turn_id = Some("turn-1".into());
+        row.updated_at_unix_ns = now;
+        row.home_evidence.review = Some(Box::new(HomeReview {
+            turn: RecordedTurn {
+                harness_id: row.harness_id.clone(),
+                session_id: row.session_id.clone(),
+                turn_id: "turn-2".into(),
+                worker_id: None,
+                snapshot_id: row.snapshot_id,
+                observed_at_unix_ns: now + 1,
+                lifecycle: Some(("running".into(), None)),
+            },
+            changed_at_unix_ns: now + 1,
+            summary: Some("Newer turn is active".into()),
+        }));
+        let assessment = crate::lifecycle::assess_session(&row);
+        assert_eq!(assessment.state, crate::lifecycle::LifecycleState::Working);
+        assert!(!Filter::Finished.accepts(&row));
+        assert!(Filter::Active.accepts(&row));
+        assert_eq!(crate::outcome::agent_outcome(&row).status_label, "Working");
+    }
+
+    #[test]
+    fn command_center_sections_and_counts_only_evidenced_states() {
         let mut first = session("harness.codex", "a-session", "running", None);
         first.task_title = Some("Implement checkpoint ordering".into());
         first.project_path = Some("/projects/alpha".into());
@@ -14769,13 +14836,14 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             for expected in [
-                "Agenturm command center",
-                "Group: Project",
-                "All 5",
-                "alpha · 1",
+                "AGENTURM",
+                "1 needs attention · 1 working · 3 completed",
+                "NEEDS ATTENTION",
+                "WORKING",
+                "COMPLETED",
                 "Implement checkpoint ordering",
-                "Working",
-                "recorded states",
+                "Inactive",
+                "Unconfirmed",
             ] {
                 assert!(
                     text.contains(expected),
@@ -14783,19 +14851,13 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["All 5", "Needs attention 1", "Working 1", "Completed 3"] {
                     assert!(text.contains(count), "{text}");
                 }
-                assert!(!text.contains("Attention 0"), "{text}");
-                for group in ["beta · 1", "No recorded project"] {
-                    assert!(text.contains(group), "{text}");
-                }
-                assert!(!text.contains("Unknown"), "{text}");
+                assert!(text.contains("Selected task"), "{text}");
             }
-            assert!(text.contains("Tab filter"), "{text}");
-            assert!(text.contains("Recorded failures"), "{text}");
-            assert!(!text.contains("Session inspector"));
-            assert_eq!(agents.current().unwrap().session_id, "a-session");
+            assert!(!text.contains("Unknown"), "{text}");
+            assert!(!text.contains("Session inspector"), "{text}");
         }
     }
 
@@ -14845,20 +14907,27 @@ mod tests {
         token: &str,
         kind: event::MouseEventKind,
     ) -> bool {
-        let (row, prefix) = screen
-            .lines()
-            .enumerate()
-            .find_map(|(row, line)| line.find(token).map(|column| (row, &line[..column])))
-            .unwrap_or_else(|| panic!("{token:?} missing:\n{screen}"));
-        workspace.mouse(
-            sender,
-            event::MouseEvent {
-                kind,
-                column: prefix.cell_width(),
-                row: row as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-        )
+        let mut occurrences = screen.lines().enumerate().flat_map(|(row, line)| {
+            line.match_indices(token)
+                .map(move |(column, _)| (row as u16, line[..column].cell_width()))
+        });
+        let mut found = false;
+        for (row, column) in occurrences.by_ref() {
+            found = true;
+            if workspace.mouse(
+                sender,
+                event::MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            ) {
+                return true;
+            }
+        }
+        assert!(found, "{token:?} missing:\n{screen}");
+        false
     }
 
     #[test]
@@ -15304,7 +15373,7 @@ mod tests {
     }
 
     #[test]
-    fn cockpit_clicks_follow_rendered_tabs_filters_and_task_rows() {
+    fn cockpit_clicks_follow_rendered_filters_and_task_rows() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (sender, receiver) = mpsc::channel();
         let click = MouseEventKind::Down(MouseButton::Left);
@@ -15319,24 +15388,31 @@ mod tests {
                 .update(catalog(vec![first, target.clone()]));
 
             let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "T Today", click));
-            assert_eq!(workspace.agents.time_scope, TimeScope::Today);
+            assert!(
+                mouse_at(&mut workspace, &sender, &screen, "Completed", click),
+                "filter click missing at {width}x{height}:\n{screen}"
+            );
+            assert_eq!(workspace.agents.filter, Filter::Finished);
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(
+                mouse_at(
+                    &mut workspace,
+                    &sender,
+                    &screen,
+                    "Verify chart totals",
+                    click
+                ),
+                "row click missing at {width}x{height}:\n{screen}"
+            );
+            assert!(receiver.try_recv().is_err(), "a first click only selects");
             let screen = workspace_text(&mut workspace, width, height);
             assert!(mouse_at(
                 &mut workspace,
                 &sender,
                 &screen,
-                "O History",
+                "Verify chart totals",
                 click
             ));
-            assert_eq!(workspace.agents.time_scope, TimeScope::History);
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "Ready 1", click));
-            assert_eq!(workspace.agents.filter, Filter::Finished);
-            let screen = workspace_text(&mut workspace, width, height);
-            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
-            assert!(receiver.try_recv().is_err(), "a first click only selects");
-            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
             assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
                 selection: HistorySelection::Session(row, SessionView::Overview), ..
             }) if row == target));
@@ -15368,6 +15444,28 @@ mod tests {
     }
 
     #[test]
+    fn cockpit_search_click_focuses_the_filter_and_owns_typing() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, _receiver) = mpsc::channel();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let mut workspace = Workspace::new();
+        let mut row = session("harness.codex", "search-me", "completed", None);
+        row.task_title = Some("Search target".into());
+        workspace.agents.update(catalog(vec![row]));
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(
+            mouse_at(&mut workspace, &sender, &screen, "Search", click),
+            "rendered search control owns its click target:\n{screen}"
+        );
+        assert!(workspace.agents.editing);
+        for ch in "target".chars() {
+            assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+        }
+        assert_eq!(workspace.agents.search, "target");
+        assert_eq!(workspace.agents.visible.len(), 1);
+    }
+
+    #[test]
     fn pending_workspace_navigation_shows_the_destination_loading_state() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (sender, receiver) = mpsc::channel();
@@ -15380,7 +15478,7 @@ mod tests {
             None,
         )]));
         let roster = workspace_text(&mut workspace, 120, 32);
-        assert!(roster.contains("command center"), "{roster}");
+        assert!(roster.contains("AGENTURM"), "{roster}");
         assert!(mouse_at(&mut workspace, &sender, &roster, "Inspect", click));
         let picker = workspace_text(&mut workspace, 120, 32);
         assert!(mouse_at(&mut workspace, &sender, &picker, "Traces", click));
@@ -15394,7 +15492,8 @@ mod tests {
         // The click must visibly select Traces and show its loading panes
         // instead of leaving the roster in place for the whole read.
         let fresh = workspace_text(&mut workspace, 120, 32);
-        assert!(!fresh.contains("command center"), "{fresh}");
+        assert!(!fresh.contains("AGENTURM"), "{fresh}");
+        assert!(!fresh.contains("Needs attention"), "{fresh}");
         assert!(fresh.contains("Agenturm / Traces"), "{fresh}");
         assert!(!fresh.contains("Loading history"), "{fresh}");
         workspace.pending_since = Some(

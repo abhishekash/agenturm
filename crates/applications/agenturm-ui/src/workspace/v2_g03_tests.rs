@@ -432,16 +432,7 @@ fn v2_g03_unicode() {
     for (width, height) in [(80, 24), (120, 32), (160, 40)] {
         let buffer = render_buffer(&mut workspace, width, height);
         let rows = glyph_lines(&buffer);
-        let header = rows
-            .iter()
-            .find(|line| line.contains("Last state"))
-            .unwrap_or_else(|| panic!("{width}x{height}: missing state header: {rows:?}"));
-        let state_x = header
-            .split_once("Last state")
-            .map(|(left, _)| left.width())
-            .expect("state header prefix");
-        for (marker, expected_state) in [("TASK-FAILED", "× Failed"), ("TASK-READY", "◇ Ready")]
-        {
+        for (marker, expected_state) in [("TASK-FAILED", "Failed"), ("TASK-READY", "Completed")] {
             let y = rows
                 .iter()
                 .position(|line| {
@@ -449,23 +440,22 @@ fn v2_g03_unicode() {
                         .map_or(line.as_str(), |(left, _)| left)
                         .contains(marker)
                 })
-                .unwrap_or_else(|| panic!("{width}x{height}: missing {marker}: {rows:?}"))
-                as u16;
-            let state: String = (state_x..state_x + 11)
-                .map(|x| buffer[(x as u16, y)].symbol())
-                .collect();
-            assert_eq!(
-                state.trim(),
-                expected_state,
-                "{width}x{height}: wide characters must not shift the state column: {rows:?}"
+                .unwrap_or_else(|| panic!("{width}x{height}: missing {marker}: {rows:?}"));
+            let line = &rows[y];
+            let list_side = line.split_once('│').map_or(line.as_str(), |(left, _)| left);
+            assert!(
+                list_side.trim_end().ends_with(expected_state),
+                "{width}x{height}: state not right aligned for {marker}: {line:?}"
             );
+            assert!(list_side.contains(marker) || width < 120 && list_side.contains('…'));
             if width < 120 {
                 assert!(
-                    rows[usize::from(y)].contains('…'),
-                    "{width}x{height}: a clipped wide title keeps the display-cell ellipsis"
+                    list_side.contains('…'),
+                    "{width}x{height}: a clipped wide title keeps the display-cell ellipsis: {rows:?}"
                 );
             }
         }
+        assert!(rows.iter().any(|line| line.contains("TASK-READY")));
         if width >= 120 {
             let detail = detail_pane(&buffer);
             assert!(detail.contains("Next"), "{width}x{height}: {detail:?}");

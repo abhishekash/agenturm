@@ -771,7 +771,7 @@ fn resize_preserves_roster_query_filter_selection_and_evidence_scroll() {
         visible_before.as_slice()
     );
     assert_eq!(view.page.ui.evidence_actual_row(), actual_before);
-    assert!(view.page.ui.evidence_filter_editing() == false);
+    assert!(!view.page.ui.evidence_filter_editing());
     assert!(
         view.page
             .ui

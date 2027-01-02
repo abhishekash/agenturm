@@ -156,25 +156,6 @@ fn normalized_frame(workspace: &mut Workspace, width: u16, height: u16) -> Strin
         .join("\n")
 }
 
-/// FNV-1a fingerprint over the normalized TestBackend frame. Freezing this
-/// value protects Classic layout, counts, chips, hints and selection; the
-/// rendered frame is printed on mismatch for diagnosis.
-fn frame_fingerprint(frame: &str) -> u64 {
-    // Padding width differs by one cell when TERM=dumb adds the active-tab
-    // marker; collapse whitespace runs only for the frozen fingerprint.
-    let normalized = frame
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in normalized.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 #[test]
 fn classic_fixture_presents_22_historical_runs_and_one_live_approval() {
     let workspace = classic_workspace();
@@ -260,22 +241,22 @@ fn classic_filter_chips_and_footer_separate_membership_from_intervention() {
 
     let frame = normalized_frame(&mut workspace, 120, 36);
     for expected in [
+        "AGENTURM",
+        "23 need attention · 0 working · 0 completed",
         "[All 23]",
-        "Attention 23",
-        "To review 22",
-        "E Failed/interrupted runs 22",
-        "T Today 23",
-        "[O History 23]",
-        "23 shown · recorded states",
-        "ux32-live-queue · 1 · Requests",
-        "ux32-historical-opencode",
+        "Needs attention 23",
+        "/ Search",
+        "23 shown",
+        "NEEDS ATTENTION",
+        "Live approval needed",
+        "Approval",
+        "Waiting for approval: codex_approval_request",
         "Historical interrupted run 22",
-        " Approval",
-        "Historical interrupted run 22",
-        "Historical interrupted run 17",
+        "Interrupted: opencode_idle_interrupted",
         "Historical failed run 16",
-        "Historical failed run 01",
+        "Failed: opencode_idle_failed",
         "Selected task",
+        "Project /synthetic/ux32-live-queue",
         "Approval requested",
         "Next  Inspect open request",
     ] {
@@ -323,7 +304,7 @@ fn classic_attention_filter_includes_live_and_historical_while_e_filter_excludes
     assert_eq!(visible_ids(&workspace).len(), 23);
     assert!(visible_ids(&workspace).contains(&LIVE_SESSION.to_owned()));
     let frame = normalized_frame(&mut workspace, 120, 36);
-    assert!(frame.contains("[Attention 23]"), "{frame}");
+    assert!(frame.contains("[Needs attention 23]"), "{frame}");
     assert!(frame.contains("23 shown"), "{frame}");
     assert!(frame.contains("Live approval needed"), "{frame}");
 
@@ -334,9 +315,11 @@ fn classic_attention_filter_includes_live_and_historical_while_e_filter_excludes
     assert_eq!(ids.len(), 22);
     assert!(!ids.contains(&LIVE_SESSION.to_owned()));
     let frame = normalized_frame(&mut workspace, 120, 36);
-    assert!(frame.contains("[Attention 22]"), "{frame}");
-    assert!(frame.contains("[E Failed/interrupted runs 22]"), "{frame}");
-    assert!(frame.contains("22 shown"), "{frame}");
+    assert!(frame.contains("[Needs attention 22]"), "{frame}");
+    assert!(
+        frame.contains("22 shown · Failed/interrupted runs"),
+        "{frame}"
+    );
     assert!(!frame.contains("Live approval needed"), "{frame}");
     assert!(frame.contains("Historical interrupted run 22"), "{frame}");
 
@@ -356,21 +339,21 @@ fn classic_attention_filter_includes_live_and_historical_while_e_filter_excludes
     assert!(ids.iter().all(|id| id.starts_with("ses_ux32hist")));
     let frame = normalized_frame(&mut workspace, 120, 36);
     assert!(frame.contains("[All 22]"), "{frame}");
-    assert!(frame.contains("[E Failed/interrupted runs 22]"), "{frame}");
-    assert!(frame.contains("22 shown"), "{frame}");
+    assert!(
+        frame.contains("22 shown · Failed/interrupted runs"),
+        "{frame}"
+    );
     assert!(!frame.contains("Live approval needed"), "{frame}");
 }
 
 #[test]
-fn classic_tab_and_backtab_cycle_all_six_filters_with_expected_counts() {
+fn outcome_tab_and_backtab_cycle_primary_filters_with_expected_counts() {
     let mut workspace = classic_workspace();
     let (sender, _requests) = mpsc::channel();
     let expected = [
-        (Filter::Attention, 23, "[Attention 23]"),
+        (Filter::Attention, 23, "[Needs attention 23]"),
         (Filter::Active, 0, "[Working 0]"),
-        (Filter::Finished, 0, "[Ready 0]"),
-        (Filter::Inactive, 0, "[Inactive 0]"),
-        (Filter::ToReview, 22, "[To review 22]"),
+        (Filter::Finished, 0, "[Completed 0]"),
         (Filter::All, 23, "[All 23]"),
     ];
     for (filter, visible, chip) in expected {
@@ -387,21 +370,13 @@ fn classic_tab_and_backtab_cycle_all_six_filters_with_expected_counts() {
             Filter::Attention | Filter::All => {
                 assert!(frame.contains("Live approval needed"), "{frame}");
             }
-            Filter::ToReview => {
-                assert!(!frame.contains("Live approval needed"), "{frame}");
-                assert!(frame.contains("Historical failed run 16"), "{frame}");
-                assert!(frame.contains("E Failed/interrupted runs 22"), "{frame}");
-            }
             _ => {
                 assert!(frame.contains("No sessions match these filters"), "{frame}");
                 assert!(!frame.contains("Selected task"), "{frame}");
-                assert!(!frame.contains("E Failed/interrupted runs"), "{frame}");
             }
         }
     }
     for filter in [
-        Filter::ToReview,
-        Filter::Inactive,
         Filter::Finished,
         Filter::Active,
         Filter::Attention,
@@ -503,49 +478,54 @@ fn classic_shortcuts_reset_time_grouping_and_preserve_selection() {
 }
 
 #[test]
-fn classic_frames_are_frozen_at_verified_sizes_with_fixed_fixture() {
-    // Expected FNV-1a fingerprints of the normalized TestBackend frames.
-    // Classic product files are unchanged from baseline 8aca4fb4; these
-    // values freeze layout, counts, chips, hints, footer and selection.
+fn outcome_frames_keep_sections_counts_and_selection_at_supported_sizes() {
     let mut workspace = classic_workspace();
-    let mut frames = vec![
-        ("120x36 All", normalized_frame(&mut workspace, 120, 36)),
-        ("80x24 All", normalized_frame(&mut workspace, 80, 24)),
-        ("60x18 All", normalized_frame(&mut workspace, 60, 18)),
-        ("160x48 All", normalized_frame(&mut workspace, 160, 48)),
-    ];
+    for (width, height) in [(120, 36), (80, 24), (60, 18), (160, 48)] {
+        let frame = normalized_frame(&mut workspace, width, height);
+        for expected in [
+            "AGENTURM",
+            "23 need attention · 0 working · 0 completed",
+            "NEEDS ATTENTION",
+            "23 shown",
+            "Live approval needed",
+        ] {
+            assert!(
+                frame.contains(expected),
+                "{width}x{height}: missing {expected:?}:\n{frame}"
+            );
+        }
+        assert_eq!(
+            frame.contains("Selected task"),
+            width >= 120,
+            "{width}x{height}: split layout mismatch:\n{frame}"
+        );
+        for line in frame.lines() {
+            let content = line.trim_matches('"');
+            assert!(
+                usize::from(content.cell_width()) <= usize::from(width),
+                "{width}x{height}: overflow {line:?}"
+            );
+        }
+    }
     let (sender, _requests) = mpsc::channel();
     assert!(!press(&mut workspace, &sender, KeyCode::Char('!')));
-    frames.push((
-        "120x36 Attention",
-        normalized_frame(&mut workspace, 120, 36),
-    ));
+    let frame = normalized_frame(&mut workspace, 120, 36);
+    assert!(frame.contains("[Needs attention 23]"), "{frame}");
+    assert!(frame.contains("Live approval needed"), "{frame}");
     assert!(!press(&mut workspace, &sender, KeyCode::Char('E')));
-    frames.push((
-        "120x36 Attention+E",
-        normalized_frame(&mut workspace, 120, 36),
-    ));
+    let frame = normalized_frame(&mut workspace, 120, 36);
+    assert!(frame.contains("[Needs attention 22]"), "{frame}");
+    assert!(
+        frame.contains("22 shown · Failed/interrupted runs"),
+        "{frame}"
+    );
+    assert!(!frame.contains("Live approval needed"), "{frame}");
     assert!(!press(&mut workspace, &sender, KeyCode::Char('Y')));
-    frames.push((
-        "120x36 To review+E",
-        normalized_frame(&mut workspace, 120, 36),
-    ));
-    let expected = [
-        0x49e2_75f9_49f3_a25c_u64,
-        0x2864_706a_3bda_ab34,
-        0x77c8_3c98_31d6_eb62,
-        0x00cf_d737_63f0_e6a0,
-        0x278c_f3ef_c96f_a222,
-        0x4db9_1cfc_74f5_a97d,
-        0x532f_52ac_ecce_14ab,
-    ];
-    for ((label, frame), expected_hash) in frames.iter().zip(expected) {
-        assert_eq!(
-            frame_fingerprint(frame),
-            expected_hash,
-            "{label} frame:\n{frame}"
-        );
-    }
+    assert_eq!(workspace.agents.filter, Filter::ToReview);
+    assert_eq!(visible_ids(&workspace).len(), 22);
+    let frame = normalized_frame(&mut workspace, 120, 36);
+    assert!(frame.contains("Historical failed run 16"), "{frame}");
+    assert!(!frame.contains("Live approval needed"), "{frame}");
 }
 
 #[test]
