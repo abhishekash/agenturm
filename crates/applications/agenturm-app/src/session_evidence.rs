@@ -956,9 +956,9 @@ fn outcome_overview(outcome: &OutcomeSummary) -> String {
         OutcomeState::Unknown => "Agent outcome unknown",
     }
     .to_owned();
-    if let Some(reason) = outcome.reason_code.as_deref() {
+    if let Some(reason) = outcome.reason_code.as_deref().and_then(displayable_reason) {
         value.push_str(" · ");
-        value.push_str(reason);
+        value.push_str(&reason);
     }
     value
 }
@@ -2068,6 +2068,50 @@ fn duration_millis(duration: u64) -> String {
     format!("{ms}.{} ms", fraction.trim_end_matches('0'))
 }
 
+/// Shape-only machine reason filter for evidence rows. Provider-specific
+/// vocabulary belongs to provider adapters; shared evidence never echoes raw
+/// lifecycle codes such as `opencode_idle_failed`. Meaningful suffixes are
+/// rendered as bounded plain words, while lifecycle-only idle codes are hidden.
+fn displayable_reason(reason: &str) -> Option<String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let opaque = reason.split_whitespace().count() == 1
+        && reason.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '_' | '.' | ':' | '-' | '/')
+        })
+        && (reason.contains('_') || reason.contains('.') || reason.len() >= 24);
+    if !opaque {
+        return Some(reason.to_owned());
+    }
+    let (_, rest) = reason.split_once('_')?;
+    if rest.is_empty()
+        || rest.starts_with("idle_")
+        || rest.ends_with("_idle")
+        || matches!(
+            rest,
+            "outcome_unknown" | "succeeded" | "requested" | "pending" | "completed"
+        )
+    {
+        return None;
+    }
+    let words: Vec<String> = rest
+        .split(['_', '-', '.', ':'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn lifecycle(state: &str, reason: Option<&str>) -> String {
     if state == "failed"
         && let Some(failure) =
@@ -2078,7 +2122,9 @@ fn lifecycle(state: &str, reason: Option<&str>) -> String {
             None => failure.to_string(),
         };
     }
-    reason.map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
+    reason
+        .and_then(displayable_reason)
+        .map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
 }
 
 pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) {

@@ -441,11 +441,10 @@ def screen_kind(text: str) -> str:
         return "review"
     if "changes ─" in low_flat:
         return "changes"
-    if (
-        "work log ─" in low_flat
-        or "work log  session details" in low_flat
-        or "activity ─" in low_flat
-        or "activity  session details" in low_flat
+    if re.search(
+        r"(?m)^\s*(?:work log|activity)\s*(?:─|.*session details)",
+        raw,
+        re.IGNORECASE,
     ):
         return "activity"
     if re.search(r"(?m)^\s*Traces\s*$", raw):
