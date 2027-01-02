@@ -2087,7 +2087,12 @@ fn displayable_reason(reason: &str) -> Option<String> {
     if !opaque {
         return Some(reason.to_owned());
     }
-    let (_, rest) = reason.split_once('_')?;
+    let parts = reason.split('_').filter(|part| !part.is_empty()).count();
+    let rest = if parts >= 3 {
+        reason.split_once('_').map(|(_, rest)| rest)?
+    } else {
+        reason
+    };
     if rest.is_empty()
         || rest.starts_with("idle_")
         || rest.ends_with("_idle")
@@ -3417,7 +3422,7 @@ mod tests {
         for expected in [
             "https://github.com/owner/repo/pull/42",
             "interrupted",
-            "codex_task_aborted",
+            "Task Aborted",
         ] {
             assert!(review[3].value.contains(expected));
         }
@@ -4235,7 +4240,7 @@ mod tests {
                 .unwrap_or("")
         };
         assert!(value("Failure").contains("Agent turn failed"));
-        assert!(value("Failure").contains("tool_error"));
+        assert!(value("Failure").contains("Tool Error"));
         assert!(value("Failure").contains("Check failed"));
         assert!(
             value("Recent work").is_empty(),
@@ -4245,7 +4250,7 @@ mod tests {
         assert!(value("Reported edits").contains("at least 2"));
         assert!(value("Reported edits").contains("write unverified"));
         assert_eq!(value("Checks"), "Failed · other");
-        assert_eq!(value("Outcome"), "Agent failed · tool_error");
+        assert_eq!(value("Outcome"), "Agent failed · Tool Error");
         assert_eq!(
             value("Coverage"),
             "Partial · earlier observations omitted · unrecorded work is unknown"

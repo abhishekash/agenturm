@@ -954,7 +954,12 @@ fn humanize_opaque_reason(text: &str) -> Option<String> {
     if !opaque_reason_code(text) {
         return None;
     }
-    let (_, rest) = text.split_once('_')?;
+    let parts = text.split('_').filter(|part| !part.is_empty()).count();
+    let rest = if parts >= 3 {
+        text.split_once('_').map(|(_, rest)| rest)?
+    } else {
+        text
+    };
     if rest.is_empty()
         || rest.starts_with("idle_")
         || rest.ends_with("_idle")

@@ -617,7 +617,7 @@ fn v2_g04_failure() {
     let turn_failure =
         value(overview_rows(&turn_snapshot, &turn_panes), "Failure").expect("failed turn row");
     assert!(turn_failure.contains("Agent turn failed"), "{turn_failure}");
-    assert!(turn_failure.contains("tool_error"), "{turn_failure}");
+    assert!(turn_failure.contains("Tool Error"), "{turn_failure}");
 
     let diagnostic_rows = vec![
         observation(
