@@ -321,10 +321,38 @@ def verify_overview_and_modal(root: Path, binary: Path, bin_dir: Path) -> None:
     session2 = VteSession(binary, f2.home, f2.db, 80, 24)
     try:
         screen = open_overview(session2, meta2["title"])
-        require("Permission required" in flat(screen) or "Agent reply needs separate content approval" in flat(screen), "unauthorized reply state missing", screen)
+        concave = flat(screen)
+        concise_hidden = (
+            "Agent reply hidden" in concave and "a Enable replies" in concave
+        )
+        legacy_hidden = (
+            "Permission required" in concave
+            or "Agent reply needs separate content approval" in concave
+        )
+        require(
+            concise_hidden or legacy_hidden,
+            "unauthorized reply state missing",
+            screen,
+        )
+        require(
+            "Restore the flag before retrying" not in concave,
+            "unauthorized reply body leaked",
+            screen,
+        )
         require("r read agent reply" not in flat(screen), "unauthorized view advertised r reply", screen)
         send(session2, "r")
-        screen = wait_text(session2, "session Review", "unauthorized r explanation", 5.0)
+        screen = wait_for(
+            session2,
+            lambda text: (
+                "session Review" in flat(text)
+                or (
+                    "Agent reply needs permission" in flat(text)
+                    and "press a to manage reply access" in flat(text)
+                )
+            ),
+            "unauthorized r explanation",
+            5.0,
+        )
         send(session2, "a")
         modal = wait_text(session2, "Agent reply access", "unauthorized modal", 6.0)
         require("Enter approve · Esc cancel" in flat(modal), "modal approval control missing", modal)
