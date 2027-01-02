@@ -954,6 +954,13 @@ fn humanize_opaque_reason(text: &str) -> Option<String> {
     if !opaque_reason_code(text) {
         return None;
     }
+    if let Some(failure) = agenturm_kernel::provider_failure::ProviderHttpFailure::from_reason(text)
+    {
+        return Some(match failure.reported_delay() {
+            Some(delay) => format!("{failure} · {delay}"),
+            None => failure.to_string(),
+        });
+    }
     let parts = text.split('_').filter(|part| !part.is_empty()).count();
     let rest = if parts >= 3 {
         text.split_once('_').map(|(_, rest)| rest)?

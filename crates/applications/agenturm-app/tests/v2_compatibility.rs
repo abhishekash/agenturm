@@ -767,11 +767,22 @@ fn v2_h01_leak_private_sentinels_stay_out_of_cli_and_tui() {
         132,
         38,
     );
-    pty.wait(&["command center"], &[]);
+    let initial = pty.wait(
+        &["AGENTURM", "6 shown", "Review", "REQUEST"],
+        &["Loading session evidence"],
+    );
+    // The outcome-first Review preview shows the selected session's captured
+    // request. Only that exact selected request may appear; every other
+    // provider's prompt and all assistant/tool sentinels stay hidden.
+    let selected_line = initial
+        .lines()
+        .find(|line| line.contains('›'))
+        .unwrap_or_default();
+    let mut displayed_selected_request = false;
     for entry in fixture.providers() {
         let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
         let screen = pty.screen();
-        for private in [entry.prompt, assistant, tool] {
+        for private in [assistant, tool] {
             assert!(
                 !screen.contains(private),
                 "{} TUI screen leaked {private}",
@@ -783,7 +794,30 @@ fn v2_h01_leak_private_sentinels_stay_out_of_cli_and_tui() {
                 entry.provider
             );
         }
+        let selected = entry
+            .title
+            .is_some_and(|title| selected_line.contains(title));
+        if selected {
+            displayed_selected_request = true;
+        } else {
+            assert!(
+                !screen.contains(entry.prompt),
+                "{} TUI screen leaked {}\n{initial}",
+                entry.provider,
+                entry.prompt
+            );
+            assert!(
+                !pty.transcript_contains(entry.prompt),
+                "{} TUI transcript leaked {}",
+                entry.provider,
+                entry.prompt
+            );
+        }
     }
+    assert!(
+        displayed_selected_request,
+        "selected review request was not identified: {initial}"
+    );
     pty.key("/");
     pty.key(pi.session_id);
     pty.key("\r");

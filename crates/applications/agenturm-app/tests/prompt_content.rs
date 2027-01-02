@@ -3817,9 +3817,9 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
         120,
         36,
     );
-    pty.wait(&["command center", "Pi explicit title"], &[]);
+    pty.wait(&["AGENTURM", "Pi explicit title"], &[]);
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts"], &[]);
+    pty.wait(&["Review", "Prompts"], &[]);
 
     // Key-to-useful index frame.
     let started = Instant::now();
@@ -3829,14 +3829,14 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
     let mut index_warm = Vec::new();
     for _ in 0..5 {
         pty.key("\x1b");
-        pty.wait(&["Overview"], &["Requests"]);
+        pty.wait(&["Review"], &["Requests"]);
         let started = Instant::now();
         pty.key("\x1b[C");
         pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
         index_warm.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     pty.key("\x1b");
-    pty.wait(&["Overview"], &["Requests"]);
+    pty.wait(&["Review"], &["Requests"]);
 
     // Key P to verified prompt body: cold then five warm.
     let latest = "TIMING_PROMPT_255";
@@ -3848,7 +3848,7 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
     let mut body_warm = Vec::new();
     for _ in 0..5 {
         pty.key("\x1b");
-        pty.wait(&["Overview"], &[latest, "Requests"]);
+        pty.wait(&["Review"], &[latest, "Requests"]);
         let started = Instant::now();
         pty.key("P");
         pty.wait(&[latest], &[]);
@@ -3870,9 +3870,9 @@ fn pty_prompt_timing_with_256_prompts_and_100k_unrelated_events() {
         "prompt_timing_pty viewport=120x36 prompts=256 unrelated_events=100000 driver=rust_pty_wait_poll_ms_no_fixed_quiet_interval index_cold_ms={index_cold:.3} index_warm_samples={index_warm:?} index_median_ms={index_median:.3} index_range_ms={index_min:.3}..{index_max:.3} body_cold_ms={body_cold:.3} body_warm_samples={body_warm:?} body_median_ms={warm_median:.3} body_range_ms={warm_min:.3}..{warm_max:.3} adjacent_samples={adjacent:?} adjacent_median_ms={adjacent_median:.3} adjacent_range_ms={adjacent_min:.3}..{adjacent_max:.3} pty_only=true no_body_logged=true"
     );
     pty.key("\x1b");
-    pty.wait(&["Overview"], &[latest, "Requests"]);
+    pty.wait(&["Review"], &[latest, "Requests"]);
     pty.key("\x1b");
-    pty.wait(&["command center"], &[]);
+    pty.wait(&["AGENTURM"], &[]);
 }
 
 #[test]
@@ -3909,9 +3909,9 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         132,
         38,
     );
-    pty.wait(&["command center", "Pi explicit title"], &[]);
+    pty.wait(&["AGENTURM", "Pi explicit title"], &[]);
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts"], &[]);
+    pty.wait(&["Review", "Prompts"], &[]);
     pty.key("\x1b[C");
     pty.wait(&["Requests"], &["Prompt history", "loaded · oldest"]);
     pty.key("\x1b[H");
@@ -3933,11 +3933,11 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
     pty.key("\x1b");
     pty.wait(&["Enter to read this prompt."], &[oldest]);
     pty.key("\x1b");
-    // The repaired Overview preserves the earliest assignment, so the oldest
+    // Review preserves the earliest assignment, so the oldest
     // request text may legitimately remain visible as the assignment excerpt;
-    // assert the prompt navigator closed and Overview restored instead.
+    // assert the prompt navigator closed and Review restored instead.
     pty.wait(
-        &["Overview", "You asked", oldest],
+        &["Review", "REQUEST", oldest],
         &[
             "Requests",
             "Enter to read this prompt.",
@@ -3946,10 +3946,10 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         ],
     );
     pty.key("\x1b");
-    pty.wait(&["command center"], &[oldest]);
+    pty.wait(&["AGENTURM"], &[oldest]);
     pty.resize(80, 24);
     pty.settle(std::time::Duration::from_millis(150));
-    pty.wait(&["command center"], &[oldest]);
+    pty.wait(&["AGENTURM"], &[oldest]);
     pty.key("P");
     let newest = "synthetic prompt 100 PI_SENTINEL_55d0-100";
     pty.wait(
@@ -3969,7 +3969,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         ],
     );
     pty.key("\x1b");
-    pty.wait(&["command center"], &[newest]);
+    pty.wait(&["AGENTURM"], &[newest]);
     pty.key("P");
     pty.wait(
         &[newest],
@@ -3979,7 +3979,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         ],
     );
     pty.key("\x1b");
-    pty.wait(&["command center"], &[newest]);
+    pty.wait(&["AGENTURM"], &[newest]);
     assert!(!pty.transcript_contains(prompt_fixtures::PI_ASSISTANT_SENTINEL));
     assert!(!pty.transcript_contains(prompt_fixtures::PI_TOOL_SENTINEL));
     // Reopen the saved cockpit process at another terminal size and verify
@@ -3996,7 +3996,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         100,
         28,
     );
-    reopened.wait(&["command center", "Pi explicit title"], &[]);
+    reopened.wait(&["AGENTURM", "Pi explicit title"], &[]);
     reopened.key("P");
     reopened.wait(
         &[newest],
@@ -4006,7 +4006,7 @@ fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
         ],
     );
     reopened.key("\x1b");
-    reopened.wait(&["command center"], &[newest]);
+    reopened.wait(&["AGENTURM"], &[newest]);
     assert!(!reopened.transcript_contains(prompt_fixtures::PI_ASSISTANT_SENTINEL));
     assert!(!reopened.transcript_contains(prompt_fixtures::PI_TOOL_SENTINEL));
 }
@@ -4059,7 +4059,7 @@ fn pty_prompt_history_switches_all_five_providers_and_clears_stale_or_mutated_so
         132,
         38,
     );
-    pty.wait(&["command center"], &[]);
+    pty.wait(&["AGENTURM", "6 shown"], &["Loading session evidence"]);
     let entries = fixture.providers();
     let search_term = |provider: &str, entry: &macos_fixtures::ProviderFixture| {
         if matches!(provider, "codex" | "claude") {

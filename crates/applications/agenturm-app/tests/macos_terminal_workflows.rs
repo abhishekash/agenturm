@@ -423,9 +423,9 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
         132,
         38,
     );
-    let home = pty.wait(&["command center", COPY_MARKER, TITLE_B], &[]);
+    let home = pty.wait(&["AGENTURM", COPY_MARKER, TITLE_B], &[]);
     assert!(
-        home.contains("Approval") || home.contains("Needs you"),
+        home.contains("NEEDS ATTENTION") && home.contains("Waiting for approval"),
         "{home}"
     );
     assert!(!home.contains(PRIVATE_SENTINEL), "{home}");
@@ -440,7 +440,7 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
     pty.key("\r");
     let filtered = pty.wait(&["1 shown", COPY_MARKER], &[TITLE_B, "Backspace edit"]);
     assert!(selected_owner(&filtered, COPY_MARKER), "{filtered}");
-    pty.key("c");
+    pty.key("\x03");
     let copy_screen = pty.wait(&["Clipboard request sent"], &[]);
     assert!(
         copy_screen.contains("terminal permission/support required"),
@@ -465,31 +465,29 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
 
     // Open the named owner, verify the inspector, and restore focus with Esc.
     pty.key("\r");
-    let inspector = pty.wait(&[COPY_MARKER, "Overview", "Prompts"], &[]);
+    let inspector = pty.wait(&[COPY_MARKER, "Review", "Prompts"], &[]);
     assert!(!inspector.contains(TITLE_B), "{inspector}");
     pty.key("\x1b");
-    pty.wait(&["command center", COPY_MARKER], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &[]);
     if !pty.screen().contains(TITLE_B) {
         pty.key("\x1b");
     }
-    pty.wait(&["command center", COPY_MARKER, TITLE_B], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER, TITLE_B], &[]);
 
     // Narrow, unsupported, and large windows keep state and navigation usable.
-    // At the 60x18 minimum the command center intentionally clips the long
-    // task title, so wait for the redrawn narrow frame rather than the full
-    // wide title.
+    // At the 60x18 minimum Agents keeps the selected outcome and task label
+    // visible, so wait for the redrawn narrow frame rather than the wide split.
     pty.resize(60, 18);
-    let narrow = pty.wait(&["Named session"], &[COPY_MARKER, "Terminal too small"]);
-    assert!(
-        narrow.contains("COPY_MARKER…")
-            && (narrow.contains("Approval") || narrow.contains("Needs you")),
-        "{narrow}"
+    let narrow = pty.wait(
+        &["Named session", "NEEDS ATTENTION", "Waiting for approval"],
+        &["Terminal too small"],
     );
+    assert!(narrow.contains(COPY_MARKER), "{narrow}");
     pty.resize(42, 10);
     let tiny = pty.wait(&["Terminal too small"], &[]);
     assert!(tiny.contains("60×18"), "{tiny}");
     pty.resize(140, 40);
-    pty.wait(&["command center", COPY_MARKER, TITLE_B], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER, TITLE_B], &[]);
     pty.key("/");
     pty.key(TITLE_B);
     pty.key("\r");
@@ -508,12 +506,12 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
     pty.key(TITLE_C);
     pty.key("\r");
     let owner = pty.wait(
-        &["1 shown", TITLE_C, "Approval"],
+        &["1 shown", TITLE_C, "Waiting for approval"],
         &[COPY_MARKER, "Backspace edit"],
     );
     assert!(owner.contains(TITLE_C), "{owner}");
     pty.key("\x1b");
-    pty.wait(&["command center", TITLE_C], &["1 shown"]);
+    pty.wait(&["AGENTURM", TITLE_C], &["1 shown"]);
 
     // Rapid resize and clean exit restore every terminal mode and leave no child.
     for (width, height) in [(60, 18), (140, 40), (70, 20), (132, 38)] {
@@ -592,12 +590,12 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
         132,
         38,
     );
-    pty.wait(&["command center", COPY_MARKER], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &[]);
 
     // Open the session inspector, focus the Prompts list, and verify narrow
     // compact focus returns to the wide navigator after resize.
     pty.key("\r");
-    pty.wait(&["Overview", "Prompts"], &[]);
+    pty.wait(&["Review", "Prompts"], &[]);
     pty.key("\x1b[C");
     let list = pty.wait(&["Requests", "Enter to read this prompt."], &[]);
     assert!(list.contains("2026-") || list.contains("Prompt"), "{list}");
@@ -656,11 +654,11 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
     pty.wait(&[COPY_MARKER, "Prompts"], &[PROMPT_MARKER]);
     pty.key("\x1b");
     pty.wait(
-        &["command center", COPY_MARKER],
-        &[PROMPT_MARKER, macos_fixtures::PI_PROMPT],
+        &["AGENTURM", COPY_MARKER, "Review"],
+        &["Requests", "Enter to read this prompt."],
     );
 
-    // Direct P opens the reader from the command center and Esc restores focus.
+    // Direct P opens the reader from Agents and Esc restores focus.
     pty.key("P");
     pty.wait(
         &["Synthetic multiline prompt", PROMPT_MARKER],
@@ -671,12 +669,12 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
     );
     pty.key("\x1b");
     pty.wait(
-        &["command center", COPY_MARKER],
-        &[PROMPT_MARKER, macos_fixtures::PI_PROMPT],
+        &["AGENTURM", COPY_MARKER, "Review"],
+        &["Requests", "Enter to read this prompt."],
     );
 
     // Copy the selected public marker once through the terminal fallback.
-    pty.key("c");
+    pty.key("\x03");
     pty.wait(&["Clipboard request sent"], &[]);
     let payloads = wait_for_copies(&mut pty, 1);
     assert_eq!(payloads.len(), 1);
@@ -697,19 +695,22 @@ fn pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation() {
         pty.settle(Duration::from_millis(20));
     }
     pty.wait(
-        &["command center", COPY_MARKER],
+        &["AGENTURM", COPY_MARKER, "Review"],
         &[
-            PROMPT_MARKER,
-            macos_fixtures::PI_PROMPT,
+            "Requests",
+            "Enter to read this prompt.",
             prompt_fixtures::PI_ASSISTANT_SENTINEL,
             prompt_fixtures::PI_TOOL_SENTINEL,
         ],
     );
     pty.key("?");
-    let help = pty.wait(&["Help · Command center"], &[]);
-    assert!(help.contains("COLLECTION STATUS"), "{help}");
+    let help = pty.wait(&["Help · Agents"], &[]);
+    assert!(
+        help.contains("KEY ACTIONS") && help.contains("Prompt history"),
+        "{help}"
+    );
     pty.key("\x1b");
-    pty.wait(&["command center", COPY_MARKER], &["Help · Command center"]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &["Help · Agents"]);
     assert!(!pty.transcript_contains(prompt_fixtures::PI_ASSISTANT_SENTINEL));
     assert!(!pty.transcript_contains(prompt_fixtures::PI_TOOL_SENTINEL));
 
@@ -1079,7 +1080,8 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     };
     assert!(captured.contains(COPY_MARKER), "{captured}");
     assert!(
-        captured.contains("Approval") || captured.contains("Needs you"),
+        captured.contains("AGENTURM")
+            && (captured.contains("NEEDS ATTENTION") || captured.contains("Waiting for approval")),
         "{captured}"
     );
     let listing = tmux_text(
@@ -1170,7 +1172,7 @@ fn v2_g07_terminal_restores_pty_for_q_ctrl_c_and_external_signals() {
     };
 
     let mut pty = launch();
-    pty.wait(&["command center", COPY_MARKER], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &[]);
     assert!(pty.termios_is_raw(), "q: application entered raw mode");
     pty.key("q");
     let status = pty
@@ -1201,10 +1203,10 @@ fn v2_g07_terminal_restores_pty_for_q_ctrl_c_and_external_signals() {
     // Search is text-entry focus, where Ctrl-C means interrupt rather than
     // copying the selected public evidence row.
     let mut pty = launch();
-    pty.wait(&["command center", COPY_MARKER], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &[]);
     assert!(pty.termios_is_raw(), "Ctrl-C: application entered raw mode");
     pty.key("/");
-    pty.wait_for(&["Search sessions"], &[], Duration::from_secs(5));
+    pty.wait_for(&["Search agents"], &[], Duration::from_secs(5));
     pty.key("\x03");
     let status = pty
         .wait_exit(Duration::from_secs(8))
@@ -1236,7 +1238,7 @@ fn v2_g07_terminal_restores_pty_for_q_ctrl_c_and_external_signals() {
 
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let mut pty = launch();
-        pty.wait(&["command center", COPY_MARKER], &[]);
+        pty.wait(&["AGENTURM", COPY_MARKER], &[]);
         assert!(
             pty.termios_is_raw(),
             "signal {signal}: application entered raw mode"
@@ -1368,7 +1370,7 @@ fn external_signal_during_cockpit_restores_terminal_and_reaps_child() {
             100,
             28,
         );
-        pty.wait(&["command center", COPY_MARKER], &[]);
+        pty.wait(&["AGENTURM", COPY_MARKER], &[]);
         assert!(pty.termios_is_raw());
         assert!(pty.signal(signal));
         let status = pty
@@ -1552,7 +1554,7 @@ exit 0
         100,
         28,
     );
-    pty.wait(&["command center", COPY_MARKER], &[]);
+    pty.wait(&["AGENTURM", COPY_MARKER], &[]);
     pty.key("q");
     let status = pty
         .wait_exit(Duration::from_secs(8))

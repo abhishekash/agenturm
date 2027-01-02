@@ -3167,17 +3167,15 @@ impl Workspace {
             self.conversation_reload = false;
             self.conversation_reload_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
             self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
-            if self.open_session_overview() {
-                if !self.sync_open_overview_from_catalog() {
-                    // The roster has not observed the source advance yet.
-                    // Refresh it, then reload the open page on the next pass.
-                    self.request(
-                        sender,
-                        WorkspaceRequest::Sessions(None),
-                        Change::RefreshSessions,
-                    );
-                    return true;
-                }
+            if self.open_session_overview() && !self.sync_open_overview_from_catalog() {
+                // The roster has not observed the source advance yet.
+                // Refresh it, then reload the open page on the next pass.
+                self.request(
+                    sender,
+                    WorkspaceRequest::Sessions(None),
+                    Change::RefreshSessions,
+                );
+                return true;
             }
             let selection = self.history.last().unwrap().selection.clone();
             // Ordinary snapshot advances reload the selected page once instead
