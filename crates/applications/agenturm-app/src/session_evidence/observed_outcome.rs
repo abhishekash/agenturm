@@ -103,6 +103,7 @@ pub(crate) enum ChangeFactKind {
     ReportedTarget { files: u64 },
     /// Reserved for an explicitly verified mutation; no observation kind
     /// promotes reported edit evidence into this variant.
+    #[allow(dead_code)] // No current observation kind proves an agent file mutation.
     VerifiedMutation { files: u64 },
     /// A generic file operation attempt with no typed edit evidence.
     AttemptedFileOperation {
