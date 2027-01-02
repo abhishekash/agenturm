@@ -2076,6 +2076,7 @@ mod conversation_ux33_tests {
     };
     use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     const SOURCE_ID: &str = "harness.ux33.conversation";
     const PLUGIN_ID: &str = "fixture.ux33.conversation";
@@ -2092,7 +2093,9 @@ mod conversation_ux33_tests {
             .join("assistant-fixture.json")
     }
 
-    struct SyntheticConversationProvider;
+    struct SyntheticConversationProvider {
+        proofs: Arc<AtomicUsize>,
+    }
 
     impl AssistantTextProvider for SyntheticConversationProvider {
         fn prove_reply(
@@ -2101,6 +2104,7 @@ mod conversation_ux33_tests {
             selection: &AssistantReplySelection<'_>,
             cancel: Option<&AtomicBool>,
         ) -> Result<ProvenAssistantReply, String> {
+            self.proofs.fetch_add(1, Ordering::SeqCst);
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
                 return Err("Assistant reply read cancelled".into());
             }
@@ -2169,6 +2173,7 @@ mod conversation_ux33_tests {
         plugin_id: ExtensionId,
         registry: ContentProviderRegistry,
         store: Store,
+        reply_proofs: Arc<AtomicUsize>,
     }
 
     impl ConversationFixture {
@@ -2222,11 +2227,14 @@ mod conversation_ux33_tests {
             .unwrap();
             let source_id = ExtensionId::parse(SOURCE_ID).unwrap();
             let plugin_id = ExtensionId::parse(PLUGIN_ID).unwrap();
+            let reply_proofs = Arc::new(AtomicUsize::new(0));
             let mut registry = ContentProviderRegistry::new();
             registry
                 .register(
                     ContentProviderDescriptor::new(plugin_id.clone(), contract)
-                        .with_assistant_text(Arc::new(SyntheticConversationProvider)),
+                        .with_assistant_text(Arc::new(SyntheticConversationProvider {
+                            proofs: Arc::clone(&reply_proofs),
+                        })),
                 )
                 .unwrap();
             let db = root.join("history.sqlite");
@@ -2278,7 +2286,12 @@ mod conversation_ux33_tests {
                 plugin_id,
                 registry,
                 store,
+                reply_proofs,
             }
+        }
+
+        fn reply_proofs(&self) -> usize {
+            self.reply_proofs.load(Ordering::SeqCst)
         }
 
         fn write_store(&self) -> Store {
@@ -3029,5 +3042,180 @@ mod conversation_ux33_tests {
         assert!(page.reply_entry.is_none());
         let debug = format!("{page:?}");
         assert!(!debug.contains(REPLY_SENTINEL), "{debug}");
+    }
+
+    #[test]
+    fn live_snapshot_advance_keeps_coherent_excerpts_and_caches_unchanged_metadata() {
+        let mut fixture =
+            ConversationFixture::new("live-advance", REQUEST_SENTINEL, REPLY_SENTINEL, true);
+        let _scope = fixture.grant_scope();
+        let (snapshot_s1, history) = fixture.snapshot_and_history();
+        // An unrelated observation advances the store snapshot after the page
+        // was read, while the selected request/reply metadata stays coherent.
+        let next_cursor = format!("{CURSOR}-advance");
+        let mut writer = fixture.write_store();
+        let mut identity = ObservationIdentity::session(SESSION_ID);
+        identity.turn_id = Some(TURN_ID.into());
+        ObservationStore::commit(
+            &mut writer,
+            SOURCE_ID,
+            Some(CURSOR),
+            &next_cursor,
+            &[Observation {
+                harness_id: fixture.source_id.clone(),
+                event_id: "conversation:lifecycle-1".into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: 150,
+                kind: ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            }],
+        )
+        .unwrap();
+        drop(writer);
+        let mut document: Value =
+            serde_json::from_slice(&fs::read(&fixture.sidecar_path).unwrap()).unwrap();
+        document["cursor"] = json!(next_cursor);
+        fs::write(
+            &fixture.sidecar_path,
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+
+        let first = fixture.overview(snapshot_s1, &history).unwrap();
+        assert!(first.stale.is_none(), "{:?}", first.stale);
+        assert_eq!(
+            first.request.as_ref().map(|excerpt| excerpt.text.as_str()),
+            Some(REQUEST_SENTINEL)
+        );
+        assert_eq!(
+            first.reply.as_ref().map(|excerpt| excerpt.text.as_str()),
+            Some(REPLY_SENTINEL)
+        );
+        assert_eq!(
+            first
+                .reply_identity
+                .as_ref()
+                .and_then(|identity| identity.snapshot_id),
+            Some(snapshot_s1)
+        );
+        assert_eq!(fixture.reply_proofs(), 1);
+
+        // A 500 ms refresh with unchanged metadata/history/permissions must
+        // not repeat full source proof and content reads.
+        let second = fixture.overview(snapshot_s1, &history).unwrap();
+        assert!(second.stale.is_none());
+        assert_eq!(
+            second.request.as_ref().map(|excerpt| excerpt.text.as_str()),
+            Some(REQUEST_SENTINEL)
+        );
+        assert_eq!(
+            second.reply.as_ref().map(|excerpt| excerpt.text.as_str()),
+            Some(REPLY_SENTINEL)
+        );
+        assert_eq!(
+            fixture.reply_proofs(),
+            1,
+            "unchanged metadata must reuse the verified cached overview"
+        );
+
+        // Live revocation still changes the permission fingerprint and clears
+        // the reply immediately instead of serving the cached body.
+        fixture.revoke_content(
+            &fixture.source_id,
+            agenturm_store::ContentKind::OpenCodeAssistantText,
+        );
+        let revoked = fixture.overview(snapshot_s1, &history).unwrap();
+        assert!(revoked.stale.is_none());
+        assert_eq!(
+            revoked
+                .request
+                .as_ref()
+                .map(|excerpt| excerpt.text.as_str()),
+            Some(REQUEST_SENTINEL)
+        );
+        assert!(revoked.reply.is_none());
+        assert!(matches!(
+            revoked.reply_failure,
+            Some(ConversationPartFailure::PermissionRequired(_))
+        ));
+    }
+
+    #[test]
+    fn newer_selected_reply_requires_refresh_and_recovers_at_new_snapshot() {
+        let mut fixture =
+            ConversationFixture::new("selected-advance", REQUEST_SENTINEL, REPLY_SENTINEL, true);
+        let _scope = fixture.grant_scope();
+        let (snapshot_s1, history) = fixture.snapshot_and_history();
+        let next_cursor = format!("{CURSOR}-advance");
+        let mut writer = fixture.write_store();
+        let mut identity = ObservationIdentity::session(SESSION_ID);
+        identity.turn_id = Some(TURN_ID.into());
+        ObservationStore::commit(
+            &mut writer,
+            SOURCE_ID,
+            Some(CURSOR),
+            &next_cursor,
+            &[Observation {
+                harness_id: fixture.source_id.clone(),
+                event_id: "conversation:assistant-2".into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: 300,
+                kind: ObservationKind::Message {
+                    role: "assistant".into(),
+                },
+            }],
+        )
+        .unwrap();
+        drop(writer);
+        let mut document: Value =
+            serde_json::from_slice(&fs::read(&fixture.sidecar_path).unwrap()).unwrap();
+        document["cursor"] = json!(next_cursor);
+        document["messages"].as_array_mut().unwrap().push(json!({
+            "event_id": "conversation:assistant-2",
+            "turn_id": TURN_ID,
+            "revision": 0,
+            "observed_at_unix_ns": 300u64,
+            "text": "CONVERSATION_REPLY_TWO_SENTINEL",
+            "complete": true,
+        }));
+        fs::write(
+            &fixture.sidecar_path,
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+
+        let stale = fixture.overview(snapshot_s1, &history).unwrap();
+        assert_eq!(stale.stale.as_deref(), Some(CONVERSATION_REFRESH_REQUIRED));
+        assert_eq!(stale.notice.as_deref(), Some(CONVERSATION_REFRESH_REQUIRED));
+        assert_eq!(
+            stale.request.as_ref().map(|excerpt| excerpt.text.as_str()),
+            Some(REQUEST_SENTINEL)
+        );
+        assert!(stale.reply.is_none());
+        assert!(matches!(
+            &stale.reply_failure,
+            Some(ConversationPartFailure::Stale(reason)) if reason == CONVERSATION_REFRESH_REQUIRED
+        ));
+        let debug = format!("{:?}", stale.reply_failure);
+        assert!(
+            !debug.contains("CONVERSATION_REPLY_TWO_SENTINEL"),
+            "{debug}"
+        );
+
+        let (snapshot_s2, history_s2) = fixture.snapshot_and_history();
+        assert_ne!(snapshot_s1, snapshot_s2);
+        let recovered = fixture.overview(snapshot_s2, &history_s2).unwrap();
+        assert!(recovered.stale.is_none(), "{:?}", recovered.stale);
+        assert_eq!(
+            recovered
+                .reply
+                .as_ref()
+                .map(|excerpt| excerpt.text.as_str()),
+            Some("CONVERSATION_REPLY_TWO_SENTINEL")
+        );
     }
 }

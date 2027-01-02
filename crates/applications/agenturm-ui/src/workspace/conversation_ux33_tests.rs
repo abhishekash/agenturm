@@ -496,3 +496,92 @@ fn relevant_failure_leads_before_assignment_report_and_observed_work() {
     let observed = text.find("Checks  cargo test failed").unwrap();
     assert!(report < observed, "{text}");
 }
+
+#[test]
+fn recoverable_stale_page_reloads_selected_history_then_requests_fresh_conversation() {
+    let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    let (sender, requests) = mpsc::channel();
+    assert!(workspace.maybe_request_conversation(&sender));
+    let first_generation = workspace.conversation_generation;
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { .. }))
+    ));
+    authorize(
+        &mut workspace,
+        page(
+            "harness.opencode.review",
+            "ses-review",
+            first_generation,
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                "Previously verified reply stays until the page reloads.",
+            )),
+        ),
+    );
+    workspace.conversation_refresh_after = Instant::now();
+    assert!(!workspace.maybe_request_conversation(&sender));
+    let refresh_generation = workspace.conversation_generation;
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { .. }))
+    ));
+
+    let mut stale = page(
+        "harness.opencode.review",
+        "ses-review",
+        refresh_generation,
+        None,
+    );
+    stale.request = Some(ConversationPart {
+        kind: ConversationPartKind::Request,
+        event_id: "request-1".into(),
+        revision: 0,
+        turn_id: "turn-1".into(),
+        timestamp: 1_800_000_000_000_000_000,
+        finality: None,
+        excerpt: None,
+        state: ConversationPartState::Stale(CONVERSATION_REFRESH_REQUIRED.into()),
+    });
+    stale.notice = Some(CONVERSATION_REFRESH_REQUIRED.into());
+    assert!(workspace.accept_conversation_page(stale));
+    assert!(workspace.conversation_reload);
+    assert!(workspace.conversation_pending.is_none());
+    let text = workspace_text(&mut workspace, 80, 24);
+    assert!(!text.contains("Stale ·"), "{text}");
+    assert!(
+        text.contains("Previously verified reply stays until the page reloads."),
+        "{text}"
+    );
+
+    assert!(workspace.maybe_request_conversation(&sender));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(row, SessionView::Overview),
+            before: None,
+            ..
+        }) if row.session_id == "ses-review"
+    ));
+    assert!(matches!(workspace.pending, Some(Change::LatestHistory)));
+
+    let mut refreshed = session_history_page(&["Session overview"]);
+    refreshed.snapshot.history_snapshot_id = 10.into();
+    workspace.finish(Ok(WorkspaceResponse::History(refreshed)));
+    assert_eq!(
+        workspace.history.last().unwrap().page.snapshot_id,
+        10.into()
+    );
+    assert!(workspace.maybe_request_conversation(&sender));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::Conversation { snapshot_id, .. }))
+            if snapshot_id == 10.into()
+    ));
+    assert!(matches!(
+        &workspace.history.last().unwrap().selection,
+        HistorySelection::Session(row, SessionView::Overview)
+            if row.session_id == "ses-review"
+    ));
+}
