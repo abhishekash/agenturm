@@ -1,104 +1,223 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>UX34-17 candidate validation report</title>
-<style>
-body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 75rem; background:#f6f7f9; color:#111; }
-main { background:#fff; padding:2rem; border-radius:0.75rem; box-shadow:0 1px 6px #0002; }
-code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.88em; }
-pre { overflow-x:auto; background:#f0f2f5; padding:0.35rem; border-radius:0.3rem; }
-h1,h2 { line-height:1.2; } li { margin:0.25rem 0; }
-@media (prefers-color-scheme: dark) { body { background:#11151a; color:#e6e9ef; } main { background:#171c23; box-shadow:none; } pre { background:#222a33; } }
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>UX34 candidate validation</title><style>
+:root{--bg:#f7f7f5;--fg:#1b1b19;--muted:#5b5b55;--card:#ffffff;--border:#d5d5cf;--code:#efefea;--accent:#2457c5;--warn:#9a5b00;}
+@media (prefers-color-scheme: dark){:root{--bg:#121312;--fg:#e9e9e4;--muted:#a9aaa2;--card:#1b1d1b;--border:#343834;--code:#262a26;--accent:#8fb4ff;--warn:#f0b65a;}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:28px 18px 64px}
+h1{font-size:1.7rem;line-height:1.25;margin:0 0 .6rem}
+h2{font-size:1.25rem;margin:2rem 0 .6rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h3{font-size:1.05rem;margin:1.4rem 0 .5rem}
+p,li{max-width:95ch}
+ul,ol{padding-left:1.35rem} li{margin:.25rem 0}
+code{background:var(--code);padding:.1rem .3rem;border-radius:4px;font:.88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--border);padding:12px 14px;border-radius:8px;overflow-x:auto}
+pre code{background:none;padding:0;font-size:.86rem}
+a{color:var(--accent)}
+.table-wrap{overflow-x:auto;margin:1rem 0}
+table{border-collapse:collapse;width:100%;background:var(--card);font-size:.9rem}
+th,td{border:1px solid var(--border);padding:.45rem .55rem;text-align:left;vertical-align:top}
+th{background:var(--code)}
+figure.shot{margin:0;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px}
+figure.shot img{max-width:100%;height:auto;border-radius:4px;display:block}
+figure.shot figcaption{font-size:.82rem;color:var(--muted);line-height:1.35}
+figure.wide{grid-column:1/-1}
+.gallery{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:1rem 0}
+@media (max-width:760px){main{padding:18px 12px 40px}h1{font-size:1.4rem}table{font-size:.82rem}.gallery{grid-template-columns:1fr}}
+.badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;border:1px solid var(--border);background:var(--code);font-size:.8rem;margin-right:.35rem}
 </style></head><body><main><h1>UX34-17 candidate terminal usability and performance validation</h1>
-<p>**Verdict:** PASS on the required UX34 terminal workflows/checks; **no product-critical blocker found**. Non-blocking observations are listed for the orchestrator.</p>
+<p><strong>Verdict:</strong> PASS on the required UX34 terminal workflows/checks; <strong>no product-critical blocker found</strong>. Non-blocking observations are listed for the orchestrator.</p>
 <ul>
-<li>**Candidate binary:** `/home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin/agenturm`</li>
-<li>**Candidate SHA-256:** `5e9e904423a8de3d30d27797d35729b6d12b75f0558f1f65035d4a3f0d2527c9` (verified before runs)</li>
-<li>**Integration commit:** `03a56747376dfd0d15c3dc822433b7b865e0eec2`</li>
-<li>**Baseline binary:** `/home/abhishekash/abhi-codes/agentic/agenturm-ux33/repair739/candidate-bin/agenturm`</li>
-<li>**Baseline SHA-256:** `79baa7667142ca61a3d128ee250dc16c3d61f9c3d37d82d33b0d1be20a05d2f8`</li>
-<li>**Harness fixes commit:** `5c703926d5c6d31cfe9e698fcc53691afd61f810`</li>
-<li>**Artifact root:** `/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate/`</li>
-<li>**Synthetic-only:** all fixtures are disposable synthetic histories; no personal/operator history was read. Automated offscreen Linux VTE; not a human study.</li>
+<li><strong>Candidate binary:</strong> <code>/home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin/agenturm</code></li>
+<li><strong>Candidate SHA-256:</strong> <code>67ddf868a6ce70dc51984022a4c03c81ca38794b31e850d65167cea581f2dad8</code> (verified before runs)</li>
+<li><strong>Integration commit:</strong> <code>f6405ea518b35100f2946fea06a34d09493496e0</code> (candidate product source built at <code>c6913ec8</code>; later commits are validation/key-probe scripts only)</li>
+<li><strong>Baseline binary:</strong> <code>/home/abhishekash/abhi-codes/agentic/agenturm-ux33/repair739/candidate-bin/agenturm</code></li>
+<li><strong>Baseline SHA-256:</strong> <code>79baa7667142ca61a3d128ee250dc16c3d61f9c3d37d82d33b0d1be20a05d2f8</code></li>
+<li><strong>Harness fixes commit:</strong> <code>f6405ea518b35100f2946fea06a34d09493496e0</code> (reset fallback uses Shift+A; compact reply hint matches the current menu; see <code>scripts/usability/ux34_validate.py</code> and <code>ux34_keys.py</code>)</li>
+<li><strong>Artifact root:</strong> <code>/home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate-final/</code></li>
+<li><strong>Synthetic-only:</strong> all fixtures are disposable synthetic histories; no personal/operator history was read. Automated offscreen Linux VTE; not a human study.</li>
 </ul>
 <h2>Commands run</h2>
-<hr>
-<p>python3 scripts/usability/ux34_validate.py \</p>
-<p><code>--binary /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin/agenturm \</code></p>
-<p><code>--expected-sha256 5e9e904423a8de3d30d27797d35729b6d12b75f0558f1f65035d4a3f0d2527c9 \</code></p>
-<p><code>--out /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate \</code></p>
-<p><code>--overwrite \</code></p>
-<p><code>--baseline-manifest /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline/manifest.json</code></p>
-<p>python3 scripts/usability/ux34_keys.py \</p>
-<p><code>--bin-dir /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin</code></p>
-<p>python3 scripts/usability/ux34_input.py \</p>
-<p><code>--bin-dir /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin</code></p>
-<p>python3 scripts/usability/ux34_measure.py --binary &lt;baseline&gt; \</p>
-<p><code>--expected-sha256 79baa766... --out .../ux34/baseline \</code></p>
-<p><code>--label baseline --fixture ten-agent-review --size 120x36 --overwrite</code></p>
-<p>python3 scripts/usability/ux34_measure.py --binary &lt;candidate&gt; \</p>
-<p><code>--expected-sha256 5e9e9044... --out .../ux34/candidate \</code></p>
-<p><code>--label candidate --fixture ten-agent-review --size 120x36 --overwrite \</code></p>
-<p><code>--compare-to .../ux34/baseline/measure.json</code></p>
-<hr>
+<pre><code class="language-sh">python3 scripts/usability/ux34_validate.py \
+  --binary /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin/agenturm \
+  --expected-sha256 67ddf868a6ce70dc51984022a4c03c81ca38794b31e850d65167cea581f2dad8 \
+  --out /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/candidate-final \
+  --overwrite \
+  --baseline-manifest /home/abhishekash/abhi-codes/agentic/agenturm-decision-plan/ux34/baseline/manifest.json
+
+python3 scripts/usability/ux34_keys.py \
+  --bin-dir /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin
+
+python3 scripts/usability/ux34_input.py \
+  --bin-dir /home/abhishekash/abhi-codes/agentic/agenturm-ux34/candidate-bin
+
+python3 scripts/usability/ux34_measure.py --binary &lt;baseline&gt; \
+  --expected-sha256 79baa766... --out .../ux34/baseline \
+  --label baseline --fixture ten-agent-review --size 120x36 --overwrite
+python3 scripts/usability/ux34_measure.py --binary &lt;candidate&gt; \
+  --expected-sha256 67ddf868... --out .../ux34/candidate-final \
+  --label candidate --fixture ten-agent-review --size 120x36 --overwrite \
+  --compare-to .../ux34/baseline/measure.json</code></pre>
+<p><code>ux34_keys.py</code> and <code>ux34_input.py</code> outputs are saved under <code>candidate-final/key-scripts/</code>; measurement outputs are <code>candidate-final/measure.*</code> and <code>measure-comparison.json</code>.</p>
 <h2>Coverage</h2>
 <ul>
-<li>**11 scenarios:** 8 required workflows (`branch-cleanup-followup`, `completed-implementation`,</li>
-<p><code>`failed-verification`, `code-review-no-edits`, `research-no-checks`, `active-updating`,</code></p>
-<p><code>`delegated-worker-failure`, `long-reply-conclusion`) plus `ten-agent-review`,</code></p>
-<p><code>`permission-denied`, `revoked`.</code></p>
-<li>**4 sizes for every scenario:** 160x45, 120x36, 80x24, 60x18.</li>
-<li>**188 frames** captured (Agents, Agents-selected, full-screen Review, Activity, plus worker Review and permission modal), **0 errors**, **0 missing required frames**, all PNG/TXT hashes verified.</li>
-<li>**Wide split / compact Review:** at 160x45 and 120x36 the Agents screen is a persistent wide split with the Review pane beside the roster; at 80x24 and 60x18 Agents is compact and `Enter` opens full-screen Review. Full-screen Review is captured at all four sizes. Activity was captured for every scenario at every size (44 Activity frames).</li>
-<li>**297 key tests** executed at 80x24 across all scenarios (27 per scenario: Agents + Review sequences + quit), plus dedicated `ux34_keys.py`, `ux34_input.py`, and interactive checks.</li>
+<li><strong>11 scenarios:</strong> 8 required workflows (<code>branch-cleanup-followup</code>, <code>completed-implementation</code>,</li>
+</ul>
+<p><code>failed-verification</code>, <code>code-review-no-edits</code>, <code>research-no-checks</code>, <code>active-updating</code>, <code>delegated-worker-failure</code>, <code>long-reply-conclusion</code>) plus <code>ten-agent-review</code>, <code>permission-denied</code>, <code>revoked</code>.</p>
+<ul>
+<li><strong>4 sizes for every scenario:</strong> 160x45, 120x36, 80x24, 60x18.</li>
+<li><strong>188 frames</strong> captured (Agents, Agents-selected, full-screen Review, Activity, plus worker Review and permission modal), <strong>0 errors</strong>, <strong>0 missing required frames</strong>, all PNG/TXT hashes verified.</li>
+<li><strong>Wide split / compact Review:</strong> at 160x45 and 120x36 the Agents frame is a persistent wide split with the Review pane beside the roster; at 80x24 and 60x18 Agents is compact and <code>Enter</code> opens full-screen Review. Full-screen Review is captured at all four sizes. Activity was captured for every scenario at every size.</li>
+<li><strong>297 key tests</strong> executed at 80x24 across all scenarios (27 per scenario: Agents + Review sequences + quit), plus dedicated <code>ux34_keys.py</code>, <code>ux34_input.py</code>, and interactive checks.</li>
 </ul>
 <h2>Pass/fail matrix</h2>
-<pre>| Scenario | Agents/Review readable | Key/next action | Special validation | Result |</pre>
-<pre>| --- | --- | --- | --- | --- |</pre>
-<pre>| branch-cleanup-followup | REQUEST, FOLLOW-UP, AGENT REPORTED, OBSERVED WORK all present; 60x18 body needs scroll | `Next r Read agent reply`; `s Activity` | 1-action return, Activity all sizes | PASS |</pre>
-<pre>| completed-implementation | Request, Agent reported, OBSERVED WORK Changes/Checks/Activity | `Next r Read agent reply` | 1-action return, Activity all sizes | PASS |</pre>
-<pre>| failed-verification | Failed status, Agent reported, OBSERVED WORK Tests failed, NEEDS ATTENTION bullets | `Next Enter Open Activity · check` | Failed evidence 1 action at 160/120/80; Activity 2nd action at 60x18; 1-action return | PASS |</pre>
-<pre>| code-review-no-edits | Request, Agent reported, OBSERVED WORK read succeeded; no edit/check row | `r Read agent reply` | 1-action return, Activity all sizes | PASS |</pre>
-<pre>| research-no-checks | Request, exact answer, OBSERVED WORK read succeeded | `r Read agent reply` | 1-action return, Activity all sizes | PASS |</pre>
-<pre>| active-updating | Agents WORKING / pytest started; Review running, Latest reply, OBSERVED WORK pytest started | `Next s Open Activity` | 1-action return, Activity all sizes | PASS (static snapshot) |</pre>
-<pre>| delegated-worker-failure | Worker Review shows failed request/report/OBSERVED WORK/NEEDS ATTENTION; same-source ten-agent row nests `Delegated retry review › Worker retry failure Failed` | `Next s Inspect the failed turn&#x27;s evidence` / worker `Enter Open Activity · check` | Worker Review all sizes; cross-source note below | PASS with cross-source observation |</pre>
-<pre>| long-reply-conclusion | 9,994-byte reply; reader top shows excerpt/limit notice; reader bottom shows `Conclusion: Do not deploy this release.` | `r Read agent reply`; PgDn scroll | Conclusion visible after scroll at all sizes (3/3/8/14 scroll changes); scroll anchor preserved on resize | PASS |</pre>
-<pre>| ten-agent-review | Header `3 need attention · 1 working · 6 completed`; filter counts `All 10 | Needs attention 3 | Working 1 | Completed 6`; 10 shown; rows match fixture | Enter selects target; rapid Down/Up changes selection | Selection/filter preserved across 80/60/120 resize; 60x18 scroll reaches remaining rows | PASS |</pre>
-<pre>| permission-denied | Review shows `Next Agent reply hidden · a Enable replies`; reply body/canary hidden | `a` opens `Agent reply access` modal with Source/Kind/Status/Permits/Revoke/Grant; Esc closes | Modal open/close all sizes; canary false; 1-action return | PASS |</pre>
-<pre>| revoked | Same concise hidden state; no reply body/canary | `a` modal; Esc closes | Modal all sizes; canary false; 1-action return | PASS |</pre>
+<div class="table-wrap"><table><thead><tr>
+<th>Scenario</th>
+<th>Agents/Review readable</th>
+<th>Key/next action</th>
+<th>Special validation</th>
+<th>Result</th>
+</tr></thead><tbody>
+<tr>
+<td>branch-cleanup-followup</td>
+<td>REQUEST, FOLLOW-UP, AGENT REPORTED, OBSERVED WORK all present; 60x18 body needs scroll</td>
+<td><code>Next r Read agent reply</code>; <code>s Activity</code></td>
+<td>1-action return, Activity all sizes</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>completed-implementation</td>
+<td>Request, Agent reported, OBSERVED WORK Changes/Checks/Activity</td>
+<td><code>Next r Read agent reply</code></td>
+<td>1-action return, Activity all sizes</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>failed-verification</td>
+<td>Failed status, Agent reported, OBSERVED WORK Tests failed, NEEDS ATTENTION bullets</td>
+<td><code>Next Enter Open Activity · check</code></td>
+<td>Failed evidence 1 action at all sizes; 1-action return</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>code-review-no-edits</td>
+<td>Request, Agent reported, OBSERVED WORK read succeeded; no edit/check row</td>
+<td><code>r Read agent reply</code></td>
+<td>1-action return, Activity all sizes</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>research-no-checks</td>
+<td>Request, exact answer, OBSERVED WORK read succeeded</td>
+<td><code>r Read agent reply</code></td>
+<td>1-action return, Activity all sizes</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>active-updating</td>
+<td>Agents WORKING / pytest started; Review running, Latest reply, OBSERVED WORK pytest started</td>
+<td><code>Next s Open Activity</code></td>
+<td>1-action return, Activity all sizes</td>
+<td>PASS (static snapshot)</td>
+</tr>
+<tr>
+<td>delegated-worker-failure</td>
+<td>Worker Review shows failed request/report/OBSERVED WORK/NEEDS ATTENTION; same-source ten-agent row nests <code>Delegated retry review › Worker retry failure Failed</code></td>
+<td><code>Next s Inspect the failed turn&#x27;s evidence</code> / worker <code>Enter Open Activity · check</code></td>
+<td>Worker Review all sizes; cross-source note below</td>
+<td>PASS with cross-source observation</td>
+</tr>
+<tr>
+<td>long-reply-conclusion</td>
+<td>9,994-byte reply; reader top shows excerpt/limit notice; reader bottom shows <code>Conclusion: Do not deploy this release.</code></td>
+<td><code>r Read agent reply</code>; PgDn scroll</td>
+<td>Conclusion visible after scroll at all sizes (3/3/8/14 scroll changes); scroll anchor <code>Section 39</code> preserved on resize</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>ten-agent-review</td>
+<td>Header <code>3 need attention · 1 working · 6 completed</code>; filter counts `All 10</td>
+<td>Needs attention 3</td>
+<td>Working 1</td>
+<td>Completed 6`; 10 shown</td>
+<td>Enter selects target; rapid Down/Up changes selection</td>
+<td>Selection/filter preserved across 80/60/120 resize; 60x18 scroll reaches remaining rows</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>permission-denied</td>
+<td>Review shows <code>Next Agent reply hidden · a Enable replies</code>; reply body/canary hidden</td>
+<td><code>a</code> opens <code>Agent reply access</code> modal; Esc closes</td>
+<td>Modal open/close all sizes; canary false; 1-action return</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>revoked</td>
+<td>Same concise hidden state; no reply body/canary</td>
+<td><code>a</code> modal; Esc closes</td>
+<td>Modal all sizes; canary false; 1-action return</td>
+<td>PASS</td>
+</tr>
+</tbody></table></div>
 <h2>Rendered evidence inspected</h2>
-<p>Representative text frames were read at 160x45, 120x36, 80x24 and 60x18; PNGs were verified present/nonblank with dimensions/hashes in `manifest.json` (e.g. 1442x812 for 160x45, 722x434 for 80x24, 542x326 for 60x18).</p>
+<p>Representative text frames were read at 160x45, 120x36, 80x24 and 60x18; PNGs were verified present/nonblank with dimensions/hashes in <code>manifest.json</code>.</p>
 <ul>
-<li>**Branch cleanup follow-up:** Review shows `REQUEST / Clean up all merged local branches...`, `FOLLOW-UP / Which remote branch did you keep, and why?`, `AGENT REPORTED / Kept release/2.4...`, `OBSERVED WORK / Activity read succeeded`; at 60x18 Down scroll reveals the report body.</li>
-<li>**Completed implementation:** `OBSERVED WORK` shows `Changes edit completed · change not confirmed`, `Checks pytest passed`, `Activity Tests passed`.</li>
-<li>**Failed verification:** Agents row `› Failed retry review ... Failed / cargo test failed · Turn failed`; Review shows `NEEDS ATTENTION • Turn failed • cargo test failed`, `Next Enter Open Activity · check`; 60x18 Activity shows selected `cargo test Failed`.</li>
-<li>**Code review/research:** Request, agent answer, and `OBSERVED WORK Activity read succeeded` with no fabricated edits/checks.</li>
-<li>**Active updating:** Agents `WORKING / Active retry migration / pytest started`; Review `running`, `AGENT REPORTED Latest reply`, `OBSERVED WORK Activity pytest started`, `Next s Open Activity`.</li>
-<li>**Delegated worker:** same-source ten-agent Agents shows `Delegated retry review › Worker retry failure Failed` under NEEDS ATTENTION and parent `Delegated retry review Completed`; worker Review shows failed pytest evidence.</li>
-<li>**Long reply:** reader top shows `[Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB, source limit 16 KiB...]`; scrolling reaches `Section 47/48` and `Conclusion: Do not deploy this release.` at every size.</li>
-<li>**Permission/revoked:** `Next Agent reply hidden · a Enable replies`; modal shows exact source, kind, status `Not shared · explicit approval required`, permits/revoke/grant; press `a` while hidden; no reply text/canary.</li>
-<li>**Ten-agent:** counts exactly match the fixture; 160x45/120x36 show all 10 rows, 80x24 shows 9 initially (10 shown), 60x18 shows 6 initially; Down scrolls to remaining completed rows. Focused selection shows `Checkout verification failure` with `cargo test failed · Turn failed` and nested worker failure.</li>
+<li><strong>Branch cleanup follow-up:</strong> Review shows <code>REQUEST / Clean up all merged local branches...</code>, <code>FOLLOW-UP / Which remote branch did you keep, and why?</code>, <code>AGENT REPORTED / Kept release/2.4...</code>, <code>OBSERVED WORK / Activity read succeeded</code>; at 60x18 Down scroll reveals the report body.</li>
+<li><strong>Completed implementation:</strong> <code>OBSERVED WORK</code> shows <code>Changes edit completed · change not confirmed</code>, <code>Checks pytest passed</code>, <code>Activity Tests passed</code>.</li>
+<li><strong>Failed verification:</strong> Agents row <code>› Failed retry review ... Failed / cargo test failed · Turn failed</code>; Review shows <code>NEEDS ATTENTION • Turn failed • cargo test failed</code>; Activity shows selected <code>cargo test Failed</code>; failed evidence reached in one action at every size.</li>
+<li><strong>Code review/research:</strong> Request, agent answer, and <code>OBSERVED WORK Activity read succeeded</code> with no fabricated edits/checks.</li>
+<li><strong>Active updating:</strong> Agents <code>WORKING / Active retry migration / pytest started</code>; Review <code>running</code>, <code>AGENT REPORTED Latest reply</code>, <code>OBSERVED WORK Activity pytest started</code>, <code>Next s Open Activity</code>.</li>
+<li><strong>Delegated worker:</strong> same-source ten-agent Agents shows <code>Delegated retry review › Worker retry failure Failed</code> under NEEDS ATTENTION and parent <code>Delegated retry review Completed</code>; worker Review shows failed pytest evidence.</li>
+<li><strong>Long reply:</strong> reader top shows <code>[Truncated excerpt ...]</code>; the footer now says <code>Truncated excerpt · reader limit · open Activity for the full record</code> (no stale <code>Open Work log</code> wording). Scrolling reaches <code>Section 48</code> and <code>Conclusion: Do not deploy this release.</code> at every size.</li>
+<li><strong>Permission/revoked:</strong> <code>Next Agent reply hidden · a Enable replies</code>; modal shows exact source, kind, status <code>Not shared · explicit approval required</code>, permits/revoke/grant; press <code>a</code> while hidden; no reply text/canary.</li>
+<li><strong>Ten-agent:</strong> counts exactly match the fixture; 160x45/120x36 show all 10 rows, 80x24 shows 9 initially (10 shown), 60x18 shows 6 initially; Down scrolls to remaining completed rows.</li>
 </ul>
 <h2>Keyboard validation</h2>
 <ul>
-<li>**`ux34_validate.py` key suite:** 297 key tests, 0 errors. Enter opens Review all 11; Esc returns Agents preserving selection all 11; Tab opens Prompts; `/` opens Search; Space marks reviewed; r opens reply reader / permission explanation; c Changes; s Activity; a permission modal; `?` Help; `Ctrl+P` palette; q quits all 11. Up/Down works on multi-row and scroll; no-ops are single-row selection or content-fits cases (recorded in manifest).</li>
-<li>**Special checks:** rapid navigation changed selection (`Branch cleanup follow-up` -&gt; `Retry configuration research`); search typing isolation kept literal `r s a q c ?` in the search field with no shortcuts/help/palette/reply/modal; first Esc left search-filter state and second Esc restored Agents; resize selection/filter preserved at 80x24, 60x18, 120x36; reply reader scroll anchor `Section 39` preserved across 120x36 -&gt; 80x24 and conclusion remained reachable after resize; immediate Down during startup stayed usable and selected `Branch cleanup follow-up`.</li>
-<li>**`ux34_keys.py`:** exit 0 — `OK agents` (Up/Down, r route, search literal `q?rcsa `, Space review saved, c Changes/Esc, contextual help `/themes`, Ctrl+P `q?`, q quit), `OK overview-access-activity` (contextual help, r reader keys, granted modal q ownership, s Activity `/q?rcsa `, unauthorized concise hidden + r explanation + a modal Tab/Enter cancel + Enter approve + q quit), `OK review` (Ctrl+R, help search controls, s Activity, Esc, c Changes, q quit).</li>
-<li>**`ux34_input.py`:** exit 0 — roster search typing `gq4?:m`, resize `80x24-&gt;120x36-&gt;60x18-&gt;80x24` preserving query/selection, Activity search `gq4?pytest`, F1 help layering, Enter detail/Esc layering, back to roster, q.</li>
-<li>Outputs saved under `candidate/key-scripts/ux34_keys.{out,err}` and `ux34_input.{out,err}`.</li>
+<li><strong><code>ux34_validate.py</code> key suite:</strong> 297 key tests, 0 errors. Enter opens Review all 11; Esc returns Agents preserving selection all 11; Tab opens Prompts on Review; <code>/</code> opens Search; Space marks reviewed; r opens reply reader / permission explanation; c Changes; s Activity; a permission modal; <code>?</code> Help; <code>Ctrl+P</code> palette; q quits all 11. Compact Agents <code>r</code> reports <code>Open Review with Enter to read agent replies</code> when no reply is visible locally; <code>a</code> means reply access; <code>A</code> resets roster filters.</li>
+<li><strong>Special checks:</strong> rapid navigation changed selection (<code>Branch cleanup follow-up</code> -&gt; <code>Retry configuration research</code>); search typing isolation kept literal <code>r s a q c ?</code> in the search field with no shortcuts/help/palette/reply/modal; first Esc left search-filter state and second Esc restored Agents; resize selection/filter preserved at 80x24, 60x18, 120x36; reply reader scroll anchor <code>Section 39</code> preserved across 120x36 -&gt; 80x24 and conclusion remained reachable after resize; immediate Down during startup stayed usable and selected <code>Branch cleanup follow-up</code>.</li>
+<li><strong><code>ux34_keys.py</code>:</strong> exit 0 — <code>OK agents</code> (Up/Down, r route, search literal <code>q?rcsa </code>, Space review saved, c Changes/Esc, contextual help <code>/themes</code>, Ctrl+P <code>q?</code>, q quit), <code>OK overview-access-activity</code> (contextual help, r reader keys, granted modal q ownership, s Activity <code>/q?rcsa </code>, unauthorized concise hidden + r explanation + a modal Tab/Enter cancel + Enter approve + q quit), <code>OK review</code> (Ctrl+R, help search controls, s Activity, Esc, c Changes, q quit).</li>
+<li><strong><code>ux34_input.py</code>:</strong> exit 0 — roster search typing <code>gq4?:m</code>, resize <code>80x24-&gt;120x36-&gt;60x18-&gt;80x24</code> preserving query/selection, Activity search <code>gq4?pytest</code>, F1 help layering, Enter detail/Esc layering, back to roster, q.</li>
 </ul>
 <h2>Responsiveness / idle work (ten-agent-review, 120x36)</h2>
-<pre>| Metric | Baseline `79baa766…` | Candidate `5e9e9044…` |</pre>
-<pre>| --- | --- | --- |</pre>
-<pre>| Cold Enter-to-visible-frame | 10.125 ms | 9.991 ms |</pre>
-<pre>| Warm samples (3) | 9.825, 14.006, 15.093 ms | 13.883, 10.555, 14.440 ms |</pre>
-<pre>| Warm range / median | 9.825–15.093 / 14.006 ms | 10.555–14.440 / 13.883 ms |</pre>
-<pre>| Idle CPU % samples (3 x 1 s) | 0.986, 0.0, 0.0 (mean 0.329) | 3.946, 0.989, 0.0 (mean 1.645) |</pre>
-<pre>| Idle RSS KiB min/median/max | 54,600 / 54,600 / 54,600 | 48,088 / 48,092 / 48,092 |</pre>
-<p>Method: automated offscreen Linux VTE; `perf_counter` around PTY Enter feed until first rendered text change; 1 cold sample after Agents ready + 3 warm repeats in same process after Esc restore; 4 ms poll; idle /proc CPU/RSS over three 1-second windows on one process. **Limits:** tiny sample only; no p95 or human-timing claim; host load/profile/fixture affect values; candidate first idle window contains a one-window CPU spike (3.946%), so 3 s is insufficient to claim an idle-CPU regression. Key-to-visible ranges overlap; candidate RSS is ~6.5 MiB lower in this sample. JSON/MD/HTML: `baseline/measure.*` and `candidate/measure.*`.</p>
+<div class="table-wrap"><table><thead><tr>
+<th>Metric</th>
+<th>Baseline <code>79baa766…</code></th>
+<th>Candidate <code>67ddf868…</code></th>
+</tr></thead><tbody>
+<tr>
+<td>Cold Enter-to-visible-frame</td>
+<td>10.125 ms</td>
+<td>12.114 ms</td>
+</tr>
+<tr>
+<td>Warm samples (3)</td>
+<td>9.825, 14.006, 15.093 ms</td>
+<td>10.334, 13.795, 9.622 ms</td>
+</tr>
+<tr>
+<td>Warm range / median</td>
+<td>9.825–15.093 / 14.006 ms</td>
+<td>9.622–13.795 / 10.334 ms</td>
+</tr>
+<tr>
+<td>Idle CPU % samples (3 x 1 s)</td>
+<td>0.986, 0.0, 0.0 (mean 0.329)</td>
+<td>2.97, 0.987, 0.988 (mean 1.648)</td>
+</tr>
+<tr>
+<td>Idle RSS KiB min/median/max</td>
+<td>54,600 / 54,600 / 54,600</td>
+<td>53,612 / 53,624 / 53,624</td>
+</tr>
+</tbody></table></div>
+<p>Method: automated offscreen Linux VTE; <code>perf_counter</code> around PTY Enter feed until first rendered text change; 1 cold sample after Agents ready + 3 warm repeats in same process after Esc restore; 4 ms poll; idle /proc CPU/RSS over three 1-second windows on one process. <strong>Limits:</strong> tiny sample only; no p95 or human-timing claim; host load/profile/fixture affect values; candidate's first idle window contains a 2.97% spike, so 3 s is insufficient to claim an idle-CPU regression. Key-to-visible ranges overlap; candidate RSS is ~1 MiB lower in this sample. JSON/MD/HTML: <code>baseline/measure.*</code> and <code>candidate-final/measure.*</code>.</p>
 <h2>Product observations / issues for orchestrator</h2>
-<p>1. **Cross-source delegated worker attribution (non-blocking gap):** in same-source ten-agent fixture candidate nests `Delegated retry review › Worker retry failure Failed`; in the dedicated two-source `delegated-worker-failure` fixture Agents shows separate `Worker retry failure Failed` and `Delegated failure review Completed` rows, and the parent Review shows no worker-failure line. If cross-source parent/worker attribution is required, this is a gap; same-source attribution works.</p>
-<p>2. **Long reply preview limit remains visible (documented limitation):** 9.8 KiB reply reader says `Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.` The required final conclusion `Do not deploy this release.` is reachable by real scrolling at all sizes; middle sections are omitted from the reader preview.</p>
-<p>3. **Compact 60x18 vertical clipping (minor):** branch-cleanup Review initially shows only the `AGENT REPORTED` heading with the reply body below the fold; Down scroll reveals it. Failed-verification exact `cargo test Failed` needs the Activity action (second action) or scroll at 60x18; ten-agent shows 6 of 10 rows initially with `10 shown` and no explicit scroll hint on Agents footer (Down scroll works). Footer hints `↑↓ scroll` / `s Activity` are present where applicable.</p>
-<p>4. **Search Esc layering (observed behavior, matches input contract):** first Esc leaves the literal query as a search filter (`first_escape_screen_kind=search`); second Esc clears it and restores Agents. `ux34_input.py` validates this layering.</p>
-<p>5. **No product code changes were made.** Harness fixes committed on `ux34/validation`: candidate new Review vs classic Overview classification, candidate search overlay detection, wide-split Agents metadata, corrected search/resize check assertions, and `ux34_keys.py` acceptance of the concise hidden-reply wording (`Agent reply hidden · a Enable replies`) and candidate permission explanation while still asserting body non-disclosure.</p></main></body></html>
+<ol>
+<li><strong>Cross-source delegated worker attribution (non-blocking gap):</strong> in same-source ten-agent fixture candidate nests <code>Delegated retry review › Worker retry failure Failed</code>; in the dedicated two-source <code>delegated-worker-failure</code> fixture Agents shows separate <code>Worker retry failure Failed</code> and <code>Delegated failure review Completed</code> rows, and the parent Review shows no worker-failure line. If cross-source parent/worker attribution is required, this is a gap; same-source attribution works.</li>
+<li><strong>Long reply preview limit remains visible (documented limitation):</strong> 9.8 KiB reply reader says <code>Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB, source limit 16 KiB...</code> and the reader footer says <code>open Activity for the full record</code>. The required final conclusion <code>Do not deploy this release.</code> is reachable by real scrolling at all sizes; middle sections are omitted from the reader preview.</li>
+<li><strong>Compact 60x18 vertical clipping (minor):</strong> branch-cleanup Review initially shows only the <code>AGENT REPORTED</code> heading with the reply body below the fold; Down scroll reveals it. Failed-verification exact <code>cargo test Failed</code> is reachable in one action at 60x18 from the advertised Next action. Ten-agent shows 6 of 10 rows initially with <code>10 shown</code> and no explicit scroll hint on Agents footer (Down scroll works). Footer hints <code>↑↓ scroll</code> / <code>s Activity</code> are present where applicable.</li>
+<li><strong>Search Esc layering (observed behavior, matches input contract):</strong> first Esc leaves the literal query as a search filter (<code>first_escape_screen_kind=search</code>); second Esc clears it and restores Agents. <code>ux34_input.py</code> validates this layering.</li>
+<li><strong>Stale dated fixture count (known non-blocking limit retained):</strong> the classic filters replay (<code>scripts/usability/filters.py</code>) still has its recorded expectation where an old timestamped running row is counted under recorded outcomes but excluded from the current Working filter. The shared lifecycle quiet-work semantics were intentionally not changed; independent review records this as non-blocking.</li>
+<li><strong>Harness fixes only after candidate build:</strong> <code>ux34_keys.py</code> now expects the current compact reply hint <code>Open Review with Enter to read agent replies</code>; <code>ux34_validate.py</code> resets hidden roster filters with Shift+A (<code>A</code>) instead of lowercase <code>a</code> after the B2 key remap. Neither change touches product crates; frozen candidate SHA-256 remains <code>67ddf868…</code>.</li>
+</ol></main></body></html>
