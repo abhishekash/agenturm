@@ -253,7 +253,9 @@ fn metadata_noise(text: &str) -> bool {
     if token_accounting {
         return true;
     }
-    if lower.contains("work log · ctrl+r")
+    if lower.contains("activity · ctrl+r")
+        || lower.contains("s activity ·")
+        || lower.contains("work log · ctrl+r")
         || lower.contains("s work log ·")
         || lower.starts_with("open  ")
     {
@@ -272,9 +274,61 @@ fn metadata_noise(text: &str) -> bool {
         )
 }
 
-fn clean_meta(text: &str) -> Option<String> {
+fn internal_reference_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("harness.")
+        || lower.contains("source_id")
+        || lower.contains("--source-id")
+        || lower.contains("agenturm content")
+    {
+        return true;
+    }
+    let core = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+    if core.len() >= 7
+        && core.chars().all(|ch| ch.is_ascii_hexdigit())
+        && (core.len() >= 12 || core.chars().any(|ch| ch.is_ascii_digit()))
+    {
+        return true;
+    }
+    core.len() >= 8
+        && core.contains('_')
+        && core
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+fn strip_internal_reference_tokens(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let filtered: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|token| !internal_reference_token(token))
+        .collect();
+    if filtered.len() == tokens.len() {
+        return (!text.trim().is_empty()).then(|| text.to_owned());
+    }
+    let kept = filtered.join(" ");
+    let kept = kept
+        .trim()
+        .trim_end_matches(|ch: char| matches!(ch, ' ' | ':' | ';' | ',' | '·' | '-' | '—'))
+        .trim();
+    (!kept.is_empty()).then(|| kept.to_owned())
+}
+
+/// Sanitize non-prose metadata (outcome facts, reasons, action labels) for
+/// ordinary primary surfaces: no source IDs, raw commit hashes, provider
+/// machine reason codes or CLI invocations.
+pub(crate) fn plain_metadata(text: &str) -> Option<String> {
     let joined = inline_text(text)?;
-    (!metadata_noise(&joined)).then_some(joined)
+    if metadata_noise(&joined) {
+        return None;
+    }
+    let stripped = strip_internal_reference_tokens(&joined)?;
+    (!metadata_noise(&stripped)).then_some(stripped)
+}
+
+fn clean_meta(text: &str) -> Option<String> {
+    plain_metadata(text)
 }
 
 #[derive(Default)]
@@ -1338,7 +1392,7 @@ mod tests {
     #[test]
     fn long_reply_wraps_unicode_and_marks_truncated_excerpt() {
         let row = session("completed", "Review checkout retry");
-        let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.]";
+        let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Activity for the recorded source record.]";
         let long_reply = format!(
             "{notice}\n\nUnicode 界 e\u{301} café 🚀 {}\n\nSecond paragraph ends with REPORT_TAIL_MARKER.",
             "wrapped words without loss ".repeat(24)
@@ -1447,7 +1501,7 @@ mod tests {
         let outcome = review_outcome(&row, Some(&page));
         let action = OverviewAction {
             key: "Enter",
-            label: "Open Work log · failed operation",
+            label: "Open Activity · failed operation",
             target: crate::OverviewActionTarget {
                 kind: crate::OverviewActionTargetKind::Incident,
                 source_id: "harness.example.review".into(),
@@ -1476,7 +1530,7 @@ mod tests {
         );
         let output = render(&view, 120, 36, 0);
         assert!(
-            flat(&output).contains("Next Enter Open Work log · failed operation"),
+            flat(&output).contains("Next Enter Open Activity · failed operation"),
             "{output}"
         );
         assert!(!output.contains("harness."), "{output}");
@@ -1574,7 +1628,7 @@ mod tests {
             ConversationPartKind::Reply,
             "reply-1",
             Some(
-                "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.]\n\nReviewed the retry path with 界 café 🚀 and added regression coverage.",
+                "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Activity for the recorded source record.]\n\nReviewed the retry path with 界 café 🚀 and added regression coverage.",
             ),
             ConversationPartState::Available,
             Some(ReplyFinality::Complete),
@@ -1859,5 +1913,34 @@ mod tests {
         super::super::tests::press(&mut workspace, &sender, KeyCode::End);
         let tail = screen(&mut workspace, 120, 36);
         assert!(tail.contains("TAIL_REVIEW_SENTINEL"), "{tail}");
+    }
+
+    #[test]
+    fn plain_metadata_hides_hashes_ids_machine_codes_and_cli_but_keeps_facts() {
+        assert_eq!(
+            plain_metadata("Reported commit abc123def456"),
+            Some("Reported commit".into())
+        );
+        assert_eq!(
+            plain_metadata("Failed opencode_idle_failed"),
+            Some("Failed".into())
+        );
+        assert_eq!(
+            plain_metadata("Failed: opencode_idle_failed"),
+            Some("Failed".into())
+        );
+        assert_eq!(plain_metadata("harness.opencode failed"), None);
+        assert_eq!(
+            plain_metadata("agenturm content grant --source-id harness.example"),
+            None
+        );
+        assert_eq!(
+            plain_metadata("Updated src/refund.rs"),
+            Some("Updated src/refund.rs".into())
+        );
+        assert_eq!(
+            plain_metadata("Generated effaced notes"),
+            Some("Generated effaced notes".into())
+        );
     }
 }

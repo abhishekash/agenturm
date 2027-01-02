@@ -43,7 +43,7 @@ fn click() -> event::MouseEventKind {
 }
 
 fn assert_three_primary(navigation: &str, context: &str) {
-    for expected in ["1 Agents", "2 Work log", "Inspect"] {
+    for expected in ["1 Agents", "2 Activity", "Inspect"] {
         assert!(
             navigation.contains(expected),
             "{context}: missing {expected:?} in primary navigation: {navigation}"
@@ -55,7 +55,7 @@ fn assert_three_primary(navigation: &str, context: &str) {
         "{context}: {navigation}"
     );
     assert_eq!(
-        navigation.matches("Work log").count(),
+        navigation.matches("Activity").count(),
         1,
         "{context}: {navigation}"
     );

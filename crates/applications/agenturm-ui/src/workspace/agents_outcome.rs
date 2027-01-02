@@ -315,50 +315,55 @@ fn detail_text(outcome: &AgentOutcome) -> String {
         "No outcome recorded",
         "Work in progress · no recent activity recorded",
     ];
-    let detail = outcome.detail.trim();
+    let clean = |text: &str| -> Option<String> {
+        super::review::plain_metadata(text).filter(|text| !generic.contains(&text.as_str()))
+    };
     if outcome.condition == AgentCondition::NeedsAttention {
-        let failures: Vec<&str> = outcome
+        let failures: Vec<String> = outcome
             .observed
             .failures
             .iter()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
+            .filter_map(|line| clean(line))
             .collect();
         if !failures.is_empty() {
             return failures.join(" · ");
         }
-        if !detail.is_empty() && !generic.contains(&detail) {
-            return detail.to_owned();
+        if let Some(detail) = clean(outcome.detail.trim()) {
+            return detail;
         }
-        if let Some(reason) = outcome.attention_reason.as_deref().map(str::trim)
-            && !reason.is_empty()
-        {
-            return reason.to_owned();
+        if let Some(reason) = outcome.attention_reason.as_deref().and_then(clean) {
+            return reason;
         }
     }
     let mut parts: Vec<String> = Vec::new();
-    if !detail.is_empty() && !generic.contains(&detail) {
-        parts.push(detail.to_owned());
+    if let Some(detail) = clean(outcome.detail.trim()) {
+        parts.push(detail);
     }
     for line in outcome.observed.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+        let Some(line) = clean(&line) else {
             continue;
-        }
+        };
         if parts
             .iter()
-            .any(|part| part.eq_ignore_ascii_case(line) || part.contains(line))
+            .any(|part| part.eq_ignore_ascii_case(&line) || part.contains(&line))
         {
             continue;
         }
-        parts.push(line.to_owned());
+        parts.push(line);
         if parts.len() >= 3 {
             break;
         }
     }
     if parts.is_empty() {
-        if !detail.is_empty() {
-            detail.to_owned()
+        let raw_detail = outcome.detail.trim();
+        let has_detail = !raw_detail.is_empty() && !generic.contains(&raw_detail);
+        let has_observed = outcome
+            .observed
+            .lines()
+            .iter()
+            .any(|line| !generic.contains(&line.trim()));
+        if has_detail || has_observed {
+            "Outcome details unavailable".into()
         } else {
             "No outcome recorded".into()
         }
@@ -619,6 +624,8 @@ pub(super) fn draw_with_review(
         area,
     );
     let show_detail = area.width >= 118 && area.height >= 24;
+    let status_line = primary_status_line(agents, pending, message, area.width);
+    let status_height = u16::from(status_line.is_some());
     let [
         header,
         nav,
@@ -633,13 +640,13 @@ pub(super) fn draw_with_review(
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(status_height),
         Constraint::Length(1),
     ])
     .areas(area);
 
     // Header: AGENTURM identity plus outcome counts, with secondary chrome on wide layouts.
-    let right_width = if area.width >= 78 { 18 } else { 0 };
+    let right_width = if area.width >= 78 { 10 } else { 0 };
     let [identity, appearance] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_width)]).areas(header);
     let counts = agents.outcome_counts;
@@ -668,9 +675,9 @@ pub(super) fn draw_with_review(
         identity,
     );
     if right_width > 0 {
-        let links = [("F2", "Themes"), ("?", "Help")];
-        let strip = crate::components::hints(appearance, &links, |index, hit| {
-            pointer.add(hit, Target::Key(KeyCode::F(if index == 0 { 2 } else { 1 })));
+        let links = [("F2", "Themes")];
+        let strip = crate::components::hints(appearance, &links, |_, hit| {
+            pointer.add(hit, Target::Key(KeyCode::F(2)));
         });
         frame.render_widget(
             Paragraph::new(strip).style(surface(theme::palette().surface)),
@@ -989,104 +996,91 @@ pub(super) fn draw_with_review(
         }
     }
 
-    let loaded = agents
-        .catalog
-        .as_ref()
-        .map_or(0, |catalog| catalog.sessions.len());
-    let scope = if agents.paused {
-        "Paused · p resume".to_owned()
-    } else if pending {
-        "Loading session evidence…".to_owned()
-    } else {
-        format!(
-            "{} · {loaded} loaded{}",
-            time_label(agents.time_scope),
-            if has_more(agents) {
-                " · more available"
-            } else {
-                ""
-            }
-        )
-    };
-    let status_line = message.map_or(scope, |message| {
-        let brief = visible_text(message.lines().next().unwrap_or(message));
-        let brief = if agents.paused {
-            format!("Paused · p resume · {brief}")
-        } else if pending {
-            format!("Refreshing… · {brief}")
-        } else {
-            brief
-        };
-        format!(
-            "{} · ? details",
-            theme::clip_cells(&brief, usize::from(area.width.saturating_sub(13)))
-        )
-    });
-    let compact_hints = [
-        ("P", "Prompt history"),
-        ("N", keymap::RECORDED_FAILURES_LABEL),
-        ("Enter", "inspect"),
-        if agents
-            .current()
-            .and_then(super::locatable_request)
-            .is_some()
-        {
-            ("L", "locate terminal")
-        } else {
-            ("/", "search")
-        },
-        ("?", "help"),
-    ];
     let hints: &[(&str, &str)] = if agents.editing {
         &[("Enter / Esc", "keep search"), ("Backspace", "edit")]
     } else if agents.current().is_some() {
         if agents.search.is_empty() {
-            &compact_hints
+            &[("Enter", "Review"), ("/", "search"), ("?", "help")]
         } else {
-            &[
-                ("P", "Prompt history"),
-                ("N", keymap::RECORDED_FAILURES_LABEL),
-                ("Esc", "clear search"),
-                ("Enter", "inspect"),
-                ("?", "help"),
-            ]
+            &[("Esc", "clear search"), ("Enter", "Review"), ("?", "help")]
         }
     } else if !agents.search.is_empty() {
-        &[
-            ("Enter", "inspect"),
-            ("/", "edit"),
-            ("Esc", "clear search"),
-            ("a", "reset all"),
-        ]
+        &[("/", "edit"), ("Esc", "clear search"), ("?", "help")]
     } else {
-        &[
-            ("↑↓", "select"),
-            ("Enter", "inspect"),
-            ("/", "search"),
-            ("M", "permissions"),
-            (":", "commands"),
-            ("?", "help"),
-        ]
+        &[("/", "search"), ("?", "help")]
     };
-    let hints = crate::components::hints(footer_hints, hints, |index, hit| {
-        let key = match hints[index].0 {
-            "P" => KeyCode::Char('P'),
-            "N" => KeyCode::Char(keymap::RECORDED_FAILURES_KEY),
-            _ => return,
-        };
-        pointer.add(hit, Target::Key(key));
-    });
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            theme::clip_cells(&status_line, usize::from(area.width)),
-            theme::muted(),
-        )),
-        footer_status,
-    );
+    let hints = crate::components::hints(footer_hints, hints, |_, _| {});
+    if let Some(status_line) = status_line {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                theme::clip_cells(&status_line, usize::from(area.width)),
+                theme::muted(),
+            )),
+            footer_status,
+        );
+    }
     frame.render_widget(
         Paragraph::new(hints).style(surface(theme::palette().surface)),
         footer_hints,
     );
+}
+
+fn suffix_width(suffix: &str) -> u16 {
+    u16::try_from(ratatui::text::Span::raw(suffix).width()).unwrap_or(u16::MAX)
+}
+
+/// One concise essential status line. Routine scope counts and non-actionable
+/// metadata such as "Explicit database · saved history; discovery disabled"
+/// stay out of the primary footer; diagnostics remain in help.
+fn primary_status_line(
+    agents: &AgentList,
+    pending: bool,
+    message: Option<&str>,
+    width: u16,
+) -> Option<String> {
+    let clip = |text: &str| theme::clip_cells(&visible_text(text), usize::from(width));
+    if let Some(message) = message.map(str::trim).filter(|value| !value.is_empty()) {
+        let lower = message.to_ascii_lowercase();
+        if lower.starts_with("explicit database")
+            || lower.contains("saved history; discovery disabled")
+        {
+            return None;
+        }
+        let first = visible_text(message.lines().next().unwrap_or(message));
+        if first.trim().is_empty() {
+            return None;
+        }
+        let suffix = " · ? details";
+        let detail_budget = width.saturating_sub(suffix_width(suffix)).max(1);
+        let brief = if agents.paused {
+            format!("Paused · p resume · {first}")
+        } else if pending {
+            format!("Refreshing… · {first}")
+        } else {
+            first
+        };
+        let clipped = theme::clip_cells(&brief, usize::from(detail_budget));
+        return Some(clip(&format!("{clipped}{suffix}")));
+    }
+    let mut parts = Vec::new();
+    if agents.paused {
+        parts.push("Paused · p resume".to_owned());
+    } else if pending {
+        parts.push(if agents.catalog.is_some() {
+            "Refreshing…".to_owned()
+        } else {
+            "Loading session evidence…".to_owned()
+        });
+    }
+    if has_more(agents) {
+        parts.push("More sessions available".to_owned());
+    }
+    if agents.session_scope.is_some()
+        && (agents.subtree_unsupported > 0 || agents.subtree_outside_page > 0)
+    {
+        parts.push("Partial relationships".to_owned());
+    }
+    (!parts.is_empty()).then(|| clip(&parts.join(" · ")))
 }
 
 fn draw_review_preview(
@@ -1288,10 +1282,10 @@ mod tests {
         assert!(text.contains("4 files changed · 18 tests passed"), "{text}");
         assert!(text.contains("Old migration"), "{text}");
         assert!(text.contains("› "), "selection marker missing: {text}");
-        assert!(
-            text.contains("Selected task"),
-            "inspector pane missing: {text}"
-        );
+        assert!(text.contains(" Review "), "inspector pane missing: {text}");
+        assert!(text.contains("Enter Review"), "footer hints: {text}");
+        assert!(!text.contains("Enter inspect"), "stale footer hint: {text}");
+        assert!(!text.contains("Explicit database"), "status noise: {text}");
         assert!(text.contains("│"), "split seam missing: {text}");
         // Right-aligned status sits at the list pane's right edge.
         let row = lines(&buffer)

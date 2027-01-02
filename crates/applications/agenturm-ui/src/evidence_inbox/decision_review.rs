@@ -6,7 +6,7 @@
 //! The presenter leads with the decision answer, exact safe subject, recorded
 //! human time, recovery status, reported target (only when disclosure allows
 //! it), missing cause, recommended check, test timing beside artifact linkage
-//! and incident details. Existing Review and Work log routes stay one typed
+//! and incident details. Existing Review and Activity routes stay one typed
 //! action away, and technical provenance stays one `#` action deeper.
 //!
 //! Safety rules enforced by construction:
@@ -630,7 +630,7 @@ impl DecisionReview {
     }
 }
 
-/// Typed target for the existing Work log route, scoped to the exact owner.
+/// Typed target for the existing Activity route, scoped to the exact owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecisionReviewWorkLogTarget {
     pub scope: ExceptionScope,
@@ -662,7 +662,7 @@ impl DecisionReviewAction {
         match self {
             Self::InspectRetainedFailure { .. } => "Inspect retained failure".into(),
             Self::OpenReview { .. } => "Review the work".into(),
-            Self::OpenWorkLog { .. } => "Work log".into(),
+            Self::OpenWorkLog { .. } => "Activity".into(),
             Self::Existing { request } => {
                 let label = request.action.label.trim();
                 if label.is_empty() {
@@ -1233,7 +1233,7 @@ impl DecisionReviewState {
             actions.push("V Review the work".into());
         }
         if self.work_log_action().is_some() {
-            actions.push("2 Work log".into());
+            actions.push("2 Activity".into());
         }
         actions.push("# references".into());
         lines.extend(field_lines("", "Actions", &actions.join(" · "), width));
@@ -2069,7 +2069,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &DecisionReviewState) {
         ("Enter", primary_label.as_str()),
         ("#", "references"),
         ("V", "review"),
-        ("2", "work log"),
+        ("2", "activity"),
     ];
     if state.retained_failure_action().is_some() {
         pairs.push(("N", "failure"));
@@ -2874,14 +2874,14 @@ mod tests {
         let DecisionReviewEvent::Activate(DecisionReviewAction::OpenWorkLog { target }) =
             state.handle_key(KeyCode::Char('2'))
         else {
-            panic!("2 must offer the existing Work log route");
+            panic!("2 must offer the existing Activity route");
         };
         assert_eq!(target.scope, workspace_scope);
         assert_eq!(target.snapshot_id, Some(7.into()));
 
         let text = flat(&rendered(&state, 80, 24));
         assert!(text.contains("V Review the work"));
-        assert!(text.contains("2 Work log"));
+        assert!(text.contains("2 Activity"));
         assert!(text.contains("# references"));
 
         let unavailable = open_state(

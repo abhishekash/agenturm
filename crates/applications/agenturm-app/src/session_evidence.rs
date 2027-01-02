@@ -236,7 +236,7 @@ pub(super) fn add_workspace_panes_with_providers(
         if failed > 0 {
             pane.rows.push(metric(
                 "Failure signals",
-                format!("{failed} on this page · 2 opens Work log"),
+                format!("{failed} on this page · 2 opens Activity"),
             ));
         }
         if let Some((row, state)) = evidence.iter().rev().find_map(|row| match &row.kind {
@@ -285,7 +285,7 @@ pub(super) fn add_workspace_panes_with_providers(
         "Operations",
         operations,
     );
-    let activity = insert_pane(snapshot, "app.workspace-activity", "Work log", activity);
+    let activity = insert_pane(snapshot, "app.workspace-activity", "Activity", activity);
     let findings = insert_pane(snapshot, "app.workspace-findings", "Findings", findings);
     let usage = insert_pane(snapshot, "app.workspace-usage", "Usage", usage);
     let traces = insert_pane(snapshot, "app.workspace-traces", "Traces", traces);
@@ -451,7 +451,7 @@ pub(super) fn add_session_panes_for_view(
         rows_or_empty(operations, "No recorded tool operations on this page"),
     );
     tables.insert(tools.clone(), groups);
-    let activity = insert_pane(snapshot, "app.session-activity", "Work log", activity);
+    let activity = insert_pane(snapshot, "app.session-activity", "Activity", activity);
     let mut evidence_tables = EvidenceTables::from([(activity.clone(), activity_table)]);
     let usage = usage.map(|(rows, table)| {
         let id = insert_pane(snapshot, "app.session-usage", "Usage", rows);
@@ -478,12 +478,7 @@ pub(super) fn add_session_panes_for_view(
     SessionPaneIds {
         tables,
         evidence: evidence_tables,
-        overview: insert_pane(
-            snapshot,
-            "app.session-overview",
-            "Session overview",
-            overview,
-        ),
+        overview: insert_pane(snapshot, "app.session-overview", "Review", overview),
         details: insert_pane(snapshot, "app.session-details", "Session details", details),
         activity,
         mcp,
@@ -742,10 +737,7 @@ fn session_overview_rows(
     if let Some(warning) = coverage_warning(work) {
         rows.push(metric("Coverage", warning));
     }
-    rows.push(metric(
-        "Open",
-        "s Work log · Ctrl+R Review · t Traces · u Usage · P Prompts",
-    ));
+    rows.push(metric("Open", "s Activity · P Prompts"));
     rows
 }
 
@@ -1097,7 +1089,7 @@ fn failures_summary(evidence: &[&Observation]) -> String {
         "No failures recorded on this page".into()
     } else {
         format!(
-            "{failures} recorded failure signal{} on this page · open Work log or Review for exact evidence",
+            "{failures} recorded failure signal{} on this page · open Activity or Review for exact evidence",
             if failures == 1 { "" } else { "s" }
         )
     }
@@ -3947,9 +3939,9 @@ mod tests {
         );
         assert_ne!(panes.overview, extension_id);
         assert_eq!(snapshot.panes[&extension_id], extension);
-        assert_eq!(snapshot.panes[&panes.overview].title, "Session overview");
+        assert_eq!(snapshot.panes[&panes.overview].title, "Review");
         assert_eq!(snapshot.panes[&panes.details].title, "Session details");
-        assert_eq!(snapshot.panes[&panes.activity].title, "Work log");
+        assert_eq!(snapshot.panes[&panes.activity].title, "Activity");
         assert_eq!(
             snapshot.panes[panes.review.as_ref().unwrap()].title,
             "Review"
@@ -4049,7 +4041,7 @@ mod tests {
             ..Snapshot::default()
         };
         let panes = add_workspace_panes(&mut snapshot);
-        // Work log: usage, credits and costs produce no rows; the three tool
+        // Activity: usage, credits and costs produce no rows; the three tool
         // operations remain and the material-loss diagnostic stays in
         // Findings with one coverage note.
         assert_eq!(snapshot.panes[&panes.activity].rows.len(), 3);

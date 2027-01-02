@@ -52,7 +52,7 @@ pub(super) enum PickerOutcome {
     Help,
 }
 
-const SESSION_INSPECT: [(SessionView, &str, &str); 7] = [
+const SESSION_INSPECT: [(SessionView, &str, &str); 8] = [
     (
         SessionView::Details,
         "Details",
@@ -70,6 +70,7 @@ const SESSION_INSPECT: [(SessionView, &str, &str); 7] = [
         "Permission timeline for this run",
     ),
     (SessionView::Review, "Review", "Review this run"),
+    (SessionView::Usage, "Usage", "Retained usage for this run"),
     (
         SessionView::Metrics,
         "Metrics",
@@ -384,7 +385,7 @@ impl InspectPicker {
         }
         let area = frame.area();
         let width = area.width.saturating_sub(2).min(76);
-        let height = area.height.saturating_sub(2).min(13);
+        let height = area.height.saturating_sub(2).min(14);
         if width < 24 || height < 8 {
             theme::resize_notice(frame, "26×10 for inspect");
             return;
@@ -644,7 +645,7 @@ pub(super) fn view_bar(
     for (key, label, destination) in primary {
         let text = if destination == Some(Destination::Activity) && pointer.backfilling {
             if full {
-                "2 Work log · Backfilling".to_owned()
+                "2 Activity · Backfilling".to_owned()
             } else {
                 "2 Backfilling".to_owned()
             }

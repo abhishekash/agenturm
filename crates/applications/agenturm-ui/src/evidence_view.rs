@@ -155,7 +155,8 @@ impl Inspection {
 impl EvidenceTable {
     /// The developer work log: rows are typed actions, not raw events.
     pub fn is_work_log(&self) -> bool {
-        self.spec.title == "Work log" || !self.work_log.is_empty()
+        (self.spec.title == "Activity" || self.spec.title == "Work log")
+            || !self.work_log.is_empty()
     }
 
     /// All-source and selected-session trace tables keep their scope in the

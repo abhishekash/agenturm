@@ -1056,27 +1056,18 @@ fn commit_text(revision: &ArtifactRevisionValue, origin: ArtifactRevisionOrigin)
         ArtifactRevisionOrigin::Withheld => "Recorded commit",
     }
     .to_owned();
-    let token = match revision {
-        ArtifactRevisionValue::Known(token) | ArtifactRevisionValue::Partial(token) => {
-            Some(clean_display_text(token))
-        }
+    match revision {
+        ArtifactRevisionValue::Known(_) | ArtifactRevisionValue::Partial(_) => {}
         ArtifactRevisionValue::Absent => {
             base.push_str(" · no revision");
-            None
         }
         ArtifactRevisionValue::Unknown => {
             base.push_str(" · revision unknown");
-            None
         }
         ArtifactRevisionValue::Withheld => {
             base.push_str(" · revision withheld");
-            None
         }
-        ArtifactRevisionValue::NotApplicable => None,
-    };
-    if let Some(token) = token.filter(|token| !token.is_empty()) {
-        base.push(' ');
-        base.push_str(&token);
+        ArtifactRevisionValue::NotApplicable => {}
     }
     if matches!(revision, ArtifactRevisionValue::Partial(_)) {
         base.push_str(" (partial)");
@@ -1393,10 +1384,7 @@ mod tests {
         let observed = projected.observed();
         assert_eq!(
             observed.git,
-            vec![
-                "Pull request #42 · owner/repo",
-                "Reported commit abc123def456",
-            ]
+            vec!["Pull request #42 · owner/repo", "Reported commit",]
         );
         assert!(
             observed.git.iter().all(|line| !line.contains("verified")),
@@ -1427,7 +1415,7 @@ mod tests {
             }),
         );
         let observed = outcome(&[ambient, workspace]);
-        assert_eq!(observed.git, vec!["Observed workspace commit deadbeef"]);
+        assert_eq!(observed.git, vec!["Observed workspace commit"]);
         assert!(observed.changes.is_empty());
 
         // Agent prose and free-form activity never become verified Git counts.

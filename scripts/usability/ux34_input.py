@@ -45,7 +45,7 @@ def flat(text: str) -> str:
 
 
 def wait_ready(session: VteSession, title: str, timeout: float = 10.0) -> str:
-    return session.wait(present=["command center", title], timeout=timeout, label="roster")
+    return session.wait(present=["AGENTURM", title], timeout=timeout, label="roster")
 
 
 def main() -> int:
@@ -75,7 +75,7 @@ def main() -> int:
             screen = session.text()
             assert "KEY ACTIONS" not in screen, screen
             assert "Paused" not in screen, screen
-            assert "command center" in screen, screen
+            assert "AGENTURM" in screen, screen
             report["checks"].append(
                 {"name": "roster_search_typing_no_globals", "typed": typed, "ok": True}
             )
@@ -86,7 +86,7 @@ def main() -> int:
             assert typed in screen or title in screen, screen
             session.key("\x1b")
             screen = session.wait(present=[title], absent=[typed], label="clear roster search")
-            assert "command center" in screen, screen
+            assert "AGENTURM" in screen, screen
 
             # 2. Resize keeps query, filter and the selected task visible.
             session.key("/")
@@ -104,10 +104,10 @@ def main() -> int:
             session.key("\x1b")
             session.wait(present=[title], absent=["retry"], label="reset roster query")
 
-            # 3. Open the global Work log view.
+            # 3. Open the global Activity view.
             session.key("2")
             screen = session.wait(
-                present=["Work log", "User request"], timeout=10.0, label="work log"
+                present=["Activity", "User request"], timeout=10.0, label="activity"
             )
             assert "Loading" not in screen, screen
 
@@ -138,23 +138,23 @@ def main() -> int:
             assert "Filter page:" in screen and wl_query in screen, screen
             session.key("\x1b")  # close search draft only
             screen = session.settle()
-            assert "Work log" in screen, screen
+            assert "Activity" in screen, screen
             assert wl_query not in screen, screen
-            assert "command center" not in screen, screen
+            assert "AGENTURM" not in screen, screen
 
             # 6. Enter opens row detail; Esc closes detail only, then list.
             session.key("\r")
             screen = session.wait(present=["PgUp/PgDn"], label="evidence detail")
             session.key("\x1b")
             screen = session.wait(absent=["PgUp/PgDn"], label="close evidence detail")
-            assert "Work log" in screen and "command center" not in screen, screen
+            assert "Activity" in screen and "AGENTURM" not in screen, screen
             report["checks"].append(
                 {"name": "esc_layering_help_search_detail_list", "ok": True}
             )
 
             # 7. Back to roster via Esc.
             session.key("\x1b")
-            screen = session.wait(present=["command center", title], label="back to roster")
+            screen = session.wait(present=["AGENTURM", title], label="back to roster")
             session.key("\x1b")
             session.settle()
             report["checks"].append(

@@ -158,7 +158,7 @@ fn agents_primary_keys_work_and_search_owns_its_keys() {
         workspace
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("Overview"))
+            .is_some_and(|message| message.contains("Review"))
     );
     assert!(requests.try_recv().is_err());
 
@@ -262,7 +262,7 @@ fn overview_primary_keys_reply_access_help_and_esc_layers() {
     assert!(!press(&mut workspace, &sender, KeyCode::Char('?')));
     assert!(workspace.help.is_open());
     let help = workspace_text(&mut workspace, 80, 24);
-    assert!(help.contains("Help · Session overview"), "{help}");
+    assert!(help.contains("Help · Review"), "{help}");
     let lines = workspace
         .help
         .lines()
@@ -369,7 +369,7 @@ fn review_uses_primary_contract_and_contextual_availability() {
         workspace
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("Overview"))
+            .is_some_and(|message| message.contains("Review"))
     );
     assert!(requests.try_recv().is_err());
     assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
@@ -377,7 +377,7 @@ fn review_uses_primary_contract_and_contextual_availability() {
         workspace
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("Overview"))
+            .is_some_and(|message| message.contains("Review"))
     );
 
     // Review controls still cycle with Tab and activate with Enter; Esc clears

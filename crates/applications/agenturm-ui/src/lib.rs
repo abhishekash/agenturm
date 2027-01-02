@@ -408,7 +408,7 @@ impl UiModel {
         }
     }
 
-    /// Selected Work log row when it is a failed operation with retained
+    /// Selected Activity row when it is a failed operation with retained
     /// failure evidence available through the shared failure investigation.
     pub(crate) fn selected_work_log_failure(&self) -> Option<&WorkLogEntry> {
         let table = self.selected_evidence()?;
@@ -639,27 +639,31 @@ impl UiModel {
                 .is_some_and(EvidenceTable::is_work_log)
     }
 
-    /// Footer/status label for the active work-log scope, e.g.
-    /// `Work log · Commands · loaded actions · W worker: all loaded`.
+    /// Concise status label for the active Activity scope, showing only
+    /// non-default filters and retained reference state.
     pub(crate) fn work_log_scope_label(&self) -> Option<String> {
         if !self.work_log_available() {
             return None;
         }
         let id = self.selected_evidence_id()?;
         let kind = self.work_log_filter.get(&id).copied().unwrap_or_default();
-        let worker = match self.work_log_worker.get(&id) {
-            None => "all workers on this page".to_owned(),
-            Some(None) => "main agent only".to_owned(),
-            Some(Some(_)) => "one worker".to_owned(),
+        let mut label = if kind == WorkLogFilter::All {
+            "Activity · loaded actions".to_owned()
+        } else {
+            format!("Activity · {} · loaded actions", kind.label())
         };
-        let refs = self
+        match self.work_log_worker.get(&id) {
+            Some(None) => label.push_str(" · main agent only"),
+            Some(Some(_)) => label.push_str(" · one worker"),
+            None => {}
+        }
+        if self
             .selected_evidence()
-            .is_some_and(|table| table.show_references);
-        Some(format!(
-            "Work log · {} · loaded actions · worker: {worker} · # references {}",
-            kind.label(),
-            if refs { "shown" } else { "hidden" }
-        ))
+            .is_some_and(|table| table.show_references)
+        {
+            label.push_str(" · references shown");
+        }
+        Some(label)
     }
 
     fn reselect_after_projection_change(
@@ -716,7 +720,7 @@ impl UiModel {
         self.update_scroll_limit();
     }
 
-    /// Select the exact local Work log row behind an Overview action target.
+    /// Select the exact local Activity row behind an Overview action target.
     /// Exact technical references are shown for the selected row; private
     /// payload detail is never revealed by this navigation.
     pub(crate) fn focus_work_log_target(&mut self, target: &OverviewActionTarget) -> bool {
@@ -913,7 +917,7 @@ impl UiModel {
         let options = self.work_log_worker_options(&id);
         if options.len() <= 1 {
             return Some(
-                "Work log worker · only the main agent appears on this page · workers derived from loaded evidence"
+                "Activity worker · only the main agent appears on this page · workers derived from loaded evidence"
                     .into(),
             );
         }
@@ -943,7 +947,7 @@ impl UiModel {
             Some(Some(_)) => "one worker".to_owned(),
         };
         Some(format!(
-            "Work log worker · {label} · derived from loaded evidence{}",
+            "Activity worker · {label} · derived from loaded evidence{}",
             if partial {
                 " · partial page, earlier workers may be missing"
             } else {
@@ -1817,17 +1821,10 @@ fn draw_at(
         };
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
-            format!("↑↓ scroll · PgUp/PgDn page{refs}{failure_hint} · Esc back")
+            format!("↑↓ scroll{refs}{failure_hint} · Esc back")
         } else if table.is_work_log() {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            format!(
-                "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker{failure_hint} · ? help"
-            )
-        } else if table.spec.title == "Activity" {
-            table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            format!(
-                "↑↓ select · Enter inspect · / filter{refs} · F requests only · ←/→ panes · ? help"
-            )
+            format!("↑↓ select · Enter detail · / filter · f kind{failure_hint} · Esc back")
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() == 1)
@@ -2135,7 +2132,7 @@ fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine>
         }
         source += 1;
     };
-    if pane.title == "Session overview" && !prefix.is_empty() {
+    if matches!(pane.title.as_str(), "Review" | "Session overview") && !prefix.is_empty() {
         let mut rows = pane.rows.as_slice();
         if rows
             .first()

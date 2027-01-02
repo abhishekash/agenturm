@@ -819,7 +819,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
         let text = format!(
-            "[Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB. Open Work log for the recorded source record.]\n\n{opening}\n\n[... omission: 2.4 KiB (2450 bytes) omitted between beginning and ending ...]\n\nConclusion: Do not deploy."
+            "[Truncated excerpt: showing verified beginning and ending; the middle is omitted. 9.8 KiB full reply; preview limit 8 KiB. Open Activity for the recorded source record.]\n\n{opening}\n\n[... omission: 2.4 KiB (2450 bytes) omitted between beginning and ending ...]\n\nConclusion: Do not deploy."
         );
         assert!(text.len() <= 8 * 1024);
         state.open(token, &identity, text, receiver, start).unwrap();

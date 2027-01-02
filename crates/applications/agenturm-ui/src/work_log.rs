@@ -113,7 +113,7 @@ pub enum WorkLogAction {
 }
 
 impl WorkLogAction {
-    /// The exact Work log filter that isolates this action kind.
+    /// The exact Activity filter that isolates this action kind.
     pub fn is_change(self) -> bool {
         matches!(self, Self::FileEdit)
     }
@@ -557,7 +557,7 @@ impl WorkLogEntry {
     }
 
     /// Whether this row is a failed operation with retained failure metadata
-    /// reachable from the Work log. Denied permission decisions and generic
+    /// reachable from the Activity. Denied permission decisions and generic
     /// diagnostics keep their own routes instead of offering a dead jump.
     pub fn failure_evidence_available(&self) -> bool {
         self.result.is_error()
@@ -912,7 +912,7 @@ impl WorkLogPage {
             .or_else(|| self.entries.last())
     }
 
-    /// Latest loaded row, used as the default selection when opening Work log.
+    /// Latest loaded row, used as the default selection when opening Activity.
     pub fn latest_entry(&self) -> Option<&WorkLogEntry> {
         self.entries.last()
     }
@@ -1148,7 +1148,7 @@ mod tests {
     fn log_table() -> crate::EvidenceTable {
         use crate::evidence_view::{EvidenceRow, EvidenceSpec};
         let spec = EvidenceSpec {
-            title: "Work log",
+            title: "Activity",
             inspector: "Selected operation",
             columns: &[("Time", 3), ("Actor", 2), ("Action", 4), ("Result", 2)],
             empty: "No recorded work on this page.",
@@ -1172,8 +1172,8 @@ mod tests {
         );
         table.work_log = log_entries();
         table.context = vec![agenturm_kernel::MetricRow {
-            label: "Work log".into(),
-            value: "Agenturm / Work log · Fix checkout · chronological".into(),
+            label: "Activity".into(),
+            value: "Agenturm / Activity · Fix checkout · chronological".into(),
         }];
         table
     }
@@ -1228,7 +1228,7 @@ mod tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),
@@ -1298,7 +1298,7 @@ mod tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),
@@ -1360,7 +1360,7 @@ mod tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),
@@ -1369,7 +1369,7 @@ mod tests {
         let table_for = |entries: Vec<WorkLogEntry>| {
             use crate::evidence_view::{EvidenceRow, EvidenceSpec};
             let spec = EvidenceSpec {
-                title: "Work log",
+                title: "Activity",
                 inspector: "Selected operation",
                 columns: &[("Time", 3), ("Actor", 2), ("Action", 4), ("Result", 2)],
                 empty: "No recorded work on this page.",
@@ -1618,7 +1618,7 @@ mod tests {
 
     fn detail_table(entries: Vec<WorkLogEntry>) -> crate::EvidenceTable {
         let spec = crate::EvidenceSpec {
-            title: "Work log",
+            title: "Activity",
             inspector: "Selected operation",
             columns: &[("Time", 2), ("Action", 6), ("Result", 2)],
             empty: "No recorded work on this page.",
@@ -1808,7 +1808,7 @@ mod tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),
@@ -1931,7 +1931,7 @@ mod tests {
         use crate::evidence_view::{EvidenceRow, EvidenceSpec};
         use ratatui::{Terminal, backend::TestBackend};
         let spec = EvidenceSpec {
-            title: "Work log",
+            title: "Activity",
             inspector: "Selected operation",
             columns: &[("Time", 4), ("Action", 5), ("Result", 2)],
             empty: "No recorded actions on this page · diagnostics in Findings (7).",
@@ -1980,7 +1980,7 @@ mod tests {
             panes: BTreeMap::from([(
                 id.clone(),
                 PaneModel {
-                    title: "Work log".into(),
+                    title: "Activity".into(),
                     rows: Vec::new(),
                 },
             )]),

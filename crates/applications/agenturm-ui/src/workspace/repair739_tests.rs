@@ -259,7 +259,7 @@ fn completed_unanswered_request_is_not_waiting_but_active_lifecycle_is() {
 
 #[test]
 fn long_reply_truncation_notice_is_rendered_and_reader_stays_available() {
-    let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.]\n\nReviewed the payment retry path.";
+    let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Activity for the recorded source record.]\n\nReviewed the payment retry path.";
     let mut workspace = overview_workspace();
     workspace.maybe_request_conversation(&mpsc::channel().0);
     let generation = workspace.conversation_generation;
