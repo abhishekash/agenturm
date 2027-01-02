@@ -49,6 +49,8 @@ mod reader;
 mod reader_interaction_tests;
 #[cfg(test)]
 mod repair739_tests;
+#[cfg(test)]
+mod reviewed_resurface_tests;
 pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
@@ -450,14 +452,7 @@ impl Filter {
                         Some("paused" | "idle" | "stopped" | "cancelled" | "canceled" | "closed")
                     )
             }
-            Self::ToReview => {
-                session.review_status_known
-                    && !session.reviewed
-                    && matches!(
-                        state,
-                        Some("completed" | "ended" | "failed" | "interrupted")
-                    )
-            }
+            Self::ToReview => crate::reviewed::needs_review(session),
         }
     }
 }
@@ -593,21 +588,19 @@ impl AgentList {
             return false;
         }
         // A local MarkReviewed can complete while metadata is being read.
-        // For the same evidence version it must not be undone by that read.
-        let reviewed: std::collections::HashMap<_, _> = page
+        // Preserve it only for the exact source/session/worker/turn and
+        // evidence receipt; a newer revision or other identity must not be
+        // acknowledged by an older local acknowledgement.
+        let reviewed: Vec<RecordedSession> = page
             .sessions
             .iter()
             .filter(|row| row.reviewed)
-            .map(|row| {
-                (
-                    (row.harness_id.as_str(), row.session_id.as_str()),
-                    &row.review_version,
-                )
-            })
+            .cloned()
             .collect();
         for enriched in &mut catalog.sessions {
-            if reviewed.get(&(enriched.harness_id.as_str(), enriched.session_id.as_str()))
-                == Some(&&enriched.review_version)
+            if reviewed
+                .iter()
+                .any(|prior| crate::reviewed::same_review_target(prior, enriched))
             {
                 enriched.reviewed = true;
                 enriched.review_status_known = true;
@@ -2435,27 +2428,25 @@ impl Workspace {
             }
             (Change::MarkReviewed(session), Ok(WorkspaceResponse::ReviewSaved)) => {
                 let identity = session_key(&session);
-                if let Some(catalog) = &mut self.agents.catalog
-                    && let Some(row) = catalog.sessions.iter_mut().find(|row| {
-                        row.harness_id == session.harness_id
-                            && row.session_id == session.session_id
-                            && row.worker_id == session.worker_id
-                            && row.review_version == session.review_version
-                    })
-                {
-                    row.reviewed = true;
-                    row.review_status_known = true;
-                    self.agents.apply_filters(Some(&identity));
+                let mut updated = false;
+                if let Some(catalog) = &mut self.agents.catalog {
+                    for row in &mut catalog.sessions {
+                        if crate::reviewed::mark_reviewed_if_current(&session, row) {
+                            updated = true;
+                        }
+                    }
                 }
                 if let Some(view) = self.history.last_mut()
                     && let HistorySelection::Session(row, _) = &mut view.selection
-                    && row.harness_id == session.harness_id
-                    && row.session_id == session.session_id
-                    && row.worker_id == session.worker_id
-                    && row.review_version == session.review_version
                 {
-                    row.reviewed = true;
-                    row.review_status_known = true;
+                    crate::reviewed::mark_reviewed_if_current(&session, row);
+                }
+                if updated {
+                    // Home For review is derived from the catalog. Remove the
+                    // just-acknowledged row without changing its outcome.
+                    self.agents.home_sections =
+                        HomeSections::from_catalog(self.agents.catalog.as_ref());
+                    self.agents.apply_filters(Some(&identity));
                 }
                 self.message = Some("Review saved for this evidence".into());
             }
@@ -6058,7 +6049,7 @@ impl Workspace {
             }
             KeyCode::Char('y') if view.page.reviewing() => {
                 if let HistorySelection::Session(session, _) = &view.selection
-                    && !session.reviewed
+                    && crate::reviewed::can_mark_reviewed(session)
                 {
                     let session = session.clone();
                     self.request(
@@ -6066,6 +6057,9 @@ impl Workspace {
                         WorkspaceRequest::MarkReviewed(session.clone()),
                         Change::MarkReviewed(session),
                     );
+                    if self.pending.is_some() {
+                        self.message = Some("Marking reviewed…".into());
+                    }
                 }
             }
             KeyCode::Char('n') if view.page.reviewing() => {
@@ -7909,6 +7903,22 @@ impl Workspace {
                     _ => WorkspaceView::Overview,
                 };
                 self.open(sender, HistorySelection::All(view));
+            }
+            KeyCode::Char(' ') if self.pending.is_none() => {
+                if let Some(session) = self.agents.current().cloned()
+                    && crate::reviewed::can_mark_reviewed(&session)
+                {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::MarkReviewed(session.clone()),
+                        Change::MarkReviewed(session),
+                    );
+                    if self.pending.is_some() {
+                        self.message = Some("Marking reviewed…".into());
+                    }
+                } else if self.agents.current().is_some() {
+                    self.message = Some("Selected work is not awaiting review".into());
+                }
             }
             KeyCode::Enter if self.agents.show_more_selected => {
                 if let Some(cursor) = self.agents.catalog.as_ref().and_then(|c| c.older.clone()) {

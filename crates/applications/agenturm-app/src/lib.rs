@@ -9164,6 +9164,275 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_state_persists_and_resurfaces_on_exact_new_outcomes() {
+        use agenturm_kernel::ObservationIdentity;
+        use std::sync::atomic::AtomicBool;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-reviewed-resurface-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let db = root.join("history.sqlite");
+        let source = "harness.synthetic-reviewed";
+        let session_id = "reviewed-session";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+
+        let lifecycle = |event: &str,
+                         session: &str,
+                         turn: &str,
+                         worker: Option<&str>,
+                         at: u64,
+                         state: &str,
+                         reason: Option<&str>| {
+            let mut identity = ObservationIdentity::session(session);
+            identity.turn_id = Some(turn.into());
+            identity.worker_id = worker.map(str::to_owned);
+            Observation {
+                harness_id: ExtensionId::parse(source).unwrap(),
+                event_id: event.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: at,
+                kind: ObservationKind::Lifecycle {
+                    state: state.into(),
+                    reason_code: reason.map(str::to_owned),
+                },
+            }
+        };
+        let cursor = std::cell::RefCell::new(Option::<String>::None);
+        let commit = |batch: &str, rows: &[Observation]| {
+            let expected = cursor.borrow().clone();
+            let mut writer = Store::open_collector(&db).unwrap();
+            ObservationStore::commit(&mut writer, source, expected.as_deref(), batch, rows)
+                .unwrap();
+            *cursor.borrow_mut() = Some(batch.to_owned());
+        };
+        let load = || {
+            let store = Store::open_read_only(&db).unwrap();
+            let catalog = load_session_catalog(&store, &db, None).unwrap();
+            let row = catalog
+                .sessions
+                .iter()
+                .find(|row| row.harness_id == source && row.session_id == session_id)
+                .cloned()
+                .expect("reviewed session present");
+            (store, catalog, row)
+        };
+        let mark = |session: &agenturm_ui::RecordedSession| {
+            let mut app = AgenturmApp::empty_composition();
+            let response = workspace_response(
+                &mut app,
+                &Store::open_read_only(&db).unwrap(),
+                &db,
+                WorkspaceRequest::MarkReviewed(session.clone()),
+                || None,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert!(matches!(response, WorkspaceResponse::ReviewSaved));
+        };
+
+        commit(
+            "initial-failure",
+            &[lifecycle(
+                "turn-1-failed",
+                session_id,
+                "turn-1",
+                None,
+                now,
+                "failed",
+                Some("synthetic_failure"),
+            )],
+        );
+        let (_store, _catalog, row) = load();
+        assert!(row.review_status_known);
+        assert!(!row.reviewed);
+        assert_eq!(row.state.as_deref(), Some("failed"));
+        assert_eq!(row.reason.as_deref(), Some("synthetic_failure"));
+        assert_eq!(row.turn_id.as_deref(), Some("turn-1"));
+        let review = row.home_evidence.review.as_deref().expect("failure review");
+        assert_eq!(review.turn.turn_id, "turn-1");
+        let before_lifecycle = agenturm_ui::lifecycle::assess_session(&row);
+        let before_outcome = agenturm_ui::outcome::agent_outcome(&row);
+        let marked_version = row.review_version;
+
+        mark(&row);
+        let (_store, _catalog, reloaded) = load();
+        assert!(reloaded.reviewed, "reload preserves reviewed state");
+        assert!(reloaded.review_status_known);
+        assert_eq!(reloaded.state, row.state);
+        assert_eq!(reloaded.reason, row.reason);
+        assert_eq!(reloaded.turn_id, row.turn_id);
+        assert_eq!(reloaded.worker_id, row.worker_id);
+        assert_eq!(reloaded.updated_at_unix_ns, row.updated_at_unix_ns);
+        assert_eq!(
+            agenturm_ui::lifecycle::assess_session(&reloaded),
+            before_lifecycle
+        );
+        let marked_outcome = agenturm_ui::outcome::agent_outcome(&reloaded);
+        assert_eq!(marked_outcome.condition, before_outcome.condition);
+        assert_eq!(marked_outcome.detail, before_outcome.detail);
+        assert_eq!(reloaded.review_version, marked_version);
+        let (_store, _catalog, unchanged) = load();
+        assert!(unchanged.reviewed);
+        assert!(agenturm_ui::reviewed::resurface(&reloaded, &unchanged).is_none());
+
+        commit(
+            "new-failure",
+            &[lifecycle(
+                "turn-2-failed",
+                session_id,
+                "turn-2",
+                None,
+                now + 1_000_000,
+                "failed",
+                Some("new_failure"),
+            )],
+        );
+        let (_store, _catalog, resurfaced) = load();
+        assert!(!resurfaced.reviewed, "new failure resurfaces reviewed work");
+        assert!(resurfaced.review_version.receipt_sequence >= marked_version.receipt_sequence);
+        assert_ne!(resurfaced.review_version, marked_version);
+        assert_eq!(resurfaced.state.as_deref(), Some("failed"));
+        assert_eq!(resurfaced.reason.as_deref(), Some("new_failure"));
+        assert_eq!(resurfaced.turn_id.as_deref(), Some("turn-2"));
+        let review = resurfaced
+            .home_evidence
+            .review
+            .as_deref()
+            .expect("new failure review target");
+        assert_eq!(review.turn.turn_id, "turn-2");
+        let transition = agenturm_ui::reviewed::resurface(&reloaded, &resurfaced)
+            .expect("new failure transition");
+        assert_eq!(
+            transition.cause,
+            agenturm_ui::reviewed::ResurfaceCause::NewFailure
+        );
+        assert_eq!(transition.identity.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(
+            agenturm_ui::lifecycle::assess_session(&resurfaced).state,
+            agenturm_ui::lifecycle::LifecycleState::Failed
+        );
+        let catalog = agenturm_ui::reviewed::resurface_catalog(
+            std::slice::from_ref(&reloaded),
+            std::slice::from_ref(&resurfaced),
+        );
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].identity.turn_id.as_deref(), Some("turn-2"));
+
+        mark(&resurfaced);
+        let (_store, _catalog, after_failure_mark) = load();
+        assert!(after_failure_mark.reviewed);
+        assert_eq!(after_failure_mark.turn_id.as_deref(), Some("turn-2"));
+
+        commit(
+            "new-completion",
+            &[lifecycle(
+                "turn-3-completed",
+                session_id,
+                "turn-3",
+                None,
+                now + 2_000_000,
+                "completed",
+                None,
+            )],
+        );
+        let (_store, _catalog, completed) = load();
+        assert!(!completed.reviewed, "meaningful new outcome resurfaces");
+        assert_eq!(completed.state.as_deref(), Some("completed"));
+        assert_eq!(completed.turn_id.as_deref(), Some("turn-3"));
+        let transition = agenturm_ui::reviewed::resurface(&after_failure_mark, &completed)
+            .expect("new completion transition");
+        assert_eq!(
+            transition.cause,
+            agenturm_ui::reviewed::ResurfaceCause::NewCompletion
+        );
+        assert_eq!(transition.identity.turn_id.as_deref(), Some("turn-3"));
+        mark(&completed);
+        let (_store, _catalog, completed_marked) = load();
+        assert!(completed_marked.reviewed);
+        assert_eq!(completed_marked.turn_id.as_deref(), Some("turn-3"));
+
+        // A new unrelated session changes the global read snapshot but not this
+        // session's evidence receipt; reviewed work must stay acknowledged.
+        let mut unrelated_identity = ObservationIdentity::session("other-session");
+        unrelated_identity.turn_id = Some("other-turn".into());
+        let unrelated = Observation {
+            harness_id: ExtensionId::parse(source).unwrap(),
+            event_id: "unrelated-activity".into(),
+            revision: 0,
+            identity: unrelated_identity,
+            observed_at_unix_ns: now + 3_000_000,
+            kind: ObservationKind::Activity {
+                category: "unrelated".into(),
+            },
+        };
+        commit("unrelated-session", &[unrelated]);
+        let (_store, _catalog, after_unrelated) = load();
+        assert!(
+            after_unrelated.reviewed,
+            "unchanged target evidence stays reviewed"
+        );
+        assert_ne!(after_unrelated.snapshot_id, completed_marked.snapshot_id);
+        assert_eq!(
+            after_unrelated.review_version,
+            completed_marked.review_version
+        );
+        assert!(agenturm_ui::reviewed::resurface(&completed_marked, &after_unrelated).is_none());
+
+        // A delegated worker failure in the same session advances the receipt
+        // and resurfaces with the exact worker/turn identity.
+        commit(
+            "worker-failure",
+            &[lifecycle(
+                "worker-turn-failed",
+                session_id,
+                "worker-turn-4",
+                Some("worker-1"),
+                now + 4_000_000,
+                "failed",
+                Some("synthetic_worker_failure"),
+            )],
+        );
+        let (_store, _catalog, worker_failure) = load();
+        assert!(!worker_failure.reviewed);
+        assert_eq!(worker_failure.worker_failures.len(), 1);
+        assert_eq!(worker_failure.worker_failures[0].worker_id, "worker-1");
+        assert_eq!(
+            worker_failure.worker_failures[0].turn_id.as_deref(),
+            Some("worker-turn-4")
+        );
+        let review = worker_failure
+            .home_evidence
+            .review
+            .as_deref()
+            .expect("worker failure review target");
+        assert_eq!(review.turn.worker_id.as_deref(), Some("worker-1"));
+        assert_eq!(review.turn.turn_id, "worker-turn-4");
+        let transition = agenturm_ui::reviewed::resurface(&after_unrelated, &worker_failure)
+            .expect("worker failure transition");
+        assert_eq!(
+            transition.cause,
+            agenturm_ui::reviewed::ResurfaceCause::NewWorkerFailure
+        );
+        assert_eq!(transition.identity.worker_id.as_deref(), Some("worker-1"));
+        assert_eq!(
+            transition.identity.turn_id.as_deref(),
+            Some("worker-turn-4")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn default_composition_registers_a_data_only_overview() {
         let mut app = AgenturmApp::default_composition();
         let snapshot = app.refresh();
