@@ -17,6 +17,7 @@ pub(crate) mod capture_quality;
 pub(crate) mod changes;
 pub(crate) mod decision_brief;
 pub(crate) mod incidents;
+pub(crate) mod observed_outcome;
 pub(crate) mod permissions;
 pub(crate) mod summary;
 mod table;
