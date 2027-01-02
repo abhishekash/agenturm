@@ -6,14 +6,36 @@
 //! operation outcomes. Unauthorized conversation text stays out of list
 //! previews; Review carries a body only when the exact authorized part is
 //! already available in the supplied [`ConversationPage`].
+//!
+//! Integration hooks stay narrow so later projections can feed this contract
+//! without changing callers:
+//!
+//! * lifecycle and typed quality facts arrive through [`OutcomeInputs::work`]
+//!   (or [`agent_outcome_with_work_summary`]);
+//! * operation classification can supply an explicit [`OutcomeKind`] through
+//!   [`OutcomeInputs::kind`], otherwise the classifier falls back to admitted
+//!   work-summary actions/facts and neutral labels;
+//! * observed outcomes are merged from `HomeEvidence.observed` and the
+//!   provider-neutral [`ObservedOutcome::from_work_summary`] projection;
+//! * conversation sections are mapped once by [`review_sections`] and reused
+//!   by [`review_outcome`].
 
 use crate::{
-    ConversationPage, ConversationPart, ConversationPartKind, ConversationPartState, HomeReview,
-    RecordedSession, RequestEntry, WorkerOutcome,
+    ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
+    ConversationPartState, HomeReview, RecordedSession, ReplyEntry, RequestEntry, WorkAnchor,
+    WorkerOutcome,
 };
 use agenturm_kernel::ReadSnapshot;
+use agenturm_kernel::work_summary::{
+    ActionResult, ChangeEvidence, CheckResult, OutcomeState, PendingRequestReason,
+    VerificationStatus, WorkActionKind, WorkSummary,
+};
+use std::cmp::Ordering;
 
-/// Stable identity for one source/session/worker outcome.
+/// Stable identity for one source/session/worker outcome. The exact selected
+/// turn is carried by [`AgentOutcome::turn_id`] and [`ReviewOutcome::turn_id`]
+/// so this published struct keeps its existing field shape while both rows
+/// still share one turn mapping.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct OutcomeIdentity {
     pub source_id: String,
@@ -28,6 +50,52 @@ impl OutcomeIdentity {
             session_id: session.session_id.clone(),
             worker_id: session.worker_id.clone(),
         }
+    }
+
+    pub fn from_anchor(anchor: &WorkAnchor) -> Self {
+        Self {
+            source_id: anchor.source.clone(),
+            session_id: anchor.session.clone(),
+            worker_id: anchor.worker.clone(),
+        }
+    }
+
+    /// Workspace anchor for this identity with an explicit optional turn.
+    pub fn anchor_with_turn(&self, turn_id: Option<&str>) -> WorkAnchor {
+        WorkAnchor {
+            source: self.source_id.clone(),
+            session: self.session_id.clone(),
+            worker: self.worker_id.clone(),
+            turn: turn_id.map(str::to_owned),
+        }
+    }
+
+    pub fn anchor(&self) -> WorkAnchor {
+        self.anchor_with_turn(None)
+    }
+
+    /// Whether a workspace anchor addresses this exact source/session/worker.
+    pub fn matches_anchor(&self, anchor: &WorkAnchor) -> bool {
+        self.source_id == anchor.source
+            && self.session_id == anchor.session
+            && self.worker_id == anchor.worker
+    }
+
+    /// Exact anchor comparison including an optional selected turn. A
+    /// session-scoped anchor with no turn matches only when no exact turn is
+    /// being pinned by the caller.
+    pub fn matches_anchor_turn(&self, anchor: &WorkAnchor, turn_id: Option<&str>) -> bool {
+        self.matches_anchor(anchor)
+            && anchor
+                .turn
+                .as_deref()
+                .is_none_or(|turn| turn_id == Some(turn))
+    }
+
+    pub fn matches_session(&self, session: &RecordedSession) -> bool {
+        self.source_id == session.harness_id
+            && self.session_id == session.session_id
+            && self.worker_id == session.worker_id
     }
 }
 
@@ -51,9 +119,216 @@ impl AgentCondition {
     }
 }
 
+/// Agent-list section bucket. `Other` is counted and displayed with completed
+/// work so an unconfirmed or inactive row never disappears from the list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentSectionKind {
+    NeedsAttention,
+    Working,
+    Completed,
+}
+
+impl AgentSectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "Needs attention",
+            Self::Working => "Working",
+            Self::Completed => "Completed",
+        }
+    }
+
+    pub fn from_condition(condition: AgentCondition) -> Self {
+        match condition {
+            AgentCondition::NeedsAttention => Self::NeedsAttention,
+            AgentCondition::Working => Self::Working,
+            AgentCondition::Completed | AgentCondition::Other => Self::Completed,
+        }
+    }
+}
+
+/// Typed outcome class across implementation, research, Git administration,
+/// review, planning, delegation and explicit attention states. Classification
+/// uses admitted typed facts and neutral operation labels only, never provider
+/// names or private content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutcomeKind {
+    Implementation,
+    Research,
+    GitAdministration,
+    Review,
+    Planning,
+    Delegation,
+    Failure,
+    Approval,
+    Other,
+}
+
+impl OutcomeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Implementation => "Implementation",
+            Self::Research => "Research",
+            Self::GitAdministration => "Git administration",
+            Self::Review => "Review",
+            Self::Planning => "Planning",
+            Self::Delegation => "Delegation",
+            Self::Failure => "Failure",
+            Self::Approval => "Approval",
+            Self::Other => "Other",
+        }
+    }
+
+    /// Classify a bounded neutral operation label. This is the fallback hook
+    /// for operation classification projections that expose a safe label but
+    /// no explicit [`OutcomeKind`]. Unrecognized or private-looking labels
+    /// return `None` and stay `OutcomeKind::Other`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        let tokens: Vec<String> = label
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(|token| token.to_ascii_lowercase())
+            .collect();
+        let has = |words: &[&str]| tokens.iter().any(|token| words.contains(&token.as_str()));
+        if has(&[
+            "delegate",
+            "delegated",
+            "delegation",
+            "worker",
+            "workers",
+            "spawn",
+            "spawned",
+            "launch",
+            "launched",
+        ]) {
+            return Some(Self::Delegation);
+        }
+        if has(&[
+            "git",
+            "github",
+            "commit",
+            "committed",
+            "branch",
+            "branches",
+            "rebase",
+            "merge",
+            "merged",
+            "push",
+            "pushed",
+            "pull",
+            "tag",
+            "tagged",
+            "stash",
+            "fetch",
+            "remote",
+            "checkout",
+            "worktree",
+        ]) {
+            return Some(Self::GitAdministration);
+        }
+        if has(&[
+            "plan",
+            "planning",
+            "planned",
+            "design",
+            "designed",
+            "outline",
+            "outlined",
+            "proposal",
+            "proposals",
+            "roadmap",
+            "draft",
+            "drafted",
+            "architecture",
+        ]) {
+            return Some(Self::Planning);
+        }
+        if has(&[
+            "research",
+            "researched",
+            "search",
+            "searched",
+            "grep",
+            "find",
+            "found",
+            "read",
+            "reading",
+            "explore",
+            "explored",
+            "lookup",
+            "investigate",
+            "investigated",
+            "inspect",
+            "inspected",
+            "browse",
+            "locate",
+            "list",
+            "glob",
+            "view",
+            "cat",
+            "head",
+            "tail",
+        ]) {
+            return Some(Self::Research);
+        }
+        if has(&[
+            "review",
+            "reviewed",
+            "reviewing",
+            "audit",
+            "audited",
+            "verify",
+            "verified",
+            "verification",
+            "check",
+            "checks",
+            "test",
+            "tests",
+            "lint",
+            "clippy",
+            "pytest",
+            "eslint",
+            "mypy",
+            "pyright",
+            "biome",
+        ]) {
+            return Some(Self::Review);
+        }
+        if has(&[
+            "implement",
+            "implemented",
+            "implementation",
+            "edit",
+            "edited",
+            "edits",
+            "write",
+            "wrote",
+            "patch",
+            "patched",
+            "fix",
+            "fixed",
+            "refactor",
+            "refactored",
+            "build",
+            "built",
+            "code",
+            "coding",
+            "develop",
+            "developed",
+            "change",
+            "changed",
+            "changes",
+        ]) {
+            return Some(Self::Implementation);
+        }
+        None
+    }
+}
+
 /// Typed observed facts extracted by provider-neutral evidence projection.
 /// Every string is display-safe and must not carry raw commands, outputs,
-/// reasoning or arbitrary private payloads.
+/// reasoning or arbitrary private payloads. Reported/attempted source claims
+/// keep explicit wording such as `Reported` or `not verified` so they cannot
+/// be mistaken for verified observations.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ObservedOutcome {
     pub changes: Vec<String>,
@@ -70,16 +345,311 @@ impl ObservedOutcome {
             && self.failures.is_empty()
     }
 
-    /// Concise ordered display lines for Review/Activity.
+    /// Concise ordered display lines for Review/Activity, deduplicated across
+    /// categories so a failed check recorded for attention is shown once.
     pub fn lines(&self) -> Vec<String> {
-        self.changes
+        let mut lines = Vec::new();
+        for line in self
+            .changes
             .iter()
             .chain(&self.checks)
             .chain(&self.git)
             .chain(&self.failures)
-            .filter(|line| !line.trim().is_empty())
-            .cloned()
-            .collect()
+        {
+            if let Some(line) = safe_text(line, 320)
+                && !lines
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&line))
+            {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    /// Every observed fact with provenance for Review and Activity.
+    pub fn facts(&self) -> Vec<OutcomeFact> {
+        let mut facts = Vec::new();
+        let mut push = |kind: FactKind, lines: &[String]| {
+            for line in lines {
+                let Some(text) = safe_text(line, 320) else {
+                    continue;
+                };
+                if facts
+                    .iter()
+                    .any(|fact: &OutcomeFact| fact.text.eq_ignore_ascii_case(&text))
+                {
+                    continue;
+                }
+                facts.push(OutcomeFact {
+                    kind,
+                    text,
+                    observed: true,
+                });
+            }
+        };
+        push(FactKind::Change, &self.changes);
+        push(FactKind::Check, &self.checks);
+        push(FactKind::Git, &self.git);
+        push(FactKind::Failure, &self.failures);
+        facts
+    }
+
+    /// Project one provider-neutral [`WorkSummary`] into observed lines. The
+    /// summary's reported changes remain labelled as reported/unverified;
+    /// only checks, outcome failures and typed actions become observed facts.
+    pub fn from_work_summary(summary: &WorkSummary) -> Self {
+        let mut observed = Self::default();
+        observed.extend_from_work_summary(summary);
+        observed
+    }
+
+    /// Merge another projected observed outcome without duplicating lines.
+    pub fn extend(&mut self, other: &ObservedOutcome) {
+        extend_lines(&mut self.changes, &other.changes);
+        extend_lines(&mut self.checks, &other.checks);
+        extend_lines(&mut self.git, &other.git);
+        extend_lines(&mut self.failures, &other.failures);
+    }
+
+    /// Merge typed summary facts into an existing observed outcome.
+    pub fn extend_from_work_summary(&mut self, summary: &WorkSummary) {
+        if let Some(changes) = summary.reported_changes.known() {
+            let mut verified = 0usize;
+            let mut reported_edits = 0usize;
+            let mut reported_targets = 0usize;
+            let mut attempted = 0usize;
+            let mut unknown = 0usize;
+            for record in &changes.records {
+                match record.evidence {
+                    ChangeEvidence::VerifiedMutation => verified += 1,
+                    ChangeEvidence::ReportedEdit => reported_edits += 1,
+                    ChangeEvidence::ReportedTarget => reported_targets += 1,
+                    ChangeEvidence::AttemptedFileOperation => attempted += 1,
+                    ChangeEvidence::Unknown => unknown += 1,
+                }
+            }
+            if verified > 0 {
+                push_line(
+                    &mut self.changes,
+                    if verified == 1 {
+                        "Verified change recorded"
+                    } else {
+                        "Verified changes recorded"
+                    },
+                );
+            }
+            let mut edit_parts = Vec::new();
+            if let Some(value) = changes.added.known().copied().filter(|value| *value > 0) {
+                edit_parts.push(format!("+{value}"));
+            }
+            if let Some(value) = changes.updated.known().copied().filter(|value| *value > 0) {
+                edit_parts.push(format!("~{value}"));
+            }
+            if let Some(value) = changes.deleted.known().copied().filter(|value| *value > 0) {
+                edit_parts.push(format!("-{value}"));
+            }
+            if let Some(value) = changes.moved.known().copied().filter(|value| *value > 0) {
+                edit_parts.push(format!("{value} moved"));
+            }
+            if !edit_parts.is_empty() {
+                push_line(
+                    &mut self.changes,
+                    &format!("Reported edits: {}", edit_parts.join(" ")),
+                );
+            } else if reported_edits > 0 {
+                push_line(&mut self.changes, "Reported file edits recorded");
+            }
+            let recorded_target_files: u64 = changes
+                .records
+                .iter()
+                .filter(|record| record.evidence == ChangeEvidence::ReportedTarget)
+                .filter_map(|record| record.files.known().copied())
+                .sum();
+            let target_count = changes
+                .reported_targets
+                .known()
+                .copied()
+                .filter(|count| *count > 0)
+                .or_else(|| (recorded_target_files > 0).then_some(recorded_target_files));
+            if reported_targets > 0 || target_count.is_some() {
+                let line = match target_count {
+                    Some(count) => format!(
+                        "Reported changes to {count} file{} (not verified)",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    None => "Reported file changes recorded (not verified)".into(),
+                };
+                push_line(&mut self.changes, &line);
+            }
+            if attempted > 0 {
+                push_line(
+                    &mut self.changes,
+                    "File operations attempted · outcome not verified",
+                );
+            }
+            if unknown > 0 {
+                push_line(
+                    &mut self.changes,
+                    "Change evidence recorded without verified counts",
+                );
+            }
+        }
+
+        if let Some(verification) = summary.verification.known() {
+            let mut latest: Vec<(String, CheckResult)> = Vec::new();
+            for check in &verification.checks {
+                let name = safe_text(&check.category, 64).unwrap_or_else(|| "check".into());
+                if let Some(slot) = latest
+                    .iter_mut()
+                    .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+                {
+                    slot.1 = check.result;
+                } else {
+                    latest.push((name, check.result));
+                }
+            }
+            let mut saw_failed = false;
+            for (name, result) in &latest {
+                let line = match result {
+                    CheckResult::Passed => format!("{name} passed"),
+                    CheckResult::Failed => {
+                        saw_failed = true;
+                        format!("{name} failed")
+                    }
+                    CheckResult::Unknown => format!("{name} result unknown"),
+                };
+                push_line(&mut self.checks, &line);
+                if *result == CheckResult::Failed {
+                    push_line(&mut self.failures, &line);
+                }
+            }
+            if verification.checks_truncated {
+                push_line(&mut self.checks, "Additional check results not retained");
+            }
+            match verification.status {
+                VerificationStatus::Failed if !saw_failed => {
+                    push_line(&mut self.failures, "Verification failed");
+                }
+                VerificationStatus::Stale => {
+                    push_line(&mut self.failures, "Checks are stale");
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(outcome) = summary.outcome.known() {
+            match outcome.state {
+                OutcomeState::Failed => push_line(&mut self.failures, "Agent failed"),
+                OutcomeState::Interrupted => push_line(&mut self.failures, "Agent interrupted"),
+                _ => {}
+            }
+        }
+
+        if let Some(action) = summary.latest_action.known() {
+            let label = safe_text(&action.label, 96);
+            if action.kind == WorkActionKind::PullRequest {
+                push_line(
+                    &mut self.git,
+                    label.as_deref().unwrap_or("Pull request opened"),
+                );
+            } else if matches!(
+                action.kind,
+                WorkActionKind::Command
+                    | WorkActionKind::Mcp
+                    | WorkActionKind::Tool
+                    | WorkActionKind::Activity
+                    | WorkActionKind::Diagnostic
+            ) && let Some(label) = label.as_deref()
+                && OutcomeKind::from_label(label) == Some(OutcomeKind::GitAdministration)
+            {
+                push_line(&mut self.git, label);
+            }
+            if action.kind == WorkActionKind::Verification && summary.verification.known().is_none()
+            {
+                let name = label.as_deref().unwrap_or("Check").to_owned();
+                let line = match action.result {
+                    ActionResult::Passed | ActionResult::Succeeded | ActionResult::Completed => {
+                        format!("{name} passed")
+                    }
+                    ActionResult::Failed => format!("{name} failed"),
+                    ActionResult::Interrupted => format!("{name} interrupted"),
+                    ActionResult::Denied => format!("{name} denied"),
+                    _ => String::new(),
+                };
+                if !line.is_empty() {
+                    push_line(&mut self.checks, &line);
+                    if action.result.is_failure() {
+                        push_line(&mut self.failures, &line);
+                    }
+                }
+            }
+            if action.result.is_failure()
+                && is_meaningful_action(action.kind)
+                && let Some(label) = label.as_deref()
+            {
+                let word = match action.result {
+                    ActionResult::Failed => "failed",
+                    ActionResult::Interrupted => "interrupted",
+                    ActionResult::Denied => "denied",
+                    _ => "",
+                };
+                if !word.is_empty() {
+                    let lower = label.to_ascii_lowercase();
+                    let line = if lower.ends_with(word) {
+                        label.to_owned()
+                    } else {
+                        format!("{label} {word}")
+                    };
+                    push_line(&mut self.failures, &line);
+                }
+            }
+        }
+    }
+}
+
+fn extend_lines(target: &mut Vec<String>, lines: &[String]) {
+    for line in lines {
+        push_line(target, line);
+    }
+}
+
+fn push_line(target: &mut Vec<String>, raw: &str) {
+    let Some(line) = safe_text(raw, 320) else {
+        return;
+    };
+    if !target
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&line))
+    {
+        target.push(line);
+    }
+}
+
+/// Preserve authority text while removing control characters and bounding
+/// display length. Content bodies that are already authorized use their own
+/// exact text handling and do not pass through here.
+fn safe_text(raw: &str, limit: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= limit {
+        Some(collapsed)
+    } else {
+        let mut bounded: String = collapsed.chars().take(limit.saturating_sub(1)).collect();
+        bounded.push('…');
+        Some(bounded)
     }
 }
 
@@ -99,6 +669,34 @@ pub struct OutcomeFact {
     /// True when the line came from recorded observation rather than an agent
     /// prose claim. The renderer must keep this distinction visible.
     pub observed: bool,
+}
+
+impl OutcomeFact {
+    pub fn observed(kind: FactKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            observed: true,
+        }
+    }
+
+    /// Agent-reported prose or an unverified claim. Review/Activity must keep
+    /// this visibly distinct from `observed: true` recorded facts.
+    pub fn reported(kind: FactKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            observed: false,
+        }
+    }
+
+    pub fn provenance_label(&self) -> &'static str {
+        if self.observed {
+            "Observed"
+        } else {
+            "Agent reported"
+        }
+    }
 }
 
 /// Next useful user action. Presentation modules map the intent to the exact
@@ -132,6 +730,56 @@ impl NextAction {
     }
 }
 
+/// Optional integration inputs from the other provider-neutral projections.
+/// Omitted inputs fall back to recorded session metadata and `HomeEvidence`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutcomeInputs<'a> {
+    /// Lifecycle, verification, reported-change and latest-action facts from
+    /// the shared [`WorkSummary`] contract.
+    pub work: Option<&'a WorkSummary>,
+    /// Explicit operation classification when available. When absent the
+    /// contract classifies from typed summary actions, observed facts and
+    /// safe neutral labels.
+    pub kind: Option<OutcomeKind>,
+}
+
+impl<'a> OutcomeInputs<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_work(work: &'a WorkSummary) -> Self {
+        Self {
+            work: Some(work),
+            kind: None,
+        }
+    }
+
+    pub fn with_work_and_kind(work: &'a WorkSummary, kind: OutcomeKind) -> Self {
+        Self {
+            work: Some(work),
+            kind: Some(kind),
+        }
+    }
+
+    pub fn with_kind(kind: OutcomeKind) -> Self {
+        Self {
+            work: None,
+            kind: Some(kind),
+        }
+    }
+
+    pub fn work(mut self, work: &'a WorkSummary) -> Self {
+        self.work = Some(work);
+        self
+    }
+
+    pub fn kind(mut self, kind: OutcomeKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+}
+
 /// One row in the outcome-first Agents list. It deliberately contains no
 /// conversation body so unauthorized text cannot reach list previews.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,6 +797,10 @@ pub struct AgentOutcome {
     pub updated_at_unix_ns: u64,
     pub snapshot_id: ReadSnapshot,
     pub observed: ObservedOutcome,
+    /// Additive provider-neutral outcome class for one consistent summary.
+    pub kind: OutcomeKind,
+    /// Additive exact recorded turn shared by the Agents row and Review.
+    pub turn_id: Option<String>,
 }
 
 impl AgentOutcome {
@@ -165,6 +817,15 @@ impl AgentOutcome {
             self.condition,
             AgentCondition::Completed | AgentCondition::Other
         )
+    }
+
+    /// Whether the row detail comes from an observed fact rather than a
+    /// recorded reason, activity or agent-reported summary.
+    pub fn detail_is_observed(&self) -> bool {
+        self.observed
+            .facts()
+            .iter()
+            .any(|fact| fact.text == self.detail)
     }
 }
 
@@ -212,6 +873,40 @@ pub struct AttentionItem {
     pub next_action: Option<NextAction>,
 }
 
+/// One typed mapping of a selected [`ConversationPage`] for Review. Any body
+/// comes only from an authorized part bound to the exact identity; a pending
+/// question never displays an earlier reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewSections {
+    pub request: Option<ReviewText>,
+    pub follow_up: Option<ReviewText>,
+    pub pending_question: Option<ReviewText>,
+    pub reply: Option<ReviewText>,
+    pub access_source: Option<String>,
+    pub can_enable_replies: bool,
+    pub can_revoke_replies: bool,
+    pub notice: Option<String>,
+    pub truncated: bool,
+    pub selection_matches: bool,
+}
+
+impl Default for ReviewSections {
+    fn default() -> Self {
+        Self {
+            request: None,
+            follow_up: None,
+            pending_question: None,
+            reply: None,
+            access_source: None,
+            can_enable_replies: false,
+            can_revoke_replies: false,
+            notice: None,
+            truncated: false,
+            selection_matches: true,
+        }
+    }
+}
+
 /// Reading model for the persistent Review inspector and compact Review screen.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewOutcome {
@@ -233,6 +928,16 @@ pub struct ReviewOutcome {
     pub reviewed: bool,
     pub updated_at_unix_ns: u64,
     pub snapshot_id: ReadSnapshot,
+    /// Additive provider-neutral outcome class shared with the Agents row.
+    pub kind: OutcomeKind,
+    /// Additive pending-question section; never paired with an old reply.
+    pub pending_question: Option<ReviewText>,
+    /// Additive bounded notice from the selected conversation page.
+    pub conversation_notice: Option<String>,
+    /// Additive truncation flag from the selected conversation page.
+    pub conversation_truncated: bool,
+    /// Additive exact recorded turn shared with the Agents row.
+    pub turn_id: Option<String>,
 }
 
 impl ReviewOutcome {
@@ -242,15 +947,22 @@ impl ReviewOutcome {
             .is_some_and(|reply| reply.state == DisclosureState::NeedsPermission)
             && self.reply_can_enable
     }
+
+    /// Whether the shared status detail comes from an observed fact rather
+    /// than recorded metadata or an agent-reported summary.
+    pub fn status_detail_is_observed(&self) -> bool {
+        self.status_detail.as_ref().is_some_and(|detail| {
+            self.observed_work
+                .iter()
+                .any(|fact| fact.observed && fact.text == *detail)
+        })
+    }
 }
 
-fn session_display_title(session: &RecordedSession) -> String {
-    let title = session.display_name().trim().to_owned();
-    if title.is_empty() {
-        "Untitled session".into()
-    } else {
-        title
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingView {
+    label: &'static str,
+    detail: Option<String>,
 }
 
 fn pending_request(session: &RecordedSession) -> Option<&RequestEntry> {
@@ -266,13 +978,46 @@ fn pending_label(request: &RequestEntry) -> (&'static str, Option<String>) {
         Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => "Input",
         None => "Waiting",
     };
-    let reason = request.reason.trim();
-    let detail = if reason.is_empty() {
-        None
-    } else {
-        Some(reason.to_owned())
+    (label, safe_text(&request.reason, 200))
+}
+
+fn pending_view(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<PendingView> {
+    if let Some(request) = pending_request(session) {
+        let (label, detail) = pending_label(request);
+        return Some(PendingView { label, detail });
+    }
+    let pending = work?.pending_request.known()?;
+    let label = match pending.kind {
+        Some(agenturm_kernel::native_review::NativeRequestKind::Approval) => "Approval",
+        Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => "Input",
+        None => match pending.reason {
+            PendingRequestReason::Approval => "Approval",
+            PendingRequestReason::UserInput => "Input",
+            PendingRequestReason::Recorded => "Waiting",
+        },
     };
-    (label, detail)
+    Some(PendingView {
+        label,
+        detail: None,
+    })
+}
+
+fn pending_reason(pending: &PendingView) -> String {
+    match (&pending.detail, pending.label) {
+        (Some(detail), label) => format!("{label}: {detail}"),
+        (None, "Approval") => "Waiting for approval".into(),
+        (None, "Input") => "Waiting for input".into(),
+        (None, _) => "Waiting for a response".into(),
+    }
+}
+
+fn pending_waiting(pending: &PendingView) -> String {
+    match (&pending.detail, pending.label) {
+        (Some(detail), _) => detail.clone(),
+        (None, "Approval") => "Waiting for approval".into(),
+        (None, "Input") => "Waiting for input".into(),
+        (None, _) => "Waiting for a response".into(),
+    }
 }
 
 fn failed_worker(session: &RecordedSession) -> Option<&WorkerOutcome> {
@@ -288,86 +1033,172 @@ fn failed_worker(session: &RecordedSession) -> Option<&WorkerOutcome> {
 fn state_is_active(state: Option<&str>) -> bool {
     matches!(
         state,
-        Some("running" | "started" | "restored" | "working" | "active" | "in_progress")
+        Some("running" | "started" | "restored" | "working" | "active" | "in_progress" | "claimed")
     )
 }
 
 fn state_is_attention(state: Option<&str>) -> bool {
-    matches!(state, Some("failed" | "interrupted" | "blocked" | "error"))
+    matches!(
+        state,
+        Some("failed" | "interrupted" | "blocked" | "error" | "waiting")
+    )
 }
 
 fn state_is_completed(state: Option<&str>) -> bool {
     matches!(state, Some("completed" | "ended"))
 }
 
-fn observed_from_session(session: &RecordedSession) -> ObservedOutcome {
+fn is_meaningful_action(kind: WorkActionKind) -> bool {
+    !matches!(
+        kind,
+        WorkActionKind::Lifecycle | WorkActionKind::Session | WorkActionKind::UserRequest
+    )
+}
+
+/// Effective lifecycle state. Typed work-summary facts take precedence when
+/// supplied; otherwise recorded session metadata is used unchanged.
+fn effective_state(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<String> {
+    if let Some(work) = work {
+        if let Some(outcome) = work.outcome.known() {
+            let state = match outcome.state {
+                OutcomeState::Running => Some("running"),
+                OutcomeState::Completed => Some("completed"),
+                OutcomeState::Failed => Some("failed"),
+                OutcomeState::Interrupted => Some("interrupted"),
+                OutcomeState::Paused => Some("paused"),
+                OutcomeState::Unknown => None,
+            };
+            if let Some(state) = state {
+                return Some(state.into());
+            }
+        }
+        if let Some(turn) = work.turn_worker.known()
+            && let Some(state) = turn.state.known()
+        {
+            let state = state.state.trim();
+            if !state.is_empty() {
+                return Some(state.to_owned());
+            }
+        }
+        if let Some(source) = work.source_session.recorded_state.known() {
+            let state = source.state.trim();
+            if !state.is_empty() {
+                return Some(state.to_owned());
+            }
+        }
+    }
     session
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|state| !state.is_empty())
+        .map(str::to_owned)
+}
+
+fn observed_from_session(session: &RecordedSession, work: Option<&WorkSummary>) -> ObservedOutcome {
+    let mut observed = session
         .home_evidence
         .observed
         .as_deref()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    observed.changes = observed
+        .changes
+        .iter()
+        .filter_map(|line| safe_text(line, 320))
+        .collect::<Vec<_>>();
+    observed.checks = observed
+        .checks
+        .iter()
+        .filter_map(|line| safe_text(line, 320))
+        .collect::<Vec<_>>();
+    observed.git = observed
+        .git
+        .iter()
+        .filter_map(|line| safe_text(line, 320))
+        .collect::<Vec<_>>();
+    observed.failures = observed
+        .failures
+        .iter()
+        .filter_map(|line| safe_text(line, 320))
+        .collect::<Vec<_>>();
+    if let Some(work) = work {
+        // G-owned HomeEvidence.observed is the richer projection. Only fill a
+        // category the recorded observation did not populate yet, so summary
+        // wording never duplicates observed facts.
+        let summary = ObservedOutcome::from_work_summary(work);
+        if observed.changes.is_empty() {
+            observed.changes = summary.changes;
+        }
+        if observed.checks.is_empty() {
+            observed.checks = summary.checks;
+        }
+        if observed.git.is_empty() {
+            observed.git = summary.git;
+        }
+        if observed.failures.is_empty() {
+            observed.failures = summary.failures;
+        }
+    }
+    // Keep each bucket deduplicated after merging summary facts.
+    for bucket in [
+        &mut observed.changes,
+        &mut observed.checks,
+        &mut observed.git,
+        &mut observed.failures,
+    ] {
+        let mut deduped: Vec<String> = Vec::new();
+        for line in bucket.iter() {
+            if !deduped
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(line))
+            {
+                deduped.push(line.clone());
+            }
+        }
+        *bucket = deduped;
+    }
+    observed
 }
 
 fn observed_facts(observed: &ObservedOutcome) -> Vec<OutcomeFact> {
-    let mut facts = Vec::new();
-    for text in &observed.changes {
-        if !text.trim().is_empty() {
-            facts.push(OutcomeFact {
-                kind: FactKind::Change,
-                text: text.trim().to_owned(),
-                observed: true,
-            });
-        }
-    }
-    for text in &observed.checks {
-        if !text.trim().is_empty() {
-            facts.push(OutcomeFact {
-                kind: FactKind::Check,
-                text: text.trim().to_owned(),
-                observed: true,
-            });
-        }
-    }
-    for text in &observed.git {
-        if !text.trim().is_empty() {
-            facts.push(OutcomeFact {
-                kind: FactKind::Git,
-                text: text.trim().to_owned(),
-                observed: true,
-            });
-        }
-    }
-    for text in &observed.failures {
-        if !text.trim().is_empty() {
-            facts.push(OutcomeFact {
-                kind: FactKind::Failure,
-                text: text.trim().to_owned(),
-                observed: true,
-            });
-        }
-    }
-    facts
+    observed.facts()
 }
 
-fn attention_facts(session: &RecordedSession, observed: &ObservedOutcome) -> Vec<AttentionItem> {
+fn push_attention(attention: &mut Vec<AttentionItem>, reason: &str, action: Option<NextAction>) {
+    let Some(reason) = safe_text(reason, 240) else {
+        return;
+    };
+    if attention
+        .iter()
+        .any(|item: &AttentionItem| item.reason.eq_ignore_ascii_case(&reason))
+    {
+        return;
+    }
+    attention.push(AttentionItem {
+        reason,
+        next_action: action,
+    });
+}
+
+fn attention_facts(
+    session: &RecordedSession,
+    work: Option<&WorkSummary>,
+    observed: &ObservedOutcome,
+    pending: Option<&PendingView>,
+    state: Option<&str>,
+) -> Vec<AttentionItem> {
     let mut attention = Vec::new();
-    if let Some(request) = pending_request(session) {
-        let (label, detail) = pending_label(request);
-        let reason = match detail {
-            Some(detail) => format!("{label}: {detail}"),
-            None if label == "Approval" => "Waiting for approval".into(),
-            None if label == "Input" => "Waiting for input".into(),
-            None => "Waiting for a response".into(),
-        };
-        attention.push(AttentionItem {
-            reason,
-            next_action: Some(NextAction::new(
+    if let Some(pending) = pending {
+        push_attention(
+            &mut attention,
+            &pending_reason(pending),
+            Some(NextAction::new(
                 "Respond in the agent terminal",
                 None,
                 ActionIntent::InspectAccess,
             )),
-        });
+        );
     }
     if let Some(worker) = failed_worker(session) {
         let label = if worker.state == "interrupted" {
@@ -378,45 +1209,46 @@ fn attention_facts(session: &RecordedSession, observed: &ObservedOutcome) -> Vec
         let reason = worker
             .reason
             .as_deref()
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
+            .and_then(|reason| safe_text(reason, 200))
             .map_or_else(
                 || format!("Delegated worker {label}"),
                 |reason| format!("Delegated worker {label}: {reason}"),
             );
-        attention.push(AttentionItem {
-            reason,
-            next_action: Some(NextAction::new(
+        push_attention(
+            &mut attention,
+            &reason,
+            Some(NextAction::new(
                 "Inspect worker failure",
                 Some('s'),
                 ActionIntent::InspectEvidence,
             )),
-        });
+        );
     }
-    if let Some(reason) = session
+    let state_reason = session
         .reason
         .as_deref()
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-    {
-        if state_is_attention(session.state.as_deref()) {
-            let label = match session.state.as_deref() {
+        .and_then(|reason| safe_text(reason, 200));
+    if let Some(reason) = state_reason {
+        if state_is_attention(state) {
+            let label = match state {
                 Some("failed" | "error") => "Failed",
                 Some("interrupted") => "Interrupted",
                 Some("blocked") => "Blocked",
+                Some("waiting") => "Waiting",
                 _ => "Needs attention",
             };
-            attention.push(AttentionItem {
-                reason: format!("{label}: {reason}"),
-                next_action: Some(NextAction::new(
+            push_attention(
+                &mut attention,
+                &format!("{label}: {reason}"),
+                Some(NextAction::new(
                     "Inspect failure evidence",
                     Some('s'),
                     ActionIntent::InspectEvidence,
                 )),
-            });
+            );
         }
-    } else if state_is_attention(session.state.as_deref()) && attention.is_empty() {
-        let (label, action) = match session.state.as_deref() {
+    } else if state_is_attention(state) && attention.is_empty() {
+        let (label, action) = match state {
             Some("failed" | "error") => (
                 "Failed",
                 NextAction::new(
@@ -433,6 +1265,14 @@ fn attention_facts(session: &RecordedSession, observed: &ObservedOutcome) -> Vec
                     ActionIntent::OpenActivity,
                 ),
             ),
+            Some("waiting") => (
+                "Waiting",
+                NextAction::new(
+                    "Inspect waiting work",
+                    Some('s'),
+                    ActionIntent::OpenActivity,
+                ),
+            ),
             _ => (
                 "Blocked",
                 NextAction::new(
@@ -442,71 +1282,86 @@ fn attention_facts(session: &RecordedSession, observed: &ObservedOutcome) -> Vec
                 ),
             ),
         };
-        attention.push(AttentionItem {
-            reason: label.into(),
-            next_action: Some(action),
-        });
+        push_attention(&mut attention, label, Some(action));
     }
     for failure in &observed.failures {
-        let failure = failure.trim();
-        if failure.is_empty() {
+        let Some(failure) = safe_text(failure, 240) else {
             continue;
-        }
+        };
         if !attention.iter().any(|item| {
             item.reason
                 .to_ascii_lowercase()
                 .contains(&failure.to_ascii_lowercase())
+                || failure
+                    .to_ascii_lowercase()
+                    .contains(&item.reason.to_ascii_lowercase())
         }) {
-            attention.push(AttentionItem {
-                reason: failure.to_owned(),
-                next_action: Some(NextAction::new(
+            push_attention(
+                &mut attention,
+                &failure,
+                Some(NextAction::new(
                     "Inspect failed evidence",
                     Some('s'),
                     ActionIntent::InspectEvidence,
                 )),
-            });
+            );
         }
     }
     if session.worker_failures_truncated {
-        attention.push(AttentionItem {
-            reason: "Additional worker outcomes were not retained".into(),
-            next_action: Some(NextAction::new(
+        push_attention(
+            &mut attention,
+            "Additional worker outcomes were not retained",
+            Some(NextAction::new(
                 "Open Activity",
                 Some('s'),
                 ActionIntent::OpenActivity,
             )),
-        });
+        );
+    }
+    // Work-summary verification failure without a projected failure line is a
+    // concern in its own right, never silently folded into a clean completed row.
+    if let Some(work) = work
+        && attention.is_empty()
+        && work
+            .verification
+            .known()
+            .is_some_and(|verification| verification.status == VerificationStatus::Failed)
+    {
+        push_attention(
+            &mut attention,
+            "Verification failed",
+            Some(NextAction::new(
+                "Inspect failed evidence",
+                Some('s'),
+                ActionIntent::InspectEvidence,
+            )),
+        );
     }
     attention
 }
 
 fn status_and_condition(
     session: &RecordedSession,
+    work: Option<&WorkSummary>,
+    state: Option<&str>,
     observed: &ObservedOutcome,
     attention: &[AttentionItem],
+    pending: Option<&PendingView>,
 ) -> (AgentCondition, &'static str, Option<String>) {
-    if let Some(request) = pending_request(session) {
-        let (label, detail) = pending_label(request);
+    if let Some(pending) = pending {
         return (
             AgentCondition::NeedsAttention,
-            label,
-            detail.or_else(|| Some(format!("Waiting for {label}"))),
+            pending.label,
+            Some(pending_waiting(pending)),
         );
     }
-    if !attention.is_empty()
-        && (state_is_attention(session.state.as_deref())
-            || !session.worker_failures.is_empty()
-            || !observed.failures.is_empty())
-    {
-        let label = match session.state.as_deref() {
+    if !attention.is_empty() {
+        let label = match state {
             Some("failed" | "error") => "Failed",
             Some("interrupted") => "Interrupted",
             Some("blocked") => "Blocked",
-            _ if !session.worker_failures.is_empty()
-                && state_is_active(session.state.as_deref()) =>
-            {
-                "Worker failed"
-            }
+            Some("waiting") => "Waiting",
+            _ if !session.worker_failures.is_empty() && state_is_active(state) => "Worker failed",
             _ if !observed.failures.is_empty() => "Failed",
             _ => "Needs attention",
         };
@@ -516,42 +1371,41 @@ fn status_and_condition(
             attention.first().map(|item| item.reason.clone()),
         );
     }
-    if state_is_active(session.state.as_deref()) {
+    if state_is_active(state) {
         let detail = session
             .native_context
             .as_deref()
-            .and_then(|context| context.last_activity.as_deref())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .or_else(|| session.home_evidence.review.as_deref().and_then(|_| None))
+            .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
+            .or_else(|| work.and_then(latest_action_label))
             .or_else(|| observed.lines().into_iter().next())
             .unwrap_or_else(|| "Work in progress · no recent activity recorded".into());
         return (AgentCondition::Working, "Working", Some(detail));
     }
-    if state_is_completed(session.state.as_deref()) {
-        let detail = session
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
+    if state_is_completed(state) {
+        let detail = observed
+            .lines()
+            .into_iter()
+            .next()
+            .or_else(|| {
+                session
+                    .reason
+                    .as_deref()
+                    .and_then(|reason| safe_text(reason, 200))
+            })
+            .or_else(|| work.and_then(latest_action_label))
             .or_else(|| {
                 session
                     .home_evidence
                     .review
                     .as_deref()
                     .and_then(home_review_detail)
+                    .map(|summary| format!("Reported: {summary}"))
             })
-            .or_else(|| observed.lines().into_iter().next())
             .or_else(|| {
                 session
                     .native_context
                     .as_deref()
-                    .and_then(|context| context.last_activity.as_deref())
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
+                    .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
             });
         return (
             AgentCondition::Completed,
@@ -563,8 +1417,8 @@ fn status_and_condition(
             detail,
         );
     }
-    if session.state.is_some() {
-        let label = match session.state.as_deref() {
+    if state.is_some() {
+        let label = match state {
             Some("paused") => "Paused",
             Some("cancelled" | "canceled") => "Cancelled",
             Some("idle") => "Idle",
@@ -575,13 +1429,18 @@ fn status_and_condition(
         return (
             AgentCondition::Other,
             label,
-            session.reason.clone().or_else(|| {
-                session
-                    .native_context
-                    .as_deref()
-                    .and_then(|context| context.last_activity.as_deref())
-                    .map(str::to_owned)
-            }),
+            session
+                .reason
+                .as_deref()
+                .and_then(|reason| safe_text(reason, 200))
+                .or_else(|| work.and_then(latest_action_label))
+                .or_else(|| observed.lines().into_iter().next())
+                .or_else(|| {
+                    session
+                        .native_context
+                        .as_deref()
+                        .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
+                }),
         );
     }
     (
@@ -591,20 +1450,144 @@ fn status_and_condition(
     )
 }
 
+fn latest_action_label(work: &WorkSummary) -> Option<String> {
+    let action = work.latest_action.known()?;
+    if !is_meaningful_action(action.kind) {
+        return None;
+    }
+    safe_text(&action.label, 200)
+}
+
 fn home_review_detail(review: &HomeReview) -> Option<String> {
     review
         .summary
         .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
+        .and_then(|text| safe_text(text, 240))
 }
 
-/// Build one outcome-first Agents row from recorded metadata and observed facts.
-pub fn agent_outcome(session: &RecordedSession) -> AgentOutcome {
-    let observed = observed_from_session(session);
-    let attention = attention_facts(session, &observed);
-    let (condition, status_label, detail) = status_and_condition(session, &observed, &attention);
+fn classify_outcome(
+    session: &RecordedSession,
+    work: Option<&WorkSummary>,
+    state: Option<&str>,
+    observed: &ObservedOutcome,
+    condition: AgentCondition,
+    pending: Option<&PendingView>,
+) -> OutcomeKind {
+    if condition == AgentCondition::NeedsAttention
+        && pending.is_some_and(|pending| pending.label == "Approval")
+    {
+        return OutcomeKind::Approval;
+    }
+    let state_failure = matches!(state, Some("failed" | "interrupted" | "blocked" | "error"));
+    let work_failure = work.is_some_and(|work| {
+        work.outcome.known().is_some_and(|outcome| {
+            matches!(
+                outcome.state,
+                OutcomeState::Failed | OutcomeState::Interrupted
+            )
+        }) || work
+            .verification
+            .known()
+            .is_some_and(|verification| verification.status == VerificationStatus::Failed)
+    });
+    let worker_failure = session
+        .worker_failures
+        .iter()
+        .any(|worker| agenturm_kernel::is_failure_outcome(&worker.state));
+    if condition == AgentCondition::NeedsAttention
+        && (state_failure || work_failure || worker_failure || !observed.failures.is_empty())
+    {
+        return OutcomeKind::Failure;
+    }
+    if session.relationship_kind == Some(agenturm_kernel::RelationshipKind::Delegated)
+        || session.worker_id.is_some()
+        || work
+            .and_then(|work| work.latest_action.known())
+            .is_some_and(|action| action.kind == WorkActionKind::Delegation)
+    {
+        return OutcomeKind::Delegation;
+    }
+    if let Some(action) = work.and_then(|work| work.latest_action.known()) {
+        match action.kind {
+            WorkActionKind::PullRequest => return OutcomeKind::GitAdministration,
+            WorkActionKind::Verification => return OutcomeKind::Review,
+            WorkActionKind::Delegation => return OutcomeKind::Delegation,
+            WorkActionKind::FileEdit
+            | WorkActionKind::FileChange
+            | WorkActionKind::FileOperation => {
+                if OutcomeKind::from_label(&action.label) == Some(OutcomeKind::GitAdministration) {
+                    return OutcomeKind::GitAdministration;
+                }
+                return OutcomeKind::Implementation;
+            }
+            WorkActionKind::Command
+            | WorkActionKind::Mcp
+            | WorkActionKind::Tool
+            | WorkActionKind::Activity
+            | WorkActionKind::Diagnostic => {
+                if let Some(kind) = OutcomeKind::from_label(&action.label) {
+                    return kind;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !observed.changes.is_empty() && observed.git.is_empty() {
+        return OutcomeKind::Implementation;
+    }
+    if !observed.git.is_empty() && observed.changes.is_empty() {
+        return OutcomeKind::GitAdministration;
+    }
+    if !observed.changes.is_empty() {
+        return OutcomeKind::Implementation;
+    }
+    if !observed.checks.is_empty() {
+        return OutcomeKind::Review;
+    }
+    OutcomeKind::Other
+}
+
+fn effective_turn_id(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<String> {
+    work.and_then(|work| work.turn_worker.known())
+        .and_then(|turn| turn.turn_id.clone())
+        .or_else(|| session.turn_id.clone())
+        .map(|turn| turn.trim().to_owned())
+        .filter(|turn| !turn.is_empty())
+}
+
+fn project_agent(
+    session: &RecordedSession,
+    inputs: OutcomeInputs<'_>,
+) -> (AgentOutcome, Vec<AttentionItem>) {
+    let observed = observed_from_session(session, inputs.work);
+    let pending = pending_view(session, inputs.work);
+    let state = effective_state(session, inputs.work);
+    let turn_id = effective_turn_id(session, inputs.work);
+    let attention = attention_facts(
+        session,
+        inputs.work,
+        &observed,
+        pending.as_ref(),
+        state.as_deref(),
+    );
+    let (condition, status_label, detail) = status_and_condition(
+        session,
+        inputs.work,
+        state.as_deref(),
+        &observed,
+        &attention,
+        pending.as_ref(),
+    );
+    let kind = inputs.kind.unwrap_or_else(|| {
+        classify_outcome(
+            session,
+            inputs.work,
+            state.as_deref(),
+            &observed,
+            condition,
+            pending.as_ref(),
+        )
+    });
     let attention_reason = if condition == AgentCondition::NeedsAttention {
         attention.first().map(|item| item.reason.clone())
     } else {
@@ -613,16 +1596,18 @@ pub fn agent_outcome(session: &RecordedSession) -> AgentOutcome {
     let next_action = attention
         .first()
         .and_then(|item| item.next_action.clone())
-        .or_else(|| default_next_action(session, condition));
+        .or_else(|| default_next_action(condition));
     let parent = session
         .parent_session_id
-        .as_ref()
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
         .map(|parent| OutcomeIdentity {
             source_id: session.harness_id.clone(),
-            session_id: parent.clone(),
+            session_id: parent.to_owned(),
             worker_id: None,
         });
-    AgentOutcome {
+    let agent = AgentOutcome {
         identity: OutcomeIdentity::from_session(session),
         title: session_display_title(session),
         condition,
@@ -635,10 +1620,42 @@ pub fn agent_outcome(session: &RecordedSession) -> AgentOutcome {
         updated_at_unix_ns: session.updated_at_unix_ns,
         snapshot_id: session.snapshot_id,
         observed,
+        kind,
+        turn_id,
+    };
+    (agent, attention)
+}
+
+fn session_display_title(session: &RecordedSession) -> String {
+    let title = session.display_name().trim().to_owned();
+    if title.is_empty() {
+        "Untitled session".into()
+    } else {
+        title
     }
 }
 
-fn default_next_action(session: &RecordedSession, condition: AgentCondition) -> Option<NextAction> {
+/// Build one outcome-first Agents row from recorded metadata and observed facts.
+pub fn agent_outcome(session: &RecordedSession) -> AgentOutcome {
+    agent_outcome_with(session, OutcomeInputs::default())
+}
+
+/// Build one Agents row with optional lifecycle/work-summary and operation
+/// classification inputs. Omitted inputs keep the recorded-metadata fallback.
+pub fn agent_outcome_with(session: &RecordedSession, inputs: OutcomeInputs<'_>) -> AgentOutcome {
+    project_agent(session, inputs).0
+}
+
+/// Convenience wrapper for callers that have a [`WorkSummary`] but no explicit
+/// operation classification.
+pub fn agent_outcome_with_work_summary(
+    session: &RecordedSession,
+    work: Option<&WorkSummary>,
+) -> AgentOutcome {
+    agent_outcome_with(session, OutcomeInputs { work, kind: None })
+}
+
+fn default_next_action(condition: AgentCondition) -> Option<NextAction> {
     match condition {
         AgentCondition::Completed => Some(NextAction::new(
             "Read agent reply",
@@ -655,14 +1672,11 @@ fn default_next_action(session: &RecordedSession, condition: AgentCondition) -> 
             Some('s'),
             ActionIntent::InspectEvidence,
         )),
-        AgentCondition::Other => {
-            let _ = session;
-            Some(NextAction::new(
-                "Open Review",
-                None,
-                ActionIntent::OpenReview,
-            ))
-        }
+        AgentCondition::Other => Some(NextAction::new(
+            "Open Review",
+            None,
+            ActionIntent::OpenReview,
+        )),
     }
 }
 
@@ -676,44 +1690,206 @@ fn part_state(part: &ConversationPart) -> DisclosureState {
     }
 }
 
-fn review_part(part: Option<&ConversationPart>) -> Option<ReviewText> {
-    let part = part?;
+fn review_part(part: &ConversationPart) -> ReviewText {
     let state = part_state(part);
-    match &part.state {
+    let mut text = match &part.state {
         ConversationPartState::Available => match part.excerpt.as_deref() {
-            Some(text) if !text.is_empty() => Some(ReviewText {
+            Some(text) if !text.is_empty() => ReviewText {
                 text: Some(text.to_owned()),
                 state: DisclosureState::Available,
                 notice: None,
-            }),
-            _ => Some(ReviewText::with_state(
+            },
+            _ => ReviewText::with_state(
                 DisclosureState::Unavailable,
                 Some("No verified excerpt is available".into()),
-            )),
+            ),
         },
-        ConversationPartState::PermissionRequired(reason) => Some(ReviewText::with_state(
-            DisclosureState::NeedsPermission,
-            Some(reason.clone()),
-        )),
-        ConversationPartState::Denied(reason) => Some(ReviewText::with_state(
-            DisclosureState::Denied,
-            Some(reason.clone()),
-        )),
-        ConversationPartState::Unavailable(reason) => Some(ReviewText::with_state(
-            DisclosureState::Unavailable,
-            Some(reason.clone()),
-        )),
-        ConversationPartState::Stale(reason) => Some(ReviewText::with_state(
-            DisclosureState::Stale,
-            Some(reason.clone()),
-        )),
-    }
-    .map(|mut text| {
-        if text.state != state {
-            text.state = state;
+        ConversationPartState::PermissionRequired(reason) => {
+            ReviewText::with_state(DisclosureState::NeedsPermission, reason_notice(reason))
         }
-        text
-    })
+        ConversationPartState::Denied(reason) => {
+            ReviewText::with_state(DisclosureState::Denied, reason_notice(reason))
+        }
+        ConversationPartState::Unavailable(reason) => {
+            ReviewText::with_state(DisclosureState::Unavailable, reason_notice(reason))
+        }
+        ConversationPartState::Stale(reason) => {
+            ReviewText::with_state(DisclosureState::Stale, reason_notice(reason))
+        }
+    };
+    if text.state != state {
+        text.state = state;
+    }
+    text
+}
+
+fn reason_notice(reason: &str) -> Option<String> {
+    Some(safe_text(reason, 200).unwrap_or_else(|| "unavailable".into()))
+}
+
+fn review_section(
+    part: Option<&ConversationPart>,
+    expected: ConversationPartKind,
+) -> Option<ReviewText> {
+    let part = part?;
+    if part.kind != expected {
+        return Some(ReviewText::with_state(
+            DisclosureState::Unavailable,
+            Some("Recorded conversation section does not match".into()),
+        ));
+    }
+    Some(review_part(part))
+}
+
+fn page_matches_identity(
+    page: &ConversationPage,
+    identity: &OutcomeIdentity,
+    turn_id: Option<&str>,
+) -> bool {
+    identity.matches_anchor_turn(&page.anchor, turn_id)
+}
+
+fn reply_entry_matches(
+    entry: &ReplyEntry,
+    part: &ConversationPart,
+    identity: &OutcomeIdentity,
+) -> bool {
+    entry.anchor.source == identity.source_id
+        && entry.anchor.session == identity.session_id
+        && entry.anchor.worker == identity.worker_id
+        && entry.event_id == part.event_id
+        && entry.revision == part.revision
+        && entry
+            .anchor
+            .turn
+            .as_deref()
+            .is_none_or(|turn| turn == part.turn_id)
+}
+
+fn reply_section(
+    part: Option<&ConversationPart>,
+    page: &ConversationPage,
+    identity: &OutcomeIdentity,
+    access: Option<&ConversationAccess>,
+    access_mismatch: bool,
+) -> Option<ReviewText> {
+    if access_mismatch {
+        return Some(ReviewText::with_state(
+            DisclosureState::NeedsPermission,
+            Some("Reply access belongs to a different source".into()),
+        ));
+    }
+    if let Some(access) = access
+        && !access.granted
+    {
+        return Some(ReviewText::with_state(
+            DisclosureState::NeedsPermission,
+            Some("Agent reply needs separate content approval for this source".into()),
+        ));
+    }
+    let part = part?;
+    if part.kind != ConversationPartKind::Reply {
+        return Some(ReviewText::with_state(
+            DisclosureState::Unavailable,
+            Some("Recorded conversation section does not match".into()),
+        ));
+    }
+    if let Some(entry) = page.reply_entry.as_ref()
+        && !reply_entry_matches(entry, part, identity)
+    {
+        return Some(ReviewText::with_state(
+            DisclosureState::Stale,
+            Some("Reply selection does not match this conversation".into()),
+        ));
+    }
+    Some(review_part(part))
+}
+
+/// Map one selected [`ConversationPage`] onto the typed Review sections using
+/// exact session identity and turn. Any mismatch hides all bodies.
+pub fn review_sections(
+    session: &RecordedSession,
+    conversation: Option<&ConversationPage>,
+) -> ReviewSections {
+    review_sections_for_turn(
+        &OutcomeIdentity::from_session(session),
+        session.turn_id.as_deref(),
+        conversation,
+    )
+}
+
+/// Identity-based variant of [`review_sections`] used when Review already
+/// holds the shared outcome identity and no pinned turn is needed.
+pub fn review_sections_for(
+    identity: &OutcomeIdentity,
+    conversation: Option<&ConversationPage>,
+) -> ReviewSections {
+    review_sections_for_turn(identity, None, conversation)
+}
+
+/// Exact identity-plus-turn variant of [`review_sections`].
+pub fn review_sections_for_turn(
+    identity: &OutcomeIdentity,
+    turn_id: Option<&str>,
+    conversation: Option<&ConversationPage>,
+) -> ReviewSections {
+    let Some(page) = conversation else {
+        return ReviewSections::default();
+    };
+    if !page_matches_identity(page, identity, turn_id) {
+        return ReviewSections {
+            reply: Some(ReviewText::with_state(
+                DisclosureState::Stale,
+                Some("Conversation selection changed; reopen this session".into()),
+            )),
+            notice: Some("Conversation selection changed; reopen this session".into()),
+            selection_matches: false,
+            ..ReviewSections::default()
+        };
+    }
+    let access = page
+        .access
+        .as_ref()
+        .filter(|access| access.source_id == identity.source_id);
+    let access_mismatch = page.access.is_some() && access.is_none();
+    let request = review_section(page.request.as_ref(), ConversationPartKind::Request);
+    let follow_up = review_section(
+        page.latest_instruction.as_ref(),
+        ConversationPartKind::LatestInstruction,
+    );
+    let pending_question = review_section(
+        page.pending_question.as_ref(),
+        ConversationPartKind::PendingQuestion,
+    );
+    let reply = if page.pending_question.is_some() {
+        // A pending question closes the turn boundary: never pair an earlier
+        // reply with the new question.
+        Some(ReviewText::with_state(
+            DisclosureState::Unavailable,
+            Some("No reply captured for this turn".into()),
+        ))
+    } else {
+        reply_section(page.reply.as_ref(), page, identity, access, access_mismatch)
+    };
+    let mut notices = Vec::new();
+    if let Some(notice) = page.notice.as_deref().and_then(|text| safe_text(text, 240)) {
+        notices.push(notice);
+    }
+    if access_mismatch {
+        notices.push("Reply access does not belong to this source".into());
+    }
+    ReviewSections {
+        request,
+        follow_up,
+        pending_question,
+        reply,
+        access_source: access.and_then(|access| safe_text(&access.source_label, 120)),
+        can_enable_replies: access.is_some_and(|access| access.can_grant) && !access_mismatch,
+        can_revoke_replies: access.is_some_and(|access| access.granted) && !access_mismatch,
+        notice: (!notices.is_empty()).then(|| notices.join(" · ")),
+        truncated: page.truncated,
+        selection_matches: true,
+    }
 }
 
 /// Build the shared Review reading model for one exact session/worker. Any
@@ -722,53 +1898,21 @@ pub fn review_outcome(
     session: &RecordedSession,
     conversation: Option<&ConversationPage>,
 ) -> ReviewOutcome {
-    let agent = agent_outcome(session);
-    let observed_facts = observed_facts(&agent.observed);
-    let request = conversation
-        .and_then(|page| page.request.as_ref())
-        .filter(|part| part.kind == ConversationPartKind::Request)
-        .and_then(|part| review_part(Some(part)));
-    let follow_up = conversation
-        .and_then(|page| page.latest_instruction.as_ref())
-        .filter(|part| part.kind == ConversationPartKind::LatestInstruction)
-        .and_then(|part| review_part(Some(part)));
-    let reply = conversation
-        .and_then(|page| page.reply.as_ref())
-        .filter(|part| part.kind == ConversationPartKind::Reply)
-        .and_then(|part| review_part(Some(part)))
-        .or_else(|| {
-            conversation
-                .and_then(|page| page.pending_question.as_ref())
-                .map(|_| {
-                    ReviewText::with_state(
-                        DisclosureState::Unavailable,
-                        Some("No agent reply captured yet".into()),
-                    )
-                })
-        });
-    let (reply_access_source, reply_can_enable, reply_can_revoke, reply_state) =
-        match conversation.and_then(|page| page.access.as_ref()) {
-            Some(access) => (
-                Some(access.source_label.clone()),
-                access.can_grant,
-                access.granted,
-                if !access.granted {
-                    Some(ReviewText::with_state(
-                        DisclosureState::NeedsPermission,
-                        Some("Agent reply needs separate content approval for this source".into()),
-                    ))
-                } else {
-                    None
-                },
-            ),
-            None => (None, false, false, None),
-        };
-    let reply = match (reply, reply_state) {
-        (Some(text), _) => Some(text),
-        (None, Some(state)) => Some(state),
-        (None, None) => None,
-    };
-    let mut needs_attention = attention_facts(session, &agent.observed);
+    review_outcome_with(session, conversation, OutcomeInputs::default())
+}
+
+/// Review projection with the same lifecycle/work-summary and operation
+/// classification inputs as the Agents row, keeping identity, status,
+/// outcome, attention and next action identical.
+pub fn review_outcome_with(
+    session: &RecordedSession,
+    conversation: Option<&ConversationPage>,
+    inputs: OutcomeInputs<'_>,
+) -> ReviewOutcome {
+    let (agent, mut needs_attention) = project_agent(session, inputs);
+    let sections =
+        review_sections_for_turn(&agent.identity, agent.turn_id.as_deref(), conversation);
+    let observed_work = observed_facts(&agent.observed);
     if agent.condition == AgentCondition::NeedsAttention && needs_attention.is_empty() {
         needs_attention.push(AttentionItem {
             reason: agent
@@ -778,54 +1922,59 @@ pub fn review_outcome(
             next_action: agent.next_action.clone(),
         });
     }
-    let next_action = agent.next_action.clone().or_else(|| {
-        if reply.is_some() {
-            Some(NextAction::new(
-                "Read agent reply",
-                Some('r'),
-                ActionIntent::ReadReply,
-            ))
-        } else {
-            None
-        }
-    });
     ReviewOutcome {
         identity: agent.identity,
         title: agent.title,
         condition: agent.condition,
         status_label: agent.status_label,
         status_detail: Some(agent.detail),
-        request,
-        follow_up,
-        reply,
-        reply_access_source,
-        reply_can_enable,
-        reply_can_revoke,
-        observed_work: observed_facts,
+        request: sections.request,
+        follow_up: sections.follow_up,
+        reply: sections.reply,
+        reply_access_source: sections.access_source,
+        reply_can_enable: sections.can_enable_replies,
+        reply_can_revoke: sections.can_revoke_replies,
+        observed_work,
         needs_attention,
-        next_action,
-        reviewed: session.reviewed,
-        updated_at_unix_ns: session.updated_at_unix_ns,
-        snapshot_id: session.snapshot_id,
+        next_action: agent.next_action,
+        reviewed: agent.reviewed,
+        updated_at_unix_ns: agent.updated_at_unix_ns,
+        snapshot_id: agent.snapshot_id,
+        kind: agent.kind,
+        pending_question: sections.pending_question,
+        conversation_notice: sections.notice,
+        conversation_truncated: sections.truncated,
+        turn_id: agent.turn_id,
     }
+}
+
+/// Convenience wrapper combining a [`WorkSummary`] with the Review projection.
+pub fn review_outcome_with_work_summary(
+    session: &RecordedSession,
+    conversation: Option<&ConversationPage>,
+    work: Option<&WorkSummary>,
+) -> ReviewOutcome {
+    review_outcome_with(session, conversation, OutcomeInputs { work, kind: None })
+}
+
+fn compare_outcomes(left: &AgentOutcome, right: &AgentOutcome) -> Ordering {
+    let rank = |row: &AgentOutcome| match row.condition {
+        AgentCondition::NeedsAttention => 0u8,
+        AgentCondition::Working => 1,
+        AgentCondition::Completed => 2,
+        AgentCondition::Other => 3,
+    };
+    rank(left)
+        .cmp(&rank(right))
+        .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
+        .then_with(|| left.identity.cmp(&right.identity))
 }
 
 /// Order rows for the Agents screen: actionable first, then active, then
 /// completed, newest recorded activity within each section, stable identity
 /// as the final tie-break. Callers freeze this order while navigating.
 pub fn rank_outcomes(rows: &mut [AgentOutcome]) {
-    rows.sort_by(|left, right| {
-        let rank = |row: &AgentOutcome| match row.condition {
-            AgentCondition::NeedsAttention => 0u8,
-            AgentCondition::Working => 1,
-            AgentCondition::Completed => 2,
-            AgentCondition::Other => 3,
-        };
-        rank(left)
-            .cmp(&rank(right))
-            .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
-            .then_with(|| left.identity.cmp(&right.identity))
-    });
+    rows.sort_by(compare_outcomes);
 }
 
 /// Count sections for the Agents header. Reviewed work stays in the completed
@@ -851,10 +2000,212 @@ pub struct OutcomeCounts {
     pub completed: usize,
 }
 
+/// One parent outcome with its delegated worker rows nested underneath. Every
+/// child remains an [`AgentOutcome`] with its own exact identity and can be
+/// selected independently through [`AgentSections::selectable`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentGroup {
+    pub outcome: AgentOutcome,
+    pub children: Vec<AgentGroup>,
+}
+
+/// One selectable row in flattened Agents display order. `depth` and `parent`
+/// preserve nesting while the outcome's own identity remains the selection
+/// key, so delegated workers never collapse into their parent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgentSelection<'a> {
+    pub outcome: &'a AgentOutcome,
+    pub section: AgentSectionKind,
+    pub depth: u8,
+    pub has_children: bool,
+    pub parent: Option<&'a OutcomeIdentity>,
+}
+
+/// Grouped Agents sections: NeedsAttention, Working and Completed. Delegated
+/// workers are nested under their parent inside the parent's section; a
+/// worker whose parent is absent stays a top-level row in its own section.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentSections {
+    pub needs_attention: Vec<AgentGroup>,
+    pub working: Vec<AgentGroup>,
+    pub completed: Vec<AgentGroup>,
+}
+
+impl AgentSections {
+    pub fn section(&self, section: AgentSectionKind) -> &[AgentGroup] {
+        match section {
+            AgentSectionKind::NeedsAttention => &self.needs_attention,
+            AgentSectionKind::Working => &self.working,
+            AgentSectionKind::Completed => &self.completed,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.needs_attention.is_empty() && self.working.is_empty() && self.completed.is_empty()
+    }
+
+    /// All rows in display order: parent then nested children, each with its
+    /// own outcome identity and depth so every row can be selected directly.
+    pub fn selectable(&self) -> Vec<AgentSelection<'_>> {
+        fn push_group<'a>(
+            selection: &mut Vec<AgentSelection<'a>>,
+            section: AgentSectionKind,
+            group: &'a AgentGroup,
+            depth: u8,
+            parent: Option<&'a OutcomeIdentity>,
+        ) {
+            selection.push(AgentSelection {
+                outcome: &group.outcome,
+                section,
+                depth,
+                has_children: !group.children.is_empty(),
+                parent,
+            });
+            for child in &group.children {
+                push_group(
+                    selection,
+                    section,
+                    child,
+                    depth.saturating_add(1),
+                    Some(&group.outcome.identity),
+                );
+            }
+        }
+        let mut selection = Vec::new();
+        for (section, groups) in [
+            (AgentSectionKind::NeedsAttention, &self.needs_attention),
+            (AgentSectionKind::Working, &self.working),
+            (AgentSectionKind::Completed, &self.completed),
+        ] {
+            for group in groups {
+                push_group(&mut selection, section, group, 0, None);
+            }
+        }
+        selection
+    }
+
+    pub fn len(&self) -> usize {
+        self.selectable().len()
+    }
+
+    pub fn counts(&self) -> OutcomeCounts {
+        let mut counts = OutcomeCounts::default();
+        for row in self.selectable() {
+            counts.all += 1;
+            match row.outcome.condition {
+                AgentCondition::NeedsAttention => counts.needs_attention += 1,
+                AgentCondition::Working => counts.working += 1,
+                AgentCondition::Completed | AgentCondition::Other => counts.completed += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// Build Agents sections with delegated workers nested under their parent.
+/// Relative order follows [`rank_outcomes`] within every sibling list.
+pub fn group_outcomes(rows: &[AgentOutcome]) -> AgentSections {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&left, &right| {
+        compare_outcomes(&rows[left], &rows[right]).then_with(|| left.cmp(&right))
+    });
+
+    let mut parent_of: Vec<Option<usize>> = vec![None; rows.len()];
+    for index in 0..rows.len() {
+        let Some(parent) = rows[index].parent.as_ref() else {
+            continue;
+        };
+        let candidate = order
+            .iter()
+            .copied()
+            .find(|&candidate| {
+                if candidate == index {
+                    return false;
+                }
+                let row = &rows[candidate];
+                row.identity.source_id == parent.source_id
+                    && row.identity.session_id == parent.session_id
+                    && match parent.worker_id.as_deref() {
+                        Some(worker) => row.identity.worker_id.as_deref() == Some(worker),
+                        None => row.identity.worker_id.is_none(),
+                    }
+            })
+            .or_else(|| {
+                if parent.worker_id.is_some() {
+                    return None;
+                }
+                order.iter().copied().find(|&candidate| {
+                    candidate != index
+                        && rows[candidate].identity.source_id == parent.source_id
+                        && rows[candidate].identity.session_id == parent.session_id
+                        && rows[candidate].identity.worker_id.is_none()
+                })
+            });
+        parent_of[index] = candidate;
+    }
+    // Break any recorded parent cycle deterministically so every row is
+    // reachable exactly once.
+    for start in 0..rows.len() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            if !seen.insert(index) {
+                parent_of[index] = None;
+                break;
+            }
+            current = parent_of[index];
+        }
+    }
+
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    let mut roots = Vec::new();
+    for (index, parent) in parent_of.iter().copied().enumerate() {
+        match parent {
+            Some(parent) => children[parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    fn build_group(index: usize, rows: &[AgentOutcome], children: &[Vec<usize>]) -> AgentGroup {
+        let mut child_indices = children[index].clone();
+        child_indices.sort_by(|&left, &right| compare_outcomes(&rows[left], &rows[right]));
+        AgentGroup {
+            outcome: rows[index].clone(),
+            children: child_indices
+                .into_iter()
+                .map(|child| build_group(child, rows, children))
+                .collect(),
+        }
+    }
+    let mut sections = AgentSections::default();
+    for root in roots {
+        let group = build_group(root, rows, &children);
+        match AgentSectionKind::from_condition(group.outcome.condition) {
+            AgentSectionKind::NeedsAttention => sections.needs_attention.push(group),
+            AgentSectionKind::Working => sections.working.push(group),
+            AgentSectionKind::Completed => sections.completed.push(group),
+        }
+    }
+    for groups in [
+        &mut sections.needs_attention,
+        &mut sections.working,
+        &mut sections.completed,
+    ] {
+        groups.sort_by(|left, right| compare_outcomes(&left.outcome, &right.outcome));
+    }
+    sections
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{HomeEvidence, ReviewVersion};
+    use agenturm_kernel::ExtensionId;
+    use agenturm_kernel::work_summary::{
+        ActionSummary, CheckFact, CoverageState, EvidenceCoverage, FactRef, OutcomeSummary,
+        PendingRequestSummary, ReportedChangeFact, ReportedChangesSummary, SourceSessionKey,
+        SourceSessionSummary, SummaryValue, VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION,
+        WorkSummaryScope,
+    };
 
     fn session(state: Option<&str>, title: &str) -> RecordedSession {
         RecordedSession {
@@ -888,6 +2239,183 @@ mod tests {
         }
     }
 
+    fn fact(session: &RecordedSession) -> FactRef {
+        FactRef {
+            source_id: ExtensionId::parse(session.harness_id.clone()).unwrap(),
+            session_id: Some(session.session_id.clone()),
+            worker_id: session.worker_id.clone(),
+            turn_id: session.turn_id.clone(),
+            operation_id: None,
+            event_id: "event-1".into(),
+            revision: 0,
+            observed_at_unix_ns: Some(1),
+            snapshot_id: Some(session.snapshot_id),
+        }
+    }
+
+    fn work_summary(session: &RecordedSession) -> WorkSummary {
+        WorkSummary {
+            contract_version: WORK_SUMMARY_CONTRACT_VERSION,
+            scope: WorkSummaryScope {
+                source_session: SourceSessionKey {
+                    source_id: ExtensionId::parse(session.harness_id.clone()).unwrap(),
+                    session_id: session.session_id.clone(),
+                },
+                turn_worker: None,
+                snapshot_id: Some(session.snapshot_id),
+            },
+            task: SummaryValue::Unknown,
+            source_session: SourceSessionSummary {
+                recorded_state: SummaryValue::Unknown,
+                relationship: SummaryValue::Absent,
+                updated_at_unix_ns: Some(session.updated_at_unix_ns),
+            },
+            turn_worker: SummaryValue::Unknown,
+            latest_action: SummaryValue::Unknown,
+            pending_request: SummaryValue::Unknown,
+            reported_changes: SummaryValue::Unknown,
+            verification: SummaryValue::Unknown,
+            outcome: SummaryValue::Unknown,
+            usage: SummaryValue::Unknown,
+            evidence_refs: Vec::new(),
+            evidence_coverage: EvidenceCoverage {
+                state: CoverageState::Complete,
+                page_truncated: false,
+                collection_truncated: false,
+                retained_observations: Some(1),
+                receipt_sequence: Some(1),
+                snapshot_id: Some(session.snapshot_id),
+                reasons: Vec::new(),
+            },
+        }
+    }
+
+    fn set_outcome(work: &mut WorkSummary, session: &RecordedSession, state: OutcomeState) {
+        work.outcome = SummaryValue::Known(OutcomeSummary {
+            state,
+            reason_code: None,
+            fact: fact(session),
+        });
+    }
+
+    fn set_action(
+        work: &mut WorkSummary,
+        session: &RecordedSession,
+        kind: WorkActionKind,
+        result: ActionResult,
+        label: &str,
+    ) {
+        work.latest_action = SummaryValue::Known(ActionSummary {
+            kind,
+            result,
+            label: label.into(),
+            fact: fact(session),
+        });
+    }
+
+    fn assert_agent_review_agree(session: &RecordedSession, work: Option<&WorkSummary>) {
+        let inputs = OutcomeInputs { work, kind: None };
+        let agent = agent_outcome_with(session, inputs);
+        let review = review_outcome_with(session, None, inputs);
+        assert_eq!(agent.identity, review.identity);
+        assert_eq!(agent.title, review.title);
+        assert_eq!(agent.condition, review.condition);
+        assert_eq!(agent.status_label, review.status_label);
+        assert_eq!(agent.kind, review.kind);
+        assert_eq!(Some(agent.detail.clone()), review.status_detail);
+        assert_eq!(agent.next_action, review.next_action);
+        assert_eq!(agent.reviewed, review.reviewed);
+        assert_eq!(agent.updated_at_unix_ns, review.updated_at_unix_ns);
+        assert_eq!(agent.snapshot_id, review.snapshot_id);
+        assert_eq!(agent.turn_id, review.turn_id);
+        if agent.condition == AgentCondition::NeedsAttention {
+            assert_eq!(
+                agent.attention_reason,
+                review
+                    .needs_attention
+                    .first()
+                    .map(|item| item.reason.clone())
+            );
+        } else {
+            assert_eq!(agent.attention_reason, None);
+        }
+    }
+
+    fn page_anchor(session: &RecordedSession) -> WorkAnchor {
+        WorkAnchor {
+            source: session.harness_id.clone(),
+            session: session.session_id.clone(),
+            worker: session.worker_id.clone(),
+            turn: None,
+        }
+    }
+
+    fn granted_access(session: &RecordedSession) -> ConversationAccess {
+        ConversationAccess {
+            source_id: session.harness_id.clone(),
+            content_kind: "example.assistant_text".into(),
+            source_label: "Example".into(),
+            permits: "Visible answer text only".into(),
+            revoke_hint: "revoke".into(),
+            grant_hint: "grant".into(),
+            can_grant: true,
+            granted: true,
+        }
+    }
+
+    fn part(
+        kind: ConversationPartKind,
+        event: &str,
+        text: Option<&str>,
+        state: ConversationPartState,
+    ) -> ConversationPart {
+        ConversationPart {
+            kind,
+            event_id: event.into(),
+            revision: 0,
+            turn_id: "turn-1".into(),
+            timestamp: 1,
+            finality: (kind == ConversationPartKind::Reply)
+                .then_some(crate::ReplyFinality::Complete),
+            excerpt: text.map(str::to_owned),
+            state,
+        }
+    }
+
+    fn conversation_page(
+        session: &RecordedSession,
+        access: Option<ConversationAccess>,
+        reply: Option<ConversationPart>,
+    ) -> ConversationPage {
+        ConversationPage {
+            anchor: page_anchor(session),
+            snapshot_id: session.snapshot_id,
+            request_generation: 1,
+            history_identity: None,
+            access,
+            request: None,
+            latest_instruction: None,
+            pending_question: None,
+            reply_entry: reply.as_ref().map(|reply| ReplyEntry {
+                anchor: WorkAnchor {
+                    source: session.harness_id.clone(),
+                    session: session.session_id.clone(),
+                    worker: session.worker_id.clone(),
+                    turn: Some(reply.turn_id.clone()),
+                },
+                event_id: reply.event_id.clone(),
+                revision: reply.revision,
+                timestamp: reply.timestamp,
+                snapshot_id: Some(session.snapshot_id),
+                history_identity: None,
+                finality: crate::ReplyFinality::Complete,
+            }),
+            reply,
+            truncated: false,
+            notice: None,
+        }
+    }
+
     #[test]
     fn completed_row_uses_observed_facts_without_agent_prose() {
         let mut row = session(Some("completed"), "Implement CSV export");
@@ -904,6 +2432,7 @@ mod tests {
             2,
             "review keeps every observed fact"
         );
+        assert!(outcome.detail_is_observed());
     }
 
     #[test]
@@ -931,6 +2460,7 @@ mod tests {
         let outcome = agent_outcome(&row);
         assert_eq!(outcome.condition, AgentCondition::NeedsAttention);
         assert_eq!(outcome.status_label, "Approval");
+        assert_eq!(outcome.kind, OutcomeKind::Approval);
         assert!(
             outcome
                 .attention_reason
@@ -938,6 +2468,7 @@ mod tests {
                 .contains("deployment permission")
         );
         assert!(outcome.next_action.is_some());
+        assert_agent_review_agree(&row, None);
     }
 
     #[test]
@@ -946,6 +2477,7 @@ mod tests {
         let outcome = agent_outcome(&row);
         assert_eq!(outcome.condition, AgentCondition::Working);
         assert_eq!(outcome.status_label, "Working");
+        assert_agent_review_agree(&row, None);
     }
 
     #[test]
@@ -969,48 +2501,781 @@ mod tests {
     #[test]
     fn permission_required_reply_keeps_body_hidden() {
         let row = session(Some("completed"), "Review");
-        let page = ConversationPage {
-            anchor: crate::WorkAnchor {
-                source: row.harness_id.clone(),
-                session: row.session_id.clone(),
-                worker: None,
-                turn: None,
-            },
-            snapshot_id: 1.into(),
-            request_generation: 1,
-            history_identity: None,
-            access: Some(crate::ConversationAccess {
-                source_id: row.harness_id.clone(),
-                content_kind: "example.assistant_text".into(),
-                source_label: "Example".into(),
-                permits: "Visible answer text only".into(),
-                revoke_hint: "revoke".into(),
-                grant_hint: "grant".into(),
-                can_grant: true,
-                granted: false,
-            }),
-            request: None,
-            latest_instruction: None,
-            pending_question: None,
-            reply: Some(ConversationPart {
-                kind: ConversationPartKind::Reply,
-                event_id: "e".into(),
-                revision: 1,
-                turn_id: "t".into(),
-                timestamp: 1,
-                finality: None,
-                excerpt: Some("PRIVATE MUST NOT LEAK".into()),
-                state: ConversationPartState::PermissionRequired("approval required".into()),
-            }),
-            reply_entry: None,
-            truncated: false,
-            notice: None,
-        };
+        let mut access = granted_access(&row);
+        access.granted = false;
+        let page = conversation_page(
+            &row,
+            Some(access),
+            Some(part(
+                ConversationPartKind::Reply,
+                "e",
+                Some("PRIVATE MUST NOT LEAK"),
+                ConversationPartState::PermissionRequired("approval required".into()),
+            )),
+        );
         let review = review_outcome(&row, Some(&page));
         assert!(review.shows_enable_replies());
         assert!(!format!("{review:?}").contains("PRIVATE MUST NOT LEAK"));
         let reply = review.reply.unwrap();
         assert_eq!(reply.state, DisclosureState::NeedsPermission);
         assert_eq!(reply.text, None);
+    }
+
+    #[test]
+    fn implementation_session_projects_reported_edits_and_checks() {
+        let row = session(Some("completed"), "Implement CSV export");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::FileEdit,
+            ActionResult::Recorded,
+            "File edit reported",
+        );
+        work.reported_changes = SummaryValue::Known(ReportedChangesSummary {
+            records_total: SummaryValue::Known(1),
+            added: SummaryValue::Known(12),
+            updated: SummaryValue::Known(2),
+            deleted: SummaryValue::NotApplicable,
+            moved: SummaryValue::NotApplicable,
+            reported_targets: SummaryValue::Unknown,
+            records: vec![ReportedChangeFact {
+                evidence: ChangeEvidence::ReportedEdit,
+                added: SummaryValue::Known(12),
+                updated: SummaryValue::Known(2),
+                deleted: SummaryValue::NotApplicable,
+                moved: SummaryValue::NotApplicable,
+                files: SummaryValue::NotApplicable,
+                fact: fact(&row),
+            }],
+            records_truncated: false,
+        });
+        work.verification = SummaryValue::Known(VerificationSummary {
+            status: VerificationStatus::Passed,
+            checks_total: SummaryValue::Known(1),
+            failed_checks: SummaryValue::Known(0),
+            checks: vec![CheckFact {
+                category: "tests".into(),
+                result: CheckResult::Passed,
+                fact: fact(&row),
+            }],
+            checks_truncated: false,
+        });
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.kind, OutcomeKind::Implementation);
+        assert_eq!(agent.detail, "Reported edits: +12 ~2");
+        assert!(agent.detail_is_observed());
+        assert!(
+            agent
+                .observed
+                .changes
+                .iter()
+                .any(|line| line == "Reported edits: +12 ~2")
+        );
+        assert!(
+            agent
+                .observed
+                .checks
+                .iter()
+                .any(|line| line == "tests passed")
+        );
+        let review = review_outcome_with_work_summary(&row, None, Some(&work));
+        assert!(
+            review
+                .observed_work
+                .iter()
+                .all(|fact| fact.observed && fact.provenance_label() == "Observed")
+        );
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn research_session_uses_recorded_activity_without_claims() {
+        let row = session(Some("completed"), "Research retry semantics");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::Mcp,
+            ActionResult::Succeeded,
+            "Repository search",
+        );
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.kind, OutcomeKind::Research);
+        assert_eq!(agent.detail, "Repository search");
+        assert!(agent.observed.is_empty());
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn git_administration_session_surfaces_git_facts() {
+        let row = session(Some("completed"), "Prepare release branch");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::Command,
+            ActionResult::Succeeded,
+            "Git commit created",
+        );
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.kind, OutcomeKind::GitAdministration);
+        assert_eq!(agent.detail, "Git commit created");
+        assert!(agent.observed.git.contains(&"Git commit created".into()));
+        let review = review_outcome_with_work_summary(&row, None, Some(&work));
+        assert!(
+            review
+                .observed_work
+                .iter()
+                .any(|fact| fact.kind == FactKind::Git && fact.observed)
+        );
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn review_session_distinguishes_checks_from_reported_reply() {
+        let mut row = session(Some("completed"), "Review checkout changes");
+        row.home_evidence.observed = Some(Box::new(ObservedOutcome {
+            checks: vec!["18 tests passed".into()],
+            ..Default::default()
+        }));
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        work.verification = SummaryValue::Known(VerificationSummary {
+            status: VerificationStatus::Passed,
+            checks_total: SummaryValue::Known(1),
+            failed_checks: SummaryValue::Known(0),
+            checks: vec![CheckFact {
+                category: "18 tests".into(),
+                result: CheckResult::Passed,
+                fact: fact(&row),
+            }],
+            checks_truncated: false,
+        });
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.kind, OutcomeKind::Review);
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(
+            agent
+                .observed
+                .checks
+                .iter()
+                .filter(|line| line.as_str() == "18 tests passed")
+                .count(),
+            1
+        );
+        let reported = OutcomeFact::reported(
+            FactKind::Change,
+            "Reviewed the changes and found no regressions",
+        );
+        assert!(!reported.observed);
+        assert_eq!(reported.provenance_label(), "Agent reported");
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn planning_session_records_plan_activity() {
+        let row = session(Some("running"), "Plan migration");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Running);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::Activity,
+            ActionResult::Recorded,
+            "Drafted implementation plan",
+        );
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Working);
+        assert_eq!(agent.kind, OutcomeKind::Planning);
+        assert_eq!(agent.detail, "Drafted implementation plan");
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn delegated_worker_session_projects_delegation_identity() {
+        let mut row = session(Some("completed"), "Subagent task");
+        row.session_id = "child-session".into();
+        row.worker_id = Some("worker-a".into());
+        row.parent_session_id = Some("parent-session".into());
+        row.relationship_kind = Some(agenturm_kernel::RelationshipKind::Delegated);
+        row.turn_id = Some("turn-7".into());
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.kind, OutcomeKind::Delegation);
+        assert_eq!(agent.identity.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(agent.turn_id.as_deref(), Some("turn-7"));
+        assert_eq!(
+            review_outcome(&row, None).turn_id.as_deref(),
+            Some("turn-7")
+        );
+        assert_eq!(
+            agent
+                .parent
+                .as_ref()
+                .map(|parent| parent.session_id.as_str()),
+            Some("parent-session")
+        );
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn failure_session_keeps_failure_attention_and_next_action() {
+        let mut row = session(Some("failed"), "Broken migration");
+        row.reason = Some("Migration failed".into());
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Failed);
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+        assert_eq!(agent.status_label, "Failed");
+        assert_eq!(agent.kind, OutcomeKind::Failure);
+        assert!(
+            agent
+                .attention_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Migration failed")
+        );
+        assert_eq!(
+            agent.next_action.as_ref().map(|action| action.intent),
+            Some(ActionIntent::InspectEvidence)
+        );
+        assert!(
+            agent
+                .observed
+                .failures
+                .iter()
+                .any(|line| line == "Agent failed")
+        );
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn work_summary_pending_approval_without_request_row_is_attention() {
+        let row = session(Some("running"), "Deploy");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Running);
+        work.pending_request = SummaryValue::Known(PendingRequestSummary {
+            kind: Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            reason: PendingRequestReason::Approval,
+            seen: Some(false),
+            fact: fact(&row),
+        });
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+        assert_eq!(agent.status_label, "Approval");
+        assert_eq!(agent.kind, OutcomeKind::Approval);
+        assert!(agent.attention_reason.is_some());
+        assert_agent_review_agree(&row, Some(&work));
+    }
+
+    #[test]
+    fn work_summary_lifecycle_overrides_unknown_or_stale_session_state() {
+        let row = session(None, "Finish work");
+        assert_eq!(agent_outcome(&row).condition, AgentCondition::Other);
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.status_label, "Completed");
+        assert_agent_review_agree(&row, Some(&work));
+
+        let stale = session(Some("running"), "Finish work");
+        let agent = agent_outcome_with_work_summary(&stale, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+    }
+
+    #[test]
+    fn explicit_operation_kind_hook_overrides_fallback_classification() {
+        let row = session(Some("completed"), "Task");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        let inputs = OutcomeInputs::with_work_and_kind(&work, OutcomeKind::Research);
+        let agent = agent_outcome_with(&row, inputs);
+        let review = review_outcome_with(&row, None, inputs);
+        assert_eq!(agent.kind, OutcomeKind::Research);
+        assert_eq!(review.kind, OutcomeKind::Research);
+    }
+
+    #[test]
+    fn neutral_operation_labels_classify_into_shared_kinds() {
+        assert_eq!(
+            OutcomeKind::from_label("git status"),
+            Some(OutcomeKind::GitAdministration)
+        );
+        assert_eq!(OutcomeKind::from_label("grep"), Some(OutcomeKind::Research));
+        assert_eq!(
+            OutcomeKind::from_label("edit"),
+            Some(OutcomeKind::Implementation)
+        );
+        assert_eq!(
+            OutcomeKind::from_label("cargo test"),
+            Some(OutcomeKind::Review)
+        );
+        assert_eq!(
+            OutcomeKind::from_label("Draft implementation plan"),
+            Some(OutcomeKind::Planning)
+        );
+        assert_eq!(OutcomeKind::from_label("mystery"), None);
+    }
+
+    #[test]
+    fn long_reply_is_preserved_in_review_and_never_leaks_into_list() {
+        let row = session(Some("completed"), "Review long answer");
+        let long_text = format!(
+            "{}LONG_REPLY_CANARY_TAIL",
+            "A detailed observed answer. ".repeat(80)
+        );
+        let page = conversation_page(
+            &row,
+            Some(granted_access(&row)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                Some(&long_text),
+                ConversationPartState::Available,
+            )),
+        );
+        let review = review_outcome(&row, Some(&page));
+        let reply = review.reply.unwrap();
+        assert_eq!(reply.state, DisclosureState::Available);
+        assert_eq!(reply.text.as_deref(), Some(long_text.as_str()));
+        let agent = agent_outcome(&row);
+        let debug = format!("{agent:?}");
+        assert!(!debug.contains("LONG_REPLY_CANARY_TAIL"));
+        assert!(!debug.contains("A detailed observed answer."));
+    }
+
+    #[test]
+    fn pending_question_suppresses_earlier_reply_body() {
+        let row = session(Some("completed"), "Review stale pair");
+        let mut page = conversation_page(
+            &row,
+            Some(granted_access(&row)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-old",
+                Some("OLD_REPLY_MUST_NOT_APPEAR"),
+                ConversationPartState::Available,
+            )),
+        );
+        page.request = Some(part(
+            ConversationPartKind::Request,
+            "request-old",
+            Some("Original request"),
+            ConversationPartState::Available,
+        ));
+        page.pending_question = Some(part(
+            ConversationPartKind::PendingQuestion,
+            "question-3",
+            Some("Third: is the ledger updated?"),
+            ConversationPartState::Available,
+        ));
+        let review = review_outcome(&row, Some(&page));
+        assert_eq!(
+            review
+                .pending_question
+                .as_ref()
+                .and_then(|question| question.text.as_deref()),
+            Some("Third: is the ledger updated?")
+        );
+        let reply = review.reply.as_ref().unwrap();
+        assert_eq!(reply.state, DisclosureState::Unavailable);
+        assert_eq!(reply.text, None);
+        assert!(!format!("{review:?}").contains("OLD_REPLY_MUST_NOT_APPEAR"));
+    }
+
+    #[test]
+    fn mismatched_conversation_anchor_hides_all_bodies() {
+        let row = session(Some("completed"), "Session A");
+        let mut other = session(Some("completed"), "Session B");
+        other.session_id = "session-b".into();
+        let mut page = conversation_page(
+            &other,
+            Some(granted_access(&other)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-b",
+                Some("CROSS_SESSION_CANARY"),
+                ConversationPartState::Available,
+            )),
+        );
+        page.request = Some(part(
+            ConversationPartKind::Request,
+            "request-b",
+            Some("CROSS_REQUEST_CANARY"),
+            ConversationPartState::Available,
+        ));
+        let sections = review_sections(&row, Some(&page));
+        assert!(!sections.selection_matches);
+        assert!(sections.request.is_none());
+        assert!(
+            sections
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.text.is_none())
+        );
+        let review = review_outcome(&row, Some(&page));
+        let debug = format!("{review:?}");
+        assert!(!debug.contains("CROSS_SESSION_CANARY"));
+        assert!(!debug.contains("CROSS_REQUEST_CANARY"));
+        assert_eq!(review.reply_access_source, None);
+    }
+
+    #[test]
+    fn ungranted_or_wrong_source_access_hides_available_excerpt() {
+        let row = session(Some("completed"), "Review");
+        let mut access = granted_access(&row);
+        access.granted = false;
+        let page = conversation_page(
+            &row,
+            Some(access),
+            Some(part(
+                ConversationPartKind::Reply,
+                "e",
+                Some("UNAPPROVED_CANARY"),
+                ConversationPartState::Available,
+            )),
+        );
+        let review = review_outcome(&row, Some(&page));
+        assert!(review.shows_enable_replies());
+        assert_eq!(
+            review
+                .reply
+                .as_ref()
+                .and_then(|reply| reply.text.as_deref()),
+            None
+        );
+        assert!(!format!("{review:?}").contains("UNAPPROVED_CANARY"));
+
+        let mut other_access = granted_access(&row);
+        other_access.source_id = "harness.other".into();
+        let page = conversation_page(
+            &row,
+            Some(other_access),
+            Some(part(
+                ConversationPartKind::Reply,
+                "e",
+                Some("WRONG_SOURCE_CANARY"),
+                ConversationPartState::Available,
+            )),
+        );
+        let review = review_outcome(&row, Some(&page));
+        assert!(!review.reply_can_enable);
+        assert!(!review.reply_can_revoke);
+        assert_eq!(
+            review
+                .reply
+                .as_ref()
+                .and_then(|reply| reply.text.as_deref()),
+            None
+        );
+        assert!(!format!("{review:?}").contains("WRONG_SOURCE_CANARY"));
+    }
+
+    #[test]
+    fn mismatched_reply_entry_hides_excerpt() {
+        let row = session(Some("completed"), "Review");
+        let mut page = conversation_page(
+            &row,
+            Some(granted_access(&row)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                Some("MISMATCHED_ENTRY_CANARY"),
+                ConversationPartState::Available,
+            )),
+        );
+        page.reply_entry.as_mut().unwrap().event_id = "other-reply".into();
+        let review = review_outcome(&row, Some(&page));
+        let reply = review.reply.as_ref().unwrap();
+        assert_eq!(reply.state, DisclosureState::Stale);
+        assert_eq!(reply.text, None);
+        assert!(!format!("{review:?}").contains("MISMATCHED_ENTRY_CANARY"));
+    }
+
+    #[test]
+    fn review_sections_map_conversation_parts_and_page_state() {
+        let row = session(Some("completed"), "Review sections");
+        let mut page = conversation_page(
+            &row,
+            Some(granted_access(&row)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                Some("Authorized reply"),
+                ConversationPartState::Available,
+            )),
+        );
+        page.request = Some(part(
+            ConversationPartKind::Request,
+            "request-1",
+            Some("Please review"),
+            ConversationPartState::Available,
+        ));
+        page.latest_instruction = Some(part(
+            ConversationPartKind::LatestInstruction,
+            "instruction-1",
+            Some("Focus on failures"),
+            ConversationPartState::Available,
+        ));
+        page.truncated = true;
+        page.notice = Some("Excerpts bounded".into());
+        let sections = review_sections(&row, Some(&page));
+        assert!(sections.selection_matches);
+        assert_eq!(
+            sections.request.and_then(|text| text.text),
+            Some("Please review".into())
+        );
+        assert_eq!(
+            sections.follow_up.and_then(|text| text.text),
+            Some("Focus on failures".into())
+        );
+        assert_eq!(
+            sections.reply.and_then(|text| text.text),
+            Some("Authorized reply".into())
+        );
+        assert!(sections.truncated);
+        assert_eq!(sections.notice.as_deref(), Some("Excerpts bounded"));
+        assert!(sections.can_enable_replies);
+        assert!(sections.can_revoke_replies);
+        assert_eq!(sections.access_source.as_deref(), Some("Example"));
+
+        page.request = Some(part(
+            ConversationPartKind::LatestInstruction,
+            "wrong-kind",
+            Some("DO_NOT_MAP"),
+            ConversationPartState::Available,
+        ));
+        let sections = review_sections(&row, Some(&page));
+        let request = sections.request.unwrap();
+        assert_eq!(request.state, DisclosureState::Unavailable);
+        assert_eq!(request.text, None);
+    }
+
+    #[test]
+    fn observed_outcome_projection_dedupes_failed_checks_and_reported_changes() {
+        let row = session(Some("completed"), "Work");
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Failed);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::Verification,
+            ActionResult::Failed,
+            "Test check",
+        );
+        work.verification = SummaryValue::Known(VerificationSummary {
+            status: VerificationStatus::Failed,
+            checks_total: SummaryValue::Known(1),
+            failed_checks: SummaryValue::Known(1),
+            checks: vec![CheckFact {
+                category: "tests".into(),
+                result: CheckResult::Failed,
+                fact: fact(&row),
+            }],
+            checks_truncated: false,
+        });
+        work.reported_changes = SummaryValue::Known(ReportedChangesSummary {
+            records_total: SummaryValue::Known(1),
+            added: SummaryValue::NotApplicable,
+            updated: SummaryValue::NotApplicable,
+            deleted: SummaryValue::NotApplicable,
+            moved: SummaryValue::NotApplicable,
+            reported_targets: SummaryValue::Known(2),
+            records: vec![ReportedChangeFact {
+                evidence: ChangeEvidence::ReportedTarget,
+                added: SummaryValue::NotApplicable,
+                updated: SummaryValue::NotApplicable,
+                deleted: SummaryValue::NotApplicable,
+                moved: SummaryValue::NotApplicable,
+                files: SummaryValue::Known(2),
+                fact: fact(&row),
+            }],
+            records_truncated: false,
+        });
+        let observed = ObservedOutcome::from_work_summary(&work);
+        assert!(
+            observed
+                .changes
+                .iter()
+                .any(|line| line == "Reported changes to 2 files (not verified)")
+        );
+        assert!(observed.checks.iter().any(|line| line == "tests failed"));
+        assert!(observed.failures.iter().any(|line| line == "tests failed"));
+        assert!(observed.failures.iter().any(|line| line == "Agent failed"));
+        assert_eq!(
+            observed
+                .lines()
+                .iter()
+                .filter(|line| line.as_str() == "tests failed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            observed
+                .facts()
+                .iter()
+                .filter(|fact| fact.text == "tests failed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn grouping_sections_nest_delegated_workers_and_keep_rows_selectable() {
+        let mut attention = session(Some("failed"), "Needs attention");
+        attention.session_id = "attention".into();
+        let mut parent = session(Some("running"), "Working parent");
+        parent.session_id = "parent".into();
+        let mut child = session(Some("completed"), "Delegated child");
+        child.session_id = "child".into();
+        child.worker_id = Some("worker-a".into());
+        child.parent_session_id = Some("parent".into());
+        child.relationship_kind = Some(agenturm_kernel::RelationshipKind::Delegated);
+        let mut done = session(Some("completed"), "Completed");
+        done.session_id = "done".into();
+
+        let rows = vec![
+            agent_outcome(&done),
+            agent_outcome(&child),
+            agent_outcome(&parent),
+            agent_outcome(&attention),
+        ];
+        let sections = group_outcomes(&rows);
+        assert_eq!(sections.needs_attention.len(), 1);
+        assert_eq!(sections.needs_attention[0].outcome.title, "Needs attention");
+        assert_eq!(sections.working.len(), 1);
+        assert_eq!(sections.working[0].outcome.title, "Working parent");
+        assert_eq!(sections.working[0].children.len(), 1);
+        assert_eq!(
+            sections.working[0].children[0].outcome.title,
+            "Delegated child"
+        );
+        assert_eq!(sections.completed.len(), 1);
+        assert_eq!(sections.completed[0].outcome.title, "Completed");
+
+        let selectable = sections.selectable();
+        assert_eq!(selectable.len(), 4);
+        assert_eq!(selectable[0].outcome.title, "Needs attention");
+        assert_eq!(selectable[1].outcome.title, "Working parent");
+        assert!(selectable[1].has_children);
+        assert_eq!(selectable[1].depth, 0);
+        assert_eq!(selectable[2].outcome.title, "Delegated child");
+        assert_eq!(selectable[2].depth, 1);
+        assert_eq!(selectable[2].section, AgentSectionKind::Working);
+        assert_eq!(
+            selectable[2]
+                .parent
+                .map(|identity| identity.session_id.as_str()),
+            Some("parent")
+        );
+        assert_eq!(selectable[3].section, AgentSectionKind::Completed);
+        assert_eq!(sections.counts().all, 4);
+        // Every outcome keeps its own identity and can be selected separately.
+        assert_eq!(
+            selectable[2].outcome.identity.worker_id.as_deref(),
+            Some("worker-a")
+        );
+    }
+
+    #[test]
+    fn pinned_turn_mismatch_hides_conversation_body() {
+        let mut row = session(Some("completed"), "Pinned turn");
+        row.turn_id = Some("turn-1".into());
+        let mut page = conversation_page(
+            &row,
+            Some(granted_access(&row)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-1",
+                Some("PINNED_TURN_CANARY"),
+                ConversationPartState::Available,
+            )),
+        );
+        page.anchor.turn = Some("turn-2".into());
+        let review = review_outcome(&row, Some(&page));
+        assert_eq!(review.turn_id.as_deref(), Some("turn-1"));
+        assert!(
+            review
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.text.is_none())
+        );
+        assert!(!format!("{review:?}").contains("PINNED_TURN_CANARY"));
+
+        let identity = OutcomeIdentity::from_session(&row);
+        assert!(identity.matches_anchor_turn(&page_anchor(&row), Some("turn-1")));
+        assert!(!identity.matches_anchor_turn(&page.anchor, Some("turn-1")));
+    }
+
+    #[test]
+    fn recorded_observed_facts_take_precedence_over_summary_fallback_per_category() {
+        let mut row = session(Some("completed"), "Observed precedence");
+        row.home_evidence.observed = Some(Box::new(ObservedOutcome {
+            changes: vec!["4 files changed (reported)".into()],
+            ..Default::default()
+        }));
+        let mut work = work_summary(&row);
+        set_outcome(&mut work, &row, OutcomeState::Completed);
+        set_action(
+            &mut work,
+            &row,
+            WorkActionKind::FileEdit,
+            ActionResult::Recorded,
+            "File edit reported",
+        );
+        work.reported_changes = SummaryValue::Known(ReportedChangesSummary {
+            records_total: SummaryValue::Known(1),
+            added: SummaryValue::Known(12),
+            updated: SummaryValue::Unknown,
+            deleted: SummaryValue::Unknown,
+            moved: SummaryValue::Unknown,
+            reported_targets: SummaryValue::Unknown,
+            records: Vec::new(),
+            records_truncated: false,
+        });
+        work.verification = SummaryValue::Known(VerificationSummary {
+            status: VerificationStatus::Passed,
+            checks_total: SummaryValue::Known(1),
+            failed_checks: SummaryValue::Known(0),
+            checks: vec![CheckFact {
+                category: "tests".into(),
+                result: CheckResult::Passed,
+                fact: fact(&row),
+            }],
+            checks_truncated: false,
+        });
+        let agent = agent_outcome_with_work_summary(&row, Some(&work));
+        assert_eq!(agent.observed.changes, vec!["4 files changed (reported)"]);
+        assert!(
+            agent
+                .observed
+                .checks
+                .iter()
+                .any(|line| line == "tests passed")
+        );
+        assert_eq!(agent.detail, "4 files changed (reported)");
+    }
+
+    #[test]
+    fn outcome_projection_does_not_mutate_recorded_session() {
+        let mut row = session(Some("completed"), "Immutable");
+        row.home_evidence.observed = Some(Box::new(ObservedOutcome {
+            changes: vec!["1 file changed".into()],
+            ..Default::default()
+        }));
+        let before = row.clone();
+        let _ = agent_outcome(&row);
+        let _ = review_outcome(&row, None);
+        assert_eq!(row, before);
     }
 }
