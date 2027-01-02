@@ -215,21 +215,74 @@ fn accepted_permission_loss_clears_open_reader_and_old_excerpt() {
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(!text.contains("PRIVATE_OLD_REPLY"), "{text}");
     assert!(!text.contains("PRIVATE_OPEN_READER_BODY"), "{text}");
-    assert!(
-        text.contains("checkout retry path"),
-        "prompt stays visible after reply revocation: {text}"
+    assert!(text.contains("Agent reply hidden"), "{text}");
+    assert!(text.contains("a Enable replies"), "{text}");
+    assert!(!text.contains("Permission required"), "{text}");
+    assert!(!text.contains("Reply access"), "{text}");
+    assert!(!text.contains("harness.opencode.review"), "{text}");
+    assert!(!text.contains("agenturm content"), "{text}");
+}
+
+#[test]
+fn completed_unanswered_request_is_not_waiting_but_active_lifecycle_is() {
+    let request = part(
+        ConversationPartKind::PendingQuestion,
+        "request-1",
+        Some("Check the settlement ledger."),
+        ConversationPartState::Available,
+        None,
     );
-    assert!(
-        text.contains("Agent reply hidden · a Enable replies"),
-        "{text}"
+    let mut conversation = page(1, Some(access(true, false)), None);
+    conversation.pending_question = Some(request);
+    for (state, expected, absent) in [
+        (
+            "completed",
+            "No reply captured for this turn",
+            "Waiting for a reply",
+        ),
+        ("running", "Waiting for a reply", "No reply captured"),
+    ] {
+        let row = session("harness.opencode.review", "ses-review", state, None);
+        let outcome = crate::outcome::review_outcome(&row, Some(&conversation));
+        let view = super::review::ReviewView::build(
+            &outcome,
+            &super::review::ReviewContext {
+                pending_question: true,
+                ..Default::default()
+            },
+        );
+        let rendered = super::review::render_lines(&view, 80).join("\n");
+        assert!(rendered.contains(expected), "{state}: {rendered}");
+        assert!(!rendered.contains(absent), "{state}: {rendered}");
+    }
+}
+
+#[test]
+fn long_reply_truncation_notice_is_rendered_and_reader_stays_available() {
+    let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.]\n\nReviewed the payment retry path.";
+    let mut workspace = overview_workspace();
+    workspace.maybe_request_conversation(&mpsc::channel().0);
+    let generation = workspace.conversation_generation;
+    authorize(
+        &mut workspace,
+        page(
+            generation,
+            Some(access(true, false)),
+            Some(part(
+                ConversationPartKind::Reply,
+                "reply-long",
+                Some(notice),
+                ConversationPartState::Available,
+                Some(ReplyFinality::Complete),
+            )),
+        ),
     );
-    assert!(
-        !text.contains("harness.opencode.review")
-            && !text.contains("opencode.assistant_text")
-            && !text.contains("agenturm content")
-            && !text.contains("separate content approval"),
-        "revoked permission notice must stay concise and leak-free: {text}"
-    );
+    let text = workspace_text(&mut workspace, 120, 36);
+    assert!(text.contains("Reply excerpt is truncated"), "{text}");
+    assert!(text.contains("Reviewed the payment retry path."), "{text}");
+    assert!(!text.contains("16 KiB"), "{text}");
+    assert!(text.contains("r read agent reply"), "{text}");
+    assert!(workspace.current_reply_entry().is_some());
 }
 
 #[test]
@@ -431,102 +484,4 @@ fn approve_and_revoke_wire_the_exact_source_scope_and_clear_the_reply() {
     );
     assert!(!revoked.contains("harness.opencode.review"), "{revoked}");
     assert!(!revoked.contains("agenturm content"), "{revoked}");
-}
-
-#[test]
-fn completed_unanswered_request_is_not_waiting_but_active_lifecycle_is() {
-    let row = session("harness.opencode.review", "ses-review", "completed", None);
-    let request = part(
-        ConversationPartKind::PendingQuestion,
-        "request-1",
-        Some("Check the settlement ledger."),
-        ConversationPartState::Available,
-        None,
-    );
-    let mut conversation = page(1, Some(access(true, false)), None);
-    conversation.request = None;
-    conversation.pending_question = Some(request);
-    let observation = |state: &str, at: u64| agenturm_kernel::Observation {
-        harness_id: ExtensionId::parse("harness.opencode.review").unwrap(),
-        event_id: format!("lifecycle-{state}"),
-        revision: 0,
-        identity: agenturm_kernel::ObservationIdentity {
-            scope: agenturm_kernel::ObservationScope::Session,
-            session_id: Some("ses-review".into()),
-            worker_id: None,
-            turn_id: Some("turn-1".into()),
-            operation_id: None,
-        },
-        observed_at_unix_ns: at,
-        kind: ObservationKind::Lifecycle {
-            state: state.into(),
-            reason_code: None,
-        },
-    };
-    // The base helper produces a fresh page each call; attach the lifecycle.
-    let mut completed_page = session_history_page(&["Session overview"]);
-    completed_page
-        .snapshot
-        .observations
-        .push(observation("completed", 200));
-    let completed = HistoryView::new(
-        HistorySelection::Session(row.clone(), SessionView::Overview),
-        completed_page,
-    );
-    assert_eq!(
-        pending_reply_display(&completed, &conversation),
-        PendingReplyDisplay::NoReplyCaptured
-    );
-    let (rows, _) = compose_conversation_rows(
-        &conversation,
-        pending_reply_display(&completed, &conversation),
-    );
-    let rendered = rows
-        .iter()
-        .map(|row| format!("{}  {}", row.label, row.value))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("No reply captured"), "{rendered}");
-    assert!(!rendered.contains("Waiting for a reply"), "{rendered}");
-
-    let mut active_page = session_history_page(&["Session overview"]);
-    active_page
-        .snapshot
-        .observations
-        .push(observation("running", 200));
-    let active = HistoryView::new(
-        HistorySelection::Session(row, SessionView::Overview),
-        active_page,
-    );
-    assert_eq!(
-        pending_reply_display(&active, &conversation),
-        PendingReplyDisplay::Waiting
-    );
-}
-
-#[test]
-fn long_reply_truncation_notice_is_rendered_and_reader_stays_available() {
-    let notice = "[Truncated excerpt: first 8.0 KiB of 9.6 KiB; preview limit 8 KiB, source limit 16 KiB. Open Work log for the recorded source record.]\n\nReviewed the payment retry path.";
-    let mut conversation = page(
-        1,
-        Some(access(true, false)),
-        Some(part(
-            ConversationPartKind::Reply,
-            "reply-long",
-            Some(notice),
-            ConversationPartState::Available,
-            Some(ReplyFinality::Complete),
-        )),
-    );
-    conversation.request = None;
-    let (rows, reply_available) =
-        compose_conversation_rows(&conversation, PendingReplyDisplay::NoReplyCaptured);
-    assert!(reply_available);
-    let rendered = rows
-        .iter()
-        .map(|row| format!("{}  {}", row.label, row.value))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Truncated excerpt"), "{rendered}");
-    assert!(rendered.contains("16 KiB"), "{rendered}");
 }

@@ -106,11 +106,21 @@ fn overview_prefix_puts_attributed_report_above_compact_work_and_never_marks_it_
         ),
     );
     let text = workspace_text(&mut workspace, 80, 24);
-    assert!(text.contains("You asked"), "{text}");
+    // Review uses the shared hierarchy: Request then Agent reported.
+    assert!(text.contains("Request"), "{text}");
     assert!(text.contains("Review the checkout retry path"), "{text}");
     assert!(text.contains("Agent reported"), "{text}");
     assert!(text.contains("Reviewed the checkout retry path"), "{text}");
+    assert!(
+        text.find("Request").unwrap() < text.find("Agent reported").unwrap(),
+        "{text}"
+    );
+    assert!(
+        text.contains("Next") && text.contains("Read agent reply"),
+        "{text}"
+    );
     assert!(!text.contains("Observed: Agent reported"), "{text}");
+    assert!(!text.contains("harness.opencode.review"), "{text}");
     assert!(workspace.current_reply_entry().is_some());
 }
 
@@ -134,8 +144,14 @@ fn latest_reply_is_marked_when_completion_is_unknown() {
     item.reply_entry.as_mut().unwrap().finality = ReplyFinality::Latest;
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
+    // The section keeps the neutral Agent reported heading and marks an
+    // unknown completion boundary as Latest reply rather than Final.
+    assert!(text.contains("Agent reported"), "{text}");
     assert!(text.contains("Latest reply"), "{text}");
-    assert!(!text.contains("Agent reported"), "{text}");
+    assert!(
+        !text.contains("Final answer") && !text.contains("Final reply"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -144,7 +160,11 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
     workspace.maybe_request_conversation(&mpsc::channel().0);
     let current = workspace.conversation_generation;
     let mut item = page("harness.opencode.review", "ses-review", current, None);
-    item.request = None;
+    item.latest_instruction = Some(part(
+        ConversationPartKind::LatestInstruction,
+        "question-3",
+        "Third: is the settlement ledger updated?",
+    ));
     item.pending_question = Some(part(
         ConversationPartKind::PendingQuestion,
         "question-3",
@@ -155,6 +175,20 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
         "reply-old",
         "OLD_REPLY_MUST_NOT_APPEAR",
     ));
+    item.reply_entry = item.reply.as_ref().map(|_| ReplyEntry {
+        anchor: WorkAnchor {
+            source: "harness.opencode.review".into(),
+            session: "ses-review".into(),
+            worker: None,
+            turn: None,
+        },
+        event_id: "reply-old".into(),
+        revision: 0,
+        timestamp: 1_800_000_000_000_000_000,
+        snapshot_id: Some(9.into()),
+        history_identity: None,
+        finality: ReplyFinality::Complete,
+    });
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
     assert!(
@@ -164,7 +198,7 @@ fn pending_third_question_never_pairs_an_earlier_reply() {
     assert!(text.contains("No reply captured"), "{text}");
     assert!(!text.contains("Waiting for a reply"), "{text}");
     assert!(!text.contains("OLD_REPLY_MUST_NOT_APPEAR"), "{text}");
-    assert!(!text.contains("Agent reported"), "{text}");
+    assert!(!text.contains("r read agent reply"), "{text}");
     assert!(workspace.current_reply_entry().is_none());
 }
 
@@ -187,7 +221,10 @@ fn denied_reply_keeps_no_preview_and_no_reply_shortcut() {
     item.reply_entry = None;
     authorize(&mut workspace, item);
     let text = workspace_text(&mut workspace, 80, 24);
-    assert!(text.contains("Permission required"), "{text}");
+    // The concise first-use state replaces the old metadata/CLI row.
+    assert!(text.contains("Agent reply hidden"), "{text}");
+    assert!(!text.contains("Permission required"), "{text}");
+    assert!(!text.contains("Reply access"), "{text}");
     assert!(!text.contains("PRIVATE_REPLY_CANARY"), "{text}");
     assert!(!text.contains("r read agent reply"), "{text}");
     let (sender, requests) = mpsc::channel();
@@ -445,8 +482,21 @@ fn reply_reader_denial_revocation_and_rapid_worker_switches_never_paint_old_bodi
 }
 
 #[test]
-fn relevant_failure_leads_before_assignment_report_and_observed_work() {
+fn failure_is_separated_after_assignment_report_and_observed_work() {
     let mut workspace = overview_workspace("harness.opencode.review", "ses-review");
+    // Use the shared observed-outcome contract rather than old pane rows.
+    if let Some(HistoryView {
+        selection: HistorySelection::Session(session, _),
+        ..
+    }) = workspace.history.last_mut()
+    {
+        session.home_evidence.observed = Some(Box::new(crate::outcome::ObservedOutcome {
+            changes: vec!["Updated src/checkout.rs".into()],
+            checks: vec!["cargo test failed".into()],
+            git: Vec::new(),
+            failures: vec!["cargo test failed".into()],
+        }));
+    }
     workspace.maybe_request_conversation(&mpsc::channel().0);
     let current = workspace.conversation_generation;
     authorize(
@@ -462,39 +512,19 @@ fn relevant_failure_leads_before_assignment_report_and_observed_work() {
             )),
         ),
     );
-    // Emulate C's observed-work projection with a failure lead first.
-    {
-        let pane = workspace
-            .history
-            .last_mut()
-            .unwrap()
-            .page
-            .ui
-            .panes
-            .iter_mut()
-            .find(|pane| pane.title == "Session overview")
-            .unwrap();
-        pane.rows = vec![
-            MetricRow {
-                label: "Failed operation".into(),
-                value: "cargo test failed".into(),
-            },
-            MetricRow {
-                label: "Checks".into(),
-                value: "cargo test failed".into(),
-            },
-        ];
-        workspace.history.last_mut().unwrap().page.ui.wrapped_pane = None;
-        workspace.history.last_mut().unwrap().page.ui.scroll = 0;
-    }
-    let text = workspace_text(&mut workspace, 80, 24);
-    let failure = text.find("Failed operation").unwrap();
-    let request = text.find("You asked").unwrap();
+    let text = workspace_text(&mut workspace, 120, 36);
+    let request = text.find("Request").unwrap();
     let report = text.find("Agent reported").unwrap();
-    assert!(failure < request && request < report, "{text}");
+    let observed = text.find("Observed work").unwrap();
+    let attention = text.find("Needs attention").unwrap();
+    assert!(
+        request < report && report < observed && observed < attention,
+        "{text}"
+    );
     assert!(text.contains("All checkout checks pass."), "{text}");
-    let observed = text.find("Checks  cargo test failed").unwrap();
-    assert!(report < observed, "{text}");
+    assert!(text.contains("Updated src/checkout.rs"), "{text}");
+    assert_eq!(text.matches("cargo test failed").count(), 1, "{text}");
+    assert!(!text.contains("Failed operation"), "{text}");
 }
 
 #[test]
