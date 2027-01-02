@@ -603,8 +603,17 @@ def ensure_agents(session: ValidationSession, titles: list[str]) -> str:
         if kind == "agents" and not overlay_present(text) and not any(
             marker in text for marker in LOADING_MARKERS
         ):
-            session.settle(quiet=0.16, timeout=0.8)
-            return session.text()
+            if any(title in text for title in titles):
+                session.settle(quiet=0.16, timeout=0.8)
+                return session.text()
+            # A prior Tab/filter action can hide every row. Reset roster filters
+            # with the registered Shift+A reset key; lowercase `a` now means
+            # reply access in the CommandCenter context.
+            session.key("A")
+            session.pump(0.12)
+            session.settle(quiet=0.15, timeout=0.9)
+            if any(title in session.text() for title in titles):
+                return session.text()
         if attempt >= 4 and kind != "agents":
             session.key("1")
             session.pump(0.12)
@@ -615,7 +624,7 @@ def ensure_agents(session: ValidationSession, titles: list[str]) -> str:
         session.settle(quiet=0.12, timeout=0.7)
     text = session.text()
     if not any(title in text for title in titles) and screen_kind(text) == "agents":
-        session.key("a")
+        session.key("A")
         session.pump(0.12)
         session.settle(quiet=0.15, timeout=0.9)
         if any(title in session.text() for title in titles):
