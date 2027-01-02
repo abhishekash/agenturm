@@ -776,6 +776,7 @@ impl Workspace {
                         }
                     }
                     Target::ToggleChildren(position) => {
+                        let before = self.agents.current().map(session_key);
                         self.agents.selection.select(Some(position));
                         self.agents.show_more_selected = false;
                         let expand = self
@@ -783,6 +784,10 @@ impl Workspace {
                             .current()
                             .is_some_and(|row| self.agents.collapsed.contains(&session_key(row)));
                         self.agents.expand(expand);
+                        self.roster_selection_changed(
+                            before,
+                            self.agents.current().map(session_key),
+                        );
                     }
                     Target::HomeRequest(index)
                     | Target::HomeTask(index)
@@ -796,9 +801,14 @@ impl Workspace {
                         }
                     }
                     Target::Task(position) => {
+                        let before = self.agents.current().map(session_key);
                         self.agents.wheel_scrolling = false;
                         self.agents.selection.select(Some(position));
                         self.agents.show_more_selected = false;
+                        self.roster_selection_changed(
+                            before,
+                            self.agents.current().map(session_key),
+                        );
                         if let Some(identity) = self.agents.current().map(session_key) {
                             if last_click.is_some_and(|(last, at)| {
                                 last == identity && at.elapsed() <= Duration::from_millis(400)

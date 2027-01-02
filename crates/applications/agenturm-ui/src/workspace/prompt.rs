@@ -296,6 +296,8 @@ pub(crate) struct PromptBody {
     width: usize,
     lines: Vec<RenderedLine>,
     layout: Option<PromptLayoutContext>,
+    /// Preserved reading anchor across viewport changes; cleared by a key.
+    resize_anchor: Option<(usize, usize)>,
 }
 
 impl PromptBody {
@@ -326,6 +328,7 @@ impl PromptBody {
             width: 0,
             lines: Vec::new(),
             layout,
+            resize_anchor: None,
         }
     }
 
@@ -353,6 +356,7 @@ impl PromptBody {
         if self.kind == PromptKind::User && self.original != original {
             self.original = original;
             self.lines.clear();
+            self.resize_anchor = None;
         }
     }
 
@@ -371,6 +375,7 @@ impl PromptBody {
     /// One reader key. Request selection belongs to the navigator: these keys
     /// only move the visible text.
     pub(crate) fn key(&mut self, code: KeyCode) {
+        self.resize_anchor = None;
         let max_row = self.max_row;
         let page = self.page.max(1);
         let row = self.row_mut();
@@ -492,8 +497,10 @@ impl PromptBody {
     /// to unrelated text when wrapping changes.
     fn viewport(&mut self, width: usize, height: usize) {
         let width = width.max(1);
-        let anchor = if width != self.width && !self.lines.is_empty() {
-            self.anchor()
+        let height = height.max(1);
+        let resized = width != self.width || height != self.page;
+        let anchor = if resized && !self.lines.is_empty() {
+            self.resize_anchor.or_else(|| self.anchor())
         } else {
             None
         };
@@ -532,10 +539,11 @@ impl PromptBody {
                 }
             }
         }
-        self.page = height.max(1);
+        self.page = height;
         self.max_row = self.lines.len().saturating_sub(self.page);
         if let Some((source, within)) = anchor {
             self.restore_anchor(source, within);
+            self.resize_anchor = Some((source, within));
         }
         let max_row = self.max_row;
         let row = self.row_mut();

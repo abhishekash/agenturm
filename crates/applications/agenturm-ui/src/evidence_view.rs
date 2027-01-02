@@ -127,7 +127,7 @@ fn panes(frame: &mut Frame, area: Rect) -> (Rect, Rect) {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Inspection {
-    offset: usize,
+    pub(super) offset: usize,
 }
 
 impl Inspection {
