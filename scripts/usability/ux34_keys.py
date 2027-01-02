@@ -136,9 +136,14 @@ def verify_agents(root: Path, binary: Path, bin_dir: Path) -> None:
         screen = settle(session)
         require(title in screen and "AGENTURM" in screen, "Up/Down left roster", screen)
 
-        # r without a visible reply explains where replies live.
+        # r without a visible compact reply points at the Review route.
         send(session, "r")
-        screen = wait_text(session, "Agent reply is opened", "roster r message", 4.0)
+        screen = wait_text(
+            session,
+            "Open Review with Enter to read agent replies",
+            "roster r message",
+            4.0,
+        )
         settle(session)
         require("Review" in screen, "roster r message lacks Review route", screen)
 
