@@ -10,7 +10,9 @@
 //! Integration hooks stay narrow so later projections can feed this contract
 //! without changing callers:
 //!
-//! * lifecycle and typed quality facts arrive through [`OutcomeInputs::work`]
+//! * lifecycle state, attention and next actions come from the shared
+//!   [`crate::lifecycle::assess_session_with_collection`] assessment;
+//! * typed quality and action facts arrive through [`OutcomeInputs::work`]
 //!   (or [`agent_outcome_with_work_summary`]);
 //! * operation classification can supply an explicit [`OutcomeKind`] through
 //!   [`OutcomeInputs::kind`], otherwise the classifier falls back to admitted
@@ -20,10 +22,14 @@
 //! * conversation sections are mapped once by [`review_sections`] and reused
 //!   by [`review_outcome`].
 
+use crate::lifecycle::{
+    CollectionSignals, LifecycleAssessment, LifecycleState, SuggestedAction, SuggestedActionKind,
+    assess_session, assess_session_with_collection,
+};
 use crate::{
     ConversationAccess, ConversationPage, ConversationPart, ConversationPartKind,
-    ConversationPartState, HomeReview, RecordedSession, ReplyEntry, RequestEntry, WorkAnchor,
-    WorkerOutcome,
+    ConversationPartState, HomeReview, RecordedSession, ReplyEntry, RequestEntry, RequestProof,
+    WorkAnchor,
 };
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::work_summary::{
@@ -959,140 +965,152 @@ impl ReviewOutcome {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingView {
-    label: &'static str,
-    detail: Option<String>,
-}
-
-fn pending_request(session: &RecordedSession) -> Option<&RequestEntry> {
-    session
-        .pending_requests
-        .iter()
-        .max_by_key(|request| request.timestamp)
-}
-
-fn pending_label(request: &RequestEntry) -> (&'static str, Option<String>) {
-    let label = match request.kind {
-        Some(agenturm_kernel::native_review::NativeRequestKind::Approval) => "Approval",
-        Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => "Input",
-        None => "Waiting",
-    };
-    (label, safe_text(&request.reason, 200))
-}
-
-fn pending_view(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<PendingView> {
-    if let Some(request) = pending_request(session) {
-        let (label, detail) = pending_label(request);
-        return Some(PendingView { label, detail });
-    }
-    let pending = work?.pending_request.known()?;
-    let label = match pending.kind {
-        Some(agenturm_kernel::native_review::NativeRequestKind::Approval) => "Approval",
-        Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => "Input",
-        None => match pending.reason {
-            PendingRequestReason::Approval => "Approval",
-            PendingRequestReason::UserInput => "Input",
-            PendingRequestReason::Recorded => "Waiting",
-        },
-    };
-    Some(PendingView {
-        label,
-        detail: None,
-    })
-}
-
-fn pending_reason(pending: &PendingView) -> String {
-    match (&pending.detail, pending.label) {
-        (Some(detail), label) => format!("{label}: {detail}"),
-        (None, "Approval") => "Waiting for approval".into(),
-        (None, "Input") => "Waiting for input".into(),
-        (None, _) => "Waiting for a response".into(),
-    }
-}
-
-fn pending_waiting(pending: &PendingView) -> String {
-    match (&pending.detail, pending.label) {
-        (Some(detail), _) => detail.clone(),
-        (None, "Approval") => "Waiting for approval".into(),
-        (None, "Input") => "Waiting for input".into(),
-        (None, _) => "Waiting for a response".into(),
-    }
-}
-
-fn failed_worker(session: &RecordedSession) -> Option<&WorkerOutcome> {
-    session
-        .worker_failures
-        .iter()
-        .filter(|worker| agenturm_kernel::is_failure_outcome(&worker.state))
-        .max_by(|left, right| {
-            (&left.worker_id, &left.turn_id).cmp(&(&right.worker_id, &right.turn_id))
+fn work_turn_id(work: Option<&WorkSummary>) -> Option<String> {
+    let work = work?;
+    work.turn_worker
+        .known()
+        .and_then(|turn| turn.turn_id.clone())
+        .or_else(|| {
+            work.scope
+                .turn_worker
+                .as_ref()
+                .and_then(|key| key.turn_id.clone())
         })
 }
 
-fn state_is_active(state: Option<&str>) -> bool {
-    matches!(
-        state,
-        Some("running" | "started" | "restored" | "working" | "active" | "in_progress" | "claimed")
-    )
-}
-
-fn state_is_attention(state: Option<&str>) -> bool {
-    matches!(
-        state,
-        Some("failed" | "interrupted" | "blocked" | "error" | "waiting")
-    )
-}
-
-fn state_is_completed(state: Option<&str>) -> bool {
-    matches!(state, Some("completed" | "ended"))
-}
-
-fn is_meaningful_action(kind: WorkActionKind) -> bool {
-    !matches!(
-        kind,
-        WorkActionKind::Lifecycle | WorkActionKind::Session | WorkActionKind::UserRequest
-    )
-}
-
-/// Effective lifecycle state. Typed work-summary facts take precedence when
-/// supplied; otherwise recorded session metadata is used unchanged.
-fn effective_state(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<String> {
-    if let Some(work) = work {
-        if let Some(outcome) = work.outcome.known() {
-            let state = match outcome.state {
-                OutcomeState::Running => Some("running"),
-                OutcomeState::Completed => Some("completed"),
-                OutcomeState::Failed => Some("failed"),
-                OutcomeState::Interrupted => Some("interrupted"),
-                OutcomeState::Paused => Some("paused"),
-                OutcomeState::Unknown => None,
-            };
-            if let Some(state) = state {
-                return Some(state.into());
-            }
-        }
-        if let Some(turn) = work.turn_worker.known()
-            && let Some(state) = turn.state.known()
-        {
-            let state = state.state.trim();
-            if !state.is_empty() {
-                return Some(state.to_owned());
-            }
-        }
-        if let Some(source) = work.source_session.recorded_state.known() {
-            let state = source.state.trim();
-            if !state.is_empty() {
-                return Some(state.to_owned());
-            }
+fn work_lifecycle_fallback(
+    work: Option<&WorkSummary>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let work = work?;
+    if let Some(outcome) = work.outcome.known() {
+        let state = match outcome.state {
+            OutcomeState::Running => Some("running"),
+            OutcomeState::Completed => Some("completed"),
+            OutcomeState::Failed => Some("failed"),
+            OutcomeState::Interrupted => Some("interrupted"),
+            OutcomeState::Paused => Some("paused"),
+            OutcomeState::Unknown => None,
+        };
+        if let Some(state) = state {
+            return Some((
+                state.into(),
+                outcome.reason_code.clone(),
+                outcome
+                    .fact
+                    .turn_id
+                    .clone()
+                    .or_else(|| work_turn_id(Some(work))),
+            ));
         }
     }
-    session
-        .state
+    if let Some(turn) = work.turn_worker.known()
+        && let Some(state) = turn.state.known()
+    {
+        let raw = state.state.trim();
+        if !raw.is_empty() {
+            return Some((
+                raw.to_owned(),
+                state.reason_code.clone(),
+                turn.turn_id.clone().or_else(|| work_turn_id(Some(work))),
+            ));
+        }
+    }
+    if let Some(source) = work.source_session.recorded_state.known() {
+        let raw = source.state.trim();
+        if !raw.is_empty() {
+            return Some((
+                raw.to_owned(),
+                source.reason_code.clone(),
+                work_turn_id(Some(work)),
+            ));
+        }
+    }
+    None
+}
+
+fn work_pending_entry(session: &RecordedSession, work: &WorkSummary) -> Option<RequestEntry> {
+    let pending = work.pending_request.known()?;
+    let fact = &pending.fact;
+    let fact_session = fact
+        .session_id
         .as_deref()
-        .map(str::trim)
-        .filter(|state| !state.is_empty())
-        .map(str::to_owned)
+        .unwrap_or(work.scope.source_session.session_id.as_str());
+    if fact.source_id.as_str() != session.harness_id || fact_session != session.session_id {
+        return None;
+    }
+    let kind = pending.kind.or(match pending.reason {
+        PendingRequestReason::Approval => {
+            Some(agenturm_kernel::native_review::NativeRequestKind::Approval)
+        }
+        PendingRequestReason::UserInput => {
+            Some(agenturm_kernel::native_review::NativeRequestKind::UserInput)
+        }
+        PendingRequestReason::Recorded => None,
+    });
+    let reason = match kind {
+        Some(agenturm_kernel::native_review::NativeRequestKind::Approval) => "Waiting for approval",
+        Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => "Waiting for input",
+        None => "Waiting for a response",
+    };
+    let entry = RequestEntry {
+        owner: WorkAnchor {
+            source: fact.source_id.as_str().to_owned(),
+            session: fact_session.to_owned(),
+            worker: fact.worker_id.clone().or_else(|| session.worker_id.clone()),
+            turn: fact.turn_id.clone(),
+        },
+        event_id: fact.event_id.clone(),
+        revision: fact.revision,
+        timestamp: fact
+            .observed_at_unix_ns
+            .unwrap_or(session.updated_at_unix_ns),
+        reason: reason.into(),
+        kind,
+        command: None,
+        seen: pending.seen.unwrap_or(false),
+        proof: RequestProof {
+            snapshot_id: fact.snapshot_id.unwrap_or(session.snapshot_id),
+            history_identity: None,
+        },
+    };
+    let duplicate = session.pending_requests.iter().any(|request| {
+        request.event_id == entry.event_id
+            && request.revision == entry.revision
+            && request.owner.source == entry.owner.source
+            && request.owner.session == entry.owner.session
+    });
+    (!duplicate).then_some(entry)
+}
+
+fn lifecycle_assessment(
+    session: &RecordedSession,
+    work: Option<&WorkSummary>,
+    collection: CollectionSignals,
+) -> LifecycleAssessment {
+    let base = assess_session_with_collection(session, collection);
+    let pending_from_work = work.and_then(|work| work_pending_entry(session, work));
+    let state_from_work = if base.state == LifecycleState::Unconfirmed {
+        work_lifecycle_fallback(work)
+    } else {
+        None
+    };
+    if pending_from_work.is_none() && state_from_work.is_none() {
+        return base;
+    }
+    let mut augmented = session.clone();
+    if let Some((state, reason, turn_id)) = state_from_work {
+        augmented.state = Some(state);
+        if augmented.reason.is_none() {
+            augmented.reason = reason;
+        }
+        if augmented.turn_id.is_none() {
+            augmented.turn_id = turn_id;
+        }
+    }
+    if let Some(request) = pending_from_work {
+        augmented.pending_requests.push(request);
+    }
+    assess_session_with_collection(&augmented, collection)
 }
 
 fn observed_from_session(session: &RecordedSession, work: Option<&WorkSummary>) -> ObservedOutcome {
@@ -1181,108 +1199,63 @@ fn push_attention(attention: &mut Vec<AttentionItem>, reason: &str, action: Opti
     });
 }
 
-fn attention_facts(
-    session: &RecordedSession,
-    work: Option<&WorkSummary>,
+fn lifecycle_status_label(state: LifecycleState, reviewed: bool) -> &'static str {
+    match state {
+        LifecycleState::Working => "Working",
+        LifecycleState::WaitingForInput => "Input",
+        LifecycleState::WaitingForApproval => "Approval",
+        LifecycleState::WaitingForResponse => "Waiting",
+        LifecycleState::Completed => {
+            if reviewed {
+                "Reviewed"
+            } else {
+                "Completed"
+            }
+        }
+        LifecycleState::Failed => "Failed",
+        LifecycleState::Interrupted => "Interrupted",
+        LifecycleState::Blocked => "Blocked",
+        LifecycleState::Paused => "Paused",
+        LifecycleState::Cancelled => "Cancelled",
+        LifecycleState::Inactive => "Inactive",
+        LifecycleState::Unconfirmed => "Unconfirmed",
+    }
+}
+
+fn map_suggested_action(action: SuggestedAction) -> NextAction {
+    let intent = match action.kind {
+        SuggestedActionKind::ApproveOrDeny
+        | SuggestedActionKind::AnswerInput
+        | SuggestedActionKind::RespondToRequest => ActionIntent::InspectAccess,
+        SuggestedActionKind::InspectFailedTurn
+        | SuggestedActionKind::InspectBlockedTurn
+        | SuggestedActionKind::InspectWorkerFailure
+        | SuggestedActionKind::InspectStall
+        | SuggestedActionKind::InspectCollection => ActionIntent::InspectEvidence,
+        SuggestedActionKind::InspectInterruptedTurn | SuggestedActionKind::OpenActivity => {
+            ActionIntent::OpenActivity
+        }
+        SuggestedActionKind::ReloadCollection | SuggestedActionKind::WaitForCollection => {
+            ActionIntent::OpenReview
+        }
+        SuggestedActionKind::OpenReview => ActionIntent::OpenReview,
+    };
+    NextAction::new(action.label, action.key, intent)
+}
+
+fn project_attention(
+    assessment: &LifecycleAssessment,
     observed: &ObservedOutcome,
-    pending: Option<&PendingView>,
-    state: Option<&str>,
+    work: Option<&WorkSummary>,
 ) -> Vec<AttentionItem> {
     let mut attention = Vec::new();
-    if let Some(pending) = pending {
-        push_attention(
-            &mut attention,
-            &pending_reason(pending),
-            Some(NextAction::new(
-                "Respond in the agent terminal",
-                None,
-                ActionIntent::InspectAccess,
-            )),
-        );
-    }
-    if let Some(worker) = failed_worker(session) {
-        let label = if worker.state == "interrupted" {
-            "interrupted"
-        } else {
-            "failed"
-        };
-        let reason = worker
-            .reason
-            .as_deref()
-            .and_then(|reason| safe_text(reason, 200))
-            .map_or_else(
-                || format!("Delegated worker {label}"),
-                |reason| format!("Delegated worker {label}: {reason}"),
-            );
+    for item in &assessment.attention {
+        let reason = safe_text(&item.reason, 240).unwrap_or_else(|| item.reason.clone());
         push_attention(
             &mut attention,
             &reason,
-            Some(NextAction::new(
-                "Inspect worker failure",
-                Some('s'),
-                ActionIntent::InspectEvidence,
-            )),
+            Some(map_suggested_action(item.next_action)),
         );
-    }
-    let state_reason = session
-        .reason
-        .as_deref()
-        .and_then(|reason| safe_text(reason, 200));
-    if let Some(reason) = state_reason {
-        if state_is_attention(state) {
-            let label = match state {
-                Some("failed" | "error") => "Failed",
-                Some("interrupted") => "Interrupted",
-                Some("blocked") => "Blocked",
-                Some("waiting") => "Waiting",
-                _ => "Needs attention",
-            };
-            push_attention(
-                &mut attention,
-                &format!("{label}: {reason}"),
-                Some(NextAction::new(
-                    "Inspect failure evidence",
-                    Some('s'),
-                    ActionIntent::InspectEvidence,
-                )),
-            );
-        }
-    } else if state_is_attention(state) && attention.is_empty() {
-        let (label, action) = match state {
-            Some("failed" | "error") => (
-                "Failed",
-                NextAction::new(
-                    "Inspect failure evidence",
-                    Some('s'),
-                    ActionIntent::InspectEvidence,
-                ),
-            ),
-            Some("interrupted") => (
-                "Interrupted",
-                NextAction::new(
-                    "Inspect interrupted work",
-                    Some('s'),
-                    ActionIntent::OpenActivity,
-                ),
-            ),
-            Some("waiting") => (
-                "Waiting",
-                NextAction::new(
-                    "Inspect waiting work",
-                    Some('s'),
-                    ActionIntent::OpenActivity,
-                ),
-            ),
-            _ => (
-                "Blocked",
-                NextAction::new(
-                    "Inspect blocked work",
-                    Some('s'),
-                    ActionIntent::OpenActivity,
-                ),
-            ),
-        };
-        push_attention(&mut attention, label, Some(action));
     }
     for failure in &observed.failures {
         let Some(failure) = safe_text(failure, 240) else {
@@ -1307,21 +1280,10 @@ fn attention_facts(
             );
         }
     }
-    if session.worker_failures_truncated {
-        push_attention(
-            &mut attention,
-            "Additional worker outcomes were not retained",
-            Some(NextAction::new(
-                "Open Activity",
-                Some('s'),
-                ActionIntent::OpenActivity,
-            )),
-        );
-    }
-    // Work-summary verification failure without a projected failure line is a
-    // concern in its own right, never silently folded into a clean completed row.
-    if let Some(work) = work
-        && attention.is_empty()
+    // A typed verification failure without observed failure evidence is still
+    // a current concern, never folded into a clean completed row.
+    if attention.is_empty()
+        && let Some(work) = work
         && work
             .verification
             .known()
@@ -1340,113 +1302,37 @@ fn attention_facts(
     attention
 }
 
-fn status_and_condition(
+fn condition_for(assessment: &LifecycleAssessment, attention: &[AttentionItem]) -> AgentCondition {
+    if assessment.needs_attention() || !attention.is_empty() {
+        AgentCondition::NeedsAttention
+    } else {
+        match assessment.state {
+            LifecycleState::Working => AgentCondition::Working,
+            LifecycleState::Completed => AgentCondition::Completed,
+            _ => AgentCondition::Other,
+        }
+    }
+}
+
+fn status_label_for(
     session: &RecordedSession,
-    work: Option<&WorkSummary>,
-    state: Option<&str>,
+    assessment: &LifecycleAssessment,
     observed: &ObservedOutcome,
-    attention: &[AttentionItem],
-    pending: Option<&PendingView>,
-) -> (AgentCondition, &'static str, Option<String>) {
-    if let Some(pending) = pending {
-        return (
-            AgentCondition::NeedsAttention,
-            pending.label,
-            Some(pending_waiting(pending)),
-        );
+    condition: AgentCondition,
+) -> &'static str {
+    if condition == AgentCondition::NeedsAttention
+        && !assessment.state.needs_attention()
+        && !observed.failures.is_empty()
+    {
+        return "Failed";
     }
-    if !attention.is_empty() {
-        let label = match state {
-            Some("failed" | "error") => "Failed",
-            Some("interrupted") => "Interrupted",
-            Some("blocked") => "Blocked",
-            Some("waiting") => "Waiting",
-            _ if !session.worker_failures.is_empty() && state_is_active(state) => "Worker failed",
-            _ if !observed.failures.is_empty() => "Failed",
-            _ => "Needs attention",
-        };
-        return (
-            AgentCondition::NeedsAttention,
-            label,
-            attention.first().map(|item| item.reason.clone()),
-        );
-    }
-    if state_is_active(state) {
-        let detail = session
-            .native_context
-            .as_deref()
-            .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
-            .or_else(|| work.and_then(latest_action_label))
-            .or_else(|| observed.lines().into_iter().next())
-            .unwrap_or_else(|| "Work in progress · no recent activity recorded".into());
-        return (AgentCondition::Working, "Working", Some(detail));
-    }
-    if state_is_completed(state) {
-        let detail = observed
-            .lines()
-            .into_iter()
-            .next()
-            .or_else(|| {
-                session
-                    .reason
-                    .as_deref()
-                    .and_then(|reason| safe_text(reason, 200))
-            })
-            .or_else(|| work.and_then(latest_action_label))
-            .or_else(|| {
-                session
-                    .home_evidence
-                    .review
-                    .as_deref()
-                    .and_then(home_review_detail)
-                    .map(|summary| format!("Reported: {summary}"))
-            })
-            .or_else(|| {
-                session
-                    .native_context
-                    .as_deref()
-                    .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
-            });
-        return (
-            AgentCondition::Completed,
-            if session.reviewed {
-                "Reviewed"
-            } else {
-                "Completed"
-            },
-            detail,
-        );
-    }
-    if state.is_some() {
-        let label = match state {
-            Some("paused") => "Paused",
-            Some("cancelled" | "canceled") => "Cancelled",
-            Some("idle") => "Idle",
-            Some("stopped") => "Stopped",
-            Some("closed") => "Closed",
-            _ => "Unconfirmed",
-        };
-        return (
-            AgentCondition::Other,
-            label,
-            session
-                .reason
-                .as_deref()
-                .and_then(|reason| safe_text(reason, 200))
-                .or_else(|| work.and_then(latest_action_label))
-                .or_else(|| observed.lines().into_iter().next())
-                .or_else(|| {
-                    session
-                        .native_context
-                        .as_deref()
-                        .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
-                }),
-        );
-    }
-    (
-        AgentCondition::Other,
-        "Unconfirmed",
-        Some("Not enough recorded lifecycle evidence".into()),
+    lifecycle_status_label(assessment.state, session.reviewed)
+}
+
+fn is_meaningful_action(kind: WorkActionKind) -> bool {
+    !matches!(
+        kind,
+        WorkActionKind::Lifecycle | WorkActionKind::Session | WorkActionKind::UserRequest
     )
 }
 
@@ -1465,20 +1351,74 @@ fn home_review_detail(review: &HomeReview) -> Option<String> {
         .and_then(|text| safe_text(text, 240))
 }
 
+fn outcome_detail(
+    session: &RecordedSession,
+    work: Option<&WorkSummary>,
+    assessment: &LifecycleAssessment,
+    observed: &ObservedOutcome,
+    attention: &[AttentionItem],
+    condition: AgentCondition,
+) -> Option<String> {
+    let last_activity = || {
+        session
+            .native_context
+            .as_deref()
+            .and_then(|context| safe_text(context.last_activity.as_deref()?, 200))
+    };
+    match condition {
+        AgentCondition::NeedsAttention => attention
+            .first()
+            .map(|item| item.reason.clone())
+            .or_else(|| safe_text(&assessment.reason, 200)),
+        AgentCondition::Working => last_activity()
+            .or_else(|| work.and_then(latest_action_label))
+            .or_else(|| observed.lines().into_iter().next())
+            .or_else(|| Some("Work in progress · no recent activity recorded".into())),
+        AgentCondition::Completed => observed
+            .lines()
+            .into_iter()
+            .next()
+            .or_else(|| {
+                session
+                    .reason
+                    .as_deref()
+                    .and_then(|reason| safe_text(reason, 200))
+            })
+            .or_else(|| work.and_then(latest_action_label))
+            .or_else(|| {
+                session
+                    .home_evidence
+                    .review
+                    .as_deref()
+                    .and_then(home_review_detail)
+                    .map(|summary| format!("Reported: {summary}"))
+            })
+            .or_else(last_activity),
+        AgentCondition::Other => session
+            .reason
+            .as_deref()
+            .and_then(|reason| safe_text(reason, 200))
+            .or_else(|| work.and_then(latest_action_label))
+            .or_else(|| observed.lines().into_iter().next())
+            .or_else(last_activity)
+            .or_else(|| safe_text(&assessment.reason, 200)),
+    }
+}
+
 fn classify_outcome(
     session: &RecordedSession,
     work: Option<&WorkSummary>,
-    state: Option<&str>,
+    state: LifecycleState,
     observed: &ObservedOutcome,
     condition: AgentCondition,
-    pending: Option<&PendingView>,
 ) -> OutcomeKind {
-    if condition == AgentCondition::NeedsAttention
-        && pending.is_some_and(|pending| pending.label == "Approval")
-    {
+    if condition == AgentCondition::NeedsAttention && state == LifecycleState::WaitingForApproval {
         return OutcomeKind::Approval;
     }
-    let state_failure = matches!(state, Some("failed" | "interrupted" | "blocked" | "error"));
+    let state_failure = matches!(
+        state,
+        LifecycleState::Failed | LifecycleState::Interrupted | LifecycleState::Blocked
+    );
     let work_failure = work.is_some_and(|work| {
         work.outcome.known().is_some_and(|outcome| {
             matches!(
@@ -1547,49 +1487,32 @@ fn classify_outcome(
     OutcomeKind::Other
 }
 
-fn effective_turn_id(session: &RecordedSession, work: Option<&WorkSummary>) -> Option<String> {
-    work.and_then(|work| work.turn_worker.known())
-        .and_then(|turn| turn.turn_id.clone())
-        .or_else(|| session.turn_id.clone())
-        .map(|turn| turn.trim().to_owned())
-        .filter(|turn| !turn.is_empty())
-}
-
 fn project_agent(
     session: &RecordedSession,
     inputs: OutcomeInputs<'_>,
+    collection: CollectionSignals,
 ) -> (AgentOutcome, Vec<AttentionItem>) {
     let observed = observed_from_session(session, inputs.work);
-    let pending = pending_view(session, inputs.work);
-    let state = effective_state(session, inputs.work);
-    let turn_id = effective_turn_id(session, inputs.work);
-    let attention = attention_facts(
+    let assessment = lifecycle_assessment(session, inputs.work, collection);
+    let attention = project_attention(&assessment, &observed, inputs.work);
+    let condition = condition_for(&assessment, &attention);
+    let status_label = status_label_for(session, &assessment, &observed, condition);
+    let detail = outcome_detail(
         session,
         inputs.work,
-        &observed,
-        pending.as_ref(),
-        state.as_deref(),
-    );
-    let (condition, status_label, detail) = status_and_condition(
-        session,
-        inputs.work,
-        state.as_deref(),
+        &assessment,
         &observed,
         &attention,
-        pending.as_ref(),
+        condition,
     );
     let kind = inputs.kind.unwrap_or_else(|| {
-        classify_outcome(
-            session,
-            inputs.work,
-            state.as_deref(),
-            &observed,
-            condition,
-            pending.as_ref(),
-        )
+        classify_outcome(session, inputs.work, assessment.state, &observed, condition)
     });
     let attention_reason = if condition == AgentCondition::NeedsAttention {
-        attention.first().map(|item| item.reason.clone())
+        attention
+            .first()
+            .map(|item| item.reason.clone())
+            .or_else(|| safe_text(&assessment.reason, 200))
     } else {
         None
     };
@@ -1597,6 +1520,11 @@ fn project_agent(
         .first()
         .and_then(|item| item.next_action.clone())
         .or_else(|| default_next_action(condition));
+    let turn_id = assessment
+        .current_turn_id
+        .clone()
+        .or_else(|| session.turn_id.clone())
+        .or_else(|| work_turn_id(inputs.work));
     let parent = session
         .parent_session_id
         .as_deref()
@@ -1640,10 +1568,20 @@ pub fn agent_outcome(session: &RecordedSession) -> AgentOutcome {
     agent_outcome_with(session, OutcomeInputs::default())
 }
 
-/// Build one Agents row with optional lifecycle/work-summary and operation
-/// classification inputs. Omitted inputs keep the recorded-metadata fallback.
+/// Build one Agents row with optional work-summary and operation
+/// classification inputs and the shared lifecycle assessment.
 pub fn agent_outcome_with(session: &RecordedSession, inputs: OutcomeInputs<'_>) -> AgentOutcome {
-    project_agent(session, inputs).0
+    agent_outcome_with_collection(session, inputs, CollectionSignals::default())
+}
+
+/// Build one Agents row with explicit collector signals kept separate from
+/// agent lifecycle, attention and status.
+pub fn agent_outcome_with_collection(
+    session: &RecordedSession,
+    inputs: OutcomeInputs<'_>,
+    collection: CollectionSignals,
+) -> AgentOutcome {
+    project_agent(session, inputs, collection).0
 }
 
 /// Convenience wrapper for callers that have a [`WorkSummary`] but no explicit
@@ -1811,9 +1749,12 @@ pub fn review_sections(
     session: &RecordedSession,
     conversation: Option<&ConversationPage>,
 ) -> ReviewSections {
+    let turn_id = assess_session(session)
+        .current_turn_id
+        .or_else(|| session.turn_id.clone());
     review_sections_for_turn(
         &OutcomeIdentity::from_session(session),
-        session.turn_id.as_deref(),
+        turn_id.as_deref(),
         conversation,
     )
 }
@@ -1878,6 +1819,11 @@ pub fn review_sections_for_turn(
     if access_mismatch {
         notices.push("Reply access does not belong to this source".into());
     }
+    let notice = if notices.is_empty() {
+        None
+    } else {
+        Some(notices.join(" · "))
+    };
     ReviewSections {
         request,
         follow_up,
@@ -1886,7 +1832,7 @@ pub fn review_sections_for_turn(
         access_source: access.and_then(|access| safe_text(&access.source_label, 120)),
         can_enable_replies: access.is_some_and(|access| access.can_grant) && !access_mismatch,
         can_revoke_replies: access.is_some_and(|access| access.granted) && !access_mismatch,
-        notice: (!notices.is_empty()).then(|| notices.join(" · ")),
+        notice,
         truncated: page.truncated,
         selection_matches: true,
     }
@@ -1909,7 +1855,18 @@ pub fn review_outcome_with(
     conversation: Option<&ConversationPage>,
     inputs: OutcomeInputs<'_>,
 ) -> ReviewOutcome {
-    let (agent, mut needs_attention) = project_agent(session, inputs);
+    review_outcome_with_collection(session, conversation, inputs, CollectionSignals::default())
+}
+
+/// Review projection with explicit collector signals kept separate from agent
+/// lifecycle, attention and status.
+pub fn review_outcome_with_collection(
+    session: &RecordedSession,
+    conversation: Option<&ConversationPage>,
+    inputs: OutcomeInputs<'_>,
+    collection: CollectionSignals,
+) -> ReviewOutcome {
+    let (agent, mut needs_attention) = project_agent(session, inputs, collection);
     let sections =
         review_sections_for_turn(&agent.identity, agent.turn_id.as_deref(), conversation);
     let observed_work = observed_facts(&agent.observed);
@@ -2198,7 +2155,7 @@ pub fn group_outcomes(rows: &[AgentOutcome]) -> AgentSections {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HomeEvidence, ReviewVersion};
+    use crate::{HomeEvidence, RecordedTurn, ReviewVersion};
     use agenturm_kernel::ExtensionId;
     use agenturm_kernel::work_summary::{
         ActionSummary, CheckFact, CoverageState, EvidenceCoverage, FactRef, OutcomeSummary,
@@ -2414,6 +2371,55 @@ mod tests {
             truncated: false,
             notice: None,
         }
+    }
+
+    fn push_request(
+        session: &mut RecordedSession,
+        kind: Option<agenturm_kernel::native_review::NativeRequestKind>,
+        turn: Option<&str>,
+        at: u64,
+        reason: &str,
+    ) {
+        session.pending_requests.push(RequestEntry {
+            owner: WorkAnchor {
+                source: session.harness_id.clone(),
+                session: session.session_id.clone(),
+                worker: session.worker_id.clone(),
+                turn: turn.map(str::to_owned),
+            },
+            event_id: format!("request-{at}"),
+            revision: 1,
+            timestamp: at,
+            reason: reason.into(),
+            kind,
+            command: None,
+            seen: false,
+            proof: RequestProof {
+                snapshot_id: session.snapshot_id,
+                history_identity: None,
+            },
+        });
+    }
+
+    fn set_review_turn(
+        session: &mut RecordedSession,
+        turn_id: &str,
+        state: &str,
+        observed_at_unix_ns: u64,
+    ) {
+        session.home_evidence.review = Some(Box::new(HomeReview {
+            turn: RecordedTurn {
+                harness_id: session.harness_id.clone(),
+                session_id: session.session_id.clone(),
+                turn_id: turn_id.into(),
+                worker_id: session.worker_id.clone(),
+                snapshot_id: session.snapshot_id,
+                observed_at_unix_ns,
+                lifecycle: Some((state.into(), None)),
+            },
+            changed_at_unix_ns: observed_at_unix_ns,
+            summary: None,
+        }));
     }
 
     #[test]
@@ -2778,7 +2784,7 @@ mod tests {
     }
 
     #[test]
-    fn work_summary_lifecycle_overrides_unknown_or_stale_session_state() {
+    fn work_summary_fills_missing_lifecycle_without_overriding_recorded_state() {
         let row = session(None, "Finish work");
         assert_eq!(agent_outcome(&row).condition, AgentCondition::Other);
         let mut work = work_summary(&row);
@@ -2788,9 +2794,14 @@ mod tests {
         assert_eq!(agent.status_label, "Completed");
         assert_agent_review_agree(&row, Some(&work));
 
+        // A recorded lifecycle state is owned by the shared lifecycle
+        // assessment; WorkSummary only fills genuinely missing evidence.
         let stale = session(Some("running"), "Finish work");
         let agent = agent_outcome_with_work_summary(&stale, Some(&work));
-        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.condition, AgentCondition::Working);
+        assert_eq!(agent.status_label, "Working");
+        assert_eq!(agent.attention_reason, None);
+        assert_agent_review_agree(&stale, Some(&work));
     }
 
     #[test]
@@ -3264,6 +3275,253 @@ mod tests {
                 .any(|line| line == "tests passed")
         );
         assert_eq!(agent.detail, "4 files changed (reported)");
+    }
+
+    #[test]
+    fn lifecycle_newest_turn_precedence_flows_to_agent_and_review() {
+        let mut row = session(Some("running"), "Newer running turn");
+        row.turn_id = Some("turn-2".into());
+        row.updated_at_unix_ns = 50;
+        set_review_turn(&mut row, "turn-1", "interrupted", 100);
+        let agent = agent_outcome(&row);
+        assert_eq!(agent.condition, AgentCondition::Working);
+        assert_eq!(agent.status_label, "Working");
+        assert_eq!(agent.attention_reason, None);
+        assert_eq!(agent.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(
+            agent.next_action.as_ref().map(|action| action.intent),
+            Some(ActionIntent::OpenActivity)
+        );
+        assert_agent_review_agree(&row, None);
+        let review = review_outcome(&row, None);
+        assert!(review.needs_attention.is_empty());
+
+        // A pending request belonging to an older turn never waits on the
+        // newer running turn.
+        let mut older_request = session(Some("running"), "Newer running turn");
+        older_request.turn_id = Some("turn-2".into());
+        older_request.updated_at_unix_ns = 50;
+        push_request(
+            &mut older_request,
+            Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            Some("turn-1"),
+            60,
+            "Older turn approval",
+        );
+        let agent = agent_outcome(&older_request);
+        assert_eq!(agent.condition, AgentCondition::Working);
+        assert_eq!(agent.status_label, "Working");
+        assert_eq!(agent.attention_reason, None);
+        assert_agent_review_agree(&older_request, None);
+
+        // A newer terminal review turn for the same turn supersedes a stale
+        // running row and surfaces the lifecycle failure attention.
+        let mut terminal = session(Some("running"), "Same turn failure");
+        terminal.turn_id = Some("turn-1".into());
+        terminal.updated_at_unix_ns = 10;
+        set_review_turn(&mut terminal, "turn-1", "failed", 20);
+        let agent = agent_outcome(&terminal);
+        assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+        assert_eq!(agent.status_label, "Failed");
+        assert_eq!(agent.kind, OutcomeKind::Failure);
+        assert!(
+            agent
+                .attention_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Failed")
+        );
+        let action = agent.next_action.as_ref().unwrap();
+        assert_eq!(action.label, "Inspect the failed turn's evidence");
+        assert_eq!(action.key, Some('s'));
+        assert_eq!(action.intent, ActionIntent::InspectEvidence);
+        assert_agent_review_agree(&terminal, None);
+    }
+
+    #[test]
+    fn lifecycle_wait_subtypes_flow_with_distinct_status_and_actions() {
+        let cases = [
+            (
+                Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+                "Waiting for deployment permission",
+                "Approval",
+                "Approve or deny the request in the agent terminal",
+                "deployment permission",
+                Some(OutcomeKind::Approval),
+            ),
+            (
+                Some(agenturm_kernel::native_review::NativeRequestKind::UserInput),
+                "Choose the rollout target",
+                "Input",
+                "Answer the request in the agent terminal",
+                "rollout target",
+                None,
+            ),
+            (
+                None,
+                "Recorded question",
+                "Waiting",
+                "Respond to the pending request in the agent terminal",
+                "Recorded question",
+                None,
+            ),
+        ];
+        for (kind, reason, status, action_label, contains, expected_kind) in cases {
+            let mut row = session(Some("running"), "Wait subtype");
+            row.turn_id = Some("turn-1".into());
+            row.updated_at_unix_ns = 10;
+            push_request(&mut row, kind, Some("turn-1"), 20, reason);
+            let agent = agent_outcome(&row);
+            assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+            assert_eq!(agent.status_label, status);
+            if let Some(expected) = expected_kind {
+                assert_eq!(agent.kind, expected);
+            }
+            assert!(
+                agent
+                    .attention_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(contains),
+                "{agent:?}"
+            );
+            let action = agent.next_action.as_ref().expect("wait action");
+            assert_eq!(action.label, action_label);
+            assert_eq!(action.key, None);
+            assert_eq!(action.intent, ActionIntent::InspectAccess);
+            assert_agent_review_agree(&row, None);
+        }
+
+        // Wait refinement also applies to a paused run; terminal runs do not.
+        let mut paused = session(Some("paused"), "Paused with approval");
+        paused.turn_id = Some("turn-1".into());
+        push_request(
+            &mut paused,
+            Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            Some("turn-1"),
+            20,
+            "Synthetic approval",
+        );
+        let agent = agent_outcome(&paused);
+        assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+        assert_eq!(agent.status_label, "Approval");
+        assert_eq!(agent.kind, OutcomeKind::Approval);
+        assert_agent_review_agree(&paused, None);
+    }
+
+    #[test]
+    fn lifecycle_completed_turn_is_completed_not_waiting() {
+        let mut row = session(Some("completed"), "Completed despite old approval");
+        row.turn_id = Some("turn-1".into());
+        push_request(
+            &mut row,
+            Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            Some("turn-1"),
+            50,
+            "Old approval remains listed",
+        );
+        let agent = agent_outcome(&row);
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.status_label, "Completed");
+        assert_eq!(agent.attention_reason, None);
+        assert!(agent.observed.failures.is_empty());
+        assert_eq!(
+            agent.next_action.as_ref().map(|action| action.intent),
+            Some(ActionIntent::ReadReply)
+        );
+        assert_agent_review_agree(&row, None);
+        let review = review_outcome(&row, None);
+        assert!(review.needs_attention.is_empty());
+
+        // A pending request carried only by WorkSummary also cannot rewrite a
+        // recorded terminal turn into a wait.
+        let mut terminal = session(Some("completed"), "Completed with summary request");
+        terminal.turn_id = Some("turn-1".into());
+        let mut work = work_summary(&terminal);
+        set_outcome(&mut work, &terminal, OutcomeState::Completed);
+        work.pending_request = SummaryValue::Known(PendingRequestSummary {
+            kind: Some(agenturm_kernel::native_review::NativeRequestKind::Approval),
+            reason: PendingRequestReason::Approval,
+            seen: Some(false),
+            fact: fact(&terminal),
+        });
+        let agent = agent_outcome_with_work_summary(&terminal, Some(&work));
+        assert_eq!(agent.condition, AgentCondition::Completed);
+        assert_eq!(agent.status_label, "Completed");
+        assert_eq!(agent.attention_reason, None);
+        assert_agent_review_agree(&terminal, Some(&work));
+    }
+
+    #[test]
+    fn lifecycle_collector_conditions_stay_separate_from_agent_attention() {
+        let row = session(Some("running"), "Collector limited");
+        let baseline = agent_outcome(&row);
+        assert_eq!(baseline.condition, AgentCondition::Working);
+        assert_eq!(baseline.attention_reason, None);
+
+        let mut limited = row.clone();
+        limited.pending_status_known = false;
+        assert_eq!(agent_outcome(&limited), baseline);
+        assert_eq!(review_outcome(&limited, None), review_outcome(&row, None));
+
+        for collection in [
+            CollectionSignals {
+                collector_delayed: true,
+                ..CollectionSignals::default()
+            },
+            CollectionSignals {
+                collector_backlog: true,
+                ..CollectionSignals::default()
+            },
+            CollectionSignals {
+                page_truncated: true,
+                collection_truncated: true,
+                ..CollectionSignals::default()
+            },
+        ] {
+            let inputs = OutcomeInputs::default();
+            assert_eq!(
+                agent_outcome_with_collection(&row, inputs, collection),
+                baseline
+            );
+            assert_eq!(
+                review_outcome_with_collection(&row, None, inputs, collection),
+                review_outcome(&row, None)
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_worker_failure_attention_keeps_parent_working_state() {
+        let mut row = session(Some("running"), "Parent with failed worker");
+        row.turn_id = Some("turn-2".into());
+        row.updated_at_unix_ns = 50;
+        row.worker_failures.push(crate::WorkerOutcome {
+            worker_id: "worker-1".into(),
+            turn_id: Some("worker-turn-1".into()),
+            state: "interrupted".into(),
+            reason: Some("Synthetic worker stop".into()),
+        });
+        let agent = agent_outcome(&row);
+        assert_eq!(agent.condition, AgentCondition::NeedsAttention);
+        assert_eq!(agent.status_label, "Working");
+        assert_eq!(agent.kind, OutcomeKind::Failure);
+        let reason = agent.attention_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("Delegated worker interrupted"), "{reason}");
+        assert!(reason.contains("Synthetic worker stop"), "{reason}");
+        let action = agent.next_action.as_ref().expect("worker action");
+        assert_eq!(action.label, "Inspect the delegated worker failure");
+        assert_eq!(action.key, Some('s'));
+        assert_eq!(action.intent, ActionIntent::InspectEvidence);
+        assert_agent_review_agree(&row, None);
+        let review = review_outcome(&row, None);
+        assert_eq!(
+            review
+                .needs_attention
+                .first()
+                .map(|item| item.reason.as_str()),
+            Some(reason)
+        );
     }
 
     #[test]
