@@ -76,6 +76,13 @@ def main(binary, home, width, height, archive=None, *, monochrome=False, evidenc
     reaped = False
 
     def visible():
+        # pyte can leave an empty stub cell behind when a wide character is
+        # overwritten by a diff update. Its display property indexes char[0]
+        # and crashes on that orphan stub; blank cells render as spaces.
+        for row in screen.buffer.values():
+            for x in range(screen.columns):
+                if row[x].data == "":
+                    row[x] = row[x]._replace(data=" ")
         return "\n".join(row.rstrip() for row in screen.display)
 
     def pump(timeout):
