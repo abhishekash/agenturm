@@ -345,6 +345,26 @@ impl CommandModel {
             .collect()
     }
 
+    /// Contextual help advertises only actions that can actually run in this
+    /// state. Unavailable actions keep their palette entry with the reason,
+    /// while help avoids offering keys that would only explain a refusal.
+    pub(crate) fn available_help_sections(&self) -> Vec<(&'static str, Vec<String>)> {
+        let mut filtered = Vec::new();
+        let mut sections: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for command in &self.commands {
+            if !command.enabled() {
+                continue;
+            }
+            filtered.push(ContextualCommand {
+                action: command.action,
+                state: CommandState::Enabled,
+            });
+        }
+        let model = CommandModel { commands: filtered };
+        sections.append(&mut model.help_sections());
+        sections
+    }
+
     /// Grouped reference with primary navigation first and advanced
     /// destinations last. Every action present in the model is emitted once
     /// (unless it was explicitly hidden), so search and the palette cannot
@@ -391,9 +411,14 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
-    const CONTEXTS: [Context; 5] = [
+    const CONTEXTS: [Context; 10] = [
         Context::CommandCenter,
-        Context::History,
+        Context::Overview,
+        Context::Review,
+        Context::Activity,
+        Context::Changes,
+        Context::Prompts,
+        Context::Evidence,
         Context::Workbench,
         Context::Investigation,
         Context::Form,
