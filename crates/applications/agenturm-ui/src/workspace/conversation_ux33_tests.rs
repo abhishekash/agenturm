@@ -106,13 +106,13 @@ fn overview_prefix_puts_attributed_report_above_compact_work_and_never_marks_it_
         ),
     );
     let text = workspace_text(&mut workspace, 80, 24);
-    // Review uses the shared hierarchy: Request then Agent reported.
-    assert!(text.contains("Request"), "{text}");
+    // Review uses the shared uppercase hierarchy: REQUEST then AGENT REPORTED.
+    assert!(text.contains("REQUEST"), "{text}");
     assert!(text.contains("Review the checkout retry path"), "{text}");
-    assert!(text.contains("Agent reported"), "{text}");
+    assert!(text.contains("AGENT REPORTED"), "{text}");
     assert!(text.contains("Reviewed the checkout retry path"), "{text}");
     assert!(
-        text.find("Request").unwrap() < text.find("Agent reported").unwrap(),
+        text.find("REQUEST").unwrap() < text.find("AGENT REPORTED").unwrap(),
         "{text}"
     );
     assert!(
@@ -146,7 +146,7 @@ fn latest_reply_is_marked_when_completion_is_unknown() {
     let text = workspace_text(&mut workspace, 80, 24);
     // The section keeps the neutral Agent reported heading and marks an
     // unknown completion boundary as Latest reply rather than Final.
-    assert!(text.contains("Agent reported"), "{text}");
+    assert!(text.contains("AGENT REPORTED"), "{text}");
     assert!(text.contains("Latest reply"), "{text}");
     assert!(
         !text.contains("Final answer") && !text.contains("Final reply"),
@@ -513,10 +513,10 @@ fn failure_is_separated_after_assignment_report_and_observed_work() {
         ),
     );
     let text = workspace_text(&mut workspace, 120, 36);
-    let request = text.find("Request").unwrap();
-    let report = text.find("Agent reported").unwrap();
-    let observed = text.find("Observed work").unwrap();
-    let attention = text.find("Needs attention").unwrap();
+    let request = text.find("REQUEST").unwrap();
+    let report = text.find("AGENT REPORTED").unwrap();
+    let observed = text.find("OBSERVED WORK").unwrap();
+    let attention = text.find("NEEDS ATTENTION").unwrap();
     assert!(
         request < report && report < observed && observed < attention,
         "{text}"

@@ -19,13 +19,17 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 #[allow(dead_code)] // Shared concise copy used by Review tests and split-pane callers.
 pub(crate) const ENABLE_REPLIES_ACTION: &str = "Agent reply hidden · a Enable replies";
 
+/// Concise inline action summary when an exact source's assistant replies are
+/// already shared; detailed scope and CLI revocation stay in the modal.
+pub(crate) const SHARED_ACCESS_ACTION: &str = "Shared · a inspect or revoke";
+
 /// Concise inline access summary for Overview and Review permission states.
 /// It never includes the source ID, exact scope or grant/revoke CLI commands;
 /// those belong to the explicit confirmation modal only.
 #[allow(dead_code)]
 pub(crate) fn concise_access_summary(access: &ConversationAccess) -> &'static str {
     if access.granted {
-        "Shared · a inspect or revoke"
+        SHARED_ACCESS_ACTION
     } else if access.can_grant {
         ENABLE_REPLIES_ACTION
     } else {

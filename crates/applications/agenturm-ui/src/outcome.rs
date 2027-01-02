@@ -1523,7 +1523,7 @@ fn project_agent(
             request.kind == Some(agenturm_kernel::native_review::NativeRequestKind::Approval)
         })
         .and_then(|request| request.command.as_deref())
-        .and_then(|command| human_reason_text(command))
+        .and_then(human_reason_text)
         && let Some(first) = attention.first_mut()
         && !first
             .reason
@@ -3382,13 +3382,12 @@ mod tests {
         assert_eq!(agent.condition, AgentCondition::NeedsAttention);
         assert_eq!(agent.status_label, "Failed");
         assert_eq!(agent.kind, OutcomeKind::Failure);
+        let reason = agent.attention_reason.as_deref().unwrap_or_default();
         assert!(
-            agent
-                .attention_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Failed")
+            reason.to_ascii_lowercase().contains("failed"),
+            "expected recorded failure attention, got {reason:?}"
         );
+        assert_eq!(reason, "Turn failed");
         let action = agent.next_action.as_ref().unwrap();
         assert_eq!(action.label, "Inspect the failed turn's evidence");
         assert_eq!(action.key, Some('s'));

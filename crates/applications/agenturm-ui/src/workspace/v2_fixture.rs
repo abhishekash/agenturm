@@ -702,7 +702,7 @@ fn build_explicit_permission(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Approval requested",
+        "Approval",
         &[evidence(
             Some("v2-g01-permission-request"),
             "cargo test -p checkout --locked",
@@ -882,7 +882,7 @@ fn build_verified_completion(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Ready",
+        "Completed",
         &[
             evidence(
                 Some("v2-g01-verified-check"),
@@ -962,7 +962,7 @@ fn build_incomplete_history(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Last reported: Completed",
+        "Completed",
         &[
             evidence(None, "pending status was not reported"),
             evidence(
@@ -1146,10 +1146,10 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
 
     builder.expect(
         &parent,
-        "Worker failed",
+        "Delegated worker failed",
         &[evidence(
             Some("v2-g01-worker-parent-outcome"),
-            "Worker failed · worker-amber-01",
+            "Delegated worker failed",
         )],
         "Inspect worker-amber-01’s failed rollback check",
         &[
@@ -1176,7 +1176,7 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &healthy,
-        "Ready",
+        "Completed",
         &[evidence(
             Some("v2-g01-worker-ok-activity"),
             "Dry-run checks completed",
@@ -1243,9 +1243,9 @@ fn build_stale_monitor(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Last reported: Running",
+        "Working",
         &[
-            evidence(Some("v2-g01-stale-lifecycle"), "Last reported: Running"),
+            evidence(Some("v2-g01-stale-lifecycle"), "Working"),
             evidence(
                 Some("v2-g01-stale-activity"),
                 "Last monitor update before the delay",
@@ -2035,7 +2035,7 @@ mod tests {
         let permission_expected = permission.expected_for(permission_row).unwrap();
         let failed_expected = failed.expected_for(failed_row).unwrap();
 
-        assert_eq!(permission_expected.visible_state, "Approval requested");
+        assert_eq!(permission_expected.visible_state, "Approval");
         assert_eq!(failed_expected.visible_state, "Check failed");
         assert_ne!(
             permission_expected.visible_state,
@@ -2083,7 +2083,15 @@ mod tests {
             render_agents_text_selected(&permission, Some(&permission_expected.identity), 160, 40);
         let permission_roster = visible_stream(&permission_roster);
         assert!(
-            permission_roster.contains("Approval requested"),
+            permission_roster.contains("Approval"),
+            "{permission_roster}"
+        );
+        assert!(
+            permission_roster.contains("Waiting for approval"),
+            "{permission_roster}"
+        );
+        assert!(
+            permission_roster.contains("cargo test -p checkout --locked"),
             "{permission_roster}"
         );
         assert!(
@@ -2148,7 +2156,7 @@ mod tests {
             command_center::status(row),
             command_center::RosterStatus::LastReported("Running")
         ));
-        assert_eq!(expected.visible_state, "Last reported: Running");
+        assert_eq!(expected.visible_state, "Working");
         assert!(!Filter::Active.accepts(row));
         assert!(fixture.observations.iter().all(|observation| !matches!(
             &observation.kind,
@@ -2156,7 +2164,7 @@ mod tests {
         )));
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
         let roster = visible_stream(&roster);
-        assert!(roster.contains("Last reported: Running"), "{roster}");
+        assert!(roster.contains("Working"), "{roster}");
         assert!(
             roster.contains("Last monitor update before the delay"),
             "{roster}"
@@ -2254,14 +2262,12 @@ mod tests {
             assert_positive_contract(&fixture, expected, 160, 40);
         }
         let expected = fixture.expected_for(parent).unwrap();
-        assert_eq!(expected.visible_state, "Worker failed");
+        assert_eq!(expected.visible_state, "Delegated worker failed");
         assert_eq!(expected.identity.worker, None);
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
         let roster = visible_stream(&roster);
-        assert!(
-            roster.contains("Worker failed · worker-amber-01"),
-            "{roster}"
-        );
+        assert!(roster.contains("Delegated worker failed"), "{roster}");
+        assert!(roster.contains("NEEDS ATTENTION"), "{roster}");
         assert!(!roster.contains("worker-amber-02"), "{roster}");
 
         let home = render_home_text(&fixture, 160, 36, 0);
@@ -2296,7 +2302,7 @@ mod tests {
         assert!(!row.pending_status_known);
         assert!(!row.review_status_known);
         assert!(row.pending_requests.is_empty());
-        assert_eq!(expected.visible_state, "Last reported: Completed");
+        assert_eq!(expected.visible_state, "Completed");
         assert!(!Filter::Finished.accepts(row));
         assert!(!Filter::ToReview.accepts(row));
         assert!(!Filter::Attention.accepts(row));
@@ -2308,7 +2314,7 @@ mod tests {
         assert_eq!(sections.rows().count(), 0);
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
         let roster = visible_stream(&roster);
-        assert!(roster.contains("Last reported: Completed"), "{roster}");
+        assert!(roster.contains("Completed"), "{roster}");
         assert!(
             roster.contains("pending status was not reported"),
             "{roster}"
@@ -2330,7 +2336,7 @@ mod tests {
         }
 
         // Deliberate negative control: once pending coverage is known, the
-        // same recorded completion enters the Ready bucket.
+        // same recorded completion enters the Completed bucket.
         let mut known = row.clone();
         known.pending_status_known = true;
         assert!(Filter::Finished.accepts(&known));
