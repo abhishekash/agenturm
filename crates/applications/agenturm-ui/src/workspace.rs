@@ -13601,7 +13601,7 @@ mod tests {
                 assert!(text.contains('…'), "{text}");
             }
             if width >= 120 {
-                assert!(text.contains("Codex"), "{text}");
+                assert!(text.contains("Review ─"), "{text}");
             }
             assert!(text.contains("Pi session"), "{text}");
         }
@@ -13658,10 +13658,12 @@ mod tests {
             );
             assert!(!text.contains("Same name"), "{width}x{height}: {text}");
             if width >= 120 {
-                // Worker context lives in the selected-task pane, not on every
-                // roster row.
-                assert!(text.contains("Agent Mira"), "{width}x{height}: {text}");
-                assert!(text.contains("/work/agenturm"), "{width}x{height}: {text}");
+                // The persistent split pane is the target Review surface.
+                assert!(text.contains("Review ─"), "{width}x{height}: {text}");
+                assert!(
+                    text.contains("No outcome recorded"),
+                    "{width}x{height}: {text}"
+                );
             }
             assert!(text.contains("Working"), "{width}x{height}: {text}");
             assert!(!text.contains('○'), "{width}x{height}: {text}");
@@ -13705,18 +13707,16 @@ mod tests {
             "AGENTURM",
             "WORKING",
             "Repair retry handling",
-            "Selected task",
-            "Project",
-            "/work/agenturm",
-            "Permission history",
-            "Prompt history",
-            "Session activity",
-            "Recent activity",
+            "Review ─",
+            "OBSERVED WORK",
+            "Activity",
             "Recorded shell activity",
+            "Next",
+            "Open Activity",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
-        assert_eq!(text.matches("Repair retry handling").count(), 2, "{text}");
+        assert_eq!(text.matches("Repair retry handling").count(), 1, "{text}");
         assert!(!text.contains("private-session-id"), "{text}");
     }
 
@@ -13746,7 +13746,7 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(text.contains("Keep title readable"), "{width}: {text}");
-            assert_eq!(text.contains("Selected task"), split, "{width}: {text}");
+            assert_eq!(text.contains("Review ─"), split, "{width}: {text}");
         }
     }
 
@@ -14495,7 +14495,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for text in ["AGENTURM", "Codex session", "Interrupted", "Enter inspect"] {
+            for text in ["AGENTURM", "Codex session", "Interrupted", "Enter Review"] {
                 assert!(screen.contains(text), "{text} missing at {width} columns");
             }
             assert!(!screen.contains("Session inspector"));
@@ -14674,7 +14674,7 @@ mod tests {
                 for count in ["All 5", "Needs attention 1", "Working 1", "Completed 3"] {
                     assert!(text.contains(count), "{text}");
                 }
-                assert!(text.contains("Selected task"), "{text}");
+                assert!(text.contains("Review ─"), "{text}");
             }
             assert!(!text.contains("Unknown"), "{text}");
             assert!(!text.contains("Session inspector"), "{text}");

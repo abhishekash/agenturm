@@ -310,7 +310,7 @@ fn strip_internal_reference_tokens(text: &str) -> Option<String> {
     let kept = filtered.join(" ");
     let kept = kept
         .trim()
-        .trim_end_matches(|ch: char| matches!(ch, ' ' | ':' | ';' | ',' | '·' | '-' | '—'))
+        .trim_end_matches([' ', ':', ';', ',', '·', '-', '—'])
         .trim();
     (!kept.is_empty()).then(|| kept.to_owned())
 }
@@ -800,6 +800,11 @@ impl ReviewView {
                 )
         }) {
             draft.reported.clear();
+        }
+        if outcome.reply_can_revoke {
+            draft.reported.push(ReviewBlock::Note(
+                super::assistant_access::SHARED_ACCESS_ACTION.into(),
+            ));
         }
 
         Self {

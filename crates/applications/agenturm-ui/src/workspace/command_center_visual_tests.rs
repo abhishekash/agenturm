@@ -524,28 +524,16 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
         time_scope: TimeScope::History,
         ..AgentList::default()
     };
-    for (state, complete, open, expected, last_reported) in [
-        (None, true, false, "Unconfirmed", None),
-        (Some("unrecognized"), false, false, "Unconfirmed", None),
-        (
-            Some("running"),
-            false,
-            false,
-            "Working",
-            Some("Last reported: Running"),
-        ),
-        (
-            Some("completed"),
-            false,
-            false,
-            "Completed",
-            Some("Last reported: Completed"),
-        ),
-        (Some("completed"), true, false, "Completed", None),
-        (Some("failed"), false, false, "Failed", None),
-        (Some("interrupted"), false, false, "Interrupted", None),
-        (Some("running"), true, true, "Approval", None),
-        (Some("completed"), false, true, "Completed", None),
+    for (state, complete, open, expected) in [
+        (None, true, false, "Unconfirmed"),
+        (Some("unrecognized"), false, false, "Unconfirmed"),
+        (Some("running"), false, false, "Working"),
+        (Some("completed"), false, false, "Completed"),
+        (Some("completed"), true, false, "Completed"),
+        (Some("failed"), false, false, "Failed"),
+        (Some("interrupted"), false, false, "Interrupted"),
+        (Some("running"), true, true, "Approval"),
+        (Some("completed"), false, true, "Completed"),
     ] {
         let row = &mut catalog.sessions[0];
         row.state = state.map(str::to_owned);
@@ -557,6 +545,12 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
             outcome.status_label, expected,
             "{state:?} {complete} {open}"
         );
+        if !complete && !open && matches!(state, Some("running" | "completed")) {
+            assert!(matches!(
+                command_center::status(agents.current().unwrap()),
+                command_center::RosterStatus::LastReported(_)
+            ));
+        }
         let buffer = render(&mut agents, 160, 32, false, None);
         let rows = glyph_lines(&buffer);
         let row_y = rows
@@ -573,16 +567,22 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
         assert!(left.contains(expected), "{state:?}: {left:?}");
         assert!(
             !left.contains("Tool call succeeded"),
-            "activity never becomes the status: {left:?}"
+            "tool result is not promoted into the status line: {left:?}"
         );
-        let detail = rows
+        let review = rows
             .iter()
             .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(detail.contains("Pilot"), "{detail}");
-        if let Some(last) = last_reported {
-            assert!(detail.contains(last), "{state:?}: {detail}");
+        assert!(review.contains("Review"), "{review}");
+        assert!(
+            !review.contains("Tool call succeeded"),
+            "tool result is not Review evidence: {review}"
+        );
+        if open && state == Some("running") {
+            assert!(review.contains("Waiting for approval"), "{review}");
+        } else {
+            assert!(!review.contains("Waiting for approval"), "{review}");
         }
         assert!(!rows.join("\n").contains("Unknown"));
     }
@@ -593,16 +593,10 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
     row.provider_display_name = Some("Independent reader".into());
     agents.update(catalog);
     let split = glyph_lines(&render(&mut agents, 120, 24, false, None));
-    let detail = split
-        .iter()
-        .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(detail.contains("Independent reader"), "{split:?}");
-    assert!(
-        split.iter().any(|line| line.contains("Completed")),
-        "{split:?}"
-    );
+    let text = split.join("\n");
+    assert!(text.contains("Independent reader"), "{split:?}");
+    assert!(text.contains("Completed"), "{split:?}");
+    assert!(text.contains("Review ─"), "{split:?}");
 }
 
 #[test]
@@ -641,10 +635,8 @@ fn mixed_provider_roster_shows_each_agent_name_in_full() {
             .visible
             .iter()
             .position(|item| {
-                agents.catalog.as_ref().unwrap().sessions[item.index]
-                    .task_title
-                    .as_deref()
-                    == Some(title)
+                let row = &agents.catalog.as_ref().unwrap().sessions[item.index];
+                row.task_title.as_deref() == Some(title) && row.provider_label() == provider
             })
             .unwrap();
         agents.selection.select(Some(position));
@@ -652,17 +644,27 @@ fn mixed_provider_roster_shows_each_agent_name_in_full() {
             .draw(|frame| draw_agents(frame, &mut agents, false, None))
             .unwrap();
         let rows = glyph_lines(terminal.backend().buffer());
+        let full = rows.join("\n");
         let row = rows
             .iter()
             .find(|line| line.contains(title))
             .unwrap_or_else(|| panic!("missing {title}: {rows:?}"));
         assert!(row.contains(title), "{rows:?}");
+        assert!(
+            full.contains("Review ─"),
+            "split Review pane missing: {rows:?}"
+        );
         let detail = rows
             .iter()
             .filter_map(|line| line.split_once('│').map(|(_, right)| right.trim()))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(detail.contains(provider), "{provider} missing: {rows:?}");
+        let flat_detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat_detail.contains("No request, reply, or observed work is available for this run."),
+            "Review empty structure missing: {rows:?}"
+        );
+        assert!(!full.contains("codex-opaque") && !full.contains("claude-opaque"));
     }
 }
 
@@ -774,7 +776,7 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         assert!(rendered[0].contains("AGENTURM"), "{width}×{height}: {text}");
         if width >= 80 {
             assert!(
-                rendered[0].contains("F2 Themes  ? Help"),
+                rendered[0].contains("F2 Themes"),
                 "{width}×{height}: {text}"
             );
         }
@@ -790,10 +792,8 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             "COMPLETED",
             "Implement agent tool",
             "Mira",
-            "Enter inspect",
+            "Enter Review",
             "? help",
-            "Prompt history",
-            "Recorded failures",
         ] {
             assert!(
                 text.contains(expected),
@@ -806,7 +806,7 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             "resize preserves exact selection"
         );
         assert_eq!(
-            text.contains("Selected task"),
+            text.contains("Review ─"),
             width >= 120,
             "preview folds away before reducing task readability"
         );
@@ -824,8 +824,10 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         );
         if width >= 160 {
             assert!(
-                text.contains("Prompt history"),
-                "preview advertises a direct session action"
+                text.contains("OBSERVED WORK")
+                    || text.contains("NEEDS ATTENTION")
+                    || text.contains("No request, reply, or observed work"),
+                "split Review pane shows its outcome structure"
             );
         }
         if !colors() {
@@ -873,7 +875,7 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
             );
         }
         let foot = height - 1;
-        let enter = find(foot, "Enter inspect");
+        let enter = find(foot, "Enter Review");
         assert!(buffer[(enter, foot)].modifier.contains(Modifier::BOLD));
         assert!(!buffer[(enter + 6, foot)].modifier.contains(Modifier::BOLD));
         capture("tasks", &buffer);
@@ -1874,15 +1876,19 @@ fn command_center_pinned_frames_single_provider_avoids_repeated_boilerplate() {
         agents.update(catalog);
         let buffer = render(&mut agents, width, height, false, None);
         let text = lines(&buffer).join("\n");
-        if width >= 120 {
-            assert!(
-                text.contains("Codex"),
-                "the single provider remains discoverable in the inspector"
-            );
-        }
         assert!(
-            text.matches("Codex").count() <= 2,
-            "{width}×{height}: provider is shared context, not repeated beneath every task\n{text}"
+            agents
+                .catalog
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|row| row.provider_label() == "Codex"),
+            "provider identity remains precise without repeating it on every row"
+        );
+        assert!(
+            text.matches("Codex").count() <= 1,
+            "{width}×{height}: single provider is not repeated beneath every task\n{text}"
         );
         assert!(
             text.contains("Implement agent tool hierarchy"),

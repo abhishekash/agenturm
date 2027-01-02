@@ -156,6 +156,20 @@ fn normalized_frame(workspace: &mut Workspace, width: u16, height: u16) -> Strin
         .join("\n")
 }
 
+fn detail_flat(frame: &str) -> String {
+    frame
+        .lines()
+        .filter_map(|line| {
+            line.split_once('│')
+                .map(|(_, right)| right.trim_matches(|ch: char| ch == ' ' || ch == '"'))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn classic_fixture_presents_22_historical_runs_and_one_live_approval() {
     let workspace = classic_workspace();
@@ -250,18 +264,19 @@ fn classic_filter_chips_and_footer_separate_membership_from_intervention() {
         "NEEDS ATTENTION",
         "Live approval needed",
         "Approval",
-        "Waiting for approval: codex_approval_request",
+        "Waiting for approval",
         "Historical interrupted run 22",
-        "Interrupted: opencode_idle_interrupted",
+        "Turn interrupted",
         "Historical failed run 16",
-        "Failed: opencode_idle_failed",
-        "Selected task",
-        "Project /synthetic/ux32-live-queue",
-        "Approval requested",
-        "Next  Inspect open request",
+        "Turn failed",
+        "Review",
     ] {
         assert!(frame.contains(expected), "missing {expected:?}:\n{frame}");
     }
+    assert!(
+        detail_flat(&frame).contains("Approve or deny the request in the agent terminal"),
+        "{frame}"
+    );
     assert!(!frame.contains("Historical failed run 23"), "{frame}");
     assert!(!frame.contains("Historical failed run 17"), "{frame}");
 
@@ -269,28 +284,34 @@ fn classic_filter_chips_and_footer_separate_membership_from_intervention() {
     // current decision request, even though it is in the Attention filter.
     select_session(&mut workspace, "ses_ux32hist15");
     let frame = normalized_frame(&mut workspace, 120, 36);
-    for expected in [
-        "Historical failed run 16",
-        "Failed",
-        "Failure cause not recorded",
-        "Next  Inspect failure evidence · s",
-    ] {
+    for expected in ["Historical failed run 16", "Failed", "Turn failed"] {
         assert!(frame.contains(expected), "missing {expected:?}:\n{frame}");
     }
-    assert!(!frame.contains("Next  Inspect open request"), "{frame}");
-    assert!(!frame.contains("Approval requested"), "{frame}");
+    let detail = detail_flat(&frame);
+    assert!(
+        detail.contains("Inspect the failed turn's evidence"),
+        "{frame}"
+    );
+    assert!(
+        !detail.contains("Approve or deny the request in the agent terminal"),
+        "{frame}"
+    );
+    assert!(!detail.contains("Waiting for approval"), "{frame}");
 
     // Interrupted historical row retains its distinct outcome review label.
     select_session(&mut workspace, "ses_ux32hist21");
     let frame = normalized_frame(&mut workspace, 120, 36);
     for expected in [
         "Historical interrupted run 22",
-        "Interrupt",
-        "Run interrupted — inspect",
-        "Next  Inspect failure evidence · s",
+        "Interrupted",
+        "Turn interrupted",
     ] {
         assert!(frame.contains(expected), "missing {expected:?}:\n{frame}");
     }
+    assert!(
+        detail_flat(&frame).contains("Inspect the interrupted turn's last activity"),
+        "{frame}"
+    );
 }
 
 #[test]
@@ -495,7 +516,7 @@ fn outcome_frames_keep_sections_counts_and_selection_at_supported_sizes() {
             );
         }
         assert_eq!(
-            frame.contains("Selected task"),
+            frame.contains("Review ─"),
             width >= 120,
             "{width}x{height}: split layout mismatch:\n{frame}"
         );

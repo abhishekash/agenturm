@@ -441,7 +441,11 @@ fn approve_and_revoke_wire_the_exact_source_scope_and_clear_the_reply() {
     );
     let granted = workspace_text(&mut workspace, 80, 24);
     assert!(granted.contains("VISIBLE_REPLY_BODY"), "{granted}");
-    assert!(granted.contains("a inspect or revoke"), "{granted}");
+    assert!(
+        granted.contains("Shared · a inspect or revoke"),
+        "{granted}"
+    );
+    assert!(!granted.contains("Reply access"), "{granted}");
     assert!(!granted.contains("harness.opencode.review"), "{granted}");
 
     press(&mut workspace, &sender, KeyCode::Char('a'));
