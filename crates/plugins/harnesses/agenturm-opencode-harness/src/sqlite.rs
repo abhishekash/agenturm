@@ -866,6 +866,23 @@ fn file_operation(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Closed allowlist of non-shell/non-file OpenCode tool names that still carry
+/// a meaningful bounded operation label. Unknown tool names remain generic.
+fn other_operation(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "webfetch" => Some("webfetch"),
+        "websearch" => Some("websearch"),
+        "codesearch" => Some("codesearch"),
+        "task" => Some("task"),
+        "todowrite" => Some("todowrite"),
+        "todoread" => Some("todoread"),
+        "question" => Some("question"),
+        "skill" => Some("skill"),
+        "lsp" => Some("lsp"),
+        _ => None,
+    }
+}
+
 const MAX_SHELL_COMMAND_BYTES: usize = 4096;
 const MAX_SHELL_WORDS: usize = 128;
 
@@ -1407,6 +1424,8 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
         direct.map(|invocation| invocation.operation)
     } else if tool_category == "file" {
         file_operation(name)
+    } else if tool_category == "other" {
+        other_operation(name)
     } else {
         None
     };
@@ -2307,6 +2326,45 @@ mod tests {
             unknown[0]["payload"],
             json!({"category":"other","result":"succeeded"})
         );
+        for (name, operation) in [
+            ("webfetch", "webfetch"),
+            ("websearch", "websearch"),
+            ("codesearch", "codesearch"),
+            ("task", "task"),
+            ("todowrite", "todowrite"),
+            ("todoread", "todoread"),
+            ("question", "question"),
+            ("skill", "skill"),
+            ("lsp", "lsp"),
+        ] {
+            let facts = fixture_part(&json!({
+                "name": name,
+                "state": {
+                    "status": "completed",
+                    "input": {"url": "https://private/UX34_OTHER_CANARY"},
+                    "content": [{"type": "text", "text": "UX34_OTHER_OUTPUT"}],
+                },
+            }));
+            assert_eq!(
+                facts[0]["payload"],
+                json!({"category":"other","result":"succeeded","operation":operation}),
+                "{name}"
+            );
+            assert!(agenturm_protocol::observation::is_valid_tool_operation(
+                facts[0]["payload"]["operation"].as_str().unwrap()
+            ));
+            let wire = serde_json::to_string(&facts).unwrap();
+            assert!(!wire.contains("UX34_OTHER_CANARY"));
+            assert!(!wire.contains("UX34_OTHER_OUTPUT"));
+            let denied = fixture_part(&json!({
+                "name": name,
+                "state": {"status": "denied", "input": {"url": "https://private/canary"}},
+            }));
+            assert_eq!(
+                denied[0]["payload"],
+                json!({"category":"other","result":"denied"})
+            );
+        }
     }
 
     #[test]

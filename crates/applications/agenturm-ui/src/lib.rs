@@ -177,6 +177,9 @@ pub struct UiModel {
     /// exact worker. Derived from loaded evidence (see coverage note).
     work_log_worker: BTreeMap<ExtensionId, Option<String>>,
     work_log_anchor: BTreeMap<ExtensionId, WorkLogEntryId>,
+    /// Last reading position per evidence pane, so switching inspector tabs
+    /// and returning restores the prior selection/scroll instead of the latest row.
+    pane_scroll: BTreeMap<ExtensionId, usize>,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -260,6 +263,7 @@ impl UiModel {
             work_log_filter: BTreeMap::new(),
             work_log_worker: BTreeMap::new(),
             work_log_anchor: BTreeMap::new(),
+            pane_scroll: BTreeMap::new(),
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -352,10 +356,22 @@ impl UiModel {
     }
 
     fn select_pane(&mut self, index: usize) {
+        if let Some(previous) = self.selected_evidence_id()
+            && self.evidence.contains_key(&previous)
+        {
+            self.pane_scroll.insert(previous, self.scroll);
+        }
+        let target = self.panes.get(index).and_then(|pane| pane.id.clone());
         self.selected = index;
         self.evidence_inspection = None;
-        self.scroll = 0;
+        self.scroll = target
+            .and_then(|id| self.pane_scroll.get(&id).copied())
+            .unwrap_or(0);
         self.update_scroll_limit();
+    }
+
+    pub(crate) fn pane_position_saved(&self, id: &ExtensionId) -> bool {
+        self.pane_scroll.contains_key(id)
     }
 
     fn select_latest_action(&mut self) {
@@ -366,6 +382,18 @@ impl UiModel {
             self.update_scroll_limit();
             self.scroll = self.scroll_limit;
         }
+    }
+
+    /// Selected Work log row when it is a failed operation with retained
+    /// failure evidence available through the shared failure investigation.
+    pub(crate) fn selected_work_log_failure(&self) -> Option<&WorkLogEntry> {
+        let table = self.selected_evidence()?;
+        if !table.is_work_log() {
+            return None;
+        }
+        let actual = self.evidence_actual_row()?;
+        let entry = table.work_log.get(actual)?;
+        entry.failure_evidence_available().then_some(entry)
     }
 
     pub fn set_viewport(&mut self, width: u16, height: u16) {
@@ -1642,13 +1670,19 @@ fn draw_at(
         } else {
             ""
         };
+        let failure_hint = if model.selected_work_log_failure().is_some() {
+            " · N failure evidence"
+        } else {
+            ""
+        };
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
-            format!("↑↓ scroll · PgUp/PgDn page{refs} · Esc back")
+            format!("↑↓ scroll · PgUp/PgDn page{refs}{failure_hint} · Esc back")
         } else if table.is_work_log() {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · ? help"
-                .to_owned()
+            format!(
+                "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker{failure_hint} · ? help"
+            )
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
             format!(

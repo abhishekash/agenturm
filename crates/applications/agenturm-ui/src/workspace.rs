@@ -4092,8 +4092,9 @@ impl Workspace {
                         .iter()
                         .position(|pane| pane.id.as_ref() == Some(id))
                 {
+                    let restored = history.page.ui.pane_position_saved(id);
                     history.page.ui.select_pane(index);
-                    if view == SessionView::Activity {
+                    if view == SessionView::Activity && !restored {
                         history.page.ui.select_latest_action();
                     }
                     history.selection = HistorySelection::Session(session, view);
@@ -5652,6 +5653,44 @@ impl Workspace {
         if self.analytics_key(sender, key, code) {
             return false;
         }
+        if code == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
+            let failure_request = self.history.last().and_then(|view| {
+                if view.page.ui.evidence_filter_editing()
+                    || !view
+                        .page
+                        .ui
+                        .selected_evidence()
+                        .is_some_and(EvidenceTable::is_work_log)
+                {
+                    return None;
+                }
+                Some(view.page.ui.selected_work_log_failure().map(|entry| {
+                    (
+                        WorkAnchor {
+                            source: entry.id.source_id.clone(),
+                            session: entry.id.session_id.clone(),
+                            worker: entry.id.worker_id.clone(),
+                            turn: entry.id.turn_id.clone(),
+                        },
+                        view.page.snapshot_id,
+                        view.page.history_identity.clone(),
+                    )
+                }))
+            });
+            if let Some(failure) = failure_request {
+                if let Some((anchor, snapshot_id, history_identity)) = failure {
+                    self.open_work_log_failure_evidence(
+                        sender,
+                        anchor,
+                        snapshot_id,
+                        history_identity,
+                    );
+                } else {
+                    self.message = Some("Selected Activity row is not a failed operation".into());
+                }
+                return false;
+            }
+        }
         let view = self.history.last_mut().expect("history exists");
         if keymap::back(key) {
             self.history.pop();
@@ -6253,6 +6292,40 @@ impl Workspace {
             WorkAnchor::from(row),
             row.history_identity.clone(),
             row.snapshot_id,
+            self.agents
+                .catalog
+                .as_ref()
+                .and_then(|page| page.local_history_file),
+        );
+        self.cancel_foreground_read();
+        self.roster_refresh = None;
+        self.enriching_roster = None;
+        self.start_investigation(sender, investigation);
+    }
+
+    /// Open recorded failure evidence for the exact failed Work log scope.
+    /// Selection, scroll, filter and detail state of the Activity view stay
+    /// untouched underneath, so Esc/Back returns to the same row.
+    fn open_work_log_failure_evidence(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        anchor: WorkAnchor,
+        snapshot_id: ReadSnapshot,
+        history_identity: Option<String>,
+    ) {
+        if self.pending.is_some()
+            && self.foreground_read.is_none()
+            && !matches!(
+                self.pending,
+                Some(Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true })
+            )
+        {
+            return;
+        }
+        let investigation = Investigation::recorded_failures(
+            anchor,
+            history_identity,
+            snapshot_id,
             self.agents
                 .catalog
                 .as_ref()
@@ -10177,7 +10250,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             {
                 format!("B chart / series · {status}")
             } else {
-                visible_text(&status)
+                let failure = if workspace.message.is_none()
+                    && workspace.pending.is_none()
+                    && view.page.ui.selected_work_log_failure().is_some()
+                {
+                    " · N failure evidence"
+                } else {
+                    ""
+                };
+                format!("{status}{failure}")
             };
             if draw_findings && workspace.message.is_none() && workspace.pending.is_none() {
                 // The findings browser owns its hint row; a second back/page
@@ -17896,5 +17977,325 @@ mod workspace_overview_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod ux34_activity_tests {
+    use super::*;
+    use crate::work_log::{WorkActor, WorkLogAction, WorkLogEntry, WorkLogEntryId, WorkLogResult};
+    use crate::{EvidenceRow, EvidenceSpec};
+    use agenturm_kernel::ObservationPosition;
+
+    use super::tests::press;
+
+    fn work_entry(
+        sequence: u64,
+        action: WorkLogAction,
+        result: WorkLogResult,
+        label: &str,
+        operation: Option<&str>,
+    ) -> WorkLogEntry {
+        let observed_at_unix_ns = sequence * 1_000_000_000;
+        WorkLogEntry {
+            id: WorkLogEntryId {
+                source_id: "harness.opencode".into(),
+                session_id: "ses-activity".into(),
+                worker_id: Some("worker-a".into()),
+                turn_id: Some("turn-a".into()),
+                operation_id: Some(format!("op-{sequence}")),
+                invocation: ObservationPosition {
+                    observed_at_unix_ns,
+                    harness_id: "harness.opencode".into(),
+                    event_id: format!("event-{sequence}"),
+                    revision: 0,
+                    snapshot_id: ReadSnapshot::from(7),
+                },
+                result: Some(ObservationPosition {
+                    observed_at_unix_ns: observed_at_unix_ns + 500_000_000,
+                    harness_id: "harness.opencode".into(),
+                    event_id: format!("event-result-{sequence}"),
+                    revision: 0,
+                    snapshot_id: ReadSnapshot::from(7),
+                }),
+            },
+            observed_at_unix_ns,
+            actor: WorkActor::Worker {
+                display_name: "worker-a".into(),
+            },
+            action,
+            result,
+            label: label.into(),
+            operation: operation.map(str::to_owned),
+            reported_files: None,
+            group: None,
+            target: Some("test".into()),
+            command: None,
+            directory: None,
+            exit_code: None,
+            duration_ns: None,
+            mcp_server: None,
+            mcp_tool: None,
+            check_category: Some("test".into()),
+            edit_counts: None,
+            result_reason: None,
+            detail: None,
+        }
+    }
+
+    fn activity_table() -> crate::EvidenceTable {
+        let entries = vec![
+            work_entry(
+                1,
+                WorkLogAction::Command,
+                WorkLogResult::Succeeded,
+                "git status",
+                Some("git status"),
+            ),
+            work_entry(
+                2,
+                WorkLogAction::Check,
+                WorkLogResult::Failed,
+                "cargo test · failed",
+                Some("cargo test"),
+            ),
+            work_entry(
+                3,
+                WorkLogAction::FileOperation,
+                WorkLogResult::Succeeded,
+                "read",
+                Some("read"),
+            ),
+        ];
+        let spec = EvidenceSpec {
+            title: "Work log",
+            inspector: "Selected operation",
+            columns: &[("Time", 3), ("Action", 6), ("Result", 2)],
+            empty: "No recorded work on this page.",
+        };
+        let mut table = spec.table(
+            entries
+                .iter()
+                .map(|entry| EvidenceRow {
+                    cells: vec![
+                        crate::work_log::clock_label(entry.observed_at_unix_ns),
+                        entry.action_label(),
+                        entry.result.label().into(),
+                    ],
+                    details: vec![MetricRow {
+                        label: "Operation".into(),
+                        value: entry.operation.clone().unwrap_or_default(),
+                    }],
+                })
+                .collect(),
+        );
+        table.work_log = entries;
+        table
+    }
+
+    fn activity_page() -> HistoryPage {
+        let id = ExtensionId::parse("app.workspace-activity").unwrap();
+        let mut page = tests::empty_history_page();
+        page.snapshot = Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                agenturm_kernel::PaneModel {
+                    title: "Work log".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            history_snapshot_id: ReadSnapshot::from(7),
+            ..Snapshot::default()
+        };
+        page.history_identity = Some("activity-history".into());
+        page.initial_pane = Some(id.clone());
+        page.evidence_tables.insert(id, activity_table());
+        page
+    }
+
+    fn prepared_activity(workspace: &mut Workspace) {
+        let mut view = HistoryView::new(
+            HistorySelection::All(WorkspaceView::Activity),
+            activity_page(),
+        );
+        view.page.ui.set_viewport(120, 32);
+        view.page.ui.scroll = 1;
+        workspace.history.push(view);
+    }
+
+    #[test]
+    fn activity_failed_outcome_n_navigates_to_exact_scope_and_back_restores_selection_and_detail() {
+        let (sender, requests) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        prepared_activity(&mut workspace);
+        let screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(
+            screen.contains("cargo test") && screen.contains("Failed"),
+            "{screen}"
+        );
+        assert!(screen.contains("N failure evidence"), "{screen}");
+
+        // Enter expands the selected failed operation detail. The detail has
+        // exact identity and preserves its row; N is the second action to the
+        // exact recorded failure scope.
+        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert!(
+            workspace
+                .history
+                .last()
+                .unwrap()
+                .page
+                .ui
+                .evidence_inspection
+                .is_some()
+        );
+        let detail = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(detail.contains("N failure evidence"), "{detail}");
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('N')));
+        let request = requests.try_recv().expect("failure evidence request");
+        let WorkspaceRequest::Work(WorkCommand::Investigate(read)) = request else {
+            panic!("expected scoped failure investigation");
+        };
+        assert_eq!(read.kind, InvestigationKind::Failures);
+        assert_eq!(
+            read.owner,
+            Some(WorkAnchor {
+                source: "harness.opencode".into(),
+                session: "ses-activity".into(),
+                worker: Some("worker-a".into()),
+                turn: Some("turn-a".into()),
+            })
+        );
+        assert_eq!(read.snapshot_id, Some(ReadSnapshot::from(7)));
+        assert_eq!(read.history_identity.as_deref(), Some("activity-history"));
+        assert!(read.selected_history.is_some());
+
+        workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Investigation(
+            Box::new(InvestigationPage {
+                rows: vec![InvestigationMatch {
+                    position: ObservationPosition {
+                        observed_at_unix_ns: 2_500_000_000,
+                        harness_id: "harness.opencode".into(),
+                        event_id: "event-result-2".into(),
+                        revision: 0,
+                        snapshot_id: ReadSnapshot::from(7),
+                    },
+                    session: Some("ses-activity".into()),
+                    turn: Some("turn-a".into()),
+                    worker: Some("worker-a".into()),
+                    operation: Some("op-2".into()),
+                    label: "Check failed",
+                    action: Some("cargo test".into()),
+                    source_reference: None,
+                }],
+                history_identity: Some("activity-history".into()),
+                snapshot_id: ReadSnapshot::from(7),
+                inspected: 0,
+                verified: None,
+                unavailable: 0,
+                next_cursor: None,
+                failure_mode: None,
+                failure_incidents: Vec::new(),
+            }),
+        ))));
+        assert!(workspace.investigation.is_some());
+        let failure_screen = tests::workspace_text(&mut workspace, 120, 32);
+        assert!(failure_screen.contains("cargo test"), "{failure_screen}");
+        assert!(workspace.history.len() == 1);
+
+        // Esc returns to the same expanded Activity row and scroll.
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert!(workspace.investigation.is_none());
+        let view = workspace.history.last().unwrap();
+        assert_eq!(view.page.ui.scroll, 1);
+        assert!(view.page.ui.evidence_inspection.is_some());
+        assert_eq!(view.page.ui.selected_title(), Some("Work log"));
+        // Esc again collapses detail without moving selection or scroll.
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        let view = workspace.history.last().unwrap();
+        assert!(view.page.ui.evidence_inspection.is_none());
+        assert_eq!(view.page.ui.scroll, 1);
+        let selected = view
+            .page
+            .ui
+            .selected_evidence()
+            .unwrap()
+            .work_log
+            .get(view.page.ui.evidence_actual_row().unwrap())
+            .unwrap();
+        assert_eq!(selected.result, WorkLogResult::Failed);
+        assert_eq!(selected.operation.as_deref(), Some("cargo test"));
+    }
+
+    #[test]
+    fn switching_inspector_tabs_restores_activity_selection_and_scroll() {
+        let session = tests::session("harness.opencode", "ses-scroll", "completed", None);
+        let activity_id = ExtensionId::parse("app.session-activity").unwrap();
+        let usage_id = ExtensionId::parse("app.session-usage").unwrap();
+        let mut page = tests::empty_history_page();
+        page.snapshot = Snapshot {
+            panes: BTreeMap::from([
+                (
+                    activity_id.clone(),
+                    agenturm_kernel::PaneModel {
+                        title: "Work log".into(),
+                        rows: Vec::new(),
+                    },
+                ),
+                (
+                    usage_id.clone(),
+                    agenturm_kernel::PaneModel {
+                        title: "Usage".into(),
+                        rows: vec![MetricRow {
+                            label: "Tokens".into(),
+                            value: "1".into(),
+                        }],
+                    },
+                ),
+            ]),
+            ..Snapshot::default()
+        };
+        page.features.inspector_panes = Box::new([
+            (SessionView::Activity, activity_id.clone()),
+            (SessionView::Usage, usage_id),
+        ]);
+        page.initial_pane = Some(activity_id.clone());
+        page.evidence_tables.insert(activity_id, activity_table());
+        let mut workspace = Workspace::new();
+        let mut view = HistoryView::new(
+            HistorySelection::Session(session, SessionView::Activity),
+            page,
+        );
+        view.page.ui.set_viewport(120, 32);
+        view.page.ui.scroll = 1;
+        workspace.history.push(view);
+        let (sender, requests) = mpsc::channel();
+
+        // Tab moves to Usage; BackTab returns to Activity at the same row.
+        assert!(!press(&mut workspace, &sender, KeyCode::Tab));
+        let usage = workspace.history.last().unwrap();
+        assert!(matches!(
+            usage.selection,
+            HistorySelection::Session(_, SessionView::Usage)
+        ));
+        assert_eq!(usage.page.ui.selected_title(), Some("Usage"));
+        assert!(!press(&mut workspace, &sender, KeyCode::BackTab));
+        let activity = workspace.history.last().unwrap();
+        assert!(matches!(
+            activity.selection,
+            HistorySelection::Session(_, SessionView::Activity)
+        ));
+        assert_eq!(activity.page.ui.selected_title(), Some("Work log"));
+        assert_eq!(activity.page.ui.scroll, 1);
+        let selected = activity
+            .page
+            .ui
+            .selected_evidence()
+            .unwrap()
+            .work_log
+            .get(activity.page.ui.evidence_actual_row().unwrap())
+            .unwrap();
+        assert_eq!(selected.operation.as_deref(), Some("cargo test"));
+        assert!(requests.try_recv().is_err());
     }
 }
