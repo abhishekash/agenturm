@@ -5602,6 +5602,11 @@ impl Workspace {
         if self.metadata_filter_key(sender, code) {
             return false;
         }
+        // Analytics views own their local keys (including s/t/v/n) before the
+        // global action registry can claim them for a session-only action.
+        if self.analytics_key(sender, key, code) {
+            return false;
+        }
         if !self.suppress_registry
             && self.prompt.is_none()
             && self.prompt_nav.is_none()
@@ -6079,9 +6084,6 @@ impl Workspace {
             return false;
         }
 
-        if self.analytics_key(sender, key, code) {
-            return false;
-        }
         if code == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
             let failure_request = self.history.last().and_then(|view| {
                 if view.page.ui.evidence_filter_editing()

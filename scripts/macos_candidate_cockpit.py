@@ -436,8 +436,19 @@ def assert_private_absent(cockpit, forbidden, label):
 
 def clear_search(cockpit, search, expected_roster=None):
     cockpit.key("\x1b")
-    present = ["command center"] + (expected_roster or [])
+    present = ["AGENTURM", "Enter Review"] + (expected_roster or [])
     cockpit.wait(present, absent=[search])
+
+
+def assert_prompts_not_in_roster_names(cockpit, prompts, label):
+    screen = cockpit.screen()
+    for line in screen.splitlines():
+        left = line.split("│", 1)[0] if "│" in line else line
+        for prompt in prompts:
+            if prompt and prompt in left:
+                raise RuntimeError(
+                    f"{label}: prompt text leaked into the roster list: {prompt!r}\n{screen}"
+                )
 
 
 def inspect_project_context(cockpit, manifest, private):
@@ -445,17 +456,19 @@ def inspect_project_context(cockpit, manifest, private):
     cockpit.key("/")
     cockpit.key(entry["search"])
     cockpit.key("\r")
-    cockpit.wait(["1 shown"])
+    cockpit.wait(["1 shown"], absent=["Enter / Esc keep search"])
     cockpit.key("\x1b")
     cockpit.wait([entry["title"]], absent=["1 shown"])
     cockpit.key("\r")
     screen = cockpit.wait(
-        ["Overview", "Action", entry["title"]],
+        ["Review", "Prompts", "REQUEST", "Next", entry["title"]],
         absent=private,
     )
-    assert "Overview" in screen, screen
+    collapsed = " ".join(screen.split())
+    assert "Review Prompts Changes Activity" in collapsed, screen
     assert entry["title"] in screen, screen
-    assert "Action" in screen, screen
+    assert manifest["project_label"] in screen, screen
+    assert "Next" in screen, screen
     cockpit.key("I")
     cockpit.wait(["Inspect", "Details"], absent=private)
     cockpit.key("details")
@@ -471,7 +484,7 @@ def inspect_project_context(cockpit, manifest, private):
     )
     cockpit.key("#")
     cockpit.key("\x1b")
-    cockpit.wait(["command center", entry["title"]])
+    cockpit.wait(["AGENTURM", entry["title"]], absent=private)
     return screen
 
 
@@ -500,20 +513,20 @@ def run_full(cockpit, manifest, live):
         cockpit.wait(["Enable local OpenTelemetry tracing"], absent=private, timeout=60)
         cockpit.key("S")
         cockpit.wait(
-            ["command center", "Agents"],
+            ["AGENTURM", "1 Agents"],
             absent=["Local tracing", "Enable local OpenTelemetry tracing"],
             timeout=60,
         )
     screen = cockpit.wait(
-        ["command center"] + titles + fallbacks + [manifest["project_label"]],
+        ["AGENTURM", "Enter Review"] + titles + fallbacks + [manifest["project_label"]],
         timeout=60,
     )
     for title in titles + fallbacks:
         if title not in screen:
             raise RuntimeError(f"roster is missing {title!r}\n{screen}")
-    for prompt in [item["prompt"] for item in manifest["providers"]]:
-        if prompt in screen:
-            raise RuntimeError(f"roster leaked prompt text {prompt!r}\n{screen}")
+    assert_prompts_not_in_roster_names(
+        cockpit, [item["prompt"] for item in manifest["providers"]], "roster"
+    )
     assert_private_absent(cockpit, private, "roster")
     inspect_project_context(cockpit, manifest, private)
     assert_private_absent(cockpit, private, "project context")
@@ -523,9 +536,13 @@ def run_full(cockpit, manifest, live):
         cockpit.key("/")
         cockpit.key(entry["search"])
         cockpit.key("\r")
-        cockpit.wait(["1 shown"])
+        cockpit.wait(["1 shown"], absent=["Enter / Esc keep search"])
         cockpit.key("P")
         screen = cockpit.wait([entry["prompt"]], absent=private)
+        if "Prompt · readable" not in screen and "Prompt · captured text" not in screen:
+            raise RuntimeError(
+                f"P did not open the prompt reader for {entry['provider']}\n{screen}"
+            )
         for earlier in entries[:index]:
             if earlier["prompt"] in screen:
                 raise RuntimeError(
@@ -533,7 +550,10 @@ def run_full(cockpit, manifest, live):
                     f"{entry['provider']}\n{screen}"
                 )
         cockpit.key("\x1b")
-        cockpit.wait(["1 shown"], absent=[entry["prompt"]])
+        cockpit.wait(
+            ["AGENTURM", "1 shown"],
+            absent=["Prompt · readable", "Prompt · captured text"],
+        )
         clear_search(cockpit, entry["search"], [manifest["project_label"]])
 
     mutation = manifest["mutation"]
@@ -541,11 +561,16 @@ def run_full(cockpit, manifest, live):
     cockpit.key("/")
     cockpit.key(mutation["search"])
     cockpit.key("\r")
-    cockpit.wait(["1 shown"])
+    cockpit.wait(["1 shown"], absent=["Enter / Esc keep search"])
     cockpit.key("P")
-    cockpit.wait([mutation["prompt"]], absent=private)
+    reader = cockpit.wait([mutation["prompt"]], absent=private)
+    if "Prompt · readable" not in reader and "Prompt · captured text" not in reader:
+        raise RuntimeError(f"P did not open the prompt reader for mutation\n{reader}")
     cockpit.key("\x1b")
-    cockpit.wait(["1 shown"], absent=[mutation["prompt"]])
+    cockpit.wait(
+        ["AGENTURM", "1 shown"],
+        absent=["Prompt · readable", "Prompt · captured text"],
+    )
     if not live:
         replacement = source.with_name(f".{source.name}.verifier-replacement")
         shutil.copyfile(source, replacement)
@@ -555,7 +580,10 @@ def run_full(cockpit, manifest, live):
         if mutation["prompt"] in screen:
             raise RuntimeError("replaced source still revealed the prior prompt")
         cockpit.key("\x1b")
-        cockpit.wait(["1 shown"], absent=[mutation["prompt"]])
+        cockpit.wait(
+            ["AGENTURM", "1 shown"],
+            absent=[mutation["prompt"], "Could not read prompt source"],
+        )
     original_bytes = source.read_bytes()
     source.unlink()
     cockpit.key("P")
@@ -564,7 +592,10 @@ def run_full(cockpit, manifest, live):
         raise RuntimeError("missing source still revealed the prior prompt")
     assert_private_absent(cockpit, private, "mutation refusal")
     cockpit.key("\x1b")
-    screen = cockpit.wait(["1 shown"], absent=[mutation["prompt"]])
+    screen = cockpit.wait(
+        ["AGENTURM", "1 shown"],
+        absent=[mutation["prompt"], "Could not read prompt source"],
+    )
     if "1 shown" not in screen:
         raise RuntimeError(f"retained roster row disappeared after source removal\n{screen}")
     if live:
@@ -579,27 +610,29 @@ def run_full(cockpit, manifest, live):
 def run_prompts101(cockpit, manifest):
     private = manifest["private_sentinels"]
     screen = cockpit.wait(
-        ["command center", manifest["title"]],
+        ["AGENTURM", "Enter Review", manifest["title"]],
         absent=private,
         timeout=60,
     )
     assert manifest["title"] in screen, screen
     cockpit.key("\r")
     screen = cockpit.wait(
-        ["Overview", "Prompts", "Action", manifest["title"]],
+        ["Review", "Prompts", "REQUEST", "Next", manifest["title"]],
         absent=private,
     )
+    collapsed = " ".join(screen.split())
+    assert "Review Prompts Changes Activity" in collapsed, screen
     assert manifest["title"] in screen, screen
-    assert "Action" in screen, screen
+    assert "Next" in screen, screen
     cockpit.key("\x1b[C")
     cockpit.wait(
         ["Requests", "Enter to read this prompt."],
-        absent=["Prompt history", "loaded · oldest"],
+        absent=private,
     )
     cockpit.key("\x1b[H")
-    cockpit.wait(["2026-11-20 12:00:01 UTC"], absent=private)
+    cockpit.wait(["2026-11-20 12:00:01"], absent=private)
     cockpit.key("[")
-    cockpit.wait(["2026-11-20 12:00:00 UTC"], absent=private)
+    cockpit.wait(["2026-11-20 12:00:00"], absent=private)
     cockpit.key("\x1b[H")
     cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
     cockpit.key("\r")
@@ -608,16 +641,21 @@ def run_prompts101(cockpit, manifest):
     cockpit.wait(["Enter to read this prompt."], absent=[manifest["oldest"]])
     cockpit.key("\x1b")
     screen = cockpit.wait(
-        ["Overview", "Prompts", "Action", manifest["title"]],
+        ["Review", "Prompts", "REQUEST", "Next", manifest["title"]],
         absent=private + ["Enter to read this prompt."],
     )
     assert manifest["title"] in screen, screen
-    assert "Action" in screen, screen
-    # The repaired Overview preserves the earliest assignment, so the oldest
-    # request text may legitimately appear here; the prompt navigator must be
-    # closed and the selected session identity restored.
+    assert "Next" in screen, screen
+    # Review preserves the earliest assignment, so the oldest request text may
+    # legitimately appear here; the prompt navigator must be closed and the
+    # selected session identity restored.
     cockpit.key("\x1b")
-    cockpit.wait(["command center"], absent=[manifest["oldest"]])
+    screen = cockpit.wait(
+        ["AGENTURM", "Enter Review", manifest["title"]],
+        absent=private + ["Enter to read this prompt."],
+    )
+    assert manifest["title"] in screen, screen
+    assert_prompts_not_in_roster_names(cockpit, [manifest["oldest"]], "101 roster")
     assert_private_absent(cockpit, private, "101-prompt pagination")
     cockpit.quit()
 
@@ -627,18 +665,38 @@ def run_local_time(cockpit, manifest, timezone, expected_today):
     boundary = manifest["boundary_name"]
     before = manifest["before_name"]
     screen = cockpit.wait(
-        ["command center", f"T Today {expected_today}", boundary, before],
+        ["AGENTURM", boundary, before],
         absent=private,
         timeout=60,
     )
     assert boundary in screen and before in screen, screen
+    cockpit.key("T")
     if timezone == manifest["timezone"]:
         assert expected_today == 1, expected_today
-        cockpit.key("T")
-        screen = cockpit.wait([boundary], absent=[before])
-        assert boundary in screen, screen
+        screen = cockpit.wait(
+            ["AGENTURM", "Today", "1 shown", boundary],
+            absent=[before, *private],
+        )
+        assert boundary in screen and before not in screen, screen
     else:
         assert expected_today != 1, expected_today
+        if expected_today == 0:
+            screen = cockpit.wait(
+                ["AGENTURM", "Today", "0 shown", "No sessions updated today"],
+                absent=[boundary, before, *private],
+            )
+        else:
+            screen = cockpit.wait(
+                ["AGENTURM", "Today", f"{expected_today} shown", boundary, before],
+                absent=private,
+            )
+            assert boundary in screen and before in screen, screen
+    cockpit.key("O")
+    restored = cockpit.wait(
+        ["AGENTURM", "2 shown", boundary, before],
+        absent=[*private, "Today"],
+    )
+    assert boundary in restored and before in restored, restored
     assert_private_absent(cockpit, private, f"local time {timezone}")
     cockpit.quit()
 
