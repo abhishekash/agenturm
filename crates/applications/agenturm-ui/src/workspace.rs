@@ -27,6 +27,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(super) mod agents_outcome;
 mod analytics;
 mod assistant_access;
 #[cfg(test)]
@@ -402,6 +403,7 @@ enum Filter {
 }
 
 impl Filter {
+    /// Full legacy inventory retained for the older filter-count projection.
     const ORDER: [Self; 6] = [
         Self::All,
         Self::Attention,
@@ -411,20 +413,24 @@ impl Filter {
         Self::ToReview,
     ];
 
+    /// The outcome-first Agents screen exposes four condition filters.
+    pub(super) const PRIMARY: [Self; 4] =
+        [Self::All, Self::Attention, Self::Active, Self::Finished];
+
     fn next(self) -> Self {
-        Self::ORDER[(self as usize + 1) % Self::ORDER.len()]
+        Self::PRIMARY[(self as usize + 1) % Self::PRIMARY.len()]
     }
 
     fn previous(self) -> Self {
-        Self::ORDER[(self as usize + Self::ORDER.len() - 1) % Self::ORDER.len()]
+        Self::PRIMARY[(self as usize + Self::PRIMARY.len() - 1) % Self::PRIMARY.len()]
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Active => "Working",
-            Self::Attention => "Attention",
-            Self::Finished => "Ready",
+            Self::Attention => "Needs attention",
+            Self::Finished => "Completed",
             Self::Inactive => "Inactive",
             Self::ToReview => "To review",
         }
@@ -434,26 +440,11 @@ impl Filter {
         let state = session.state.as_deref();
         match self {
             Self::All => true,
-            Self::Active => {
-                session.pending_status_known
-                    && !Self::Attention.accepts(session)
-                    && !command_center::stale_working(session)
-                    && matches!(state, Some("running" | "started" | "restored"))
-            }
-            Self::Attention => {
-                !session.pending_requests.is_empty()
-                    || !session.worker_failures.is_empty()
-                    || session.worker_failures_truncated
-                    || matches!(state, Some("failed" | "interrupted" | "blocked"))
-            }
-            Self::Finished => {
-                session.pending_status_known
-                    && !Self::Attention.accepts(session)
-                    && matches!(state, Some("completed" | "ended"))
-            }
+            Self::Attention => crate::outcome::agent_outcome(session).is_attention(),
+            Self::Active => crate::outcome::agent_outcome(session).is_working(),
+            Self::Finished => crate::outcome::agent_outcome(session).is_completed(),
             Self::Inactive => {
                 session.pending_status_known
-                    && !Self::Attention.accepts(session)
                     && matches!(
                         state,
                         Some("paused" | "idle" | "stopped" | "cancelled" | "canceled" | "closed")
@@ -476,6 +467,7 @@ struct AgentRow {
     index: usize,
     depth: usize,
     has_children: bool,
+    #[allow(dead_code)]
     status_rank: u8,
 }
 
@@ -495,6 +487,10 @@ struct AgentList {
     wheel_scrolling: bool,
     catalog_labels: command_center::CatalogLabels,
     roster: command_center::Roster,
+    /// Outcome contract rows aligned with the current catalog's sessions.
+    outcome_rows: Vec<crate::outcome::AgentOutcome>,
+    /// Section counts for the loaded page after search/scope/time filters.
+    outcome_counts: crate::outcome::OutcomeCounts,
     home_sections: HomeSections,
     home_revision: u64,
     paused: bool,
@@ -548,48 +544,12 @@ impl AgentList {
     fn update(&mut self, catalog: SessionCatalog) -> bool {
         let identity = self
             .current()
-            .map(|row| (row.harness_id.clone(), row.session_id.clone()));
-        let previous_identities = self
-            .catalog
-            .as_ref()
-            .map(|catalog| {
-                catalog
-                    .sessions
-                    .iter()
-                    .map(session_key)
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        // Fold new parents once, preserving explicit expansions on refresh.
-        if !self.flat {
-            let parents: BTreeSet<_> = catalog
-                .sessions
-                .iter()
-                .filter(|row| row.relationship_kind == Some(RelationshipKind::Delegated))
-                .filter_map(|row| {
-                    Some((
-                        source_family(&row.harness_id),
-                        row.parent_session_id.as_deref()?,
-                    ))
-                })
-                .collect();
-            for row in &catalog.sessions {
-                let has_delegate =
-                    parents.contains(&(source_family(&row.harness_id), row.session_id.as_str()));
-                let key = session_key(row);
-                if has_delegate
-                    && !previous_identities.contains(&key)
-                    && !self.collapsed.contains(&key)
-                {
-                    self.collapsed.insert(key);
-                }
-            }
-        }
+            .map(crate::outcome::OutcomeIdentity::from_session);
         self.catalog_labels.update(&catalog.sessions);
         self.home_sections = HomeSections::from_catalog(Some(&catalog));
         self.home_revision = self.home_revision.wrapping_add(1);
         self.catalog = Some(catalog);
-        self.apply_filters(identity.as_ref());
+        self.apply_filters_identity(identity.as_ref());
         self.lost_selection
     }
 
@@ -699,6 +659,14 @@ impl AgentList {
             || matches(&self.catalog_labels.session_name(row))
             || command_center::roster_activity(row)
                 .is_some_and(|action| matches(action) || matches(&format!("Last: {action}")))
+            || {
+                let outcome = crate::outcome::agent_outcome(row);
+                matches(&outcome.title)
+                    || matches(&outcome.status_label)
+                    || matches(&outcome.detail)
+                    || outcome.attention_reason.as_deref().is_some_and(matches)
+                    || outcome.observed.lines().iter().any(|line| matches(line))
+            }
     }
 
     /// Recomputes the exact-agent or evidence-backed subtree membership once
@@ -725,61 +693,33 @@ impl AgentList {
     }
 
     fn apply_filters(&mut self, identity: Option<&(String, String)>) {
+        let identity = identity.map(|(source, session)| {
+            if let Some(current) = self.current()
+                && current.harness_id == *source
+                && current.session_id == *session
+            {
+                return crate::outcome::OutcomeIdentity::from_session(current);
+            }
+            let worker_id = self.catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .sessions
+                    .iter()
+                    .find(|row| row.harness_id == *source && row.session_id == *session)
+                    .and_then(|row| row.worker_id.clone())
+            });
+            crate::outcome::OutcomeIdentity {
+                source_id: source.clone(),
+                session_id: session.clone(),
+                worker_id,
+            }
+        });
+        self.apply_filters_identity(identity.as_ref());
+    }
+
+    fn apply_filters_identity(&mut self, identity: Option<&crate::outcome::OutcomeIdentity>) {
         self.wheel_scrolling = false;
         self.refresh_scope_members();
-        let previous = self.selection.selected().unwrap_or_default();
-        let (counts, matching) = self
-            .catalog
-            .as_ref()
-            .map(|catalog| command_center::FilterCounts::project(self, catalog))
-            .unwrap_or_default();
-        self.visible = self.catalog.as_ref().map_or_else(Vec::new, |catalog| {
-            agent_rows(&catalog.sessions, &matching, self.flat, &self.collapsed)
-        });
-        if let Some(catalog) = &self.catalog {
-            let mut newest = std::collections::BTreeMap::<(u8, &str), u64>::new();
-            for item in &self.visible {
-                let row = &catalog.sessions[item.index];
-                let key = (item.status_rank, command_center::group(row, self.grouping));
-                newest
-                    .entry(key)
-                    .and_modify(|time| *time = (*time).max(row.updated_at_unix_ns))
-                    .or_insert(row.updated_at_unix_ns);
-            }
-            self.visible.sort_by(|a, b| {
-                let left = &catalog.sessions[a.index];
-                let right = &catalog.sessions[b.index];
-                let left_group = command_center::group(left, self.grouping);
-                let right_group = command_center::group(right, self.grouping);
-                let left_section = (a.status_rank, left_group);
-                let right_section = (b.status_rank, right_group);
-                b.status_rank
-                    .cmp(&a.status_rank)
-                    .then_with(|| newest[&right_section].cmp(&newest[&left_section]))
-                    .then_with(|| left_group.cmp(right_group))
-                    .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
-                    .then_with(|| a.depth.cmp(&b.depth))
-                    .then_with(|| left.harness_id.cmp(&right.harness_id))
-                    .then_with(|| left.session_id.cmp(&right.session_id))
-            });
-        }
-        self.show_more_selected = false;
-        let selected = identity.and_then(|identity| {
-            self.visible.iter().position(|item| {
-                let row = &self
-                    .catalog
-                    .as_ref()
-                    .expect("visible rows have a catalog")
-                    .sessions[item.index];
-                row.harness_id == identity.0 && row.session_id == identity.1
-            })
-        });
-        self.lost_selection = identity.is_some() && selected.is_none();
-        let selected =
-            selected.unwrap_or_else(|| previous.min(self.visible.len().saturating_sub(1)));
-        self.selection
-            .select((!self.visible.is_empty()).then_some(selected));
-        self.roster = command_center::Roster::new(self, counts);
+        agents_outcome::rebuild(self, identity);
     }
 
     fn toggle_tree(&mut self) {
@@ -857,7 +797,7 @@ impl AgentList {
 
     fn scroll_roster(&mut self, down: bool, capacity: u16) -> bool {
         let offset = if down {
-            (self.display_offset + 3).min(self.roster.last_offset(capacity))
+            (self.display_offset + 3).min(agents_outcome::last_offset(self, capacity))
         } else {
             self.display_offset.saturating_sub(3)
         };
@@ -900,6 +840,7 @@ impl AgentList {
     }
 }
 
+#[allow(dead_code)]
 fn session_status_rank(row: &RecordedSession) -> u8 {
     if Filter::Active.accepts(row) {
         4
@@ -1122,6 +1063,7 @@ fn family_owners(sessions: &[RecordedSession]) -> HashMap<(&str, &str), Option<u
     identities
 }
 
+#[allow(dead_code)]
 fn agent_rows(
     sessions: &[RecordedSession],
     matching: &[usize],
