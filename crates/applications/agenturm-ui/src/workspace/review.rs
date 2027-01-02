@@ -42,11 +42,11 @@ pub(crate) enum ReviewSectionKind {
 impl ReviewSectionKind {
     pub(crate) const fn heading(self) -> &'static str {
         match self {
-            Self::Request => "Request",
-            Self::FollowUp => "Follow-up",
-            Self::AgentReported => "Agent reported",
-            Self::ObservedWork => "Observed work",
-            Self::NeedsAttention => "Needs attention",
+            Self::Request => "REQUEST",
+            Self::FollowUp => "FOLLOW-UP",
+            Self::AgentReported => "AGENT REPORTED",
+            Self::ObservedWork => "OBSERVED WORK",
+            Self::NeedsAttention => "NEEDS ATTENTION",
         }
     }
 }
@@ -1226,15 +1226,15 @@ mod tests {
             },
         );
         let output = render(&view, 120, 36, 0);
-        let request = output.find("Request").unwrap();
-        let follow = output.find("Follow-up").unwrap();
-        let reported = output.find("Agent reported").unwrap();
-        let observed = output.find("Observed work").unwrap();
+        let request = output.find("REQUEST").unwrap();
+        let follow = output.find("FOLLOW-UP").unwrap();
+        let reported = output.find("AGENT REPORTED").unwrap();
+        let observed = output.find("OBSERVED WORK").unwrap();
         assert!(
             request < follow && follow < reported && reported < observed,
             "{output}"
         );
-        assert!(!output.contains("Needs attention"), "{output}");
+        assert!(!output.contains("NEEDS ATTENTION"), "{output}");
         assert!(output.contains("Updated src/checkout.rs"), "{output}");
         assert!(output.contains("cargo test passed"), "{output}");
         assert!(output.contains("main · 2 commits ahead"), "{output}");
@@ -1274,8 +1274,8 @@ mod tests {
             },
         );
         let output = render(&view, 80, 24, 0);
-        assert!(!output.contains("Follow-up"), "{output}");
-        assert!(!output.contains("Needs attention"), "{output}");
+        assert!(!output.contains("FOLLOW-UP"), "{output}");
+        assert!(!output.contains("NEEDS ATTENTION"), "{output}");
         assert!(!output.contains("No reply"), "{output}");
     }
 
@@ -1423,8 +1423,8 @@ mod tests {
             },
         );
         let output = render(&view, 120, 36, 0);
-        let observed = output.find("Observed work").unwrap();
-        let attention = output.find("Needs attention").unwrap();
+        let observed = output.find("OBSERVED WORK").unwrap();
+        let attention = output.find("NEEDS ATTENTION").unwrap();
         assert!(observed < attention, "{output}");
         assert!(
             output.contains("…") && output.contains("more observed"),
@@ -1594,9 +1594,9 @@ mod tests {
             let mut workspace = full_review_fixture();
             let (sender, _requests) = mpsc::channel();
             let top = screen(&mut workspace, width, height);
-            assert!(top.contains("Request"), "{width}x{height}:\n{top}");
-            assert!(top.contains("Follow-up"), "{width}x{height}:\n{top}");
-            assert!(top.contains("Agent reported"), "{width}x{height}:\n{top}");
+            assert!(top.contains("REQUEST"), "{width}x{height}:\n{top}");
+            assert!(top.contains("FOLLOW-UP"), "{width}x{height}:\n{top}");
+            assert!(top.contains("AGENT REPORTED"), "{width}x{height}:\n{top}");
             assert!(
                 top.contains("Review the checkout retry path"),
                 "{width}x{height}:\n{top}"
@@ -1605,9 +1605,9 @@ mod tests {
                 top.contains("Focus on the timeout branch"),
                 "{width}x{height}:\n{top}"
             );
-            let request = top.find("Request").unwrap();
-            let follow = top.find("Follow-up").unwrap();
-            let reported = top.find("Agent reported").unwrap();
+            let request = top.find("REQUEST").unwrap();
+            let follow = top.find("FOLLOW-UP").unwrap();
+            let reported = top.find("AGENT REPORTED").unwrap();
             assert!(
                 request < follow && follow < reported,
                 "{width}x{height}:\n{top}"
@@ -1659,8 +1659,8 @@ mod tests {
                 all.contains("… ") && all.contains("more observed"),
                 "{width}x{height} observed omission marker missing:\n{all}"
             );
-            assert!(all.contains("Observed work"), "{width}x{height}:\n{all}");
-            assert!(all.contains("Needs attention"), "{width}x{height}:\n{all}");
+            assert!(all.contains("OBSERVED WORK"), "{width}x{height}:\n{all}");
+            assert!(all.contains("NEEDS ATTENTION"), "{width}x{height}:\n{all}");
             assert!(
                 all.contains("cargo test failed"),
                 "{width}x{height}:\n{all}"
@@ -1673,8 +1673,8 @@ mod tests {
                 all.contains("main · 2 commits ahead"),
                 "{width}x{height}:\n{all}"
             );
-            let observed = all.find("Observed work").unwrap();
-            let attention = all.find("Needs attention").unwrap();
+            let observed = all.find("OBSERVED WORK").unwrap();
+            let attention = all.find("NEEDS ATTENTION").unwrap();
             assert!(
                 observed < attention,
                 "{width}x{height} section order:\n{all}"
@@ -1714,12 +1714,12 @@ mod tests {
             let conversation = page(Some("Explain the parser behavior."), None, None, None);
             let mut workspace = workspace_fixture(row, conversation);
             let text = screen(&mut workspace, width, height);
-            assert!(text.contains("Request"), "{width}x{height}:\n{text}");
+            assert!(text.contains("REQUEST"), "{width}x{height}:\n{text}");
             for hidden in [
-                "Follow-up",
-                "Agent reported",
-                "Observed work",
-                "Needs attention",
+                "FOLLOW-UP",
+                "AGENT REPORTED",
+                "OBSERVED WORK",
+                "NEEDS ATTENTION",
             ] {
                 assert!(
                     !text.contains(hidden),

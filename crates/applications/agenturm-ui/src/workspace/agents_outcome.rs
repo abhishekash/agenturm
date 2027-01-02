@@ -1273,7 +1273,7 @@ mod tests {
         );
         assert!(text.contains("Export report"), "{text}");
         assert!(text.contains("4 files changed · 18 tests passed"), "{text}");
-        assert!(text.contains("Reviewed"), "{text}");
+        assert!(text.contains("Old migration"), "{text}");
         assert!(text.contains("› "), "selection marker missing: {text}");
         assert!(
             text.contains("Selected task"),

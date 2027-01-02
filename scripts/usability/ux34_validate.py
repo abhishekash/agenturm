@@ -429,6 +429,12 @@ def screen_kind(text: str) -> str:
         return "reply_reader"
     if "request ·" in low_flat or "prompt ·" in low_flat or "enter to read this prompt" in low_flat:
         return "prompt_reader"
+    if (
+        "agenturm" in low_flat
+        and ("/ search" in low_flat or "| needs attention" in low_flat)
+        and ("need attention" in low_flat or "needs attention" in low_flat)
+    ):
+        return "agents"
     if "review ─" in low_flat or "review controls" in low_flat or "copy selected view" in low_flat:
         return "review"
     if "changes ─" in low_flat:
@@ -441,12 +447,22 @@ def screen_kind(text: str) -> str:
         return "usage"
     if is_classic_overview(raw):
         return "overview"
+    # UX34's wide Agents screen embeds a persistent Review inspector, so the
+    # Review headings are present beside the filter row. Classify by the
+    # Agents shell chrome first; a compact/full-screen Review has no filter
+    # row or AGENTURM header with counts.
+    if (
+        "agenturm" in low_flat
+        and ("/ search" in low_flat or "| needs attention" in low_flat)
+        and ("need attention" in low_flat or "needs attention" in low_flat)
+    ):
+        return "agents"
+    if "command center" in low_flat:
+        return "agents"
     if has_review_markers(raw):
         return "review"
     if "recorded failures" in low_flat and raw.lstrip().lower().startswith("recorded failures"):
         return "recorded_failures"
-    if "command center" in low_flat:
-        return "agents"
     if "agenturm" in low_flat and (
         "agents" in low_flat
         or any(marker in raw for marker in AGENTS_STATUS_MARKERS)

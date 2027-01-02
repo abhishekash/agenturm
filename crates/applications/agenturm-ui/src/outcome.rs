@@ -1199,19 +1199,13 @@ fn push_attention(attention: &mut Vec<AttentionItem>, reason: &str, action: Opti
     });
 }
 
-fn lifecycle_status_label(state: LifecycleState, reviewed: bool) -> &'static str {
+fn lifecycle_status_label(state: LifecycleState, _reviewed: bool) -> &'static str {
     match state {
         LifecycleState::Working => "Working",
         LifecycleState::WaitingForInput => "Input",
         LifecycleState::WaitingForApproval => "Approval",
         LifecycleState::WaitingForResponse => "Waiting",
-        LifecycleState::Completed => {
-            if reviewed {
-                "Reviewed"
-            } else {
-                "Completed"
-            }
-        }
+        LifecycleState::Completed => "Completed",
         LifecycleState::Failed => "Failed",
         LifecycleState::Interrupted => "Interrupted",
         LifecycleState::Blocked => "Blocked",
@@ -1250,7 +1244,8 @@ fn project_attention(
 ) -> Vec<AttentionItem> {
     let mut attention = Vec::new();
     for item in &assessment.attention {
-        let reason = safe_text(&item.reason, 240).unwrap_or_else(|| item.reason.clone());
+        let reason =
+            human_reason_text(&item.reason).unwrap_or_else(|| assessment.state.label().to_owned());
         push_attention(
             &mut attention,
             &reason,
@@ -1344,6 +1339,36 @@ fn latest_action_label(work: &WorkSummary) -> Option<String> {
     safe_text(&action.label, 200)
 }
 
+/// Machine reason codes (e.g. `opencode_idle_succeeded`) are not meaningful
+/// row summaries. Shape-only filter: shared code never names a provider.
+fn machine_reason_code(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.split_whitespace().count() > 1 {
+        return false;
+    }
+    let shaped = text.chars().all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '_' | '.' | ':' | '-' | '/')
+    });
+    shaped && (text.contains('_') || text.contains('.') || text.len() >= 24)
+}
+
+fn human_reason_text(text: &str) -> Option<String> {
+    let text = safe_text(text, 200)?;
+    if let Some((prefix, suffix)) = text.rsplit_once(':')
+        && machine_reason_code(suffix)
+    {
+        let prefix = prefix.trim();
+        return (!prefix.is_empty()).then(|| prefix.to_owned());
+    }
+    (!machine_reason_code(&text)).then_some(text)
+}
+
+fn state_reason_text(text: &str) -> Option<String> {
+    human_reason_text(text)
+}
+
 fn home_review_detail(review: &HomeReview) -> Option<String> {
     review
         .summary
@@ -1380,28 +1405,22 @@ fn outcome_detail(
             .next()
             .or_else(|| {
                 session
-                    .reason
-                    .as_deref()
-                    .and_then(|reason| safe_text(reason, 200))
-            })
-            .or_else(|| work.and_then(latest_action_label))
-            .or_else(|| {
-                session
                     .home_evidence
                     .review
                     .as_deref()
                     .and_then(home_review_detail)
-                    .map(|summary| format!("Reported: {summary}"))
             })
-            .or_else(last_activity),
+            .or_else(|| work.and_then(latest_action_label))
+            .or_else(last_activity)
+            .or_else(|| session.reason.as_deref().and_then(human_reason_text)),
         AgentCondition::Other => session
             .reason
             .as_deref()
-            .and_then(|reason| safe_text(reason, 200))
+            .and_then(human_reason_text)
             .or_else(|| work.and_then(latest_action_label))
             .or_else(|| observed.lines().into_iter().next())
             .or_else(last_activity)
-            .or_else(|| safe_text(&assessment.reason, 200)),
+            .or_else(|| state_reason_text(&assessment.reason)),
     }
 }
 

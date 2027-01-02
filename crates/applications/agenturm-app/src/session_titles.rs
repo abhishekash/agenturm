@@ -626,15 +626,28 @@ fn activity_caption(row: &Observation) -> Option<(u8, String)> {
             (3, format!("{check} {result}"))
         }
         ObservationKind::Tool {
-            category, result, ..
+            category,
+            result,
+            operation,
         } => {
-            let tool = match category.as_str() {
-                "file" => "File operation",
-                "shell" => "Shell command",
-                "mcp" => "MCP call",
-                _ => "Tool call",
-            };
-            (2, format!("{tool} {}", outcome(result)))
+            let tool = operation
+                .as_deref()
+                .map(str::trim)
+                .filter(|operation| !operation.is_empty())
+                .unwrap_or(match category.as_str() {
+                    "file" => "File operation",
+                    "shell" => "Shell command",
+                    "mcp" => "MCP call",
+                    _ => "Tool call",
+                });
+            (
+                2,
+                format!(
+                    "{} {}",
+                    safe_title(tool).unwrap_or_else(|| "Tool".into()),
+                    outcome(result)
+                ),
+            )
         }
         ObservationKind::TraceSpan(_) => (1, "Recorded trace".into()),
         ObservationKind::TraceProgress(_) => (1, "Recorded trace progress".into()),

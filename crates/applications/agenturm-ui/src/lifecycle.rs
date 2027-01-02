@@ -644,12 +644,7 @@ pub fn assess_lifecycle(input: &LifecycleInput) -> LifecycleAssessment {
             {
                 let (waiting_state, attention_kind, action_kind, default_reason) =
                     pending_request_classification(effective_request_kind(request));
-                let detail = request
-                    .reason
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|reason| !reason.is_empty())
-                    .map(str::to_owned);
+                let detail = human_reason(request.reason.as_deref());
                 let assessment_reason = detail.clone().unwrap_or_else(|| default_reason.to_owned());
                 let attention_reason = match detail {
                     Some(detail) if !detail.eq_ignore_ascii_case(default_reason) => {
@@ -682,12 +677,7 @@ pub fn assess_lifecycle(input: &LifecycleInput) -> LifecycleAssessment {
         } else if let Some(request) = select_unscoped_request(&input.pending_requests) {
             let (waiting_state, attention_kind, action_kind, default_reason) =
                 pending_request_classification(effective_request_kind(request));
-            let detail = request
-                .reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .map(str::to_owned);
+            let detail = human_reason(request.reason.as_deref());
             let reason = detail.clone().unwrap_or_else(|| default_reason.to_owned());
             let attention_reason = match detail {
                 Some(detail) if !detail.eq_ignore_ascii_case(default_reason) => {
@@ -930,14 +920,33 @@ fn pending_request_classification(
     }
 }
 
-fn turn_reason(turn: &GroupedTurn, state: LifecycleState) -> String {
-    if let Some(reason) = turn
-        .reason
-        .as_deref()
+/// Opaque machine reason codes from provider adapters (for example
+/// `opencode_idle_failed`) are not human explanations and must not surface as
+/// the only reason in the cockpit. This is a shape check, not a provider-name
+/// branch.
+fn opaque_reason_code(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.split_whitespace().count() > 1 {
+        return false;
+    }
+    let shaped = text.chars().all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '_' | '.' | ':' | '-' | '/')
+    });
+    shaped && (text.contains('_') || text.contains('.') || text.len() >= 24)
+}
+
+fn human_reason(reason: Option<&str>) -> Option<String> {
+    reason
         .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-    {
-        return reason.to_owned();
+        .filter(|reason| !reason.is_empty() && !opaque_reason_code(reason))
+        .map(str::to_owned)
+}
+
+fn turn_reason(turn: &GroupedTurn, state: LifecycleState) -> String {
+    if let Some(reason) = human_reason(turn.reason.as_deref()) {
+        return reason;
     }
     match state {
         LifecycleState::Working => "Turn is running".to_owned(),
@@ -1043,12 +1052,7 @@ fn append_worker_attention(
         } else {
             "failed"
         };
-        let reason = match worker
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-        {
+        let reason = match human_reason(worker.reason.as_deref()) {
             Some(detail) => format!("Delegated worker {label}: {detail}"),
             None => format!("Delegated worker {label}"),
         };
