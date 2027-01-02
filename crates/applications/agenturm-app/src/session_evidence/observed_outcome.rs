@@ -499,6 +499,7 @@ fn scoped_operation_key(row: &Observation) -> Option<(Option<String>, String)> {
     Some((row.identity.turn_id.clone(), operation.to_owned()))
 }
 
+#[allow(clippy::collapsible_match)]
 fn project_invocation(
     invocation: &OperationInvocation,
     rows: &[&Observation],
@@ -564,6 +565,7 @@ fn project_invocation(
     }
 }
 
+#[allow(clippy::collapsible_match)]
 fn project_unbound(
     unbound: &UnboundOperationResult,
     rows: &[&Observation],
@@ -680,6 +682,7 @@ fn project_standalone_operations(
     }
 }
 
+#[allow(clippy::single_match)]
 fn project_diagnostics_and_lifecycle(
     rows: &[&Observation],
     snapshot_id: Option<ReadSnapshot>,
@@ -754,7 +757,7 @@ fn project_checks(
         let result = parse_check_result(result);
         let observed_at = row.observed_at_unix_ns;
         let ordering_unknown = result == CheckResult::Passed
-            && (page_truncated || observed_at == 0 || change_times.iter().any(|time| *time == 0));
+            && (page_truncated || observed_at == 0 || change_times.contains(&0));
         let stale = result == CheckResult::Passed
             && observed_at != 0
             && change_times.iter().any(|time| *time > observed_at);

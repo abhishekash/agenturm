@@ -1273,6 +1273,7 @@ fn assistant_selection_for<'a>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn read_assistant_reply_for_message(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
