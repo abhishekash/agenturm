@@ -556,6 +556,26 @@ impl WorkLogEntry {
         )
     }
 
+    /// Whether this row is a failed operation with retained failure metadata
+    /// reachable from the Work log. Denied permission decisions and generic
+    /// diagnostics keep their own routes instead of offering a dead jump.
+    pub fn failure_evidence_available(&self) -> bool {
+        self.result.is_error()
+            && matches!(
+                self.action,
+                WorkLogAction::Command
+                    | WorkLogAction::Check
+                    | WorkLogAction::FileEdit
+                    | WorkLogAction::FileOperation
+                    | WorkLogAction::Mcp
+            )
+    }
+
+    pub fn failure_evidence_hint(&self) -> Option<&'static str> {
+        self.failure_evidence_available()
+            .then_some("N failure evidence")
+    }
+
     /// Recorded duration rendered only when a duration is actually retained.
     pub fn duration_label(&self) -> Option<String> {
         self.duration_ns.map(format_duration)
@@ -2052,5 +2072,26 @@ mod tests {
         let status = model.cycle_work_log_worker().expect("worker status");
         assert!(status.contains("all workers"), "{status}");
         assert_eq!(model.evidence_visible(), None);
+    }
+
+    #[test]
+    fn failure_evidence_helpers_cover_operation_failures_only() {
+        for action in [
+            WorkLogAction::Command,
+            WorkLogAction::Check,
+            WorkLogAction::FileEdit,
+            WorkLogAction::FileOperation,
+            WorkLogAction::Mcp,
+        ] {
+            let row = entry(action, WorkLogResult::Failed);
+            assert!(row.failure_evidence_available(), "{action:?}");
+            assert_eq!(row.failure_evidence_hint(), Some("N failure evidence"));
+            assert!(!entry(action, WorkLogResult::Succeeded).failure_evidence_available());
+        }
+        for action in [WorkLogAction::UserRequest, WorkLogAction::Permission] {
+            let row = entry(action, WorkLogResult::Failed);
+            assert!(!row.failure_evidence_available(), "{action:?}");
+            assert!(row.failure_evidence_hint().is_none());
+        }
     }
 }

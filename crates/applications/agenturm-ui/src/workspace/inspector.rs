@@ -154,6 +154,11 @@ pub(super) fn draw(
     draw_tabs(frame, tabs, tab, Some(pointer));
 
     let ui = &page.ui;
+    let failure_hint = if ui.selected_work_log_failure().is_some() {
+        " · N failure evidence"
+    } else {
+        ""
+    };
     let content_hint = if Tab::from_view(*mode) != Some(tab) {
         frame.render_widget(
             Paragraph::new(format!("Loading {}…", tab.label())).style(theme::muted()),
@@ -188,7 +193,7 @@ pub(super) fn draw(
             };
             let command = if has_command { " · C command" } else { "" };
             Some(format!(
-                "↑↓ select · Enter detail · / filter · f kind{command}{refs} · W worker · Esc back"
+                "↑↓ select · Enter detail · / filter · f kind{command}{refs} · W worker{failure_hint} · Esc back"
             ))
         } else if ui.evidence_inspection.is_some() {
             let refs = if ui.selected_evidence_has_references() {
@@ -196,7 +201,7 @@ pub(super) fn draw(
             } else {
                 ""
             };
-            Some(format!("↑↓ scroll{refs} · Esc back"))
+            Some(format!("↑↓ scroll{refs}{failure_hint} · Esc back"))
         } else {
             let refs = if ui.selected_evidence_has_references() {
                 " · # refs"

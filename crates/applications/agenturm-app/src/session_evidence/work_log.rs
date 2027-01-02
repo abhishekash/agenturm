@@ -1066,11 +1066,24 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 }
                 "mcp" => {
                     action = WorkLogAction::Mcp;
-                    label = "MCP call".into();
+                    operation = permitted_tool_operation(rows_in, result);
+                    label = operation.clone().unwrap_or_else(|| "MCP call".into());
                 }
                 other => {
-                    action = WorkLogAction::Diagnostic;
-                    label = format!("Tool · {other}");
+                    // A bounded, provider-derived operation label is enough
+                    // to make an otherwise-other tool a real work-log action.
+                    // Unknown/denied/conflicting tools keep the generic label.
+                    operation = permitted_tool_operation(rows_in, result);
+                    match &operation {
+                        Some(operation) => {
+                            action = WorkLogAction::Command;
+                            label = operation.clone();
+                        }
+                        None => {
+                            action = WorkLogAction::Diagnostic;
+                            label = format!("Tool · {other}");
+                        }
+                    }
                 }
             }
         }
@@ -1396,6 +1409,10 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
             }
             if let Some(tool) = &entry.mcp_tool {
                 details.push(metric("Operation", tool.clone()));
+                described = true;
+            }
+            if !described && let Some(operation) = &entry.operation {
+                details.push(metric("Operation", operation.clone()));
                 described = true;
             }
             if !described && entry.detail.is_none() {
@@ -5361,5 +5378,68 @@ mod tests {
                 .iter()
                 .all(|field| !field.value.contains("Unreported"))
         );
+    }
+
+    #[test]
+    fn other_tool_operations_flow_as_meaningful_grouped_actions_without_raw_payload() {
+        let first = tool_row_with_operation(
+            1,
+            "other",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-other-1"),
+            "webfetch",
+        );
+        let second = tool_row_with_operation(
+            2,
+            "other",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-other-2"),
+            "webfetch",
+        );
+        let projected = page(&[first, second]);
+        assert_eq!(projected.entries.len(), 1);
+        let group = &projected.entries[0];
+        assert!(group.is_grouped());
+        assert_eq!(group.action, WorkLogAction::Command);
+        assert_eq!(group.group_count(), 2);
+        assert_eq!(group.label, "2× webfetch");
+        assert_eq!(group.action_label(), "2× webfetch");
+        assert_eq!(group.operation.as_deref(), Some("webfetch"));
+        let table = evidence_table(&projected, true);
+        assert_eq!(table.rows[0].cells[1], "2× webfetch");
+
+        let failed = page(&[tool_row_with_operation(
+            3,
+            "other",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-other-3"),
+            "websearch",
+        )]);
+        assert_eq!(failed.entries.len(), 1);
+        assert_eq!(failed.entries[0].action, WorkLogAction::Command);
+        assert_eq!(failed.entries[0].label, "websearch");
+        assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
+        assert_eq!(evidence_table(&failed, true).rows[0].cells[1], "websearch");
+        assert!(failed.entries[0].failure_evidence_available());
+
+        // Unknown other tools without a bounded operation label stay generic.
+        let unknown = page(&[tool_row(
+            4,
+            "other",
+            "succeeded",
+            None,
+            Some("turn-1"),
+            Some("call-other-4"),
+        )]);
+        assert_eq!(unknown.entries[0].action, WorkLogAction::Diagnostic);
+        assert_eq!(unknown.entries[0].label, "Tool · other");
+        assert!(unknown.entries[0].operation.is_none());
+        assert!(!unknown.entries[0].failure_evidence_available());
     }
 }

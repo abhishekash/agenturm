@@ -4015,6 +4015,12 @@ fn load_workspace_history_with_sources(
                     None,
                     None,
                 )?,
+                WorkspaceView::Activity => Some(store.query_projected_history(
+                    &query,
+                    &HistoryProjection::WorkLog,
+                    None,
+                    None,
+                )?),
                 _ => None,
             };
             let retained_mode = if retained.is_some() {
@@ -7406,6 +7412,28 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(labels, ["User request", "Shell command"]);
         assert!(page.features.continuation.is_none());
+
+        // All-source Activity applies the same projection before the page
+        // limit, so newer telemetry cannot crowd work out of the shared view.
+        let workspace_page = load_workspace_history(
+            &mut app,
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            HistorySelection::All(WorkspaceView::Activity),
+            None,
+            false,
+        )
+        .unwrap();
+        let pane = workspace_page.initial_pane.as_ref().unwrap();
+        let table = &workspace_page.evidence_tables[pane];
+        assert!(table.is_work_log());
+        let labels = table
+            .work_log
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["User request", "Shell command"]);
+        assert!(workspace_page.features.continuation.is_none());
     }
 
     #[test]
