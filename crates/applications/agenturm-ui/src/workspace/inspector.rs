@@ -233,7 +233,14 @@ pub(super) fn draw(
         .unwrap_or("↑↓ read · Esc back · P prompts · ? help");
     let hints = format!("Tab/←→ sections · {content}");
     let mut footer_lines = Vec::new();
-    if let Some(error) = message {
+    let filter_field = page
+        .ui
+        .selected_evidence_id()
+        .and_then(|id| page.ui.evidence_filter.get(&id))
+        .and_then(|filter| filter.field("Filter page:", footer.width));
+    if let Some(field) = filter_field {
+        footer_lines.push(field);
+    } else if let Some(error) = message {
         footer_lines.push(Line::styled(visible_text(error), label_style()));
     } else if pending {
         footer_lines.push(Line::styled("Loading this section…", label_style()));

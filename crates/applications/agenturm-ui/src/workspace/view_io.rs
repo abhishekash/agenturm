@@ -212,6 +212,9 @@ impl Workspace {
         if self.prompt.is_some() || self.work.is_some() || self.investigation.is_some() {
             return None;
         }
+        if self.view_io.form.is_some() {
+            return None;
+        }
         if let Some(form) = &mut self.view_io.review_form {
             match key.code {
                 KeyCode::Esc => {
@@ -265,6 +268,10 @@ impl Workspace {
             return Some(false);
         }
         if !self.review_controls_focused() {
+            return None;
+        }
+        let focus = self.focus();
+        if focus.text_entry() || focus.chooser() {
             return None;
         }
         let anchor = self.review_anchor()?;
@@ -555,7 +562,10 @@ impl Workspace {
         }
         if let Some(form) = &mut self.view_io.form {
             match key.code {
-                KeyCode::Esc => self.view_io.form = None,
+                KeyCode::Esc => {
+                    self.view_io.form = None;
+                    self.generation = self.generation.wrapping_add(1);
+                }
                 KeyCode::Backspace => {
                     form.directory.pop();
                     form.message = None;
@@ -595,6 +605,10 @@ impl Workspace {
                 _ => {}
             }
             return Some(false);
+        }
+        let focus = self.focus();
+        if focus.text_entry() || focus.chooser() {
+            return None;
         }
         if key
             .modifiers

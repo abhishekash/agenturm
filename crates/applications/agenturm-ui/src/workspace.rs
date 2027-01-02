@@ -31,6 +31,8 @@ pub(super) mod agents_outcome;
 mod analytics;
 pub(crate) mod assistant_access;
 #[cfg(test)]
+mod async_input_tests;
+#[cfg(test)]
 mod attention_ux32_tests;
 pub mod changes;
 pub(super) mod command_center;
@@ -535,8 +537,48 @@ impl AgentList {
         self.catalog.as_ref()?.sessions.get(position)
     }
 
+    /// Semantic top-row anchor: exact task identity plus its offset from the
+    /// first displayed task (0 when the top row is the task itself, 1 when a
+    /// preceding group heading is visible).
+    fn roster_scroll_anchor(&self) -> Option<((String, String, Option<String>), usize)> {
+        let catalog = self.catalog.as_ref()?;
+        let rows = &self.roster.rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let offset = self.display_offset.min(rows.len().saturating_sub(1));
+        let (row_index, task_position) =
+            rows.iter()
+                .enumerate()
+                .skip(offset)
+                .find_map(|(row, display)| match display {
+                    command_center::DisplayRow::Task { position, .. } => Some((row, *position)),
+                    _ => None,
+                })?;
+        let task = self.visible.get(task_position)?;
+        let session = catalog.sessions.get(task.index)?;
+        Some((scroll_identity(session), row_index.saturating_sub(offset)))
+    }
+
+    fn resolve_roster_scroll_anchor(
+        &self,
+        anchor: &((String, String, Option<String>), usize),
+    ) -> Option<usize> {
+        let catalog = self.catalog.as_ref()?;
+        let position = self.visible.iter().position(|task| {
+            catalog
+                .sessions
+                .get(task.index)
+                .is_some_and(|session| scroll_identity(session) == anchor.0)
+        })?;
+        let row = *self.roster.task_rows.get(position)?;
+        let rows = self.roster.rows.len().saturating_sub(1);
+        Some(row.saturating_sub(anchor.1).min(rows))
+    }
+
     /// Returns true when a prior identity disappeared from the new page.
     fn update(&mut self, catalog: SessionCatalog) -> bool {
+        let scroll_anchor = self.roster_scroll_anchor();
         let identity = self
             .current()
             .map(crate::outcome::OutcomeIdentity::from_session);
@@ -545,6 +587,12 @@ impl AgentList {
         self.home_revision = self.home_revision.wrapping_add(1);
         self.catalog = Some(catalog);
         self.apply_filters_identity(identity.as_ref());
+        if let Some(offset) = scroll_anchor
+            .as_ref()
+            .and_then(|anchor| self.resolve_roster_scroll_anchor(anchor))
+        {
+            self.display_offset = offset;
+        }
         self.lost_selection
     }
 
@@ -963,6 +1011,15 @@ fn public_diagnostic(reason: String, fallback: &str) -> String {
 
 fn session_key(row: &RecordedSession) -> (String, String) {
     (row.harness_id.clone(), row.session_id.clone())
+}
+
+/// Row identity for scroll anchoring, including the exact worker when present.
+fn scroll_identity(row: &RecordedSession) -> (String, String, Option<String>) {
+    (
+        row.harness_id.clone(),
+        row.session_id.clone(),
+        row.worker_id.clone(),
+    )
 }
 
 /// Roster facet over recorded lifecycle and worker failures.
@@ -1387,6 +1444,79 @@ impl Change {
                 | Self::WorkflowRetry { .. }
         )
     }
+
+    /// Navigation tied to the exact roster row must not outlive a newer
+    /// selection. Global destinations and roster refreshes are not bound.
+    fn bound_to_roster_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::Open(
+                HistorySelection::Session(_, _)
+                    | HistorySelection::ReviewEdits(_)
+                    | HistorySelection::Turn(_)
+                    | HistorySelection::TurnReview(_)
+                    | HistorySelection::PermissionTimeline(_)
+                    | HistorySelection::PermissionEvent(_)
+            ) | Self::SessionMode(_)
+        )
+    }
+
+    /// New navigation/content requests may replace an obsolete read instead
+    /// of being deferred or silently dropped while it is loading.
+    fn supersedes_pending_read(&self) -> bool {
+        matches!(
+            self,
+            Self::RefreshSessions
+                | Self::OlderSessions
+                | Self::Open(_)
+                | Self::Navigate(_)
+                | Self::NavigateHost
+                | Self::SessionMode(_)
+                | Self::OlderHistory
+                | Self::LatestHistory
+                | Self::EvidenceInbox
+                | Self::DecisionHome
+                | Self::DecisionVisit
+                | Self::ReplyReveal
+                | Self::Work(_)
+                | Self::PromptPage(_)
+                | Self::PromptText(_)
+                | Self::MoreRequests(_)
+                | Self::FindingSource { .. }
+                | Self::InvestigationMetadata { .. }
+                | Self::Investigation
+        )
+    }
+
+    /// Responses for these actions may safely be superseded by ordinary
+    /// navigation; side-effecting commands keep their ordered response slot.
+    fn supersedable_by_navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::RefreshSessions
+                | Self::OlderSessions
+                | Self::Open(_)
+                | Self::Navigate(_)
+                | Self::NavigateHost
+                | Self::SessionMode(_)
+                | Self::OlderHistory
+                | Self::LatestHistory
+                | Self::RefreshPermissions(_)
+                | Self::MetricHistory { .. }
+                | Self::EvidenceInbox
+                | Self::DecisionHome
+                | Self::DecisionVisit
+                | Self::ReplyReveal
+                | Self::Work(_)
+                | Self::PromptPage(_)
+                | Self::PromptText(_)
+                | Self::RequestLive(_)
+                | Self::MoreRequests(_)
+                | Self::FindingSource { .. }
+                | Self::InvestigationMetadata { .. }
+                | Self::Investigation
+        )
+    }
 }
 
 #[derive(PartialEq)]
@@ -1505,6 +1635,10 @@ struct Workspace {
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
     pending_since: Option<Instant>,
+    /// Ordered-lane responses already superseded by a newer request. They are
+    /// consumed in FIFO order and discarded by generation so they cannot clear
+    /// or overwrite the active request.
+    superseded_pending: VecDeque<(Change, Option<u64>)>,
     deferred_request: Option<(WorkspaceRequest, Change)>,
     message: Option<String>,
     refresh_after: Instant,
@@ -1587,6 +1721,7 @@ impl Workspace {
             redact_then_acknowledge: None,
             pending: None,
             pending_since: None,
+            superseded_pending: VecDeque::new(),
             deferred_request: None,
             message: None,
             refresh_after: Instant::now(),
@@ -1635,6 +1770,20 @@ impl Workspace {
                 (ticket, stamp)
             });
             return;
+        }
+        if self.pending.is_some()
+            && change.supersedes_pending_read()
+            && !matches!(
+                self.pending,
+                Some(Change::InvestigationMetadata { cancelled: true })
+            )
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
         }
         if self.pending.is_some() && !self.cancel_foreground_read() {
             if matches!(
@@ -1847,6 +1996,82 @@ impl Workspace {
         true
     }
 
+    /// Remove the active request so an ordinary navigation/content change can
+    /// take its place immediately. A foreground ticket is cancelled; an
+    /// ordered response is queued for FIFO discard instead of being mistaken
+    /// for the replacement response.
+    fn supersede_pending_request(&mut self) {
+        self.deferred_request = None;
+        if self.foreground_read.take().is_some() {
+            self.pending = None;
+            self.pending_since = None;
+            self.pending_generation = None;
+            self.finish_decision_refresh(false);
+            return;
+        }
+        if let Some(change) = self.pending.take() {
+            let generation = self.pending_generation.take();
+            self.pending_since = None;
+            // A superseded private delivery must not surface on the new view.
+            self.prompt_receiver = None;
+            self.pending_reply = None;
+            self.queued_prompt = None;
+            let decision_home = matches!(change, Change::DecisionHome);
+            self.superseded_pending.push_back((change, generation));
+            if decision_home {
+                self.finish_decision_refresh(false);
+            }
+        }
+    }
+
+    /// Begin an ordinary navigation/content change: bump the generation so
+    /// any late result is fenced, then make room for the new request.
+    fn begin_navigation_change(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
+    }
+
+    /// Escape cancels a pending navigation/content read instead of waiting
+    /// for it or silently ignoring the key. Side-effecting commands keep
+    /// their response slot.
+    fn cancel_pending_read(&mut self) -> bool {
+        if self.cancel_foreground_read() {
+            return true;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+            return true;
+        }
+        false
+    }
+
+    /// Roster selection changes are safe immediately. Only navigation already
+    /// bound to the previous row is superseded; a background roster refresh
+    /// keeps running and preserves the new selection on acceptance.
+    fn roster_selection_changed(
+        &mut self,
+        previous: Option<(String, String)>,
+        current: Option<(String, String)>,
+    ) {
+        if previous == current {
+            return;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::bound_to_roster_selection)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+            self.message = None;
+        }
+    }
+
     fn reconcile_reads(&mut self) {
         if self.readers.is_none() {
             return;
@@ -1915,7 +2140,7 @@ impl Workspace {
             return true;
         }
         self.foreground_read = None;
-        self.finish(completion.result);
+        self.finish_active(completion.result);
         true
     }
 
@@ -2120,22 +2345,40 @@ impl Workspace {
         }
     }
 
+    /// Consume an ordered-lane response. Superseded responses still arrive
+    /// before the replacement in FIFO order; popping one must never clear or
+    /// apply to the active request.
     fn finish(&mut self, result: Result<WorkspaceResponse, String>) {
-        if matches!(&result, Ok(WorkspaceResponse::History(_))) {
-            self.reset_conversation();
+        if let Some((change, generation)) = self.superseded_pending.pop_front() {
+            self.finish_detached(change, generation, result);
+            return;
         }
+        self.finish_active(result);
+    }
+
+    /// Consume the response for the active foreground/ordered request.
+    fn finish_active(&mut self, result: Result<WorkspaceResponse, String>) {
         let Some(change) = self.pending.take() else {
             return;
         };
         self.pending_since = None;
         let generation = self.pending_generation.take();
+        self.finish_detached(change, generation, result);
+    }
+
+    fn finish_detached(
+        &mut self,
+        change: Change,
+        generation: Option<u64>,
+        result: Result<WorkspaceResponse, String>,
+    ) {
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         if matches!(change, Change::InvestigationMetadata { cancelled: true }) {
             return;
         }
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
-            if matches!(change, Change::DecisionHome) {
+            if matches!(change, Change::DecisionHome) && self.pending.is_none() {
                 self.finish_decision_refresh(false);
             }
             if !matches!(
@@ -2143,11 +2386,15 @@ impl Workspace {
                 Change::RequestLive(_)
                     | Change::RequestHandoff { .. }
                     | Change::RefreshPermissions(_)
-            ) {
+            ) && self.pending.is_none()
+            {
                 self.message =
                     Some("Discarded a late response for a closed or superseded view".into());
             }
             return;
+        }
+        if matches!(&result, Ok(WorkspaceResponse::History(_))) {
+            self.reset_conversation();
         }
         if change.is_work() && std::mem::take(&mut self.discard_work_result) {
             return;
@@ -2741,6 +2988,25 @@ impl Workspace {
         }
     }
 
+    /// Escape on a pending reply read closes the excerpt/reader layer without
+    /// popping the underlying history page and fences its late delivery.
+    fn cancel_pending_reply(&mut self) -> bool {
+        let pending = self.pending_reply.is_some()
+            || self
+                .prompt_receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.kind == PromptKind::AgentReply);
+        if !pending {
+            return false;
+        }
+        self.close_agent_reply_display(None);
+        if matches!(self.pending, Some(Change::ReplyReveal)) {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
+        true
+    }
+
     fn drop_conversation_cache(&mut self, reason: Option<&str>) {
         self.close_agent_reply_display(reason);
         self.clear_conversation_ui();
@@ -2754,11 +3020,11 @@ impl Workspace {
     }
 
     fn reset_conversation(&mut self) {
+        self.close_agent_reply_display(None);
         self.conversation = None;
         self.conversation_key = None;
         self.conversation_pending = None;
         self.conversation_reload = false;
-        self.pending_reply = None;
         self.assistant_access.close();
         self.conversation_generation = self.conversation_generation.wrapping_add(1).max(1);
         self.conversation_refresh_after = Instant::now();
@@ -2986,6 +3252,14 @@ impl Workspace {
         source_id: String,
         grant: bool,
     ) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -2997,9 +3271,10 @@ impl Workspace {
     }
 
     fn open_reply(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, entry: ReplyEntry) {
-        if self.pending.is_some() {
-            return;
-        }
+        // Opening the selected reply supersedes an obsolete content read; a
+        // late delivery for an earlier selection is fenced by the generation.
+        self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
         let (delivery, receiver) = prompt_channel(PromptKind::AgentReply);
         self.prompt_receiver = Some(receiver);
         self.pending_reply = Some(entry.clone());
@@ -3024,6 +3299,8 @@ impl Workspace {
         }
         self.pending_overview_jump = None;
         self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.request(
             sender,
             self.history_request(selection.clone(), None),
@@ -3033,7 +3310,7 @@ impl Workspace {
 
     fn switch_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
         if self.work.as_ref().is_some_and(Workbench::is_host_view) {
-            if destination == Destination::Host || self.pending.is_some() {
+            if destination == Destination::Host {
                 return;
             }
             self.work = None;
@@ -3054,6 +3331,8 @@ impl Workspace {
     fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
         self.close_prompts();
         self.request_detail = None;
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         let view = match destination {
             Destination::Home | Destination::Agents => {
                 let home = destination == Destination::Home;
@@ -3061,7 +3340,6 @@ impl Workspace {
                 self.home.browsing_requests = false;
                 self.home.frame_revision = None;
                 self.history.clear();
-                self.generation = self.generation.wrapping_add(1);
                 self.inbox_state = None;
                 self.decision_home = None;
                 self.decision_health = None;
@@ -3204,9 +3482,6 @@ impl Workspace {
     }
 
     fn home_open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, index: usize) {
-        if self.pending.is_some() {
-            return;
-        }
         let Some(row) = self.home_select(index) else {
             return;
         };
@@ -3217,6 +3492,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|catalog| catalog.request_continuation.clone())
             {
+                self.begin_navigation_change();
                 self.request(
                     sender,
                     WorkspaceRequest::MoreRequests(cursor.clone()),
@@ -3262,6 +3538,7 @@ impl Workspace {
         caller: RequestCaller,
     ) {
         self.generation = self.generation.wrapping_add(1);
+        self.supersede_pending_request();
         self.request_detail = Some(RequestDetail {
             request,
             scroll: 0,
@@ -3836,6 +4113,9 @@ impl Workspace {
         mode: SessionView,
     ) {
         let selection = HistorySelection::Session(session, mode);
+        self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.request(
             sender,
             self.history_request(selection.clone(), None),
@@ -3973,9 +4253,6 @@ impl Workspace {
         anchor: WorkAnchor,
         direct: bool,
     ) {
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         self.deferred_prompt_read = None;
         self.prompt_cursor = None;
         self.prompt_retry_cursor = None;
@@ -3988,6 +4265,7 @@ impl Workspace {
         }
         let token = nav.begin_load();
         self.prompt_nav = Some(nav);
+        self.begin_navigation_change();
         self.request(
             sender,
             WorkspaceRequest::Work(WorkCommand::Prompts(anchor)),
@@ -4003,7 +4281,7 @@ impl Workspace {
             self.pending,
             Some(Change::PromptPage(_) | Change::PromptText(_))
         ) {
-            self.cancel_foreground_read();
+            self.supersede_pending_request();
         }
         self.deferred_prompt_read = None;
         self.generation = self.generation.wrapping_add(1);
@@ -4028,9 +4306,6 @@ impl Workspace {
         let Some((session, current)) = self.inspector_session() else {
             return;
         };
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         if next == self.inspector_tab()
             && (self.prompt_nav.is_some() || self.pending.is_some() || next.view() == Some(current))
         {
@@ -4044,28 +4319,36 @@ impl Workspace {
         }
         let session = session.clone();
         self.close_prompts();
-        self.cancel_foreground_read();
         self.message = None;
         match next.view() {
             Some(view) if view != current => {
                 // Reuse sections projected from this pinned page when possible.
                 // MCP and moves off an older page use a fresh read.
-                if let Some(history) = self.history.last_mut()
-                    && history.page.review_before.is_none()
-                    && history.newer.is_empty()
-                    && let Some((_, id)) = history
-                        .page
-                        .inspector_panes
-                        .iter()
-                        .find(|(mode, _)| *mode == view)
-                    && let Some(index) = history
-                        .page
-                        .ui
-                        .panes
-                        .iter()
-                        .position(|pane| pane.id.as_ref() == Some(id))
-                {
-                    let restored = history.page.ui.pane_position_saved(id);
+                let cached = self.history.last().and_then(|history| {
+                    if history.page.review_before.is_none() && history.newer.is_empty() {
+                        history
+                            .page
+                            .inspector_panes
+                            .iter()
+                            .find(|(mode, _)| *mode == view)
+                            .and_then(|(_, id)| {
+                                let index = history
+                                    .page
+                                    .ui
+                                    .panes
+                                    .iter()
+                                    .position(|pane| pane.id.as_ref() == Some(id))?;
+                                let restored = history.page.ui.pane_position_saved(id);
+                                Some((index, restored))
+                            })
+                    } else {
+                        None
+                    }
+                });
+                if let Some((index, restored)) = cached {
+                    self.begin_navigation_change();
+                    self.drop_conversation_cache(None);
+                    let history = self.history.last_mut().expect("inspector history exists");
                     history.page.ui.select_pane(index);
                     if view == SessionView::Activity && !restored {
                         history.page.ui.select_latest_action();
@@ -4075,7 +4358,9 @@ impl Workspace {
                 }
                 self.select_session_mode(sender, session, view);
             }
-            _ => {}
+            _ => {
+                self.cancel_foreground_read();
+            }
         }
     }
 
@@ -4091,9 +4376,6 @@ impl Workspace {
         let Some(session) = self.selected_session().cloned() else {
             return;
         };
-        if self.pending.is_some() && self.foreground_read.is_none() {
-            return;
-        }
         self.close_prompts();
         self.select_session_mode(sender, session, view);
     }
@@ -4158,6 +4440,8 @@ impl Workspace {
         }
         let session = session.clone();
         self.close_prompts();
+        self.begin_navigation_change();
+        self.drop_conversation_cache(None);
         self.message = action.local_reason.map(str::to_owned);
         self.pending_overview_jump = Some(target.clone());
         let selection = HistorySelection::Session(session, SessionView::Activity);
@@ -4218,17 +4502,13 @@ impl Workspace {
                 let Some(action) = action else {
                     return false;
                 };
-                if self.pending.is_none() {
-                    self.open_overview_action(sender, action);
-                }
+                self.open_overview_action(sender, action);
             }
             KeyCode::Char('r') if self.inspector_tab() == inspector::Tab::Overview => {
                 let Some(entry) = self.current_reply_entry() else {
                     return false;
                 };
-                if self.pending.is_none() {
-                    self.open_reply(sender, entry);
-                }
+                self.open_reply(sender, entry);
             }
             KeyCode::Char('a') if self.inspector_tab() == inspector::Tab::Overview => {
                 let Some(access) = self.current_overview_access() else {
@@ -4291,7 +4571,8 @@ impl Workspace {
             prompt::PromptInput::ReaderClosed => {
                 self.deferred_prompt_read = None;
                 if matches!(self.pending, Some(Change::PromptText(_))) {
-                    self.cancel_foreground_read();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.supersede_pending_request();
                 }
                 true
             }
@@ -4444,6 +4725,14 @@ impl Workspace {
     }
 
     fn load_prompt_page(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, older: bool) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -4823,15 +5112,6 @@ impl Workspace {
             }
             return false;
         }
-        if self.prompt.is_none()
-            && self
-                .prompt_nav
-                .as_ref()
-                .is_some_and(|nav| nav.search_editing())
-        {
-            self.prompt_nav_key(sender, key);
-            return false;
-        }
         if self.help.is_open() {
             let outcome = self.help.key(key);
             return self.prompt.is_none() && outcome == help::HelpOutcome::Quit;
@@ -4859,6 +5139,21 @@ impl Workspace {
             && (self.home.active || self.privacy.details_open())
             && self.privacy.handle_key(key)
         {
+            return false;
+        }
+        // An inline prompt search draft owns text before home/global shortcuts
+        // but yields to an already-open modal overlay above it.
+        if self.prompt.is_none()
+            && self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| nav.search_editing())
+        {
+            if key.code == KeyCode::F(1) {
+                self.open_help();
+                return false;
+            }
+            self.prompt_nav_key(sender, key);
             return false;
         }
         // Explicit shell navigation must remain available while an inline
@@ -5356,6 +5651,9 @@ impl Workspace {
         }
         if self.prompt_nav.is_some() {
             let _ = self.prompt_nav_key(sender, key);
+            return false;
+        }
+        if code == KeyCode::Esc && self.cancel_pending_reply() {
             return false;
         }
         if key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL {
@@ -6196,6 +6494,18 @@ impl Workspace {
         sender: &mpsc::Sender<WorkspaceRequest>,
         kind: InvestigationKind,
     ) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(Change::supersedable_by_navigation)
+            && !matches!(
+                self.pending,
+                Some(Change::InvestigationMetadata { cancelled: true })
+            )
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.supersede_pending_request();
+        }
         if self.pending.is_some() {
             return;
         }
@@ -6251,14 +6561,28 @@ impl Workspace {
     }
 
     fn open_recorded_failures(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        if self.pending.is_some()
-            && self.foreground_read.is_none()
-            && !matches!(
-                self.pending,
-                Some(Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true })
-            )
-        {
-            return;
+        if self.pending.is_some() {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(Change::supersedable_by_navigation)
+                && !matches!(
+                    self.pending,
+                    Some(Change::InvestigationMetadata { cancelled: true })
+                )
+            {
+                self.generation = self.generation.wrapping_add(1);
+                self.supersede_pending_request();
+            } else if self.foreground_read.is_none()
+                && !matches!(
+                    self.pending,
+                    Some(
+                        Change::RefreshSessions | Change::InvestigationMetadata { cancelled: true }
+                    )
+                )
+            {
+                return;
+            }
         }
         let Some(row) = self.agents.current() else {
             self.message = Some("Select an Agents row first".into());
@@ -7525,11 +7849,13 @@ impl Workspace {
     }
 
     fn choose_session(&mut self, choice: &str) {
+        let before = self.agents.current().map(session_key);
         if choice == "session|all" {
             self.agents.session_scope = None;
             self.agents.subtree_scope = false;
-            let identity = self.agents.current().map(session_key);
+            let identity = before.clone();
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             self.message = Some("Agent scope cleared · other filters kept".into());
             return;
         }
@@ -7547,6 +7873,7 @@ impl Workspace {
         self.agents.session_scope = Some(identity.clone());
         self.agents.subtree_scope = false;
         self.agents.apply_filters(Some(&identity));
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         if self.agents.visible.is_empty() {
             self.message =
                 Some("Chosen agent hidden by another roster filter · a resets all".into());
@@ -7565,25 +7892,31 @@ impl Workspace {
     }
 
     fn set_time_scope(&mut self, scope: TimeScope) {
-        let identity = self.agents.current().map(session_key);
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.time_scope = scope;
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         self.message = None;
     }
 
     fn set_filter(&mut self, filter: Filter) {
         if self.agents.filter != filter {
-            let identity = self.agents.current().map(session_key);
+            let before = self.agents.current().map(session_key);
+            let identity = before.clone();
             self.agents.filter = filter;
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             self.message = None;
         }
     }
 
     fn toggle_failed_runs(&mut self) {
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.failed_runs_only = !self.agents.failed_runs_only;
-        let identity = self.agents.current().map(session_key);
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         self.message = None;
     }
 
@@ -7592,9 +7925,11 @@ impl Workspace {
             self.message = Some("Choose an agent session before selecting a subtree scope".into());
             return;
         }
+        let before = self.agents.current().map(session_key);
+        let identity = before.clone();
         self.agents.subtree_scope = !self.agents.subtree_scope;
-        let identity = self.agents.current().map(session_key);
         self.agents.apply_filters(identity.as_ref());
+        self.roster_selection_changed(before, self.agents.current().map(session_key));
         let mut message = if self.agents.subtree_scope {
             "Evidence scope: exact agent + confirmed delegated descendants".to_owned()
         } else {
@@ -7874,7 +8209,8 @@ impl Workspace {
     ) -> bool {
         let key = keymap::plain(event).unwrap_or(KeyCode::Null);
         if self.agents.editing {
-            let identity = self.agents.current().map(session_key);
+            let before = self.agents.current().map(session_key);
+            let identity = before.clone();
             match key {
                 KeyCode::Enter | KeyCode::Esc => self.agents.editing = false,
                 KeyCode::Char(c)
@@ -7888,6 +8224,7 @@ impl Workspace {
                 _ => return false,
             }
             self.agents.apply_filters(identity.as_ref());
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             return false;
         }
         if key == KeyCode::Char(keymap::RECORDED_FAILURES_KEY) {
@@ -7898,7 +8235,9 @@ impl Workspace {
         if event.modifiers == KeyModifiers::ALT
             && matches!(event.code, KeyCode::Up | KeyCode::Down | KeyCode::Right)
         {
+            let before = self.agents.current().map(session_key);
             self.agents.inspect_relative(event.code);
+            self.roster_selection_changed(before, self.agents.current().map(session_key));
             return false;
         }
         if keymap::review(event) {
@@ -7917,29 +8256,54 @@ impl Workspace {
         match key {
             KeyCode::Char('q') => return true,
             KeyCode::Esc if !self.agents.search.is_empty() => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.search.clear();
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
                 self.message = None;
             }
-            KeyCode::Esc if self.cancel_foreground_read() => {
+            KeyCode::Esc if self.cancel_pending_read() => {
                 self.message = None;
             }
-            KeyCode::Down | KeyCode::Char('j') => self.agents.move_selection(true),
-            KeyCode::Up | KeyCode::Char('k') => self.agents.move_selection(false),
+            KeyCode::Down | KeyCode::Char('j') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.move_selection(true);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.move_selection(false);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('/') => self.agents.editing = true,
-            KeyCode::Char('f' | 'h') => self.agents.toggle_tree(),
+            KeyCode::Char('f' | 'h') => {
+                let before = self.agents.current().map(session_key);
+                self.agents.toggle_tree();
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('d' | 'D') => self.open_collection_diagnostics(),
             KeyCode::Char('G') => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.grouping = self.agents.grouping.next();
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
             }
-            KeyCode::Left => self.agents.expand(false),
-            KeyCode::Right => self.agents.expand(true),
+            KeyCode::Left => {
+                let before = self.agents.current().map(session_key);
+                self.agents.expand(false);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
+            KeyCode::Right => {
+                let before = self.agents.current().map(session_key);
+                self.agents.expand(true);
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
+            }
             KeyCode::Char('!') => self.set_filter(Filter::Attention),
             KeyCode::Char('a') => {
-                let identity = self.agents.current().map(session_key);
+                let before = self.agents.current().map(session_key);
+                let identity = before.clone();
                 self.agents.search.clear();
                 self.agents.filter = Filter::All;
                 self.agents.time_scope = TimeScope::History;
@@ -7947,6 +8311,7 @@ impl Workspace {
                 self.agents.session_scope = None;
                 self.agents.subtree_scope = false;
                 self.agents.apply_filters(identity.as_ref());
+                self.roster_selection_changed(before, self.agents.current().map(session_key));
                 self.message = None;
             }
             KeyCode::Char('T') => self.set_time_scope(TimeScope::Today),
@@ -8463,7 +8828,9 @@ fn run_workspace_internal(
                         &result,
                         Ok(WorkspaceResponse::Work(WorkResult::Conversation(_)))
                     );
-                    if conversation_result || workspace.pending.is_none() {
+                    if conversation_result
+                        || (workspace.pending.is_none() && workspace.superseded_pending.is_empty())
+                    {
                         dirty |= workspace.finish_conversation_result(result);
                     } else {
                         if matches!(workspace.pending, Some(Change::RefreshSessions)) {
@@ -10099,6 +10466,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             };
             frame.render_widget(Paragraph::new(crate::components::legend(hint, keys)), keys);
         } else {
+            let evidence_footer = view.page.ui.selected_evidence().is_some();
             draw_at(
                 frame,
                 area,
@@ -10112,10 +10480,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
             // The generic pane footer occupies two rows; this shell draws one
-            // status row below. Clear both rows so no stale footer line
-            // remains beside or behind the status line.
+            // status row below. Evidence views keep their state/filter row so
+            // a search draft stays visible while typing. Clear only the rows
+            // this shell is about to replace.
             if area.height >= 2 {
-                let stale = Rect::new(area.x, area.bottom() - 2, area.width, 2);
+                let stale_height = if evidence_footer { 1 } else { 2 };
+                let stale = Rect::new(
+                    area.x,
+                    area.bottom() - stale_height,
+                    area.width,
+                    stale_height,
+                );
                 frame.render_widget(ratatui::widgets::Clear, stale);
             }
         }

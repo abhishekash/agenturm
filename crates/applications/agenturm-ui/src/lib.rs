@@ -155,6 +155,9 @@ struct WrappedPane {
 struct WrappedLine {
     text: String,
     label_end: Option<usize>,
+    /// Logical source row within the pane (including the Overview prefix),
+    /// used to preserve the reading position across resize reflow.
+    source: usize,
 }
 
 /// Keyboard and selection state for a rendered kernel snapshot.
@@ -189,6 +192,11 @@ pub struct UiModel {
     viewport_width: u16,
     viewport_height: u16,
     wrapped_pane: Option<WrappedPane>,
+    /// Preferred reading anchor across viewport changes: (source row, wrapped
+    /// offset within that row). Cleared by ordinary scrolling or page changes.
+    scroll_anchor: Option<(usize, usize)>,
+    /// Preferred detail-reading offset across viewport changes.
+    inspection_resize_anchor: Option<usize>,
     /// Transient, exact-identity conversation rows for the overview pane.
     /// Cleared whenever a new page replaces this model or identity changes.
     overview_prefix: Vec<MetricRow>,
@@ -273,6 +281,8 @@ impl UiModel {
             viewport_width: 0,
             viewport_height: 0,
             wrapped_pane: None,
+            scroll_anchor: None,
+            inspection_resize_anchor: None,
             overview_prefix: Vec::new(),
             overview_reply_available: false,
             observations: snapshot.observations.len(),
@@ -294,6 +304,7 @@ impl UiModel {
         self.overview_prefix = rows;
         self.overview_reply_available = reply_available;
         self.wrapped_pane = None;
+        self.scroll_anchor = None;
         self.scroll = 0;
         self.update_scroll_limit();
     }
@@ -305,6 +316,7 @@ impl UiModel {
         self.overview_prefix.clear();
         self.overview_reply_available = false;
         self.wrapped_pane = None;
+        self.scroll_anchor = None;
         self.scroll = self.scroll.min(self.scroll_limit);
     }
 
@@ -327,6 +339,8 @@ impl UiModel {
     /// nearest deterministic row and reports that the prior pane is gone.
     pub(crate) fn restore_view(&mut self, title: Option<&str>, scroll: usize) -> bool {
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
+        self.scroll_anchor = None;
         let Some(title) = title else {
             self.scroll = 0;
             self.update_scroll_limit();
@@ -366,6 +380,8 @@ impl UiModel {
         let target = self.panes.get(index).and_then(|pane| pane.id.clone());
         self.selected = index;
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
+        self.scroll_anchor = None;
         self.scroll = target
             .and_then(|id| self.pane_scroll.get(&id).copied())
             .unwrap_or(0);
@@ -382,6 +398,7 @@ impl UiModel {
             .is_some_and(EvidenceTable::is_work_log)
         {
             self.update_scroll_limit();
+            self.scroll_anchor = None;
             self.scroll = self.scroll_limit;
         }
     }
@@ -400,15 +417,70 @@ impl UiModel {
 
     pub fn set_viewport(&mut self, width: u16, height: u16) {
         let resized = (width, height) != (self.viewport_width, self.viewport_height);
+        let evidence_selected = self.selected_evidence().is_some();
+        if resized && !evidence_selected && self.viewport_width > 0 && self.viewport_height > 0 {
+            if self.scroll_anchor.is_none() {
+                self.scroll_anchor = self.capture_scroll_anchor();
+            }
+        }
         self.viewport_width = width;
         self.viewport_height = height;
         self.update_scroll_limit();
-        if resized && self.evidence_inspection.is_some() {
-            let (_, limit) = self.evidence_inspection_bounds();
-            if let Some(inspection) = &mut self.evidence_inspection {
-                inspection.clamp(limit);
+        if resized {
+            if evidence_selected {
+                self.scroll_anchor = None;
+            } else if let Some(anchor) = self.scroll_anchor
+                && let Some(line) = self.wrapped_line_for_anchor(anchor)
+            {
+                self.scroll = line.min(self.scroll_limit);
+            }
+            if self.evidence_inspection.is_some() {
+                let (_, limit) = self.evidence_inspection_bounds();
+                if let Some(inspection) = &mut self.evidence_inspection {
+                    let preferred = self.inspection_resize_anchor.unwrap_or(inspection.offset);
+                    self.inspection_resize_anchor = Some(preferred);
+                    inspection.offset = preferred.min(limit);
+                }
             }
         }
+    }
+
+    fn capture_scroll_anchor(&self) -> Option<(usize, usize)> {
+        let wrapped = self.wrapped_pane.as_ref()?;
+        if wrapped.pane != self.selected {
+            return None;
+        }
+        let line = wrapped.lines.get(self.scroll)?;
+        let start = wrapped
+            .lines
+            .iter()
+            .position(|candidate| candidate.source == line.source)?;
+        Some((line.source, self.scroll.saturating_sub(start)))
+    }
+
+    fn wrapped_line_for_anchor(&self, anchor: (usize, usize)) -> Option<usize> {
+        let wrapped = self.wrapped_pane.as_ref()?;
+        if wrapped.pane != self.selected {
+            return None;
+        }
+        let start = wrapped
+            .lines
+            .iter()
+            .position(|line| line.source == anchor.0)
+            .or_else(|| wrapped.lines.iter().position(|line| line.source > anchor.0))
+            .unwrap_or_else(|| wrapped.lines.len().saturating_sub(1));
+        let source = wrapped.lines.get(start)?.source;
+        let count = wrapped
+            .lines
+            .iter()
+            .filter(|line| line.source == source)
+            .count();
+        let within = if source == anchor.0 {
+            anchor.1.min(count.saturating_sub(1))
+        } else {
+            0
+        };
+        Some(start.saturating_add(within))
     }
 
     fn selected_evidence(&self) -> Option<&EvidenceTable> {
@@ -713,6 +785,7 @@ impl UiModel {
         self.evidence_filter.remove(&id);
         self.activity_requests_only = false;
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
         self.work_log_anchor.insert(id.clone(), anchor);
         self.refresh_evidence_projection(&id);
         self.scroll = match self.evidence_visible() {
@@ -912,6 +985,7 @@ impl UiModel {
                 };
                 self.update_scroll_limit();
                 self.evidence_inspection = None;
+                self.inspection_resize_anchor = None;
                 true
             }
         }
@@ -921,6 +995,7 @@ impl UiModel {
     /// exist. A draft is deliberately not carried: only an applied query is
     /// part of the retained page identity.
     fn inherit_evidence_filters(&mut self, previous: &Self) {
+        self.scroll_anchor = None;
         self.activity_requests_only = previous.activity_requests_only;
         for (id, filter) in &previous.evidence_filter {
             if self.evidence.contains_key(id) {
@@ -943,16 +1018,21 @@ impl UiModel {
         // Preserve the selected operation by stable entry identity across
         // a refresh, never by raw index: a new latest page must not move
         // the reader to a different operation.
-        if let (Some(previous_id), Some(previous_actual), Some(previous_entry)) = (
-            previous.selected_evidence_id(),
-            previous.evidence_actual_row(),
+        let previous_id = previous.selected_evidence_id();
+        let previous_actual = previous.evidence_actual_row();
+        let previous_row = previous
+            .selected_evidence()
+            .zip(previous_actual)
+            .and_then(|(table, actual)| table.rows.get(actual))
+            .cloned();
+        let mut restored = false;
+        if let (Some(previous_id), Some(previous_entry)) = (
+            previous_id.as_ref(),
             previous
                 .selected_evidence()
+                .filter(|table| table.is_work_log())
                 .and_then(|table| table.work_log.get(previous.evidence_actual_row()?)),
-        ) && previous
-            .selected_evidence()
-            .is_some_and(EvidenceTable::is_work_log)
-            && let Some(table) = self.evidence.get(&previous_id)
+        ) && let Some(table) = self.evidence.get(previous_id)
             && table.is_work_log()
             && let Some(position) = table
                 .work_log
@@ -962,13 +1042,30 @@ impl UiModel {
             self.selected = self
                 .panes
                 .iter()
-                .position(|pane| pane.id.as_ref() == Some(&previous_id))
+                .position(|pane| pane.id.as_ref() == Some(previous_id))
                 .unwrap_or(self.selected);
             self.scroll = match self.evidence_visible() {
                 Some(visible) => visible.binary_search(&position).unwrap_or(0),
                 None => position,
             };
-            let _ = previous_actual;
+            restored = true;
+        }
+        if !restored
+            && let (Some(previous_id), Some(previous_row)) = (previous_id.as_ref(), previous_row)
+            && let Some(table) = self.evidence.get(previous_id)
+            && let Some(position) = table.rows.iter().position(|row| {
+                row.cells == previous_row.cells && row.details == previous_row.details
+            })
+        {
+            self.selected = self
+                .panes
+                .iter()
+                .position(|pane| pane.id.as_ref() == Some(previous_id))
+                .unwrap_or(self.selected);
+            self.scroll = match self.evidence_visible() {
+                Some(visible) => visible.binary_search(&position).unwrap_or(0),
+                None => position,
+            };
         }
         self.update_scroll_limit();
     }
@@ -1028,6 +1125,7 @@ impl UiModel {
         self.selected = index;
         self.scroll = 0;
         self.evidence_inspection = None;
+        self.inspection_resize_anchor = None;
         self.update_scroll_limit();
         true
     }
@@ -1064,6 +1162,7 @@ impl UiModel {
             }
             return self.evidence_inspection.is_some();
         }
+        self.inspection_resize_anchor = None;
         match key {
             KeyCode::Esc => self.evidence_inspection = None,
             KeyCode::Char('q' | '?') | KeyCode::F(1) => return false,
@@ -1129,10 +1228,12 @@ impl UiModel {
     }
 
     fn scroll_down(&mut self) {
+        self.scroll_anchor = None;
         self.scroll = self.scroll.saturating_add(1).min(self.scroll_limit);
     }
 
     fn scroll_up(&mut self) {
+        self.scroll_anchor = None;
         self.scroll = self.scroll.saturating_sub(1);
     }
 
@@ -1149,6 +1250,7 @@ impl UiModel {
                 });
                 self.panes.len() - 1
             });
+        self.scroll_anchor = None;
         self.scroll = 0;
         self.update_scroll_limit();
     }
@@ -1184,10 +1286,12 @@ impl UiModel {
                 false
             }
             KeyCode::Home => {
+                self.scroll_anchor = None;
                 self.scroll = 0;
                 false
             }
             KeyCode::End => {
+                self.scroll_anchor = None;
                 self.scroll = self.scroll_limit;
                 false
             }
@@ -1983,13 +2087,19 @@ fn overview_lead_row(label: &str) -> bool {
 fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine> {
     let width = usize::from(width);
     let mut output = Vec::new();
+    let mut source = 0usize;
     let mut push_row = |row: &MetricRow| {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
         for (index, text) in wrap_display_words(&text, width).into_iter().enumerate() {
             let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
-            output.push(WrappedLine { text, label_end });
+            output.push(WrappedLine {
+                text,
+                label_end,
+                source,
+            });
         }
+        source += 1;
     };
     if pane.title == "Session overview" && !prefix.is_empty() {
         let mut rows = pane.rows.as_slice();
@@ -2015,6 +2125,7 @@ fn pane_lines(pane: &Pane, width: u16, prefix: &[MetricRow]) -> Vec<WrappedLine>
         return vec![WrappedLine {
             text: "No data in this view yet".into(),
             label_end: None,
+            source: 0,
         }];
     }
     output

@@ -499,6 +499,7 @@ impl Browser {
             let Some(prior) = previous.panes.get(id) else {
                 continue;
             };
+            let selected = prior.selected_row().cloned();
             if pane.is_mcp() {
                 pane.retained_search = prior.retained_search;
                 if pane.retained_search {
@@ -510,6 +511,20 @@ impl Browser {
                 // A page-local filter stays applied when an older or newer
                 // Operations/Activity page replaces the loaded rows.
                 pane.set_filter(prior.filter());
+            }
+            if let Some(selected) = selected
+                && let Some(position) = pane.visible.iter().position(|&index| {
+                    let row = &pane.rows[index];
+                    row.time == selected.time
+                        && row.server == selected.server
+                        && row.tool == selected.tool
+                        && row.result == selected.result
+                        && row.identity == selected.identity
+                        && row.mcp_event == selected.mcp_event
+                })
+            {
+                pane.selection.select(Some(position));
+                pane.offset = 0;
             }
         }
     }

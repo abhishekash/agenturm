@@ -176,6 +176,10 @@ impl Workspace {
         {
             return None;
         }
+        let focus = self.focus();
+        if focus.text_entry() || focus.chooser() {
+            return None;
+        }
         if let Some(view) = self.history.last_mut()
             && matches!(view.selection, HistorySelection::PermissionEvent(_))
         {

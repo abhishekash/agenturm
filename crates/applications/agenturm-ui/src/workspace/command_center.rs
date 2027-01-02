@@ -757,13 +757,12 @@ impl FilterCounts {
 #[derive(Default)]
 pub(super) struct Roster {
     counts: FilterCounts,
-    rows: Vec<DisplayRow>,
+    pub(super) rows: Vec<DisplayRow>,
     /// Map selection in the task list to the display row, including headings.
-    task_rows: Vec<usize>,
+    pub(super) task_rows: Vec<usize>,
 }
 
-#[allow(dead_code)]
-enum DisplayRow {
+pub(super) enum DisplayRow {
     Group(String),
     Task { position: usize, height: u16 },
     More,
