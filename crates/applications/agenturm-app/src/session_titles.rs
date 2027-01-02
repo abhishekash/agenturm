@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::native_session_context::SessionKey;
+use super::session_evidence::observed_outcome;
 use super::{HistoryReader, session_evidence::turn_review};
+use agenturm_ui::outcome::ObservedOutcome;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_TITLE_BYTES: usize = 256;
@@ -73,6 +75,7 @@ pub(super) struct RosterActivity {
     pub captions: BTreeMap<SessionKey, String>,
     turns: BTreeMap<SessionKey, TurnActivity>,
     pub permission: BTreeMap<SessionKey, Box<str>>,
+    observed: BTreeMap<SessionKey, ObservedOutcome>,
 }
 
 #[derive(Default)]
@@ -118,7 +121,69 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
             &evidence.observations,
             turn_review::Coverage::for_page(current_revisions, evidence.has_more),
         ),
+        observed: roster_observed_outcomes(
+            &page.sessions,
+            &evidence.observations,
+            page.snapshot_id,
+        ),
     }
+}
+
+fn roster_observed_outcomes(
+    sessions: &[SessionSummary],
+    observations: &[Observation],
+    snapshot_id: ReadSnapshot,
+) -> BTreeMap<SessionKey, ObservedOutcome> {
+    let mut by_owner: BTreeMap<(String, String, Option<String>), Vec<Observation>> =
+        BTreeMap::new();
+    for row in observations {
+        if row.identity.scope != ObservationScope::Session {
+            continue;
+        }
+        let Some(session) = row.identity.session_id.as_deref() else {
+            continue;
+        };
+        by_owner
+            .entry((
+                row.harness_id.as_str().to_owned(),
+                session.to_owned(),
+                row.identity.worker_id.clone(),
+            ))
+            .or_default()
+            .push(row.clone());
+    }
+    let mut outcomes = BTreeMap::new();
+    for session in sessions {
+        let key = SessionKey::for_page_session(session);
+        let turn = session_turn_anchor(session, key.worker_id.as_deref());
+        let rows = by_owner
+            .get(&(
+                key.source.as_str().to_owned(),
+                key.session_id.clone(),
+                key.worker_id.clone(),
+            ))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let scope =
+            observed_outcome::OutcomeScope::new(key.source.as_str(), key.session_id.as_str())
+                .worker(key.worker_id.as_deref())
+                .turn(turn.as_deref());
+        let observed = observed_outcome::project(rows, &scope, Some(snapshot_id), false).observed();
+        if !observed.is_empty() {
+            outcomes.insert(key, observed);
+        }
+    }
+    outcomes
+}
+
+fn session_turn_anchor(session: &SessionSummary, worker: Option<&str>) -> Option<String> {
+    session
+        .lifecycle
+        .iter()
+        .chain(session.worker_lifecycles.iter())
+        .filter(|life| life.worker_id.as_deref() == worker)
+        .max_by_key(|life| (life.observed_at_unix_ns, life.turn_id.as_deref()))
+        .and_then(|life| life.turn_id.clone())
 }
 
 fn recent_decisions(
@@ -295,7 +360,10 @@ impl RosterActivity {
         local_day: &std::ops::Range<u64>,
         unreviewed: bool,
     ) -> HomeEvidence {
-        let mut evidence = HomeEvidence::default();
+        let mut evidence = HomeEvidence {
+            observed: self.observed.get(key).cloned().map(Box::new),
+            ..HomeEvidence::default()
+        };
         if unreviewed
             && let Some(life) = session
                 .worker_lifecycles
@@ -577,7 +645,7 @@ fn activity_caption(row: &Observation) -> Option<(u8, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_kernel::{ObservationIdentity, TraceSpan, TraceStatus};
+    use agenturm_kernel::{FileChange, FileEdit, ObservationIdentity, TraceSpan, TraceStatus};
     use agenturm_store::{ReviewVersion, SessionLifecycle};
 
     fn summary(state: &str, lifecycle_at: u64) -> SessionSummary {
@@ -888,6 +956,100 @@ mod tests {
             owner_caption(&store, latest, &key, Some("worker")).as_deref(),
             Some("File operation started")
         );
+    }
+
+    #[test]
+    fn home_evidence_publishes_observed_outcome_and_missing_checks_are_not_failure() {
+        let session = summary("completed", 130);
+        let key = SessionKey::new(
+            session.harness_id.clone(),
+            session.session_id.clone(),
+            super::super::native_session_context::page_worker_id(&session),
+        );
+        let mut edit = event(
+            &session,
+            120,
+            ObservationKind::FileEdit(FileEdit {
+                added: 3,
+                updated: 1,
+                ..FileEdit::default()
+            }),
+        );
+        edit.identity.operation_id = Some("edit-op".into());
+        let observed = roster_observed_outcomes(
+            std::slice::from_ref(&session),
+            &[edit],
+            ReadSnapshot::from(7),
+        );
+        let activity = RosterActivity {
+            observed,
+            ..Default::default()
+        };
+        let home = activity.home_evidence(
+            &key,
+            &session,
+            ReadSnapshot::from(7),
+            &(100..u64::MAX),
+            false,
+        );
+        let observed = home.observed.expect("observed outcome published");
+        assert_eq!(observed.changes, vec!["4 files changed (reported)"]);
+        assert!(observed.checks.is_empty());
+        assert!(observed.git.is_empty());
+        assert!(
+            observed.failures.is_empty(),
+            "no check recorded is not a failure: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn home_evidence_keeps_observed_work_on_worker_failure_review_path() {
+        let mut session = summary("failed", 130);
+        session
+            .worker_lifecycles
+            .push(agenturm_store::SessionLifecycle {
+                observed_at_unix_ns: 130,
+                state: "failed".into(),
+                reason_code: None,
+                worker_id: Some("worker".into()),
+                turn_id: Some("current".into()),
+            });
+        let key = SessionKey::new(
+            session.harness_id.clone(),
+            session.session_id.clone(),
+            super::super::native_session_context::page_worker_id(&session),
+        );
+        let mut change = event(
+            &session,
+            120,
+            ObservationKind::FileChange(FileChange {
+                files: 2,
+                digest: "a".repeat(64),
+            }),
+        );
+        change.identity.operation_id = Some("change-op".into());
+        let observed = roster_observed_outcomes(
+            std::slice::from_ref(&session),
+            &[change],
+            ReadSnapshot::from(7),
+        );
+        let activity = RosterActivity {
+            observed,
+            ..Default::default()
+        };
+        let home = activity.home_evidence(
+            &key,
+            &session,
+            ReadSnapshot::from(7),
+            &(100..u64::MAX),
+            true,
+        );
+        assert!(home.review.is_some());
+        let observed = home
+            .observed
+            .expect("observed outcome survives review path");
+        assert_eq!(observed.changes, vec!["2 files changed (reported)"]);
+        assert!(observed.failures.is_empty());
     }
 
     #[test]
