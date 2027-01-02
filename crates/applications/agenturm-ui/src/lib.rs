@@ -29,6 +29,7 @@ mod overview_action;
 mod palette;
 mod pane_filter;
 mod permission_timeline;
+pub mod reviewed;
 mod theme;
 pub mod time_format;
 pub mod tracing_setup;
