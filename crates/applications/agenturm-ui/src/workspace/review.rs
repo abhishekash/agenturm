@@ -520,6 +520,7 @@ fn observed_blocks(
         // Keep category diversity: show one representative of each available
         // kind before filling remaining slots in recorded order.
         for kind in [
+            FactKind::Activity,
             FactKind::Change,
             FactKind::Check,
             FactKind::Git,
@@ -549,6 +550,7 @@ fn observed_blocks(
             continue;
         }
         let label = match kind {
+            FactKind::Activity => "Activity",
             FactKind::Change => "Changes",
             FactKind::Check => "Checks",
             FactKind::Git => "Git",

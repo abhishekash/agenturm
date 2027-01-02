@@ -944,16 +944,54 @@ fn human_reason(reason: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Turn an opaque provider reason code into a bounded plain-language phrase by
+/// dropping only the leading namespace token (`codex_network_error` ->
+/// `Network error`). Lifecycle-only codes such as `opencode_idle_failed` carry
+/// no additional cause and stay hidden. This is shape-based, not a provider
+/// branch.
+fn humanize_opaque_reason(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !opaque_reason_code(text) {
+        return None;
+    }
+    let (_, rest) = text.split_once('_')?;
+    if rest.is_empty()
+        || rest.starts_with("idle_")
+        || rest.ends_with("_idle")
+        || matches!(
+            rest,
+            "outcome_unknown" | "succeeded" | "requested" | "pending" | "completed"
+        )
+    {
+        return None;
+    }
+    let words: Vec<String> = rest
+        .split(['_', '-', '.', ':'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn turn_reason(turn: &GroupedTurn, state: LifecycleState) -> String {
     if let Some(reason) = human_reason(turn.reason.as_deref()) {
+        return reason;
+    }
+    if let Some(reason) = turn.reason.as_deref().and_then(humanize_opaque_reason) {
         return reason;
     }
     match state {
         LifecycleState::Working => "Turn is running".to_owned(),
         LifecycleState::WaitingForResponse => "Run recorded as waiting".to_owned(),
         LifecycleState::Completed => "Latest applicable turn completed".to_owned(),
-        LifecycleState::Failed => "Turn failed without a recorded reason".to_owned(),
-        LifecycleState::Interrupted => "Turn interrupted without a recorded reason".to_owned(),
+        LifecycleState::Failed => "Turn failed".to_owned(),
+        LifecycleState::Interrupted => "Turn interrupted".to_owned(),
         LifecycleState::Paused => "Turn is paused".to_owned(),
         LifecycleState::Blocked => "Run is blocked".to_owned(),
         LifecycleState::Cancelled => "Run was cancelled".to_owned(),
@@ -1012,7 +1050,15 @@ fn primary_attention_reason(reason: &str, state: LifecycleState) -> String {
         return state.label().to_owned();
     }
     let label = state.label();
-    if trimmed.eq_ignore_ascii_case(label) || trimmed.starts_with(label) {
+    if trimmed.eq_ignore_ascii_case(label)
+        || trimmed.starts_with(label)
+        || matches!(
+            (state, trimmed),
+            (LifecycleState::Failed, "Turn failed")
+                | (LifecycleState::Interrupted, "Turn interrupted")
+                | (LifecycleState::Blocked, "Run is blocked")
+        )
+    {
         trimmed.to_owned()
     } else if state.needs_attention() {
         format!("{label}: {trimmed}")
@@ -1052,7 +1098,9 @@ fn append_worker_attention(
         } else {
             "failed"
         };
-        let reason = match human_reason(worker.reason.as_deref()) {
+        let detail = human_reason(worker.reason.as_deref())
+            .or_else(|| worker.reason.as_deref().and_then(humanize_opaque_reason));
+        let reason = match detail {
             Some(detail) => format!("Delegated worker {label}: {detail}"),
             None => format!("Delegated worker {label}"),
         };

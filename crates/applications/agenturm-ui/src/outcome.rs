@@ -662,6 +662,7 @@ fn safe_text(raw: &str, limit: usize) -> Option<String> {
 /// One safe observed line with provenance for Review and Activity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FactKind {
+    Activity,
     Change,
     Check,
     Git,
@@ -1513,7 +1514,24 @@ fn project_agent(
 ) -> (AgentOutcome, Vec<AttentionItem>) {
     let observed = observed_from_session(session, inputs.work);
     let assessment = lifecycle_assessment(session, inputs.work, collection);
-    let attention = project_attention(&assessment, &observed, inputs.work);
+    let mut attention = project_attention(&assessment, &observed, inputs.work);
+    if let Some(command) = session
+        .pending_requests
+        .iter()
+        .max_by_key(|request| request.timestamp)
+        .filter(|request| {
+            request.kind == Some(agenturm_kernel::native_review::NativeRequestKind::Approval)
+        })
+        .and_then(|request| request.command.as_deref())
+        .and_then(|command| human_reason_text(command))
+        && let Some(first) = attention.first_mut()
+        && !first
+            .reason
+            .to_ascii_lowercase()
+            .contains(&command.to_ascii_lowercase())
+    {
+        first.reason = format!("{} · {command}", first.reason);
+    }
     let condition = condition_for(&assessment, &attention);
     let status_label = status_label_for(session, &assessment, &observed, condition);
     let detail = outcome_detail(
@@ -1888,7 +1906,28 @@ pub fn review_outcome_with_collection(
     let (agent, mut needs_attention) = project_agent(session, inputs, collection);
     let sections =
         review_sections_for_turn(&agent.identity, agent.turn_id.as_deref(), conversation);
-    let observed_work = observed_facts(&agent.observed);
+    let mut observed_work = observed_facts(&agent.observed);
+    if let Some(activity) = session
+        .native_context
+        .as_deref()
+        .and_then(|context| context.last_activity.as_deref())
+        .and_then(human_reason_text)
+        .filter(|activity| {
+            !activity.starts_with("File operation")
+                && !activity.starts_with("Shell command")
+                && !activity.starts_with("Tool call")
+                && !activity.starts_with("MCP call")
+                && !observed_work
+                    .iter()
+                    .any(|fact| fact.text.eq_ignore_ascii_case(activity))
+        })
+    {
+        observed_work.push(OutcomeFact {
+            kind: FactKind::Activity,
+            text: activity,
+            observed: true,
+        });
+    }
     if agent.condition == AgentCondition::NeedsAttention && needs_attention.is_empty() {
         needs_attention.push(AttentionItem {
             reason: agent
