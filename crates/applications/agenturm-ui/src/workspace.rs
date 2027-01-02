@@ -7149,7 +7149,7 @@ impl Workspace {
         }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
-            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles Failed/interrupted runs. Esc clears a finished search; a resets all roster filters.".into());
+            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles Failed/interrupted runs. Esc clears a finished search; A resets all roster filters.".into());
             current.push("Last state: an open request takes priority. With incomplete request history, Running or Completed is the last reported lifecycle, not a claim that the agent is working or ready now. A dash (—) means no state to summarize.".into());
             current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
@@ -8212,7 +8212,7 @@ impl Workspace {
         self.roster_selection_changed(before, self.agents.current().map(session_key));
         if self.agents.visible.is_empty() {
             self.message =
-                Some("Chosen agent hidden by another roster filter · a resets all".into());
+                Some("Chosen agent hidden by another roster filter · A resets all".into());
         } else if self.agents.lost_selection {
             self.message =
                 Some("The chosen session left the current page · kept the nearest row".into());
