@@ -1554,7 +1554,7 @@ fn draw_with_window(
         {
             "No sessions updated today on this page · O History"
         }
-        Some(_) => "No sessions match these filters on this page · a reset",
+        Some(_) => "No sessions match these filters on this page · A reset",
     });
     if let Some(empty) = empty_state {
         let (subject, explanation) = empty.split_once(" · ").unwrap_or((empty, ""));

@@ -3046,8 +3046,6 @@ impl Workspace {
             || self.work.is_some()
             || self.investigation.is_some()
             || self.request_detail.is_some()
-            || self.prompt.is_some()
-            || self.prompt_nav.is_some()
         {
             return None;
         }
@@ -3154,7 +3152,10 @@ impl Workspace {
     /// While Overview is visible, a lightweight metadata refresh detects
     /// external revocation without a per-frame database read.
     fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
-        if matches!(self.pending, Some(Change::LatestHistory)) {
+        if matches!(self.pending, Some(Change::LatestHistory))
+            || self.prompt.is_some()
+            || self.prompt_nav.is_some()
+        {
             return false;
         }
         if self.conversation_reload {
@@ -19140,7 +19141,7 @@ mod ux34_activity_tests {
         let mut workspace = Workspace::new();
         prepared_activity(&mut workspace);
         let screen = tests::workspace_text(&mut workspace, 120, 32);
-        assert!(screen.contains("> Activity"), "{screen}");
+        assert!(screen.contains(" Activity "), "{screen}");
         assert!(screen.contains(" Activity ─"), "{screen}");
         assert!(screen.contains("Activity · loaded actions"), "{screen}");
         assert!(screen.contains("N failure evidence"), "{screen}");

@@ -580,7 +580,7 @@ fn empty_state(agents: &AgentList, pending: bool) -> Option<&'static str> {
         {
             "No sessions updated today on this page · O History"
         }
-        Some(_) => "No sessions match these filters on this page · a reset",
+        Some(_) => "No sessions match these filters on this page · A reset",
     })
 }
 
