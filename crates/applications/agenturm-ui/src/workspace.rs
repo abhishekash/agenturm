@@ -28,7 +28,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
-mod assistant_access;
+pub(crate) mod assistant_access;
 #[cfg(test)]
 mod attention_ux32_tests;
 pub mod changes;
@@ -9027,32 +9027,14 @@ fn same_conversation_part(left: &ConversationPart, right: &ConversationPart) -> 
 }
 
 fn access_row(access: &ConversationAccess) -> MetricRow {
-    let value = if access.granted {
-        format!(
-            "Shared for {} · a inspect or revoke",
-            visible_text(&access.source_id)
-        )
-    } else if access.can_grant {
-        format!(
-            "Not shared for {} · a inspect and approve",
-            visible_text(&access.source_id)
-        )
-    } else {
-        let limit = if access.grant_hint.trim().is_empty() {
-            access.revoke_hint.as_str()
-        } else {
-            access.grant_hint.as_str()
-        };
-        format!(
-            "Unavailable for {} · {}",
-            visible_text(&access.source_id),
-            visible_text(limit)
-        )
-    };
     MetricRow {
         label: "Reply access".into(),
-        value,
+        value: assistant_access::concise_access_summary(access).into(),
     }
+}
+
+fn first_use_reply_action(access: Option<&ConversationAccess>) -> bool {
+    access.is_some_and(|access| !access.granted && access.can_grant)
 }
 
 /// Compose the compact Overview's transient conversation rows above observed
@@ -9110,29 +9092,31 @@ fn compose_conversation_rows(
         }
         return (rows, false);
     }
+    let first_use = first_use_reply_action(page.access.as_ref());
     let mut reply_available = false;
     if let Some(reply) = &page.reply {
-        let complete = reply.finality == Some(ReplyFinality::Complete);
-        let label = if reply.kind == ConversationPartKind::Reply {
-            if complete {
-                "Agent reported"
+        let first_use_permission_notice =
+            first_use && matches!(reply.state, ConversationPartState::PermissionRequired(_));
+        if !first_use_permission_notice {
+            let complete = reply.finality == Some(ReplyFinality::Complete);
+            let label = if reply.kind == ConversationPartKind::Reply {
+                if complete {
+                    "Agent reported"
+                } else {
+                    "Latest reply"
+                }
             } else {
-                "Latest reply"
+                "Agent reply"
+            };
+            if let Some(row) = conversation_part_row(reply, label, 520) {
+                if reply.state == ConversationPartState::Available && reply.excerpt.is_some() {
+                    reply_available = page.reply_entry.is_some();
+                }
+                rows.push(row);
             }
-        } else {
-            "Agent reply"
-        };
-        if let Some(row) = conversation_part_row(reply, label, 520) {
-            if reply.state == ConversationPartState::Available && reply.excerpt.is_some() {
-                reply_available = page.reply_entry.is_some();
-            }
-            rows.push(row);
         }
-    } else {
+    } else if !first_use {
         let value = match &page.access {
-            Some(access) if !access.granted && access.can_grant => {
-                "Not shared · see Reply access for approval".into()
-            }
             Some(access) if !access.granted && !access.can_grant => {
                 "Unavailable · assistant reply capability is not supported for this source".into()
             }

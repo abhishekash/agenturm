@@ -12,6 +12,24 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+/// The one concise first-use action shown inline while the selected source has
+/// no assistant-reply grant. Exact source details, scope and CLI hints stay in
+/// the confirmation modal opened by `a`.
+pub(crate) const ENABLE_REPLIES_ACTION: &str = "Agent reply hidden · a Enable replies";
+
+/// Concise inline access summary for Overview and Review permission states.
+/// It never includes the source ID, exact scope or grant/revoke CLI commands;
+/// those belong to the explicit confirmation modal only.
+pub(crate) fn concise_access_summary(access: &ConversationAccess) -> &'static str {
+    if access.granted {
+        "Shared · a inspect or revoke"
+    } else if access.can_grant {
+        ENABLE_REPLIES_ACTION
+    } else {
+        "Unavailable · a inspect"
+    }
+}
+
 /// The explicit action confirmed from the access review modal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AccessAction {
@@ -264,6 +282,26 @@ mod tests {
             );
             assert!(!text.contains("x revoke"), "{width}x{height}: {text}");
             assert!(!text.contains("PRIVATE_REPLY_BODY_SENTINEL"), "{text}");
+        }
+    }
+
+    #[test]
+    fn concise_access_summary_is_actionable_without_source_or_cli_clutter() {
+        assert_eq!(
+            ENABLE_REPLIES_ACTION,
+            "Agent reply hidden · a Enable replies"
+        );
+        let first_use = concise_access_summary(&access(true, false));
+        assert_eq!(first_use, ENABLE_REPLIES_ACTION);
+        let granted = concise_access_summary(&access(false, true));
+        assert!(granted.contains("a inspect or revoke"), "{granted}");
+        let unavailable = concise_access_summary(&access(false, false));
+        assert!(unavailable.contains("Unavailable"), "{unavailable}");
+        for summary in [first_use, granted, unavailable] {
+            assert!(!summary.contains(SOURCE_ID), "{summary}");
+            assert!(!summary.contains(KIND), "{summary}");
+            assert!(!summary.contains("agenturm content"), "{summary}");
+            assert!(!summary.contains("--source-id"), "{summary}");
         }
     }
 
