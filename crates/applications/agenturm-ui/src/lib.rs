@@ -19,6 +19,7 @@ mod findings;
 pub mod first_visit;
 mod help;
 mod keymap;
+pub mod lifecycle;
 mod live_receiver;
 mod loaded_view;
 pub mod metric_history;
