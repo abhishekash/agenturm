@@ -611,6 +611,11 @@ impl Pointer {
     pub(super) fn set_roster(&mut self, area: Rect) {
         self.roster = area;
     }
+
+    #[cfg(test)]
+    pub(super) fn has_target(&self, target: Target) -> bool {
+        self.hits.iter().any(|(_, candidate)| *candidate == target)
+    }
 }
 
 pub(super) fn view_bar(

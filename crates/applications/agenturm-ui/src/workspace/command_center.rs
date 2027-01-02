@@ -182,6 +182,7 @@ pub(super) fn roster_activity(row: &RecordedSession) -> Option<&str> {
         .filter(|v| !v.trim().is_empty())
 }
 
+#[allow(dead_code)]
 pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     match grouping {
         Grouping::Project => project(row),
@@ -190,6 +191,7 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     }
 }
 
+#[allow(dead_code)]
 fn status_band_label(rank: u8) -> &'static str {
     match rank {
         4 => "Working",
@@ -718,6 +720,7 @@ pub(super) struct FilterCounts {
 impl FilterCounts {
     /// A chip counts matches if *only that dimension* changes. Count owners
     /// before folding the tree; the same pass produces the actual table input.
+    #[allow(dead_code)]
     pub(super) fn project(agents: &AgentList, catalog: &SessionCatalog) -> (Self, Vec<usize>) {
         let mut counts = Self::default();
         let mut matching = Vec::new();
@@ -759,6 +762,7 @@ pub(super) struct Roster {
     task_rows: Vec<usize>,
 }
 
+#[allow(dead_code)]
 enum DisplayRow {
     Group(String),
     Task { position: usize, height: u16 },
@@ -774,6 +778,7 @@ impl DisplayRow {
     }
 }
 
+#[allow(dead_code)]
 impl Roster {
     /// Rebuild only when the roster inputs change, never on scroll or resize.
     pub(super) fn new(agents: &AgentList, counts: FilterCounts) -> Self {
@@ -1252,7 +1257,7 @@ pub(super) fn draw(
     message: Option<&str>,
     pointer: &mut Pointer,
 ) {
-    draw_with_window(frame, agents, pending, message, pointer, Roster::window);
+    super::agents_outcome::draw(frame, agents, pending, message, pointer);
 }
 
 #[cfg(test)]
@@ -1267,6 +1272,7 @@ pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
     );
 }
 
+#[allow(dead_code)]
 fn draw_with_window(
     frame: &mut Frame,
     agents: &mut AgentList,
@@ -1900,6 +1906,28 @@ fn activity_value(session: &RecordedSession) -> SummaryValue<&str> {
         Some(value) if !value.is_empty() => SummaryValue::Known(value),
         Some(_) | None => SummaryValue::Absent,
     }
+}
+
+/// Replaceable shell split hook: task J's outcome Review inspector can replace
+/// this call without touching the Agents list or its selection state.
+pub(super) fn draw_selected_detail(
+    frame: &mut Frame,
+    area: Rect,
+    session: Option<&RecordedSession>,
+    empty_state: Option<&str>,
+    show_more: bool,
+    labels: &CatalogLabels,
+    pointer: &mut Pointer,
+) {
+    draw_task_detail(
+        frame,
+        area,
+        session,
+        empty_state,
+        show_more,
+        labels,
+        pointer,
+    );
 }
 
 fn draw_task_detail(
