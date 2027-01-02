@@ -390,11 +390,12 @@ class ValidationSession:
 
 
 def is_classic_overview(text: str) -> bool:
+    # Only the previous classic Overview layout; UX34's full-screen Review
+    # ("Review Prompts Changes Activity" with REQUEST/FOLLOW-UP/etc.) is a
+    # real Review screen and must not be reopened with Ctrl+R as legacy Review.
     return (
         "Overview Prompts Changes Activity Usage" in text
-        or "Review Prompts Changes Activity" in text
-        or ("You asked" in text and "Agent reported" in text and ("Overview" in text or "Review" in text))
-        or ("REQUEST" in text and "OBSERVED WORK" in text)
+        or ("You asked" in text and "Agent reported" in text and "Overview" in text)
     )
 
 
@@ -425,6 +426,9 @@ def screen_kind(text: str) -> str:
         or "search loaded prompts" in low_flat
         or "no loaded prompt matches" in low_flat
         or "search this view" in low_flat
+        or "esc clears search" in low_flat
+        or "no sessions match this search" in low_flat
+        or re.search(r"(?m)^\s*/\s+.*\b\d+\s+shown\s*$", raw)
     ):
         return "search"
     if "agent reply ·" in low_flat or "agent reply · readable" in low_flat:
@@ -584,6 +588,8 @@ def overlay_present(text: str) -> bool:
             "╭ appearance",
             "search sessions",
             "search loaded prompts",
+            "esc clears search",
+            "no sessions match this search",
             "request ·",
             "agent reply ·",
         ]
@@ -1066,6 +1072,14 @@ def capture_scenario_size(
             label=f"{scenario} {size} Agents",
         )
         result["loading_markers_during_start"] = loading_seen[:3]
+        raw_agents_state = session.text()
+        agents_layout = (
+            "wide-split-with-review"
+            if cols >= 110
+            and has_review_markers(raw_agents_state)
+            and "AGENTURM" in flat(raw_agents_state)
+            else ("compact" if cols < 110 else "wide-list-only")
+        )
         agents_frame = capture_frame(
             session,
             out_root,
@@ -1075,6 +1089,7 @@ def capture_scenario_size(
             cols=cols,
             rows=rows,
             kind="agents",
+            extra={"layout": agents_layout},
         )
         frames.append({k: v for k, v in agents_frame.items() if k != "visible"})
 
@@ -1486,13 +1501,36 @@ def run_special_checks(
             isolation_ok = (
                 bool(typed_text.strip())
                 and kind_after in {"agents", "search"}
-                and not overlay_present(typed_text.replace("Search sessions", ""))
+                and "Help ·" not in typed_text
+                and "KEY ACTIONS" not in typed_text
+                and "Command palette" not in typed_text
                 and "Agent reply ·" not in typed_text
                 and "Agent reply access" not in typed_text
+                and "Request ·" not in typed_text
+                and screen_kind(typed_text) not in
+                {"help", "palette", "reply_reader", "permission_modal", "prompt_reader", "blank"}
             )
+            # First Esc closes the text draft/filter layer; a second Esc clears
+            # the committed search filter on the candidate Search screen.
             session.key("\x1b")
             session.pump(0.12)
             session.settle(quiet=0.15, timeout=0.8)
+            first_escape = session.text()
+            first_frame = capture_frame(
+                session,
+                out_root,
+                directory="checks/search-isolation",
+                label="after-esc-first",
+                size="80x24",
+                cols=80,
+                rows=24,
+                kind="check",
+            )
+            first_frame.pop("visible", None)
+            if screen_kind(first_escape) == "search" or overlay_present(first_escape):
+                session.key("\x1b")
+                session.pump(0.12)
+                session.settle(quiet=0.15, timeout=0.8)
             restored = session.text()
             restore_frame = capture_frame(
                 session,
@@ -1513,7 +1551,9 @@ def run_special_checks(
                 "screen_kind_after_typing": kind_after,
                 "no_shortcut_side_effects": isolation_ok,
                 "typed_frame": frame,
+                "first_escape_frame": first_frame,
                 "escaped_frame": restore_frame,
+                "first_escape_screen_kind": screen_kind(first_escape),
                 "restored_agents": screen_kind(restored) == "agents",
             }
         except Exception as exc:  # noqa: BLE001
@@ -1679,13 +1719,38 @@ def run_special_checks(
                     kind="check",
                 )
                 after_frame.pop("visible", None)
+
+                def scroll_anchor(text: str) -> str:
+                    for line in text.splitlines():
+                        stripped = line.strip()
+                        if stripped.startswith("Section "):
+                            return stripped.split(":", 1)[0]
+                    if "Do not deploy" in text:
+                        return "conclusion"
+                    return "top"
+
+                anchor_before = scroll_anchor(before_resize)
+                anchor_after = scroll_anchor(after_resize)
+                # Shrinking the viewport shows fewer wrapped lines from the same
+                # scroll anchor; confirm the conclusion is still reachable with
+                # further real scrolling keys after resize.
+                if "Do not deploy" not in after_resize:
+                    scroll_after = scroll_reply_to_end(session, "Do not deploy")
+                    conclusion_after_reachable = scroll_after["conclusion_visible"]
+                    after_scroll_text = scroll_after["end_text"]
+                else:
+                    conclusion_after_reachable = True
+                    after_scroll_text = after_resize
                 checks["reply_scroll_resize_preservation"] = {
                     "executed": True,
                     "opened": True,
                     "conclusion_before_resize": conclusion_before,
                     "conclusion_after_resize": "Do not deploy" in after_resize,
-                    "scroll_preserved": before_resize == after_resize
-                    or "Do not deploy" in after_resize,
+                    "conclusion_reachable_after_resize": conclusion_after_reachable,
+                    "scroll_anchor_before": anchor_before,
+                    "scroll_anchor_after": anchor_after,
+                    "scroll_preserved": anchor_before == anchor_after,
+                    "conclusion_after_resize_text": "Do not deploy" in after_scroll_text,
                     "before_frame": before_frame,
                     "after_frame": after_frame,
                 }
