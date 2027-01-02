@@ -350,7 +350,7 @@ fn classic_attention_filter_includes_live_and_historical_while_e_filter_excludes
     assert_eq!(visible_ids(&workspace).len(), 23);
 
     // From All, E alone yields 22 historical and excludes the live request.
-    assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('A')));
     assert_eq!(workspace.agents.filter, Filter::All);
     assert!(!workspace.agents.failed_runs_only);
     assert_eq!(visible_ids(&workspace).len(), 23);
@@ -469,7 +469,7 @@ fn classic_shortcuts_reset_time_grouping_and_preserve_selection() {
     assert_eq!(workspace.agents.search, "hist");
     assert_eq!(visible_ids(&workspace).len(), 22);
     assert_eq!(workspace.agents.current(), Some(&selected));
-    assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('A')));
     assert_eq!(workspace.agents.filter, Filter::All);
     assert_eq!(workspace.agents.time_scope, TimeScope::History);
     assert!(!workspace.agents.failed_runs_only);
@@ -482,7 +482,7 @@ fn classic_shortcuts_reset_time_grouping_and_preserve_selection() {
     // Selecting the live pending request then narrowing with E loses it:
     // selection falls back to the nearest remaining historical row and the
     // next refresh preserves that historical selection.
-    assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('A')));
     select_session(&mut workspace, LIVE_SESSION);
     let live = workspace.agents.current().unwrap().clone();
     assert_eq!(live.session_id, LIVE_SESSION);

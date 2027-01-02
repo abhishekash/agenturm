@@ -992,7 +992,7 @@ fn assistant_truncation_notice(
         (false, None) => format!("preview limit {content_limit}"),
     };
     format!(
-        "[Truncated excerpt: {shape}. {full} full reply; {limits}. Open Work log for the recorded source record.]"
+        "[Truncated excerpt: {shape}. {full} full reply; {limits}. Open Activity for the recorded source record.]"
     )
 }
 
@@ -6925,7 +6925,7 @@ mod assistant_text_tests {
             );
             if expect_truncated {
                 assert!(text.starts_with("[Truncated excerpt:"), "{text:.120}");
-                assert!(text.contains("Open Work log"), "{text:.180}");
+                assert!(text.contains("Open Activity"), "{text:.180}");
                 assert!(
                     text.contains(expect_full_kib.unwrap()),
                     "missing {} in {:.200}",
@@ -7170,7 +7170,7 @@ mod assistant_text_tests {
         assert!(text.contains("18.9 KiB"), "{text:.200}");
         assert!(text.contains("16 KiB source limit"), "{text:.220}");
         assert!(text.contains("preview limit 8 KiB"), "{text:.240}");
-        assert!(text.contains("Open Work log"), "{text:.260}");
+        assert!(text.contains("Open Activity"), "{text:.260}");
         assert!(text.contains("ending is unavailable"), "{text:.260}");
         let (notice, body) = text.split_once("\n\n").expect("notice separator");
         assert!(notice.starts_with("[Truncated excerpt:"), "{notice}");

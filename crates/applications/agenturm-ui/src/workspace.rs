@@ -1983,8 +1983,17 @@ impl Workspace {
         }
     }
 
+    fn open_session_overview(&self) -> bool {
+        self.history.last().is_some_and(|view| {
+            matches!(
+                view.selection,
+                HistorySelection::Session(_, SessionView::Overview)
+            )
+        })
+    }
+
     fn roster_active(&self) -> bool {
-        self.history.is_empty()
+        (self.history.is_empty() || self.open_session_overview())
             && self.request_detail.is_none()
             && self.work.is_none()
             && self.investigation.is_none()
@@ -1993,6 +2002,54 @@ impl Workspace {
             && self.pending.is_none()
             && !self.palette.is_open()
             && !self.help.is_open()
+    }
+
+    /// Adopt a fresher roster row for the open Review page. The selected
+    /// source/session/worker identity stays exact; only recorded snapshot and
+    /// display/version fields advance.
+    fn sync_open_overview_from_catalog(&mut self) -> bool {
+        let Some(view) = self.history.last() else {
+            return false;
+        };
+        let HistorySelection::Session(session, mode) = &view.selection else {
+            return false;
+        };
+        let mode = *mode;
+        let Some(fresh) = self.agents.catalog.as_ref().and_then(|catalog| {
+            catalog.sessions.iter().find(|row| {
+                row.harness_id == session.harness_id
+                    && row.session_id == session.session_id
+                    && row.worker_id == session.worker_id
+            })
+        }) else {
+            return false;
+        };
+        if fresh == session {
+            return false;
+        }
+        let fresh = fresh.clone();
+        if let Some(view) = self.history.last_mut() {
+            view.selection = HistorySelection::Session(fresh, mode);
+        }
+        true
+    }
+
+    fn maybe_reload_open_overview(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        if self.pending.is_some() || self.agents.paused || !self.open_session_overview() {
+            return false;
+        }
+        if !self.sync_open_overview_from_catalog() {
+            return false;
+        }
+        let Some(selection) = self.history.last().map(|view| view.selection.clone()) else {
+            return false;
+        };
+        self.request(
+            sender,
+            self.history_request(selection, None),
+            Change::LatestHistory,
+        );
+        true
     }
 
     fn cancel_foreground_read(&mut self) -> bool {
@@ -3097,6 +3154,9 @@ impl Workspace {
     /// While Overview is visible, a lightweight metadata refresh detects
     /// external revocation without a per-frame database read.
     fn maybe_request_conversation(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) -> bool {
+        if matches!(self.pending, Some(Change::LatestHistory)) {
+            return false;
+        }
         if self.conversation_reload {
             if self.pending.is_some()
                 || Instant::now() < self.conversation_reload_after
@@ -3104,10 +3164,22 @@ impl Workspace {
             {
                 return false;
             }
-            let selection = self.history.last().unwrap().selection.clone();
             self.conversation_reload = false;
             self.conversation_reload_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
             self.conversation_refresh_after = Instant::now() + CONVERSATION_REFRESH_INTERVAL;
+            if self.open_session_overview() {
+                if !self.sync_open_overview_from_catalog() {
+                    // The roster has not observed the source advance yet.
+                    // Refresh it, then reload the open page on the next pass.
+                    self.request(
+                        sender,
+                        WorkspaceRequest::Sessions(None),
+                        Change::RefreshSessions,
+                    );
+                    return true;
+                }
+            }
+            let selection = self.history.last().unwrap().selection.clone();
             // Ordinary snapshot advances reload the selected page once instead
             // of painting stale placeholders until a manual refresh.
             self.request(
@@ -7746,14 +7818,21 @@ impl Workspace {
                     Some("Agent reply needs permission · press a to manage reply access")
                 } else if self.conversation_pending.is_some() {
                     Some("Agent reply is still loading")
+                } else if self.history.is_empty() && !self.agents_preview_wide() {
+                    Some("Open Review with Enter to read agent replies")
                 } else {
                     Some("No visible agent reply for this selection")
                 }
             }
-            keymap::id::MANAGE_REPLY_ACCESS => self
-                .current_overview_access()
-                .is_none()
-                .then_some("Reply access metadata is unavailable for this selection"),
+            keymap::id::MANAGE_REPLY_ACCESS => {
+                if self.current_overview_access().is_some() {
+                    None
+                } else if self.history.is_empty() && !self.agents_preview_wide() {
+                    Some("Open Review with Enter to manage reply access")
+                } else {
+                    Some("Reply access metadata is unavailable for this selection")
+                }
+            }
             keymap::id::TRACES => {
                 let mcp_trace = self.history.last_mut().is_some_and(|view| {
                     view.page
@@ -8223,6 +8302,28 @@ impl Workspace {
                 sender,
                 event::KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE),
             );
+        } else if self.open_session_overview() {
+            // Refresh the roster/snapshot first; maybe_reload_open_overview
+            // then reloads the open Review page at the new snapshot.
+            if self.sync_open_overview_from_catalog() && self.pending.is_none() {
+                let selection = self
+                    .history
+                    .last()
+                    .expect("history exists")
+                    .selection
+                    .clone();
+                self.request(
+                    sender,
+                    self.history_request(selection, None),
+                    Change::LatestHistory,
+                );
+            } else {
+                self.request(
+                    sender,
+                    WorkspaceRequest::Sessions(None),
+                    Change::RefreshSessions,
+                );
+            }
         } else if !self.history.is_empty() {
             let selection = self
                 .history
@@ -9356,6 +9457,7 @@ fn run_workspace_internal(
                         dirty = true;
                     }
                 }
+                dirty |= workspace.maybe_reload_open_overview(&request);
                 dirty |= workspace.maybe_request_conversation(&request);
                 workspace.start_deferred_prompt_read(&request);
                 if workspace.pending.is_none()
@@ -13369,7 +13471,7 @@ mod tests {
         assert!(!workspace.agents.paused);
         assert!(requests.try_recv().is_err());
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('a')));
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('A')));
 
         let (_delivery, receiver) = prompt_channel(PromptKind::User);
         workspace.prompt = Some(PromptScreen::new(
@@ -14287,7 +14389,7 @@ mod tests {
         assert!(!press(&mut workspace, KeyCode::Esc));
         assert_eq!(workspace.agents.visible.len(), 2);
         assert_eq!(workspace.agents.current(), Some(&selected));
-        assert!(!press(&mut workspace, KeyCode::Char('a')));
+        assert!(!press(&mut workspace, KeyCode::Char('A')));
         assert_eq!(workspace.agents.visible.len(), 3);
         assert_eq!(workspace.agents.current(), Some(&selected));
         assert!(!press(&mut workspace, KeyCode::Enter));

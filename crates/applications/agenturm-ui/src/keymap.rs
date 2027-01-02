@@ -806,7 +806,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Manage reply access",
         "Review or change the separate assistant reply permission for this exact source",
         Group::Review,
-        &[Context::Overview],
+        &[Context::Overview, Context::CommandCenter],
     ),
     action(
         id::REPLY,
@@ -815,7 +815,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Read agent reply",
         "Expand the separately authorized visible agent reply for the selected Review session; Esc returns to the same session",
         Group::Review,
-        &[Context::Overview],
+        &[Context::Overview, Context::CommandCenter],
     ),
     action(
         id::RECORDED_FAILURES,
@@ -1297,8 +1297,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     ),
     action(
         id::RESET,
-        "a",
-        &[b_char('a', "a")],
+        "A",
+        &[b_char('A', "A")],
         "Reset roster filters",
         "Clear time, state, failed/interrupted runs, search and agent/subtree filters; keep grouping",
         Group::Session,

@@ -588,11 +588,23 @@ fn recoverable_stale_page_reloads_selected_history_then_requests_fresh_conversat
     assert!(workspace.maybe_request_conversation(&sender));
     assert!(matches!(
         requests.try_recv(),
+        Ok(WorkspaceRequest::Sessions(None))
+    ));
+    assert!(matches!(workspace.pending, Some(Change::RefreshSessions)));
+
+    let mut refreshed_row = session("harness.opencode.review", "ses-review", "completed", None);
+    refreshed_row.snapshot_id = 10.into();
+    workspace.finish(Ok(WorkspaceResponse::Sessions(super::tests::catalog(
+        vec![refreshed_row],
+    ))));
+    assert!(workspace.maybe_reload_open_overview(&sender));
+    assert!(matches!(
+        requests.try_recv(),
         Ok(WorkspaceRequest::History {
             selection: HistorySelection::Session(row, SessionView::Overview),
             before: None,
             ..
-        }) if row.session_id == "ses-review"
+        }) if row.session_id == "ses-review" && row.snapshot_id == 10.into()
     ));
     assert!(matches!(workspace.pending, Some(Change::LatestHistory)));
 
