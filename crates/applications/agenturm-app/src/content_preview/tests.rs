@@ -2132,6 +2132,11 @@ mod conversation_ux33_tests {
             {
                 return Err("reply identity mismatch".into());
             }
+            if row.get("progress").and_then(Value::as_bool) == Some(true) {
+                return Err(
+                    "The selected assistant reply has no provable visible final text".into(),
+                );
+            }
             let text = row
                 .get("text")
                 .and_then(Value::as_str)
@@ -3216,6 +3221,115 @@ mod conversation_ux33_tests {
                 .as_ref()
                 .map(|excerpt| excerpt.text.as_str()),
             Some("CONVERSATION_REPLY_TWO_SENTINEL")
+        );
+    }
+
+    #[test]
+    fn progress_update_is_not_selected_over_substantive_final_answer() {
+        const FINAL_BODY: &str = "FINAL_ANSWER_SENTINEL_7c1a";
+        const PROGRESS_BODY: &str = "INCIDENTAL_PROGRESS_SENTINEL_2d4f";
+        let mut fixture = ConversationFixture::new("progress", REQUEST_SENTINEL, FINAL_BODY, true);
+        let progress_cursor = format!("{CURSOR}-progress");
+        let progress_observation = {
+            let mut writer = fixture.write_store();
+            let mut identity = ObservationIdentity::session(SESSION_ID);
+            identity.turn_id = Some(TURN_ID.into());
+            ObservationStore::commit(
+                &mut writer,
+                SOURCE_ID,
+                Some(CURSOR),
+                &progress_cursor,
+                &[Observation {
+                    harness_id: fixture.source_id.clone(),
+                    event_id: "conversation:assistant-progress".into(),
+                    revision: 0,
+                    identity,
+                    observed_at_unix_ns: 250,
+                    kind: ObservationKind::Message {
+                        role: "assistant".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            "conversation:assistant-progress"
+        };
+        fs::write(
+            &fixture.sidecar_path,
+            serde_json::to_vec(&json!({
+                "cursor": progress_cursor,
+                "messages": [
+                    {
+                        "event_id": "conversation:assistant-1",
+                        "turn_id": TURN_ID,
+                        "revision": 0,
+                        "observed_at_unix_ns": 200u64,
+                        "text": FINAL_BODY,
+                        "complete": true,
+                    },
+                    {
+                        "event_id": progress_observation,
+                        "turn_id": TURN_ID,
+                        "revision": 0,
+                        "observed_at_unix_ns": 250u64,
+                        "text": PROGRESS_BODY,
+                        "complete": false,
+                        "progress": true,
+                    }
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (snapshot, history) = fixture.snapshot_and_history();
+        let scope = fixture.grant_scope();
+        let overview = fixture.overview(snapshot, &history).unwrap();
+        let reply = overview.reply.as_ref().expect("substantive reply excerpt");
+        assert_eq!(reply.text, FINAL_BODY);
+        assert!(!reply.text.contains(PROGRESS_BODY));
+        let identity = overview.reply_identity.as_ref().unwrap();
+        assert_eq!(identity.event_id, "conversation:assistant-1");
+        assert!(matches!(
+            overview.reply_finality,
+            Some(conversation::ReplyFinality::Complete)
+        ));
+        assert!(!overview_debug(&overview).contains(PROGRESS_BODY));
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn long_reply_excerpt_delivery_keeps_beginning_ending_and_marker() {
+        let mut reply = "Reviewed the payment retry path.\n\n".to_owned();
+        while reply.len() < 9_800 {
+            reply.push_str("The retry loop keeps the refund marker for every duplicate payment. ");
+        }
+        reply.truncate(9_800);
+        while !reply.is_char_boundary(reply.len()) {
+            reply.pop();
+        }
+        reply.push_str("\n\nConclusion: Do not deploy.");
+        let mut fixture = ConversationFixture::new("long-excerpt", REQUEST_SENTINEL, &reply, true);
+        let (snapshot, history) = fixture.snapshot_and_history();
+        let _scope = fixture.grant_scope();
+        let overview = fixture.overview(snapshot, &history).unwrap();
+        let text = &overview.reply.as_ref().expect("authorized long reply").text;
+        assert!(text.starts_with("[Truncated excerpt:"), "{text:.160}");
+        assert!(
+            text.contains("Reviewed the payment retry path"),
+            "{text:.260}"
+        );
+        assert!(text.contains("Do not deploy"), "{text:.400}");
+        assert!(text.contains("omission") && text.contains("omitted"));
+        assert!(text.len() <= 8 * 1024);
+        assert!(!text.contains('\u{FFFD}'));
+        assert_eq!(
+            overview.reply_identity.as_ref().unwrap().event_id,
+            "conversation:assistant-1"
         );
     }
 }

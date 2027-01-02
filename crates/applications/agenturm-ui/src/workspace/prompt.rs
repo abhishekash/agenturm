@@ -81,11 +81,12 @@ impl PromptPresentation {
     /// delivered text is already the readable reply; prose wraps once in the
     /// shared reader while fenced code keeps its recorded line breaks.
     pub(crate) fn agent_reply(text: String) -> Self {
+        let truncated = agent_reply_is_truncated(&text);
         Self {
             original: text.clone(),
             readable: Some(text),
             hidden_context: 0,
-            truncated: false,
+            truncated,
         }
     }
 
@@ -263,6 +264,10 @@ fn presentation_matches(presentation: &PromptPresentation, query_lower: &str) ->
         || presentation
             .readable_text()
             .is_some_and(|text| text.to_lowercase().contains(query_lower))
+}
+
+fn agent_reply_is_truncated(text: &str) -> bool {
+    text.starts_with("[Truncated excerpt:") || text.contains("\n\n[... omission:")
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -693,7 +698,11 @@ impl PromptScreen {
         let status = if self.body.kind == PromptKind::User && self.body.original {
             format!("Column {} · local source", self.body.column + 1)
         } else if self.body.truncated() {
-            "Reader limit: text clipped · open Work log for the captured record".into()
+            if self.body.kind == PromptKind::AgentReply {
+                "Truncated excerpt · reader limit · open Work log for the full record".into()
+            } else {
+                "Reader limit: text clipped · open Work log for the captured record".into()
+            }
         } else if self.body.hidden_context() == 1 {
             "1 runtime context block hidden".into()
         } else if self.body.hidden_context() > 1 {

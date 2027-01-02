@@ -49,9 +49,9 @@ mod reader;
 mod reader_interaction_tests;
 #[cfg(test)]
 mod repair739_tests;
+pub(crate) mod review_visibility;
 #[cfg(test)]
 mod reviewed_resurface_tests;
-pub(crate) mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
 mod terminal;

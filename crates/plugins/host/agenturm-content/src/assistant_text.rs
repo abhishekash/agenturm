@@ -76,6 +76,17 @@ pub struct ProvenAssistantReplyWithBounds {
     pub bounds: AssistantReplyBounds,
 }
 
+/// Provider proof with an optional verified ending excerpt. Bounded providers
+/// that can prove a suffix set `ending` when `bounds.truncated` is true; older
+/// providers stay compatible through the trait default (no ending). `reply.text`
+/// remains the verified beginning (or full reply when complete).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvenAssistantReplyExcerpt {
+    pub reply: ProvenAssistantReply,
+    pub bounds: AssistantReplyBounds,
+    pub ending: Option<String>,
+}
+
 /// Registered optional provider capability. Implementations own native format
 /// parsing and must exclude reasoning, tool payloads, system/context envelopes
 /// and intermediate progress from the returned visible answer.
@@ -102,6 +113,24 @@ pub trait AssistantTextProvider: Send + Sync {
         Ok(ProvenAssistantReplyWithBounds {
             reply,
             bounds: AssistantReplyBounds::complete(full_bytes),
+        })
+    }
+
+    /// Prove one selected reply with an optional bounded verified ending for
+    /// long replies. The default preserves compatibility for existing plugins
+    /// by deriving the old prefix-only result.
+    fn prove_reply_excerpt(
+        &self,
+        source_path: &Path,
+        selection: &AssistantReplySelection<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ProvenAssistantReplyExcerpt, String> {
+        let ProvenAssistantReplyWithBounds { reply, bounds } =
+            self.prove_reply_with_bounds(source_path, selection, cancel)?;
+        Ok(ProvenAssistantReplyExcerpt {
+            reply,
+            bounds,
+            ending: None,
         })
     }
 

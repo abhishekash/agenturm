@@ -7,7 +7,7 @@
 
 use crate::assistant_text::{
     AssistantReplyBounds, AssistantReplyFinality, AssistantReplySelection, AssistantTextProvider,
-    ProvenAssistantReply, ProvenAssistantReplyWithBounds,
+    ProvenAssistantReply, ProvenAssistantReplyExcerpt, ProvenAssistantReplyWithBounds,
 };
 use agenturm_opencode_harness::{
     AssistantTextEvidence, PromptSourceStamp, prove_assistant_replies,
@@ -39,23 +39,13 @@ fn valid_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-impl AssistantTextProvider for OpenCodeAssistantText {
-    fn prove_reply(
+impl OpenCodeAssistantText {
+    fn prove_reply_excerpt_inner(
         &self,
         source_path: &Path,
         selection: &AssistantReplySelection<'_>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<ProvenAssistantReply, String> {
-        self.prove_reply_with_bounds(source_path, selection, cancel)
-            .map(|proven| proven.reply)
-    }
-
-    fn prove_reply_with_bounds(
-        &self,
-        source_path: &Path,
-        selection: &AssistantReplySelection<'_>,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<ProvenAssistantReplyWithBounds, String> {
+    ) -> Result<ProvenAssistantReplyExcerpt, String> {
         check_cancel(cancel)?;
         if selection.session_id.is_empty()
             || selection.session_id.len() > 256
@@ -110,8 +100,16 @@ impl AssistantTextProvider for OpenCodeAssistantText {
         } else {
             AssistantReplyFinality::Latest
         };
-        let full_bytes = reply.full_bytes.max(reply.text.len());
-        Ok(ProvenAssistantReplyWithBounds {
+        let full_bytes = reply
+            .full_bytes
+            .max(reply.text.len())
+            .max(reply.ending.as_ref().map_or(0, String::len));
+        let ending = reply
+            .truncated
+            .then_some(reply.ending)
+            .flatten()
+            .filter(|ending| !ending.is_empty());
+        Ok(ProvenAssistantReplyExcerpt {
             reply: ProvenAssistantReply {
                 text: reply.text,
                 event_id: reply.event_id,
@@ -130,7 +128,42 @@ impl AssistantTextProvider for OpenCodeAssistantText {
                 full_bytes,
                 provider_limit_bytes: Some(reply.text_limit_bytes),
             },
+            ending,
         })
+    }
+}
+
+impl AssistantTextProvider for OpenCodeAssistantText {
+    fn prove_reply(
+        &self,
+        source_path: &Path,
+        selection: &AssistantReplySelection<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ProvenAssistantReply, String> {
+        self.prove_reply_excerpt_inner(source_path, selection, cancel)
+            .map(|proven| proven.reply)
+    }
+
+    fn prove_reply_with_bounds(
+        &self,
+        source_path: &Path,
+        selection: &AssistantReplySelection<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ProvenAssistantReplyWithBounds, String> {
+        self.prove_reply_excerpt_inner(source_path, selection, cancel)
+            .map(|proven| ProvenAssistantReplyWithBounds {
+                reply: proven.reply,
+                bounds: proven.bounds,
+            })
+    }
+
+    fn prove_reply_excerpt(
+        &self,
+        source_path: &Path,
+        selection: &AssistantReplySelection<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ProvenAssistantReplyExcerpt, String> {
+        self.prove_reply_excerpt_inner(source_path, selection, cancel)
     }
 
     fn verify_source(&self, source_path: &Path, source_binding: &str) -> Result<(), String> {
@@ -487,7 +520,7 @@ mod tests {
             let (cursor, records) = collect_observations(&path);
             let reply = &assistant_observations(&records, "ses_assistant_fixture")[1];
             let proved = OpenCodeAssistantText
-                .prove_reply_with_bounds(
+                .prove_reply_excerpt(
                     &path,
                     &selection("ses_assistant_fixture", &cursor, reply),
                     None,
@@ -500,8 +533,13 @@ mod tests {
                 assert_eq!(proved.reply.text.len(), 16 * 1024);
                 assert!(text.starts_with(&proved.reply.text));
                 assert!(!proved.reply.text.contains(marker));
+                let ending = proved.ending.as_ref().expect("verified ending");
+                assert!(ending.contains(&marker_text), "{label}");
+                assert!(text.ends_with(ending));
+                assert!(!ending.contains('\u{FFFD}'));
             } else {
                 assert_eq!(proved.reply.text, text);
+                assert!(proved.ending.is_none());
             }
             assert!(!proved.reply.text.contains('\u{FFFD}'));
             OpenCodeAssistantText
